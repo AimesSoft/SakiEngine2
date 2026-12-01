@@ -1,0 +1,5448 @@
+//! SakiEngine2 图形启动器与独立创作工作台（Unity Hub / Blockbench / VS Code Dark Modern 护眼扁平桌面界面）。
+//!
+//! 架构说明：
+//! - 启动器本体（项目中心）与独立工作台窗口均由自研 `NativeUiRuntime` 渲染；
+//! - 在启动器点击「打开工作台」会像 Unity Hub / Godot 一样独立弹出新的工作台窗口进程（`--workbench --project <path>`）；
+//! - 工作台采用「左侧资源树 + 中上 16:9 实时舞台 + 中下美术素材缩略图/宽屏双列舞台调试器 + 右侧全高竖向 .rpy 剧本编辑器」布局；
+//! - 工作台顶部菜单栏在 macOS 直接注册系统原生 `NSMenu`，在 Windows/Linux 窗口左上角自绘同源扁平菜单栏。
+
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
+#[allow(dead_code)]
+mod generated_ui;
+mod asset_browser;
+mod brand;
+mod embedded_game;
+mod localization_panel;
+mod menu_bar_ui;
+mod tasks;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::Local;
+use saki_app::{
+    AppAction, AppController, AppKey, AppMenu, AppMenuBar, AppMenuEntry, AppMenuShortcut,
+    AppModifiers, PointerButton, USES_NATIVE_SYSTEM_MENU_BAR, copy_to_clipboard, open_in_os,
+    paste_from_clipboard, run_app,
+};
+use saki_assets::{AssetStore, ProjectMeta};
+use saki_code_editor::{EditorEvent, EditorTheme, RpyCodeEditor};
+use saki_devtools::{
+    DevToolsAction, DevToolsPanelUi, DevToolsState, DevToolsTheme, SnippetKind,
+    apply_devtools_action, generate_script_snippet, render_devtools_panel,
+};
+use saki_renderer::{TextureKey, UiDrawCommand, SakiRenderer, ViewportFit, ViewportTransform};
+use saki_scene::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
+use saki_script::convert::{ConvertOptions, ConvertSeverity, ConvertTarget, convert_script_text};
+use saki_script::{ScriptFormat, detect_script_format};
+use saki_steam::{SteamAchievementInfo, read_project_steam_appid};
+use saki_ui_compiler::{
+    BakeOptions, UiDevServerHandle, bake_ui, build_ai_handoff_prompt, find_manifest_path_in_dir,
+    generate_ui_authoring_spec, load_manifest_from_dir, ui_check,
+};
+use saki_ui_native::{CustomListItem, CustomUiData, NativeUiRuntime};
+use saki_vm::{
+    ActiveScreen, DialogueSearchHit, GraphicsBackendChoice, ToastNotice, UiCommand, UiState,
+};
+
+use asset_browser::{AssetBrowser, AssetBrowserEvent};
+use embedded_game::{EmbeddedGameSession, VIEWPORT_TEX_NAME};
+use localization_panel::{LocPanelEvent, LocalizationPanel};
+use menu_bar_ui::{CustomMenuBarUi, TitleBarEvent};
+use tasks::{BackgroundTaskRunner, EnvStatus, TaskEvent};
+
+const ALL_EXPORT_TARGETS: &[&str] = &["macos-arm64", "windows-x64", "linux-x64", "web"];
+
+// 与 launcher_ui_src/style.css 像素级 1:1 对齐的沉浸式全幅工作台嵌入矩形
+const BASE_VIEWPORT_RECT: [f32; 4] = [192.0, 42.0, 592.0, 333.0];
+const BASE_CENTER_DOCK_RECT: [f32; 4] = [184.0, 396.0, 608.0, 324.0];
+const BASE_RIGHT_EDITOR_RECT: [f32; 4] = [793.0, 68.0, 487.0, 652.0];
+
+struct LauncherApp {
+    workspace_root: PathBuf,
+    projects: Vec<ProjectMeta>,
+    project_icon_cache: BTreeMap<PathBuf, Option<String>>,
+    selected_idx: usize,
+
+    // ─── 启动器项目中心 / 独立工作台窗口模式 ───
+    in_workbench: bool,
+    active_tab: String,
+    launch_backend: String,
+    search_query: String,
+    logs: Vec<String>,
+    last_build_result: String,
+
+    dev_server: Option<UiDevServerHandle>,
+    ui_state: UiState,
+    custom_data: CustomUiData,
+    ui_runtime: NativeUiRuntime,
+    pending_commands: Vec<UiCommand>,
+    app_actions: Vec<AppAction>,
+    active_backend_name: String,
+    status_poll_timer: f32,
+
+    // ─── 双轨工具链体检与后台任务 ───
+    export_targets: BTreeSet<String>,
+    export_pack: bool,
+    env_status: EnvStatus,
+    tasks: BackgroundTaskRunner,
+
+    // ─── Steam 成就管理（纯 Rust 原生 librenpy_steam） ───
+    ach_request_id: u64,
+    ach_project_path: Option<PathBuf>,
+    ach_busy: bool,
+    ach_status_msg: String,
+    ach_rows: Vec<SteamAchievementInfo>,
+    ach_selected: BTreeSet<String>,
+
+    // ─── 独立创作工作台内部引擎与编辑组件 ───
+    game: Option<EmbeddedGameSession>,
+    game_project_idx: Option<usize>,
+    wb_exp_tab: String,   // "scripts" | "labels" | "search"
+    wb_right_tab: String, // "editor" | "localization" | "assets" | "vars" | "terminal"
+    wb_search_query: String,
+    wb_search_hits: Vec<DialogueSearchHit>,
+    asset_browser: AssetBrowser,
+    localization_panel: LocalizationPanel,
+    dev_state: DevToolsState,
+    dev_ui: DevToolsPanelUi,
+    custom_menu_ui: CustomMenuBarUi,
+    force_custom_menu_bar: bool,
+    viewport_focused: bool,
+    code_editor: RpyCodeEditor,
+    last_exec_loc: Option<(String, usize)>,
+    last_pixel_scale: [f32; 2],
+    pointer: [f32; 2],
+    pending_dev_actions: Vec<DevToolsAction>,
+    saves_dir_override: Option<PathBuf>,
+}
+
+impl LauncherApp {
+    fn new(
+        workspace_root: PathBuf,
+        ui_runtime: NativeUiRuntime,
+        initial_tab: Option<String>,
+        open_workbench_mode: bool,
+        initial_project: Option<String>,
+        auto_start_preview: bool,
+        saves_dir_override: Option<PathBuf>,
+    ) -> Self {
+        let mut projects = discover_projects(&workspace_root);
+
+        // 若命令行指定了 --project <路径或名称>，精准定位（若不在发现列表则直接加载）
+        let mut selected_idx = 0usize;
+        if let Some(req) = initial_project.as_deref() {
+            let req_path = PathBuf::from(req);
+            let req_canon = req_path.canonicalize().ok();
+            if let Some(pos) = projects.iter().position(|p| {
+                p.name.eq_ignore_ascii_case(req)
+                    || p.display_name == req
+                    || p.path == req_path
+                    || req_canon
+                        .as_ref()
+                        .is_some_and(|rc| p.path.canonicalize().ok().as_ref() == Some(rc))
+            }) {
+                selected_idx = pos;
+            } else if req_path.is_dir() {
+                if let Some(meta) = ProjectMeta::load(&req_path) {
+                    projects.insert(0, meta);
+                    selected_idx = 0;
+                }
+            }
+        }
+
+        let mut ui_state = UiState::default();
+        ui_state.screen = ActiveScreen::Launcher;
+        ui_state.game_title = brand::BRAND_NAME.into();
+
+        let open_wb_immediately = open_workbench_mode
+            || initial_tab
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("workbench"));
+        let active_tab = match initial_tab.as_deref() {
+            Some("workbench") | Some("overview") | None => "projects".to_string(),
+            Some("deps") | Some("release") | Some("export") => "build".to_string(),
+            Some(other) => other.to_string(),
+        };
+
+        let mut tasks = BackgroundTaskRunner::new();
+        tasks.spawn_probe_env(workspace_root.clone());
+
+        let mut export_targets = BTreeSet::new();
+        export_targets.insert(default_export_target().to_string());
+
+        let mut dev_ui = DevToolsPanelUi::new();
+        dev_ui.set_theme(DevToolsTheme::Light);
+        let mut code_editor = RpyCodeEditor::new();
+        code_editor.set_theme(EditorTheme::Light);
+
+        let mut app = Self {
+            workspace_root,
+            projects,
+            project_icon_cache: BTreeMap::new(),
+            selected_idx,
+            in_workbench: false,
+            active_tab,
+            launch_backend: "auto".into(),
+            search_query: String::new(),
+            logs: Vec::new(),
+            last_build_result: "尚未执行".into(),
+            dev_server: None,
+            ui_state,
+            custom_data: CustomUiData::default(),
+            ui_runtime,
+            pending_commands: Vec::new(),
+            app_actions: Vec::new(),
+            active_backend_name: "Metal".into(),
+            status_poll_timer: 0.0,
+            export_targets,
+            export_pack: true,
+            env_status: EnvStatus::default(),
+            tasks,
+            ach_request_id: 0,
+            ach_project_path: None,
+            ach_busy: false,
+            ach_status_msg: "点击「刷新成就」通过 Rust 原生 Steam SDK 读取当前项目成就。".into(),
+            ach_rows: Vec::new(),
+            ach_selected: BTreeSet::new(),
+            game: None,
+            game_project_idx: None,
+            wb_exp_tab: "scripts".into(),
+            wb_right_tab: "editor".into(),
+            wb_search_query: String::new(),
+            wb_search_hits: Vec::new(),
+            asset_browser: AssetBrowser::new(),
+            localization_panel: LocalizationPanel::new(),
+            dev_state: DevToolsState::default(),
+            dev_ui,
+            custom_menu_ui: CustomMenuBarUi::new(),
+            force_custom_menu_bar: false,
+            viewport_focused: false,
+            code_editor,
+            last_exec_loc: None,
+            last_pixel_scale: [1.0, 1.0],
+            pointer: [640.0, 360.0],
+            pending_dev_actions: Vec::new(),
+            saves_dir_override,
+        };
+
+        app.push_log(&format!("{} 已就绪（原生 GPU 渲染）", brand::BRAND_NAME));
+        if let Some(p) = app.selected_project() {
+            app.push_log(&format!(
+                "当前项目: {} ({})",
+                p.display_name,
+                p.path.display()
+            ));
+        }
+        if auto_start_preview {
+            app.start_ui_dev_server();
+        }
+        if open_wb_immediately {
+            app.enter_workbench();
+        }
+        app.sync_ui_state();
+        app
+    }
+
+    fn shows_win_caption_buttons(&self) -> bool {
+        !USES_NATIVE_SYSTEM_MENU_BAR || self.force_custom_menu_bar
+    }
+
+    fn uses_custom_inline_menu_bar(&self) -> bool {
+        self.shows_win_caption_buttons()
+    }
+
+    fn viewport_rect(&self) -> [f32; 4] {
+        BASE_VIEWPORT_RECT
+    }
+
+    fn center_dock_rect(&self) -> [f32; 4] {
+        BASE_CENTER_DOCK_RECT
+    }
+
+    fn right_editor_rect(&self) -> [f32; 4] {
+        BASE_RIGHT_EDITOR_RECT
+    }
+
+    fn ordered_export_targets(&self) -> Vec<String> {
+        let mut out: Vec<String> = ALL_EXPORT_TARGETS
+            .iter()
+            .filter(|t| self.export_targets.contains(**t))
+            .map(|t| (*t).to_string())
+            .collect();
+        for t in &self.export_targets {
+            if !out.iter().any(|x| x == t) {
+                out.push(t.clone());
+            }
+        }
+        if out.is_empty() {
+            out.push(default_export_target().to_string());
+        }
+        out
+    }
+
+    fn current_project_steam_appid(&self) -> Option<u32> {
+        let p = self.selected_project()?;
+        read_project_steam_appid(&p.path, &p.game_dir, &p.extra_asset_roots)
+    }
+
+    fn reset_achievements_for_project_switch(&mut self) {
+        self.ach_request_id = self.ach_request_id.wrapping_add(1);
+        self.ach_project_path = None;
+        self.ach_busy = false;
+        self.ach_rows.clear();
+        self.ach_selected.clear();
+        self.ach_status_msg = "点击「刷新成就」通过 Rust 原生 Steam SDK 读取当前项目成就。".into();
+        if self.active_tab == "achievements" {
+            self.trigger_steam_achievements(Vec::new());
+        }
+    }
+
+    fn trigger_steam_achievements(&mut self, clear_ids: Vec<String>) {
+        let Some(proj) = self.selected_project().cloned() else {
+            return;
+        };
+        let app_id = read_project_steam_appid(&proj.path, &proj.game_dir, &proj.extra_asset_roots);
+        if app_id.is_none() {
+            self.ach_request_id = self.ach_request_id.wrapping_add(1);
+            self.ach_project_path = Some(proj.path.clone());
+            self.ach_busy = false;
+            self.ach_rows.clear();
+            self.ach_selected.clear();
+            self.ach_status_msg =
+                "当前项目未配置 steam_appid.txt，跳过 Steam 成就读取。".into();
+            return;
+        }
+        let Some(cli) = find_sibling_binary("saki_cli", &self.workspace_root) else {
+            self.ach_busy = false;
+            self.ach_status_msg = "未找到 saki_cli，无法执行 Steam 成就查询。".into();
+            self.show_toast("未找到 saki_cli");
+            return;
+        };
+        self.ach_request_id = self.ach_request_id.wrapping_add(1);
+        self.ach_project_path = Some(proj.path.clone());
+        self.ach_busy = true;
+        self.ach_status_msg = if clear_ids.is_empty() {
+            format!(
+                "正在连接 Steam 读取 {} 的成就状态 (App ID {})...",
+                proj.display_name,
+                app_id.unwrap()
+            )
+        } else {
+            format!("正在清除选中的 {} 项 Steam 成就并同步云端...", clear_ids.len())
+        };
+        self.tasks.spawn_steam_achievements(
+            cli,
+            self.ach_request_id,
+            proj.path,
+            clear_ids,
+        );
+    }
+
+    fn map_to_viewport_coords(&self, vx: f32, vy: f32) -> (f32, f32) {
+        let vr = self.viewport_rect();
+        let gx = ((vx - vr[0]) / vr[2]) * VIRTUAL_WIDTH;
+        let gy = ((vy - vr[1]) / vr[3]) * VIRTUAL_HEIGHT;
+        (gx.clamp(0.0, VIRTUAL_WIDTH), gy.clamp(0.0, VIRTUAL_HEIGHT))
+    }
+
+    /// 像 Unity Hub / Blockbench 一样独立弹出新的创作工作台窗口进程，不覆盖启动器项目中心。
+    fn spawn_workbench_window_for(&mut self, idx: usize) {
+        if idx < self.projects.len() {
+            self.selected_idx = idx;
+        }
+        let Some(p) = self.selected_project().cloned() else {
+            return;
+        };
+        let Ok(exe) = env::current_exe() else {
+            self.enter_workbench();
+            return;
+        };
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--workbench").arg("--project").arg(&p.path);
+        match cmd.spawn() {
+            Ok(child) => {
+                self.push_log(&format!(
+                    "已在独立窗口打开「{}」工作台 (PID {})",
+                    p.display_name,
+                    child.id()
+                ));
+                self.show_toast(&format!("正在打开「{}」独立工作台窗口...", p.display_name));
+            }
+            Err(e) => {
+                self.push_log(&format!("启动独立工作台进程失败，改为当前窗口打开: {e}"));
+                self.enter_workbench();
+            }
+        }
+    }
+
+    /// 从独立工作台窗口打开（或新建）项目中心启动器窗口。
+    fn spawn_hub_window(&mut self) {
+        if let Ok(exe) = env::current_exe() {
+            match Command::new(&exe).spawn() {
+                Ok(child) => {
+                    self.push_log(&format!("已打开启动器项目中心窗口 (PID {})", child.id()));
+                    self.show_toast("已打开项目中心窗口");
+                    return;
+                }
+                Err(e) => {
+                    self.push_log(&format!("打开项目中心窗口失败: {e}"));
+                }
+            }
+        }
+        self.exit_workbench(Some("projects"));
+    }
+
+    fn build_app_menu_bar(&self) -> AppMenuBar {
+        let about_menu = AppMenu {
+            title: "帮助".into(),
+            entries: vec![AppMenuEntry::Item {
+                id: "help.about".into(),
+                label: format!("关于 {}", brand::BRAND_NAME),
+                shortcut: None,
+            }],
+        };
+        if self.in_workbench {
+            AppMenuBar {
+                app_name: brand::STUDIO_NAME.into(),
+                about_credits: Some(brand::about_display_text()),
+                about_version: Some(brand::BRAND_VERSION.into()),
+                menus: vec![
+                    AppMenu {
+                        title: "文件".into(),
+                        entries: vec![
+                            AppMenuEntry::Item {
+                                id: "file.save".into(),
+                                label: "保存剧本并热重载".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("s")),
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "file.new_project".into(),
+                                label: "新建 .rpy 项目".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("n")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "file.new_sks_project".into(),
+                                label: "新建 .sks 项目".into(),
+                                shortcut: Some(AppMenuShortcut::cmd_shift("n")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "file.open_hub".into(),
+                                label: "打开项目中心".into(),
+                                shortcut: Some(AppMenuShortcut::cmd_shift("p")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "file.open_project_dir".into(),
+                                label: "在文件夹中显示项目".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "file.export".into(),
+                                label: "导出独立发布版".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("e")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "file.open_dist".into(),
+                                label: "打开导出目录 (dist)".into(),
+                                shortcut: None,
+                            },
+                        ],
+                    },
+                    AppMenu {
+                        title: "编辑".into(),
+                        entries: vec![
+                            AppMenuEntry::Item {
+                                id: "edit.undo".into(),
+                                label: "撤销".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("z")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "edit.redo".into(),
+                                label: "重做".into(),
+                                shortcut: Some(AppMenuShortcut::cmd_shift("z")),
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "edit.find".into(),
+                                label: "在剧本中查找".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("f")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "edit.select_all".into(),
+                                label: "全选".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("a")),
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "edit.insert_snippet".into(),
+                                label: "插入当前舞台指令到剧本".into(),
+                                shortcut: None,
+                            },
+                        ],
+                    },
+                    AppMenu {
+                        title: "视图".into(),
+                        entries: vec![
+                            AppMenuEntry::Item {
+                                id: "view.assets".into(),
+                                label: "美术素材库".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("1")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "view.devtools".into(),
+                                label: "舞台调试器".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("2")),
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "view.editor".into(),
+                                label: "剧本编辑器".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("3")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "view.localization".into(),
+                                label: "多语言编辑器".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "view.vars".into(),
+                                label: "变量监视".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("4")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "view.logs".into(),
+                                label: "日志输出".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("5")),
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "view.exp_scripts".into(),
+                                label: "资源树：脚本".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "view.exp_labels".into(),
+                                label: "资源树：标签".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "view.exp_search".into(),
+                                label: "资源树：搜索台词".into(),
+                                shortcut: None,
+                            },
+                        ],
+                    },
+                    AppMenu {
+                        title: "运行".into(),
+                        entries: vec![
+                            AppMenuEntry::Item {
+                                id: "run.toggle_play".into(),
+                                label: "播放 / 暂停".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("p")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "run.step_advance".into(),
+                                label: "下一句".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "run.step_rollback".into(),
+                                label: "上一句".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "run.hot_reload".into(),
+                                label: "剧本与贴图热重载".into(),
+                                shortcut: Some(AppMenuShortcut::cmd_shift("r")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "run.reset_title".into(),
+                                label: "返回标题画面".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "run.launch_game".into(),
+                                label: "启动独立游戏窗口".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("r")),
+                            },
+                        ],
+                    },
+                    AppMenu {
+                        title: "工具".into(),
+                        entries: vec![
+                            AppMenuEntry::Item {
+                                id: "tools.lint".into(),
+                                label: "检查剧本语法 (.rpy/.sks)".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "tools.convert_project".into(),
+                                label: "互转整个工程 (.sks ⇄ .rpy)".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "tools.convert_current".into(),
+                                label: "转换当前脚本 (.sks ⇄ .rpy)".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "tools.ui_check".into(),
+                                label: "静态检查 UI".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "tools.bake_ui".into(),
+                                label: "烘焙纯数据 UI".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "tools.copy_ai".into(),
+                                label: "复制 UI 规范给 AI".into(),
+                                shortcut: None,
+                            },
+                        ],
+                    },
+                    about_menu,
+                ],
+            }
+        } else {
+            AppMenuBar {
+                app_name: brand::BRAND_NAME.into(),
+                about_credits: Some(brand::about_display_text()),
+                about_version: Some(brand::BRAND_VERSION.into()),
+                menus: vec![
+                    AppMenu {
+                        title: "文件".into(),
+                        entries: vec![
+                            AppMenuEntry::Item {
+                                id: "file.new_project".into(),
+                                label: "新建 .rpy 项目".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("n")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "file.new_sks_project".into(),
+                                label: "新建 .sks 项目".into(),
+                                shortcut: Some(AppMenuShortcut::cmd_shift("n")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "file.open_wb".into(),
+                                label: "打开选中项目工作台".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("o")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "file.open_project_dir".into(),
+                                label: "在文件夹中显示项目".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Separator,
+                            AppMenuEntry::Item {
+                                id: "file.export".into(),
+                                label: "导出独立发布版".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("e")),
+                            },
+                        ],
+                    },
+                    AppMenu {
+                        title: "视图".into(),
+                        entries: vec![
+                            AppMenuEntry::Item {
+                                id: "hub.tab_projects".into(),
+                                label: "项目".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("1")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "hub.tab_build".into(),
+                                label: "构建与发布".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("2")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "hub.tab_achievements".into(),
+                                label: "Steam 成就".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("3")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "hub.tab_ui_preview".into(),
+                                label: "UI 预览".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("4")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "hub.tab_config".into(),
+                                label: "引擎配置".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("5")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "hub.tab_terminal".into(),
+                                label: "输出日志".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("6")),
+                            },
+                        ],
+                    },
+                    AppMenu {
+                        title: "运行".into(),
+                        entries: vec![
+                            AppMenuEntry::Item {
+                                id: "run.launch_game".into(),
+                                label: "运行选中项目".into(),
+                                shortcut: Some(AppMenuShortcut::cmd("r")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "tools.lint".into(),
+                                label: "检查剧本语法 (.rpy/.sks)".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "tools.convert_project".into(),
+                                label: "互转整个工程 (.sks ⇄ .rpy)".into(),
+                                shortcut: None,
+                            },
+                            AppMenuEntry::Item {
+                                id: "tools.bake_ui".into(),
+                                label: "烘焙纯数据 UI".into(),
+                                shortcut: None,
+                            },
+                        ],
+                    },
+                    about_menu,
+                ],
+            }
+        }
+    }
+
+    fn dispatch_menu_action(&mut self, id: &str) {
+        match id {
+            "file.save" => {
+                if self.in_workbench && self.wb_right_tab == "localization" {
+                    self.save_localization_and_hot_reload();
+                } else {
+                    self.save_editor_and_hot_reload();
+                }
+            }
+            "file.new_project" => self.handle_custom_action("new_project", None),
+            "file.new_sks_project" => self.handle_custom_action("new_sks_project", None),
+            "file.open_wb" => self.handle_custom_action("open_workbench", None),
+            "file.open_hub" => self.spawn_hub_window(),
+            "file.open_project_dir" => self.handle_custom_action("open_project_dir", None),
+            "file.export" => self.handle_custom_action("export_release", None),
+            "file.open_dist" => self.handle_custom_action("open_dist_dir", None),
+
+            "edit.undo" => {
+                self.wb_right_tab = "editor".into();
+                self.code_editor.focused = true;
+                let evs = self.code_editor.on_key(
+                    AppKey::Char("z".into()),
+                    AppModifiers {
+                        super_key: true,
+                        ..Default::default()
+                    },
+                );
+                self.handle_editor_events(evs);
+            }
+            "edit.redo" => {
+                self.wb_right_tab = "editor".into();
+                self.code_editor.focused = true;
+                let evs = self.code_editor.on_key(
+                    AppKey::Char("z".into()),
+                    AppModifiers {
+                        super_key: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+                self.handle_editor_events(evs);
+            }
+            "edit.find" => {
+                self.wb_right_tab = "editor".into();
+                self.code_editor.focused = true;
+                let evs = self.code_editor.on_key(
+                    AppKey::Char("f".into()),
+                    AppModifiers {
+                        super_key: true,
+                        ..Default::default()
+                    },
+                );
+                self.handle_editor_events(evs);
+            }
+            "edit.select_all" => {
+                self.wb_right_tab = "editor".into();
+                self.code_editor.focused = true;
+                let evs = self.code_editor.on_key(
+                    AppKey::Char("a".into()),
+                    AppModifiers {
+                        super_key: true,
+                        ..Default::default()
+                    },
+                );
+                self.handle_editor_events(evs);
+            }
+            "edit.insert_snippet" => {
+                let snippet = generate_script_snippet(&self.dev_state);
+                self.pending_dev_actions.push(DevToolsAction::InsertSnippet {
+                    snippet,
+                    auto_save_reload: self.dev_state.insert_auto_reload,
+                });
+            }
+
+            "view.assets" => self.handle_custom_action("wb_right", Some("assets")),
+            "view.devtools" => {
+                self.dev_state.tab = saki_devtools::DevTab::Stage;
+            }
+            "view.editor" => self.handle_custom_action("wb_right", Some("editor")),
+            "view.localization" => self.handle_custom_action("wb_right", Some("localization")),
+            "view.vars" => self.handle_custom_action("wb_right", Some("vars")),
+            "view.logs" => self.handle_custom_action("wb_right", Some("terminal")),
+            "view.exp_scripts" => self.handle_custom_action("wb_exp", Some("scripts")),
+            "view.exp_labels" => self.handle_custom_action("wb_exp", Some("labels")),
+            "view.exp_search" => self.handle_custom_action("wb_exp", Some("search")),
+
+            "run.toggle_play" => self.handle_custom_action("wb_toggle_play", None),
+            "run.step_advance" => self.handle_custom_action("wb_step_advance", None),
+            "run.step_rollback" => self.handle_custom_action("wb_step_rollback", None),
+            "run.hot_reload" => self.handle_custom_action("wb_hot_reload", None),
+            "run.reset_title" => self.handle_custom_action("wb_reset_title", None),
+            "run.launch_game" => self.handle_custom_action("launch_game", None),
+
+            "tools.lint" => self.handle_custom_action("lint_scripts", None),
+            "tools.convert_project" => self.handle_custom_action("convert_scripts", None),
+            "tools.convert_current" => self.convert_current_script_in_editor(),
+            "tools.ui_check" => self.handle_custom_action("ui_check_now", None),
+            "tools.bake_ui" => self.handle_custom_action("bake_ui", None),
+            "tools.copy_ai" => self.handle_custom_action("copy_ai_prompt", None),
+
+            "hub.tab_projects" => self.handle_custom_action("tab", Some("projects")),
+            "hub.tab_build" => self.handle_custom_action("tab", Some("build")),
+            "hub.tab_achievements" => self.handle_custom_action("tab", Some("achievements")),
+            "hub.tab_ui_preview" => self.handle_custom_action("tab", Some("ui_preview")),
+            "hub.tab_config" => self.handle_custom_action("tab", Some("config")),
+            "hub.tab_terminal" => self.handle_custom_action("tab", Some("terminal")),
+            "help.about" => self.show_about_info(),
+            _ => {}
+        }
+    }
+
+    fn show_about_info(&mut self) {
+        let about = brand::about_display_text();
+        let summary = if brand::ABOUT_TEXT.trim().is_empty() {
+            format!("关于 {} v{}", brand::BRAND_NAME, brand::BRAND_VERSION)
+        } else {
+            format!(
+                "关于 {} v{} — {}",
+                brand::BRAND_NAME,
+                brand::BRAND_VERSION,
+                about
+            )
+        };
+        self.push_log(&summary);
+        self.show_toast(&about);
+        #[cfg(not(test))]
+        saki_app::menu::show_about_dialog(
+            brand::BRAND_NAME,
+            Some(brand::BRAND_VERSION),
+            Some(&about),
+        );
+    }
+
+    fn selected_project(&self) -> Option<&ProjectMeta> {
+        self.projects.get(self.selected_idx)
+    }
+
+    fn push_log(&mut self, msg: &str) {
+        let ts = Local::now().format("%H:%M:%S");
+        self.logs.push(format!("[{ts}] {msg}"));
+        if self.logs.len() > 260 {
+            self.logs.remove(0);
+        }
+        self.dev_state.push_log(msg.to_string());
+    }
+
+    fn show_toast(&mut self, msg: &str) {
+        self.ui_state.toast = Some(ToastNotice {
+            message: msg.to_string(),
+            remaining_secs: 2.8,
+        });
+    }
+
+    fn enter_workbench(&mut self) {
+        if self.game.is_none() || self.game_project_idx != Some(self.selected_idx) {
+            self.load_selected_embedded_game();
+        }
+        if let Some(g) = self.game.as_mut() {
+            g.paused = false;
+        }
+        self.in_workbench = true;
+        self.sync_ui_state();
+    }
+
+    fn exit_workbench(&mut self, switch_tab: Option<&str>) {
+        if let Some(g) = self.game.as_mut() {
+            g.paused = true;
+        }
+        self.in_workbench = false;
+        self.code_editor.focused = false;
+        self.code_editor.find_focused = false;
+        self.asset_browser.filter_focused = false;
+        self.localization_panel.clear_focus();
+        self.viewport_focused = false;
+        self.dev_state.var_input_focused = false;
+        if let Some(t) = switch_tab {
+            self.active_tab = t.to_string();
+        }
+        self.sync_ui_state();
+    }
+
+    fn load_selected_embedded_game(&mut self) {
+        let Some(proj) = self.selected_project().cloned() else {
+            self.game = None;
+            self.game_project_idx = None;
+            return;
+        };
+        match EmbeddedGameSession::load(&proj, self.saves_dir_override.clone()) {
+            Ok(mut session) => {
+                // 进入工作台自动直达首句有效画面（跳过主菜单与开场黑屏等待，立刻看到实时预览）
+                session.vm.enter_workbench_preview();
+                session.pump_vm_events();
+
+                let default_lang = session.vm.ui.settings.default_script_language.clone();
+                self.code_editor.set_default_script_language(&default_lang);
+                self.localization_panel.load_project(&proj.path, &default_lang);
+
+                self.dev_state.sync_from_vm(&session.vm);
+                self.asset_browser.sync_from_vm(&session.vm);
+                let exec_loc = session
+                    .vm
+                    .current_source_location()
+                    .map(|(f, l, _)| (f, l));
+                self.localization_panel.set_current_exec_location(
+                    exec_loc.as_ref().map(|(f, l)| (f.as_str(), *l)),
+                );
+                let first_script = exec_loc
+                    .map(|(f, l)| (f, Some(l)))
+                    .or_else(|| {
+                        session
+                            .vm
+                            .list_script_files()
+                            .into_iter()
+                            .find(|f| f.contains("story/"))
+                            .or_else(|| session.vm.list_script_files().into_iter().next())
+                            .map(|f| (f, None))
+                    });
+                self.push_log(&format!(
+                    "已加载创作工作台工程: {} ({} 个脚本, {} 个 label)",
+                    proj.display_name,
+                    session.vm.list_script_files().len(),
+                    session.vm.list_labels().len()
+                ));
+                self.game = Some(session);
+                self.game_project_idx = Some(self.selected_idx);
+                self.last_exec_loc = None;
+                if let Some((rel, line)) = first_script {
+                    self.open_script_in_editor(&rel, line);
+                }
+            }
+            Err(e) => {
+                self.push_log(&format!("加载工作台嵌入式会话失败: {e}"));
+                self.show_toast("加载工作台工程失败，请查看终端日志");
+                self.game = None;
+                self.game_project_idx = None;
+            }
+        }
+    }
+
+    fn handle_asset_browser_event(&mut self, ev: AssetBrowserEvent) {
+        let toast_msg = {
+            let Some(g) = self.game.as_mut() else {
+                return;
+            };
+            let msg = match ev {
+                AssetBrowserEvent::SelectBackground { name, lighting } => {
+                    let vm_light = match lighting.as_str() {
+                        "sunset" | "dusk" => "dusk",
+                        "night" => "night",
+                        _ => "none",
+                    };
+                    g.vm.dev_set_background(&name, Some(vm_light), Some("none"));
+                    g.pump_vm_events();
+                    if let Some(idx) = self.dev_state.backgrounds.iter().position(|b| b == &name) {
+                        self.dev_state.bg_idx = idx;
+                    }
+                    self.dev_state.bg_lighting = vm_light.into();
+                    self.dev_state.snippet_kind = SnippetKind::Background;
+                    format!("已预览背景: {name}")
+                }
+                AssetBrowserEvent::SelectCg { name } => {
+                    g.vm.dev_set_cg(&name, Some("none"));
+                    g.pump_vm_events();
+                    for (gi, (_, vars)) in self.dev_state.cgs.iter().enumerate() {
+                        if let Some(vi) = vars.iter().position(|v| v == &name) {
+                            self.dev_state.cg_group_idx = gi;
+                            self.dev_state.cg_variant_idx = vi;
+                            break;
+                        }
+                    }
+                    self.dev_state.snippet_kind = SnippetKind::Cg;
+                    format!("已预览 CG: {name}")
+                }
+                AssetBrowserEvent::SelectCharacter { name } => {
+                    // 支持 `hero` 或 `hero dress`（角色 + 服装）
+                    let mut parts = name.split_whitespace();
+                    let tag = parts.next().unwrap_or(&name).to_string();
+                    let outfit_opt = parts.next().map(str::to_string);
+                    if let Some(idx) = self
+                        .dev_state
+                        .characters
+                        .iter()
+                        .position(|c| c.name == tag)
+                    {
+                        self.dev_state.char_idx = idx;
+                        self.dev_state.normalize_char_group_selections();
+                        if let Some(outfit) = &outfit_opt {
+                            if let Some(ch) = self.dev_state.characters.get(idx).cloned() {
+                                for (gname, attrs) in &ch.groups {
+                                    if let Some(ai) = attrs.iter().position(|a| a == outfit) {
+                                        self.dev_state
+                                            .char_group_selections
+                                            .insert(gname.clone(), ai);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let attrs = self.dev_state.active_character_attrs();
+                    let pos = self.dev_state.char_position.clone();
+                    g.vm.dev_set_character(&tag, &attrs, Some(&pos), Some("none"));
+                    g.pump_vm_events();
+                    self.dev_state.snippet_kind = SnippetKind::Character;
+                    format!("已预览立绘: {name}")
+                }
+                AssetBrowserEvent::PlayAudio { path } => {
+                    g.vm.dev_play_music(Some(&path));
+                    if let Some(idx) = self
+                        .dev_state
+                        .music_tracks
+                        .iter()
+                        .position(|(p, _)| p == &path)
+                    {
+                        self.dev_state.music_idx = idx;
+                    }
+                    self.dev_state.snippet_kind = SnippetKind::Music;
+                    format!("正在试听: {path}")
+                }
+                AssetBrowserEvent::StopAudio => {
+                    g.vm.dev_play_music(None);
+                    "已停止音频试听".into()
+                }
+            };
+            if g.paused {
+                g.vm.scene.settle_for_snapshot();
+            }
+            self.dev_state.sync_stage_from_vm(&g.vm);
+            msg
+        };
+        self.show_toast(&toast_msg);
+        self.sync_workbench_ui_fields();
+    }
+
+    fn open_script_in_editor(&mut self, rel: &str, goto_line: Option<usize>) {
+        let Some(proj) = self.selected_project() else {
+            return;
+        };
+        if self.code_editor.current_rel_path() != Some(rel) {
+            let full = proj.game_dir.join(rel);
+            if let Err(e) = self.code_editor.open_file(full, rel.to_string()) {
+                self.push_log(&format!("打开剧本文件失败 ({rel}): {e}"));
+                return;
+            }
+        }
+        self.dev_state.script_syntax_sks = rel.to_ascii_lowercase().ends_with(".sks");
+        if let Some(line) = goto_line {
+            self.code_editor.goto_line(line);
+        }
+    }
+
+    fn reload_open_script_if_clean(&mut self) {
+        if self.code_editor.is_dirty() {
+            return;
+        }
+        if let (Some(disk), Some(rel)) = (
+            self.code_editor.current_disk_path().cloned(),
+            self.code_editor.current_rel_path().map(str::to_string),
+        ) {
+            let (cur_line, _) = self.code_editor.cursor_line_col();
+            if self.code_editor.open_file(disk, rel).is_ok() {
+                self.code_editor.goto_line(cur_line);
+            }
+        }
+    }
+
+    fn sync_editor_with_vm_location(&mut self) {
+        let loc = self
+            .game
+            .as_ref()
+            .and_then(|g| g.vm.current_source_location())
+            .map(|(f, l, _)| (f, l));
+        if let Some(g) = self.game.as_ref() {
+            self.dev_state.sync_stage_from_vm(&g.vm);
+        }
+        if loc == self.last_exec_loc {
+            return;
+        }
+        self.last_exec_loc = loc.clone();
+        self.localization_panel
+            .set_current_exec_location(loc.as_ref().map(|(f, l)| (f.as_str(), *l)));
+        if let Some((file, line)) = loc {
+            if !self.code_editor.is_dirty() && !self.code_editor.focused {
+                self.open_script_in_editor(&file, Some(line));
+            }
+        }
+        self.sync_workbench_ui_fields();
+    }
+
+    fn switch_right_tab(&mut self, tab: &str) {
+        self.code_editor.focused = false;
+        self.code_editor.find_focused = false;
+        self.asset_browser.filter_focused = false;
+        self.localization_panel.clear_focus();
+        self.dev_state.var_input_focused = false;
+        self.viewport_focused = false;
+        if tab == "localization" {
+            if let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) {
+                self.localization_panel
+                    .sync_open_editor_buffer(&rel, &self.code_editor.text());
+            }
+        }
+        self.wb_right_tab = tab.to_string();
+    }
+
+    fn save_localization_and_hot_reload(&mut self) {
+        let mut events = Vec::new();
+        match self.localization_panel.save_all() {
+            Ok(paths) if !paths.is_empty() => {
+                events.push(LocPanelEvent::Toast(format!(
+                    "已保存 {} 个多语言文件",
+                    paths.len()
+                )));
+                events.push(LocPanelEvent::Saved(paths));
+            }
+            Ok(_) => {
+                events.push(LocPanelEvent::Toast("没有需要保存的多语言修改".into()));
+            }
+            Err(err) => {
+                events.push(LocPanelEvent::Toast(err));
+            }
+        }
+        self.handle_loc_panel_events(events);
+        self.sync_ui_state();
+    }
+
+    fn handle_loc_panel_events(&mut self, events: Vec<LocPanelEvent>) {
+        for ev in events {
+            match ev {
+                LocPanelEvent::JumpToLine(rel, line) => {
+                    let jumped = self.game.as_mut().and_then(|g| {
+                        let ok = g.vm.jump_to_file_line(&rel, line)
+                            || rel
+                                .strip_prefix("GameScript/")
+                                .is_some_and(|short| g.vm.jump_to_file_line(short, line));
+                        if ok {
+                            if g.paused {
+                                g.vm.scene.settle_for_snapshot();
+                            } else {
+                                g.vm.scene.active_transition = None;
+                            }
+                            g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                            g.pump_vm_events();
+                            self.dev_state.sync_stage_from_vm(&g.vm);
+                            let actual = g
+                                .vm
+                                .current_source_location()
+                                .map(|(f, l, _)| (f, l))
+                                .unwrap_or_else(|| (rel.clone(), line));
+                            Some(actual)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((actual_file, actual_line)) = jumped {
+                        self.last_exec_loc = Some((actual_file.clone(), actual_line));
+                        self.localization_panel
+                            .set_current_exec_location(Some((&actual_file, actual_line)));
+                        self.open_script_in_editor(&actual_file, Some(actual_line));
+                        self.show_toast(&format!("已跳转预览 {actual_file}:{actual_line}"));
+                        self.sync_workbench_ui_fields();
+                    } else {
+                        self.show_toast(&format!("未找到可执行行 {rel}:{line}"));
+                    }
+                }
+                LocPanelEvent::OpenInEditor(rel, line) => {
+                    self.open_script_in_editor(&rel, Some(line));
+                    self.switch_right_tab("code");
+                    self.show_toast(&format!("已打开 {rel}:{line}"));
+                    self.sync_workbench_ui_fields();
+                }
+                LocPanelEvent::Saved(paths) => {
+                    if !paths.is_empty() {
+                        if let (Some(disk), Some(rel)) = (
+                            self.code_editor.current_disk_path().cloned(),
+                            self.code_editor.current_rel_path().map(str::to_string),
+                        ) {
+                            let disk_canon = disk.canonicalize().ok();
+                            let hit = paths.iter().any(|p| {
+                                p == &disk
+                                    || (disk_canon.is_some()
+                                        && p.canonicalize().ok() == disk_canon)
+                            });
+                            if hit {
+                                let (cur_line, _) = self.code_editor.cursor_line_col();
+                                if self.code_editor.open_file(disk, rel).is_ok() {
+                                    self.code_editor.goto_line(cur_line);
+                                }
+                            }
+                        }
+                        if let Some(g) = self.game.as_mut() {
+                            match g.vm.reload_scripts_preserving_position() {
+                                Ok(rep) => {
+                                    g.pump_vm_events();
+                                    if g.paused {
+                                        g.vm.scene.settle_for_snapshot();
+                                    }
+                                    let default_lang =
+                                        g.vm.ui.settings.default_script_language.clone();
+                                    self.code_editor.set_default_script_language(&default_lang);
+                                    self.dev_state.sync_from_vm(&g.vm);
+                                    let msg = format!(
+                                        "已保存 {} 个多语言文件并热重载（{} 个剧本，定位：{}）",
+                                        paths.len(),
+                                        rep.reloaded_files,
+                                        rep.matched_by
+                                    );
+                                    self.push_log(&msg);
+                                    self.show_toast(&msg);
+                                }
+                                Err(e) => {
+                                    let msg = format!("多语言已保存，但剧本热重载失败：{e}");
+                                    self.push_log(&msg);
+                                    self.show_toast(&msg);
+                                }
+                            }
+                        } else {
+                            self.show_toast(&format!("已保存 {} 个多语言文件", paths.len()));
+                        }
+                        self.sync_workbench_ui_fields();
+                    }
+                }
+                LocPanelEvent::Toast(msg) => {
+                    self.show_toast(&msg);
+                }
+            }
+        }
+    }
+
+    fn save_editor_and_hot_reload(&mut self) {
+        let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) else {
+            self.show_toast("当前未打开可保存的脚本");
+            return;
+        };
+        match self.code_editor.save() {
+            Ok(true) => {
+                self.localization_panel.reload_file_from_disk(&rel);
+                if let Some(g) = self.game.as_mut() {
+                    match g.vm.reload_scripts_preserving_position() {
+                        Ok(rep) => {
+                            g.pump_vm_events();
+                            if g.paused {
+                                g.vm.scene.settle_for_snapshot();
+                            }
+                            let default_lang = g.vm.ui.settings.default_script_language.clone();
+                            self.code_editor.set_default_script_language(&default_lang);
+                            self.dev_state.sync_from_vm(&g.vm);
+                            let msg = format!(
+                                "已保存 {rel} 并热重载（{} 个剧本，定位：{}）",
+                                rep.reloaded_files, rep.matched_by
+                            );
+                            self.push_log(&msg);
+                            self.show_toast(&msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("已保存 {rel}，但剧本热重载失败：{e}");
+                            self.push_log(&msg);
+                            self.show_toast(&format!("热重载失败：{e}"));
+                        }
+                    }
+                } else {
+                    self.push_log(&format!("已保存 {rel}"));
+                    self.show_toast(&format!("已保存 {rel}"));
+                }
+            }
+            Ok(false) => {
+                self.show_toast("当前缓冲区无对应磁盘路径");
+            }
+            Err(e) => {
+                let msg = format!("保存 {rel} 失败：{e}");
+                self.push_log(&msg);
+                self.show_toast(&msg);
+            }
+        }
+        self.sync_ui_state();
+    }
+
+    fn handle_editor_events(&mut self, events: Vec<EditorEvent>) {
+        for ev in events {
+            match ev {
+                EditorEvent::SaveRequested => self.save_editor_and_hot_reload(),
+                EditorEvent::JumpToLine(line) => {
+                    if let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) {
+                        let jumped = self.game.as_mut().and_then(|g| {
+                            g.paused = false;
+                            if g.vm.jump_to_file_line(&rel, line) {
+                                g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                                g.pump_vm_events();
+                                self.dev_state.sync_stage_from_vm(&g.vm);
+                                let actual = g
+                                    .vm
+                                    .current_source_location()
+                                    .map(|(f, l, _)| (f, l))
+                                    .unwrap_or_else(|| (rel.clone(), line));
+                                Some(actual)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((actual_file, actual_line)) = jumped {
+                            self.last_exec_loc = Some((actual_file.clone(), actual_line));
+                            self.localization_panel
+                                .set_current_exec_location(Some((&actual_file, actual_line)));
+                            self.show_toast(&format!("已跳转执行 {actual_file}:{actual_line}"));
+                            self.sync_workbench_ui_fields();
+                        } else {
+                            self.show_toast(&format!("未找到可执行行 {rel}:{line}"));
+                        }
+                    }
+                }
+                EditorEvent::PlayVoice(path) => {
+                    if let Some(g) = self.game.as_mut() {
+                        match g.vm.dev_play_voice(&path) {
+                            Ok(()) => {
+                                self.code_editor.set_playing_voice(Some(path.clone()));
+                                let short = path.rsplit('/').next().unwrap_or(&path);
+                                self.show_toast(&format!("试听语音：{short}"));
+                            }
+                            Err(e) => {
+                                self.show_toast(&format!("播放语音失败：{e}"));
+                            }
+                        }
+                    }
+                }
+                EditorEvent::CopyText(txt) => {
+                    if copy_to_clipboard(&txt).is_ok() {
+                        self.show_toast("已复制选中代码");
+                    }
+                }
+                EditorEvent::CutText(txt) => {
+                    if copy_to_clipboard(&txt).is_ok() {
+                        self.show_toast("已剪切选中代码");
+                    }
+                }
+                EditorEvent::PasteRequested => {
+                    if let Some(clip) = paste_from_clipboard() {
+                        self.code_editor.insert_text(&clip);
+                    }
+                }
+            }
+        }
+        self.sync_workbench_ui_fields();
+    }
+
+    fn refresh_wb_dialogue_search(&mut self) {
+        self.wb_search_hits = self
+            .game
+            .as_ref()
+            .map(|g| g.vm.search_dialogues(&self.wb_search_query, 60))
+            .unwrap_or_default();
+    }
+
+    fn sync_workbench_ui_fields(&mut self) {
+        let c = &mut self.ui_state.custom;
+        let paused = self.game.as_ref().map(|g| g.paused).unwrap_or(true);
+        let in_game = self.game.as_ref().map(|g| g.vm.ui.in_game).unwrap_or(false);
+        let play_lbl = if !in_game {
+            "▶ 开始"
+        } else if paused {
+            "▶ 继续"
+        } else {
+            "暂停"
+        };
+        c.insert("wb_play_label".into(), play_lbl.into());
+        c.insert(
+            "wb_playing".into(),
+            if !paused && in_game { "1" } else { "0" }.into(),
+        );
+
+        let loc_opt = self
+            .game
+            .as_ref()
+            .and_then(|g| g.vm.current_source_location());
+        let loc_badge = if let Some(task) = &self.tasks.active_task {
+            format!("后台运行中：{task}")
+        } else {
+            match &loc_opt {
+                Some((f, l, Some(lb))) => format!("{f}:{l}  |  {lb}"),
+                Some((f, l, None)) => format!("{f}:{l}"),
+                None => "主菜单 · 点击「▶ 开始」进入剧情或左侧点击 Label 直跳".into(),
+            }
+        };
+        c.insert("wb_loc_badge".into(), truncate_chars(&loc_badge, 48));
+
+        let vp_left = match &loc_opt {
+            Some((f, l, Some(lb))) => format!("▶ {f}:{l} · {lb}"),
+            Some((f, l, None)) => format!("▶ {f}:{l}"),
+            None => "视口就绪 · 点击画面直接交互".into(),
+        };
+        c.insert("wb_vp_left".into(), truncate_chars(&vp_left, 44));
+        c.insert(
+            "wb_vp_status".into(),
+            if paused {
+                "1280×720 · 已暂停"
+            } else {
+                "1280×720 · 实时"
+            }
+            .into(),
+        );
+
+        let proj_label = self
+            .projects
+            .get(self.selected_idx)
+            .map(|p| {
+                format!(
+                    "{} ({}/{})",
+                    truncate_chars(&p.display_name, 8),
+                    self.selected_idx + 1,
+                    self.projects.len()
+                )
+            })
+            .unwrap_or_else(|| "无项目".into());
+        c.insert("wb_project_label".into(), proj_label);
+        c.insert("wb_exp_tab".into(), self.wb_exp_tab.clone());
+        c.insert("wb_right_tab".into(), self.wb_right_tab.clone());
+
+        let editor_file = match self.code_editor.current_rel_path() {
+            Some(rel) => {
+                let (ln, col) = self.code_editor.cursor_line_col();
+                let star = if self.code_editor.is_dirty() { " *" } else { "" };
+                let short = script_display_filename(rel);
+                format!("{} Ln {ln}:{col}", truncate_chars(&format!("{short}{star}"), 16))
+            }
+            None => "未打开脚本".into(),
+        };
+        c.insert("wb_editor_file".into(), editor_file);
+
+        // 左侧 Fluent 导航列表数据
+        let mut exp_items = Vec::new();
+        match self.wb_exp_tab.as_str() {
+            "scripts" => {
+                let raw_files = self
+                    .game
+                    .as_ref()
+                    .map(|g| g.vm.list_script_files())
+                    .unwrap_or_default();
+                let files = sort_explorer_script_files(&raw_files);
+                let open_rel = self.code_editor.current_rel_path();
+                for f in files {
+                    let is_open = open_rel == Some(f.as_str());
+                    let is_exec = loc_opt.as_ref().is_some_and(|(af, _, _)| af == &f);
+                    let short = script_display_filename(&f);
+                    let label = if is_exec {
+                        format!("▶ {}", truncate_chars(short, 21))
+                    } else {
+                        truncate_chars(short, 23)
+                    };
+                    let mut fields = BTreeMap::new();
+                    fields.insert("label".into(), label);
+                    exp_items.push(CustomListItem {
+                        id: format!("file:{f}"),
+                        fields,
+                        selected: is_open,
+                        accent_color: Some([0.243, 0.573, 0.659, 1.0]),
+                    });
+                }
+            }
+            "labels" => {
+                let active_lbl = loc_opt.as_ref().and_then(|(_, _, lb)| lb.as_deref());
+                for (name, file, line) in &self.dev_state.labels {
+                    let is_cur = active_lbl == Some(name.as_str());
+                    let short_f = Path::new(file)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(file);
+                    let label = format!(
+                        "{} · {}:{}",
+                        truncate_chars(name, 13),
+                        truncate_chars(short_f, 7),
+                        line
+                    );
+                    let mut fields = BTreeMap::new();
+                    fields.insert("label".into(), label);
+                    exp_items.push(CustomListItem {
+                        id: format!("label:{name}"),
+                        fields,
+                        selected: is_cur,
+                        accent_color: Some([0.243, 0.573, 0.659, 1.0]),
+                    });
+                }
+            }
+            "search" => {
+                for (i, hit) in self.wb_search_hits.iter().enumerate() {
+                    let label = if hit.speaker.is_empty() {
+                        truncate_chars(&hit.text, 22)
+                    } else {
+                        format!("{}: {}", hit.speaker, truncate_chars(&hit.text, 16))
+                    };
+                    let mut fields = BTreeMap::new();
+                    fields.insert("label".into(), label);
+                    exp_items.push(CustomListItem {
+                        id: format!("hit:{i}"),
+                        fields,
+                        selected: false,
+                        accent_color: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.custom_data
+            .lists
+            .insert("wb_explorer_items".into(), exp_items);
+
+        // 中下 Fluent 变量监视列表
+        let var_items: Vec<CustomListItem> = self
+            .dev_state
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(i, (k, v))| {
+                let mut fields = BTreeMap::new();
+                fields.insert("key".into(), truncate_chars(k, 32));
+                fields.insert("val".into(), truncate_chars(v, 40));
+                CustomListItem {
+                    id: i.to_string(),
+                    fields,
+                    selected: false,
+                    accent_color: None,
+                }
+            })
+            .collect();
+        self.custom_data.lists.insert("wb_vars".into(), var_items);
+    }
+
+    fn resolve_project_icon_uri(&mut self, p: &ProjectMeta) -> String {
+        if let Some(cached) = self.project_icon_cache.get(&p.path) {
+            return cached.clone().unwrap_or_default();
+        }
+        let found = find_project_icon_path(p).map(|path| {
+            let canon = path.canonicalize().unwrap_or(path);
+            format!("thumb://{}", canon.display())
+        });
+        let uri = found.clone().unwrap_or_default();
+        self.project_icon_cache.insert(p.path.clone(), found);
+        uri
+    }
+
+    fn sync_ui_state(&mut self) {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let projects_snapshot = self.projects.clone();
+        let mut proj_items = Vec::new();
+        for (idx, p) in projects_snapshot.iter().enumerate() {
+            if !query.is_empty()
+                && !p.display_name.to_ascii_lowercase().contains(&query)
+                && !p.name.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let mut fields = BTreeMap::new();
+            let mono = p
+                .display_name
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "Y".into());
+            let icon_uri = self.resolve_project_icon_uri(p);
+            fields.insert("monogram".into(), mono);
+            fields.insert("icon".into(), icon_uri);
+            fields.insert("title".into(), p.display_name.clone());
+            fields.insert("subtitle".into(), format!("{} · 1280×720", p.name));
+            let rel_path = p
+                .path
+                .strip_prefix(&self.workspace_root)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| p.path.display().to_string());
+            fields.insert("rel_path".into(), truncate_chars(&rel_path, 48));
+            proj_items.push(CustomListItem {
+                id: idx.to_string(),
+                fields,
+                selected: idx == self.selected_idx,
+                accent_color: Some([0.243, 0.573, 0.659, 1.0]),
+            });
+        }
+        self.custom_data.lists.insert("projects".into(), proj_items);
+
+        let log_items: Vec<CustomListItem> = self
+            .logs
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut fields = BTreeMap::new();
+                fields.insert("line".into(), line.clone());
+                CustomListItem {
+                    id: i.to_string(),
+                    fields,
+                    selected: false,
+                    accent_color: None,
+                }
+            })
+            .collect();
+        self.custom_data.lists.insert("logs".into(), log_items);
+
+        let ach_items: Vec<CustomListItem> = self
+            .ach_rows
+            .iter()
+            .map(|row| {
+                let selected = row.unlocked && self.ach_selected.contains(&row.id);
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "check_mark".into(),
+                    if !row.unlocked {
+                        "-".into()
+                    } else if selected {
+                        "√".into()
+                    } else {
+                        String::new()
+                    },
+                );
+                fields.insert("name".into(), truncate_chars(&row.name, 42));
+                fields.insert(
+                    "desc".into(),
+                    if row.description.trim().is_empty() {
+                        "（无描述）".into()
+                    } else {
+                        truncate_chars(&row.description, 68)
+                    },
+                );
+                fields.insert("ach_id".into(), truncate_chars(&row.id, 30));
+                fields.insert(
+                    "status_label".into(),
+                    if row.unlocked {
+                        "已解锁".into()
+                    } else {
+                        "未解锁".into()
+                    },
+                );
+                CustomListItem {
+                    id: row.id.clone(),
+                    fields,
+                    selected,
+                    accent_color: if selected {
+                        Some([0.722, 0.290, 0.290, 1.0])
+                    } else if row.unlocked {
+                        Some([0.302, 0.561, 0.333, 1.0])
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect();
+        self.custom_data.lists.insert("achievements".into(), ach_items);
+
+        let ordered_targets = self.ordered_export_targets();
+        let all_three_selected = ALL_EXPORT_TARGETS
+            .iter()
+            .all(|t| self.export_targets.contains(*t));
+        let unlocked_ach_count = self.ach_rows.iter().filter(|a| a.unlocked).count();
+        let all_unlocked_selected = unlocked_ach_count > 0
+            && self
+                .ach_rows
+                .iter()
+                .filter(|a| a.unlocked)
+                .all(|a| self.ach_selected.contains(&a.id));
+        let app_id_opt = self.current_project_steam_appid();
+
+        let c = &mut self.ui_state.custom;
+        c.insert(
+            "mode".into(),
+            if self.in_workbench { "workbench" } else { "home" }.into(),
+        );
+        c.insert("tab".into(), self.active_tab.clone());
+        c.insert("project_count".into(), self.projects.len().to_string());
+        c.insert("active_backend".into(), self.active_backend_name.clone());
+        c.insert("launch_backend".into(), self.launch_backend.clone());
+        c.insert("last_build_result".into(), self.last_build_result.clone());
+        c.insert(
+            "export_macos".into(),
+            if self.export_targets.contains("macos-arm64") {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        );
+        c.insert(
+            "export_windows".into(),
+            if self.export_targets.contains("windows-x64") {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        );
+        c.insert(
+            "export_linux".into(),
+            if self.export_targets.contains("linux-x64") {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        );
+        c.insert(
+            "export_web".into(),
+            if self.export_targets.contains("web") {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        );
+        c.insert(
+            "export_all_targets".into(),
+            if all_three_selected { "1" } else { "0" }.into(),
+        );
+        c.insert(
+            "export_pack".into(),
+            if self.export_pack { "pak" } else { "loose" }.into(),
+        );
+        c.insert(
+            "export_btn_label".into(),
+            if ordered_targets.len() == 1 {
+                "一键导出发布版".into()
+            } else {
+                format!("一键导出 ({} 平台)", ordered_targets.len())
+            },
+        );
+        let pack_desc = if ordered_targets.len() == 1 && ordered_targets[0] == "web" {
+            "WebP + Vorbis 分块预下载包 (liberika Web)"
+        } else if self.export_pack {
+            ".sakipak 单文件封包"
+        } else {
+            "散文件目录 (--loose)"
+        };
+        let export_summary = if ordered_targets.len() > 2 {
+            format!("已选 {} 平台 · {pack_desc}", ordered_targets.len())
+        } else {
+            format!(
+                "{}（共 {} 平台） · {pack_desc}",
+                ordered_targets.join(" + "),
+                ordered_targets.len(),
+            )
+        };
+        c.insert("export_summary".into(), export_summary);
+        c.insert(
+            "ach_appid_badge".into(),
+            match app_id_opt {
+                Some(id) => format!("App ID: {id}"),
+                None => "未配置 steam_appid.txt".into(),
+            },
+        );
+        c.insert("ach_status_msg".into(), self.ach_status_msg.clone());
+        c.insert(
+            "ach_empty".into(),
+            if self.ach_rows.is_empty() { "1" } else { "0" }.into(),
+        );
+        c.insert(
+            "ach_empty_title".into(),
+            if self.ach_busy {
+                "正在通过 Rust 原生 Steam SDK 读取成就...".into()
+            } else if app_id_opt.is_none() {
+                "当前项目未配置 Steam App ID".into()
+            } else {
+                "暂无可显示的 Steam 成就".into()
+            },
+        );
+        c.insert(
+            "ach_empty_hint".into(),
+            if self.ach_busy {
+                "正在等待 Steam 客户端返回当前账号的成就数据，请稍候。".into()
+            } else if app_id_opt.is_none() {
+                "在项目根目录或 game/ 目录放入 steam_appid.txt 后即可通过 Rust 原生库读取与重置成就。"
+                    .into()
+            } else {
+                self.ach_status_msg.clone()
+            },
+        );
+        c.insert(
+            "ach_toggle_all_label".into(),
+            if all_unlocked_selected {
+                "取消全选".into()
+            } else {
+                "全选已解锁".into()
+            },
+        );
+        c.insert(
+            "ach_clear_btn".into(),
+            if self.ach_selected.is_empty() {
+                "清除选中".into()
+            } else {
+                format!("清除选中 ({})", self.ach_selected.len())
+            },
+        );
+        c.insert(
+            "busy_badge".into(),
+            self.tasks
+                .active_task
+                .as_ref()
+                .map(|t| format!("运行中: {t}"))
+                .unwrap_or_else(|| "就绪".into()),
+        );
+
+        if !self.env_status.probed {
+            c.insert("env_mode_short".into(), "检测中...".into());
+            c.insert("env_mode_badge".into(), "正在检测环境...".into());
+            c.insert("env_rust".into(), "检测中...".into());
+            c.insert("env_tools".into(), "检测中...".into());
+            c.insert("env_tpl_macos".into(), "检测中...".into());
+            c.insert("env_tpl_other".into(), "检测中...".into());
+        } else {
+            let has_rust = self.env_status.has_rust_toolchain();
+            c.insert(
+                "env_mode_short".into(),
+                if has_rust { "开发者模式" } else { "免编译模式" }.into(),
+            );
+            c.insert(
+                "env_mode_badge".into(),
+                if has_rust {
+                    "核心开发者模式"
+                } else {
+                    "合作伙伴免编译模式"
+                }
+                .into(),
+            );
+            c.insert(
+                "env_rust".into(),
+                match &self.env_status.rustc_version {
+                    Some(v) => v.clone(),
+                    None => "未安装（支持免编译运行与零 Rust 一键导出）".into(),
+                },
+            );
+            let ff = match (&self.env_status.ffmpeg_version, &self.env_status.pkg_config_version) {
+                (Some(v), Some(pc)) => {
+                    let short_v = v.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+                    format!("{short_v} · pkg-config {pc}")
+                }
+                (Some(v), None) => v.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
+                (None, _) => "FFmpeg 未检测到".into(),
+            };
+            let ch = match &self.env_status.chrome_path {
+                Some(_) => "Chrome / Edge 就绪",
+                None => "Chrome 未检测到（增量复用已有 ui_baked）",
+            };
+            c.insert("env_tools".into(), format!("{ff}  ·  {ch}"));
+
+            let mac_tpl = self
+                .env_status
+                .template_macos_arm64
+                .clone()
+                .unwrap_or_else(|| "未放入".into());
+            let win_tpl = self
+                .env_status
+                .template_windows_x64
+                .clone()
+                .unwrap_or_else(|| "未放入".into());
+            let lin_tpl = self
+                .env_status
+                .template_linux_x64
+                .clone()
+                .unwrap_or_else(|| "未放入".into());
+            let web_tpl = self
+                .env_status
+                .template_web
+                .clone()
+                .unwrap_or_else(|| "未放入".into());
+            c.insert("env_tpl_macos".into(), mac_tpl);
+            c.insert(
+                "env_tpl_other".into(),
+                format!("Win: {win_tpl}  ·  Linux: {lin_tpl}  ·  Web: {web_tpl}"),
+            );
+        }
+
+        c.insert(
+            "status_right".into(),
+            format!(
+                "wgpu · {} | {} {}",
+                self.active_backend_name,
+                brand::BRAND_NAME,
+                brand::BRAND_VERSION
+            ),
+        );
+        c.insert(
+            "hub_engine_meta".into(),
+            self.active_backend_name.clone(),
+        );
+
+        if let Some(p) = self.projects.get(self.selected_idx).cloned() {
+            let icon_uri = self.resolve_project_icon_uri(&p);
+            let (rpy_count, sks_count) = count_script_files(&p.game_dir);
+            let uses_sks = p.path.join("GameScript").is_dir() || sks_count > rpy_count;
+            let script_total = rpy_count + sks_count;
+            let script_stat_label = match (rpy_count, sks_count) {
+                (r, 0) => format!("{r} 个 .rpy"),
+                (0, s) => format!("{s} 个 .sks"),
+                (r, s) => format!("{r} .rpy · {s} .sks"),
+            };
+            let screen_count = ui_check(&p.ui_src_dir).map(|r| r.screens.len()).unwrap_or(0);
+            let mono = p
+                .display_name
+                .chars()
+                .next()
+                .map(|ch| ch.to_string())
+                .unwrap_or_else(|| "S".into());
+            let rel_path = p
+                .path
+                .strip_prefix(&self.workspace_root)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| p.path.display().to_string());
+            let c = &mut self.ui_state.custom;
+            c.insert("project_monogram".into(), mono);
+            c.insert("project_icon".into(), icon_uri);
+            c.insert("project_title".into(), p.display_name.clone());
+            c.insert("project_path".into(), p.path.display().to_string());
+            c.insert(
+                "project_meta_line".into(),
+                format!(
+                    "{} · {} 脚本 · {} 界面",
+                    truncate_chars(&rel_path, 42),
+                    script_total,
+                    screen_count
+                ),
+            );
+            c.insert("ui_src_path".into(), p.ui_src_dir.display().to_string());
+            c.insert(
+                "start_label".into(),
+                p.start_label.clone().unwrap_or_else(|| "start".into()),
+            );
+            c.insert("stat_scripts".into(), script_stat_label);
+            c.insert("stat_screens".into(), format!("{screen_count} 个界面"));
+            c.insert(
+                "lint_btn_label".into(),
+                if uses_sks {
+                    "检查 .sks 剧本"
+                } else {
+                    "检查 .rpy 剧本"
+                }
+                .into(),
+            );
+            c.insert(
+                "convert_btn_label".into(),
+                if uses_sks {
+                    "转为 .rpy 工程"
+                } else {
+                    "转为 .sks 工程"
+                }
+                .into(),
+            );
+
+            if let Some(srv) = &self.dev_server {
+                let st = srv.status();
+                c.insert("preview_badge".into(), format!("预览运行中 :{}", st.port));
+                c.insert("preview_btn_label".into(), "停止 UI 预览".into());
+                c.insert("preview_url".into(), st.preview_url.clone());
+                c.insert("spec_path".into(), st.spec_path.clone());
+                let chk = if st.ok {
+                    format!(
+                        "PASS · 0 错误 · {} 个界面 · rev {}",
+                        st.screens.len(),
+                        st.revision
+                    )
+                } else {
+                    format!("FAIL · {} 个编译错误（详见端口红屏提示）", st.error_count)
+                };
+                c.insert("preview_check_summary".into(), chk);
+                c.insert("ai_prompt_preview".into(), st.ai_prompt.clone());
+                c.insert(
+                    "status_text".into(),
+                    format!(
+                        "UI 热更新服务运行中：{}（修改 ui_src 文件即时刷新）",
+                        st.preview_url
+                    ),
+                );
+            } else {
+                c.insert("preview_badge".into(), "预览未启动".into());
+                c.insert("preview_btn_label".into(), "启动 UI 预览".into());
+                c.insert(
+                    "preview_url".into(),
+                    "未启动（点击「启动 UI 预览」开启热更新端口）".into(),
+                );
+                let spec_p = p.ui_src_dir.join("UI_AUTHORING_SPEC.md");
+                c.insert(
+                    "spec_path".into(),
+                    if spec_p.is_file() {
+                        spec_p.display().to_string()
+                    } else {
+                        "启动预览时自动生成 UI_AUTHORING_SPEC.md".into()
+                    },
+                );
+                c.insert("preview_check_summary".into(), "等待启动预览或手动校验".into());
+                c.insert(
+                    "ai_prompt_preview".into(),
+                    format!(
+                        "点击「启动 UI 预览」将在 {} 自动生成 UI_AUTHORING_SPEC.md 并启动本地热更新端口，再点「一键复制给 AI」即可发给任意 AI 编写 HTML+CSS UI。",
+                        p.ui_src_dir.display()
+                    ),
+                );
+                let status_line = if let Some(task) = &self.tasks.active_task {
+                    format!("后台运行中：{task}")
+                } else {
+                    format!("就绪 · 当前项目：{}", p.display_name)
+                };
+                c.insert("status_text".into(), status_line);
+            }
+        } else {
+            self.ui_state.custom.remove("project_icon");
+            self.ui_state
+                .custom
+                .insert("lint_btn_label".into(), "检查剧本语法".into());
+            self.ui_state
+                .custom
+                .insert("convert_btn_label".into(), "剧本格式互转".into());
+        }
+
+        if self.in_workbench {
+            self.sync_workbench_ui_fields();
+        }
+    }
+
+    fn start_ui_dev_server(&mut self) {
+        let Some(p) = self.selected_project().cloned() else {
+            return;
+        };
+        if let Some(mut old) = self.dev_server.take() {
+            old.stop();
+        }
+        let mut extra_roots = vec![p.game_dir.clone(), p.path.clone()];
+        extra_roots.extend(p.extra_asset_roots.clone());
+        match UiDevServerHandle::start(&p.display_name, p.ui_src_dir.clone(), extra_roots, 4318) {
+            Ok(handle) => {
+                let url = handle.preview_url.clone();
+                let spec = handle.spec_path.display().to_string();
+                self.push_log(&format!("UI 实时热更新预览端口已启动: {url}"));
+                self.push_log(&format!("已自动生成 AI UI 规范文档: {spec}"));
+                self.dev_server = Some(handle);
+                self.active_tab = "ui_preview".into();
+                self.show_toast(&format!("UI 预览服务已启动：{url}"));
+            }
+            Err(e) => {
+                self.push_log(&format!("启动 UI 预览服务失败: {e}"));
+                self.show_toast("启动 UI 预览失败，请查看终端日志");
+            }
+        }
+    }
+
+    fn stop_ui_dev_server(&mut self) {
+        if let Some(mut srv) = self.dev_server.take() {
+            let url = srv.preview_url.clone();
+            srv.stop();
+            self.push_log(&format!("已停止 UI 预览端口: {url}"));
+            self.show_toast("UI 预览服务已停止");
+        }
+    }
+
+    fn copy_ai_prompt_to_clipboard(&mut self) {
+        if self.dev_server.is_none() {
+            self.start_ui_dev_server();
+        }
+        let prompt = if let Some(srv) = &self.dev_server {
+            srv.ai_prompt.clone()
+        } else if let Some(p) = self.selected_project().cloned() {
+            let url = "http://127.0.0.1:4318";
+            let spec = generate_ui_authoring_spec(&p.ui_src_dir, &p.display_name, url)
+                .unwrap_or_else(|_| p.ui_src_dir.join("UI_AUTHORING_SPEC.md"));
+            build_ai_handoff_prompt(&p.display_name, &p.ui_src_dir, &spec, url)
+        } else {
+            return;
+        };
+
+        match copy_to_clipboard(&prompt) {
+            Ok(_) => {
+                self.push_log(
+                    "已将 AI 编写提示词（含规范文档路径、ui_src 目录与实时端口）复制到系统剪贴板",
+                );
+                self.show_toast("已复制给 AI！可直接粘贴到对话窗口");
+            }
+            Err(e) => {
+                self.push_log(&format!("写入剪贴板失败: {e}"));
+                self.show_toast("复制失败，请查看终端日志");
+            }
+        }
+    }
+
+    fn trigger_export_release(&mut self) {
+        let Some(proj) = self.selected_project().cloned() else {
+            return;
+        };
+        let Some(cli) = find_sibling_binary("saki_cli", &self.workspace_root) else {
+            self.push_log("未找到 saki_cli，无法执行导出");
+            self.show_toast("未找到 saki_cli");
+            return;
+        };
+        let targets = self.ordered_export_targets();
+        let out_dir = proj.path.join("dist");
+        if self.tasks.spawn_export_release(
+            cli,
+            proj,
+            targets.clone(),
+            self.export_pack,
+            out_dir,
+        ) {
+            self.push_log(&format!(
+                "已启动后台零 Rust 导出（{} 个平台：{}）...",
+                targets.len(),
+                targets.join(", ")
+            ));
+            self.show_toast(&format!("后台导出已启动（{} 个平台）", targets.len()));
+        } else {
+            self.show_toast("已有后台任务正在执行，请稍候");
+        }
+    }
+
+    fn trigger_build_templates(&mut self) {
+        if !self.env_status.has_rust_toolchain() {
+            self.show_toast("当前为免编译模式：未检测到 Rust 工具链");
+            return;
+        }
+        if self
+            .tasks
+            .spawn_build_and_update_templates(self.workspace_root.clone())
+        {
+            self.show_toast("后台编译引擎与更新模板已启动");
+        } else {
+            self.show_toast("已有后台任务正在执行");
+        }
+    }
+
+    fn launch_selected_game(&mut self) {
+        let Some(p) = self.selected_project().cloned() else {
+            return;
+        };
+        let Some(runtime_bin) = find_sibling_binary("saki_runtime", &self.workspace_root)
+        else {
+            self.push_log("未找到 saki_runtime 可执行文件，请先构建 workspace");
+            self.show_toast("未找到游戏运行时二进制");
+            return;
+        };
+        let mut cmd = Command::new(&runtime_bin);
+        cmd.arg("--project")
+            .arg(&p.path)
+            .arg("--backend")
+            .arg(&self.launch_backend);
+        match cmd.spawn() {
+            Ok(child) => {
+                self.push_log(&format!(
+                    "已启动独立游戏窗口「{}」(PID {}, backend={})",
+                    p.display_name,
+                    child.id(),
+                    self.launch_backend
+                ));
+                self.show_toast(&format!("正在启动「{}」...", p.display_name));
+            }
+            Err(e) => {
+                self.push_log(&format!("启动游戏进程失败: {e}"));
+                self.show_toast("启动游戏失败");
+            }
+        }
+    }
+
+    fn next_numbered_project_dir(&self, prefix: &str) -> (PathBuf, String, usize) {
+        let base = self.workspace_root.join("Examples");
+        let _ = fs::create_dir_all(&base);
+        let mut num = 1usize;
+        let dir = loop {
+            let cand = base.join(format!("{prefix}{num}"));
+            if !cand.exists() {
+                break cand;
+            }
+            num += 1;
+        };
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        (dir, name, num)
+    }
+
+    fn write_default_project_ui(dir: &Path, title: &str) {
+        let _ = fs::create_dir_all(dir.join("ui_src"));
+        let _ = fs::write(
+            dir.join("ui_src/screens.saki.html"),
+            format!(
+                "<section class=\"scr\" data-saki-screen=\"main_menu\">\n  <h1 data-saki-bind=\"game.title\">{title}</h1>\n  <button class=\"btn\" data-saki-action=\"start_game\" data-saki-widget=\"button\">开始游戏</button>\n</section>\n"
+            ),
+        );
+        let _ = fs::write(
+            dir.join("ui_src/style.css"),
+            ".scr { position:absolute; inset:0; background:#14141c; color:#fff; padding:80px; }\n.btn { width:160px; height:40px; background:#0078d4; color:#fff; border:0; border-radius:6px; }\n",
+        );
+    }
+
+    fn finalize_created_project(&mut self, dir: &Path, name: &str) {
+        if let Some(meta) = ProjectMeta::load(dir) {
+            self.projects.push(meta);
+            self.selected_idx = self.projects.len() - 1;
+            self.game = None;
+            self.game_project_idx = None;
+            self.push_log(&format!("已创建新项目模板: {}", dir.display()));
+            self.show_toast(&format!("已创建项目 {name}"));
+            if self.in_workbench {
+                self.load_selected_embedded_game();
+            }
+        }
+    }
+
+    fn create_new_project(&mut self) {
+        let (dir, name, num) = self.next_numbered_project_dir("NewProject");
+        let _ = fs::create_dir_all(dir.join("game/codes"));
+        let _ = fs::write(
+            dir.join("project.json"),
+            format!(
+                "{{\n  \"name\": \"{name}\",\n  \"display_name\": \"新建视觉小说 {num}\",\n  \"engine\": \"saki_engine2\",\n  \"start_label\": \"start\"\n}}\n"
+            ),
+        );
+        let _ = fs::write(
+            dir.join("game/codes/script.rpy"),
+            format!(
+                "label start:\n    scene black\n    \"欢迎来到 {} 新项目！\"\n    return\n",
+                brand::BRAND_NAME
+            ),
+        );
+        Self::write_default_project_ui(&dir, "新项目");
+        self.finalize_created_project(&dir, &name);
+    }
+
+    fn create_new_sks_project(&mut self) {
+        let (dir, name, num) = self.next_numbered_project_dir("NewSksProject");
+        let _ = fs::create_dir_all(dir.join("GameScript/configs"));
+        let _ = fs::create_dir_all(dir.join("GameScript/labels"));
+        let _ = fs::write(
+            dir.join("project.json"),
+            format!(
+                "{{\n  \"name\": \"{name}\",\n  \"display_name\": \"新建 SKS 视觉小说 {num}\",\n  \"engine\": \"saki_engine2\",\n  \"start_label\": \"start\"\n}}\n"
+            ),
+        );
+        let _ = fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "//chara//\nn : \"旁白\"\n",
+        );
+        let _ = fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "//pos//\ncenter_default: scale=1.0 xcenter=0.5 ycenter=0.5 anchor=center\n",
+        );
+        let _ = fs::write(
+            dir.join("GameScript/configs/animation.sks"),
+            "//animation//\n",
+        );
+        let _ = fs::write(
+            dir.join("GameScript/configs/configs.sks"),
+            "//config//\n",
+        );
+        let _ = fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            format!(
+                "label start\nscene black\n\"欢迎来到 {} 新 SKS 项目！\"\nreturn\n",
+                brand::BRAND_NAME
+            ),
+        );
+        Self::write_default_project_ui(&dir, "新 SKS 项目");
+        self.finalize_created_project(&dir, &name);
+    }
+
+    fn convert_selected_project_scripts(&mut self) {
+        let Some(p) = self.selected_project().cloned() else {
+            self.show_toast("请先选择一个项目");
+            return;
+        };
+        let uses_sks = project_uses_sks(&p);
+        let target = if uses_sks {
+            ConvertTarget::Rpy
+        } else {
+            ConvertTarget::Sks
+        };
+        let suffix = match target {
+            ConvertTarget::Sks => "_sks",
+            ConvertTarget::Rpy => "_rpy",
+        };
+        let base_name = p
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&p.name);
+        let parent = p.path.parent().unwrap_or(&self.workspace_root);
+        let mut out_dir = parent.join(format!("{base_name}{suffix}"));
+        if out_dir.exists() {
+            let mut idx = 2usize;
+            loop {
+                let cand = parent.join(format!("{base_name}{suffix}_{idx}"));
+                if !cand.exists() {
+                    out_dir = cand;
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        if self.tasks.spawn_convert_scripts(&p, out_dir, target) {
+            let msg = match target {
+                ConvertTarget::Rpy => "正在后台将工程转换为 .rpy...",
+                ConvertTarget::Sks => "正在后台将工程转换为 .sks...",
+            };
+            self.show_toast(msg);
+        } else {
+            self.show_toast("已有后台任务正在执行");
+        }
+    }
+
+    fn convert_current_script_in_editor(&mut self) {
+        let Some(proj) = self.selected_project().cloned() else {
+            self.show_toast("请先选择一个项目");
+            return;
+        };
+        let (Some(rel), Some(disk)) = (
+            self.code_editor.current_rel_path().map(str::to_string),
+            self.code_editor.current_disk_path().cloned(),
+        ) else {
+            self.show_toast("请先在编辑器中打开一个剧本文件");
+            return;
+        };
+        let src_text = self.code_editor.text();
+        let target = match detect_script_format(&rel) {
+            Some(ScriptFormat::Sks) => ConvertTarget::Rpy,
+            Some(ScriptFormat::Rpy) => ConvertTarget::Sks,
+            None => {
+                if self.code_editor.is_sks_file() {
+                    ConvertTarget::Rpy
+                } else {
+                    ConvertTarget::Sks
+                }
+            }
+        };
+        let target_ext = match target {
+            ConvertTarget::Sks => "sks",
+            ConvertTarget::Rpy => "rpy",
+        };
+        let opts = ConvertOptions {
+            target,
+            lang: None,
+            preserve_comments: true,
+        };
+        let output = match convert_script_text(&rel, &src_text, &opts) {
+            Ok(out) => out,
+            Err(e) => {
+                let msg = format!("转换当前脚本失败 ({rel}): {e}");
+                self.push_log(&msg);
+                self.show_toast(&msg);
+                return;
+            }
+        };
+        let parent_dir = disk.parent().unwrap_or(&proj.game_dir);
+        let orig_stem = disk
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("script");
+        let mut primary_dest: Option<PathBuf> = None;
+        for (idx, (out_rel, content)) in output.files.iter().enumerate() {
+            let stem = if idx == 0 {
+                orig_stem
+            } else {
+                Path::new(out_rel)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(orig_stem)
+            };
+            let dest = safe_converted_script_path(parent_dir, stem, target_ext);
+            if let Err(e) = fs::write(&dest, content) {
+                let msg = format!("写入转换结果失败 ({}): {e}", dest.display());
+                self.push_log(&msg);
+                self.show_toast(&msg);
+                return;
+            }
+            if primary_dest.is_none() {
+                primary_dest = Some(dest);
+            }
+        }
+        let info_cnt = output
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == ConvertSeverity::Info)
+            .count();
+        let warn_cnt = output
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == ConvertSeverity::Warning)
+            .count();
+        for diag in output.diagnostics.iter().take(12) {
+            let sev = match diag.severity {
+                ConvertSeverity::Info => "Info",
+                ConvertSeverity::Warning => "Warn",
+            };
+            self.push_log(&format!(
+                "[convert] [{sev}] {}:{} {}",
+                diag.file, diag.line, diag.message
+            ));
+        }
+
+        if let Some(g) = self.game.as_mut() {
+            match g.vm.reload_scripts_preserving_position() {
+                Ok(_) => {
+                    g.pump_vm_events();
+                    self.dev_state.sync_from_vm(&g.vm);
+                }
+                Err(e) => {
+                    self.push_log(&format!("[convert] 刷新资源树提示: {e}"));
+                }
+            }
+        }
+
+        if let Some(dest) = primary_dest {
+            let new_rel = dest
+                .strip_prefix(&proj.game_dir)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| {
+                    dest.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| rel.clone())
+                });
+            let fname = script_display_filename(&new_rel).to_string();
+            if self.code_editor.open_file(dest, new_rel.clone()).is_ok() {
+                self.code_editor.goto_line(1);
+                self.dev_state.script_syntax_sks = new_rel.to_ascii_lowercase().ends_with(".sks");
+            }
+            self.switch_right_tab("editor");
+            self.code_editor.focused = true;
+            let msg = format!(
+                "已转换并打开 {fname}（{warn_cnt} 条警告 / {info_cnt} 条提示）"
+            );
+            self.push_log(&msg);
+            self.show_toast(&msg);
+        }
+        self.sync_ui_state();
+    }
+
+    fn select_project_delta(&mut self, delta: isize) {
+        if self.projects.is_empty() {
+            return;
+        }
+        let len = self.projects.len() as isize;
+        let next = (self.selected_idx as isize + delta).rem_euclid(len) as usize;
+        if next != self.selected_idx {
+            self.stop_ui_dev_server();
+            self.selected_idx = next;
+            self.game = None;
+            self.game_project_idx = None;
+            if self.in_workbench {
+                self.load_selected_embedded_game();
+            }
+        }
+    }
+
+    /// 统一处理真 Fluent UI（首页 + 创作工作台外壳）的所有按钮动作
+    fn handle_custom_action(&mut self, action: &str, arg: Option<&str>) {
+        match action {
+            // ─── 首页与全局动作 ───
+            "select_project" => {
+                if let Some(idx) = arg.and_then(|s| s.parse::<usize>().ok()) {
+                    if idx < self.projects.len() && idx != self.selected_idx {
+                        self.stop_ui_dev_server();
+                        self.selected_idx = idx;
+                        self.game = None;
+                        self.game_project_idx = None;
+                        if let Some(p) = self.selected_project().cloned() {
+                            self.push_log(&format!("已切换项目: {}", p.display_name));
+                        }
+                        self.reset_achievements_for_project_switch();
+                    }
+                }
+            }
+            "open_workbench" => self.spawn_workbench_window_for(self.selected_idx),
+            "open_workbench_proj" => {
+                let idx = arg
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(self.selected_idx);
+                self.spawn_workbench_window_for(idx);
+            }
+            "launch_game_proj" => {
+                if let Some(idx) = arg.and_then(|s| s.parse::<usize>().ok()) {
+                    if idx < self.projects.len() {
+                        self.selected_idx = idx;
+                    }
+                }
+                self.launch_selected_game();
+            }
+            "open_hub_window" => self.spawn_hub_window(),
+            "exit_workbench" => self.exit_workbench(None),
+            "wb_open_build" => self.exit_workbench(Some("build")),
+            "tab" => {
+                if let Some(t) = arg {
+                    self.active_tab = t.to_string();
+                    if t == "build" && !self.env_status.probed {
+                        self.tasks.spawn_probe_env(self.workspace_root.clone());
+                    } else if t == "achievements" {
+                        let cur_path = self.selected_project().map(|p| p.path.clone());
+                        if self.ach_project_path != cur_path
+                            || (self.ach_rows.is_empty() && !self.ach_busy)
+                        {
+                            self.trigger_steam_achievements(Vec::new());
+                        }
+                    }
+                }
+            }
+            "open_achievements" => {
+                self.active_tab = "achievements".into();
+                self.trigger_steam_achievements(Vec::new());
+            }
+            "ach_refresh" => {
+                if self.ach_busy {
+                    self.show_toast("正在查询 Steam 成就，请稍候");
+                } else {
+                    self.trigger_steam_achievements(Vec::new());
+                }
+            }
+            "ach_toggle" => {
+                if let Some(id) = arg {
+                    let is_unlocked = self
+                        .ach_rows
+                        .iter()
+                        .any(|r| r.id == id && r.unlocked);
+                    if !is_unlocked {
+                        self.show_toast("未解锁的成就无需清除");
+                    } else if !self.ach_selected.remove(id) {
+                        self.ach_selected.insert(id.to_string());
+                    }
+                }
+            }
+            "ach_toggle_all" => {
+                let unlocked_ids: Vec<String> = self
+                    .ach_rows
+                    .iter()
+                    .filter(|r| r.unlocked)
+                    .map(|r| r.id.clone())
+                    .collect();
+                if unlocked_ids.is_empty() {
+                    self.show_toast("当前没有已解锁的成就可选");
+                } else if unlocked_ids.iter().all(|id| self.ach_selected.contains(id)) {
+                    self.ach_selected.clear();
+                } else {
+                    self.ach_selected = unlocked_ids.into_iter().collect();
+                }
+            }
+            "ach_clear_selected" => {
+                if self.ach_busy {
+                    self.show_toast("正在与 Steam 同步中，请稍候");
+                } else if self.ach_selected.is_empty() {
+                    self.show_toast("请先勾选至少一项已解锁成就");
+                } else {
+                    let ids: Vec<String> = self.ach_selected.iter().cloned().collect();
+                    self.push_log(&format!("请求清除 Steam 成就: {}", ids.join(", ")));
+                    self.trigger_steam_achievements(ids);
+                }
+            }
+            "open_ui_preview_tab" => {
+                self.active_tab = "ui_preview".into();
+                if self.dev_server.is_none() {
+                    self.start_ui_dev_server();
+                }
+            }
+            "toggle_ui_dev" => {
+                if self.dev_server.is_some() {
+                    self.stop_ui_dev_server();
+                } else {
+                    self.start_ui_dev_server();
+                }
+            }
+            "copy_ai_prompt" => self.copy_ai_prompt_to_clipboard(),
+            "open_preview_browser" => {
+                if self.dev_server.is_none() {
+                    self.start_ui_dev_server();
+                }
+                if let Some(srv) = &self.dev_server {
+                    open_in_os(&srv.preview_url);
+                }
+            }
+            "open_ui_src_dir" => {
+                if let Some(p) = self.selected_project() {
+                    let _ = fs::create_dir_all(&p.ui_src_dir);
+                    open_in_os(&p.ui_src_dir.to_string_lossy());
+                }
+            }
+            "open_project_dir" => {
+                if let Some(p) = self.selected_project() {
+                    open_in_os(&p.path.to_string_lossy());
+                }
+            }
+            "open_dist_dir" => {
+                if let Some(p) = self.selected_project() {
+                    let dist = p.path.join("dist");
+                    let _ = fs::create_dir_all(&dist);
+                    open_in_os(&dist.to_string_lossy());
+                }
+            }
+            "open_workspace" => {
+                open_in_os(&self.workspace_root.to_string_lossy());
+            }
+            "open_config_file" => {
+                if let Some(p) = self.selected_project() {
+                    let pj = p.path.join("project.json");
+                    open_in_os(&pj.to_string_lossy());
+                }
+            }
+            "launch_game" => self.launch_selected_game(),
+            "bake_ui" => {
+                if let Some(p) = self.selected_project().cloned() {
+                    if self.tasks.spawn_bake_ui(p) {
+                        self.show_toast("正在后台烘焙纯数据 UI...");
+                    } else {
+                        self.show_toast("已有后台任务正在执行");
+                    }
+                }
+            }
+            "ui_check_now" => {
+                if let Some(p) = self.selected_project().cloned() {
+                    match ui_check(&p.ui_src_dir) {
+                        Ok(rep) => {
+                            let msg = format!(
+                                "ui-check: ok={}, {} 错误, {} 界面",
+                                rep.ok,
+                                rep.error_count(),
+                                rep.screens.len()
+                            );
+                            self.last_build_result = msg.clone();
+                            self.push_log(&msg);
+                            self.show_toast(&msg);
+                        }
+                        Err(e) => self.push_log(&format!("ui-check 失败: {e}")),
+                    }
+                }
+            }
+            "lint_scripts" => {
+                if let Some(p) = self.selected_project().cloned() {
+                    if self.tasks.spawn_lint_scripts(p) {
+                        self.show_toast("正在后台静态检查剧本 (.rpy / .sks)...");
+                    } else {
+                        self.show_toast("已有后台任务正在执行");
+                    }
+                }
+            }
+            "convert_scripts" => self.convert_selected_project_scripts(),
+            "probe_env" => {
+                self.tasks.spawn_probe_env(self.workspace_root.clone());
+                self.show_toast("正在重新检测工具链与模板...");
+            }
+            "build_templates" => self.trigger_build_templates(),
+            "toggle_export_target" => {
+                if let Some(t) = arg {
+                    if self.export_targets.contains(t) {
+                        if self.export_targets.len() > 1 {
+                            self.export_targets.remove(t);
+                        } else {
+                            self.show_toast("至少保留一个导出目标平台");
+                        }
+                    } else {
+                        self.export_targets.insert(t.to_string());
+                    }
+                }
+            }
+            "toggle_export_all" => {
+                let all_selected = ALL_EXPORT_TARGETS
+                    .iter()
+                    .all(|t| self.export_targets.contains(*t));
+                self.export_targets.clear();
+                if all_selected {
+                    self.export_targets
+                        .insert(default_export_target().to_string());
+                } else {
+                    for t in ALL_EXPORT_TARGETS {
+                        self.export_targets.insert((*t).to_string());
+                    }
+                }
+            }
+            "set_export_target" => {
+                if let Some(t) = arg {
+                    self.export_targets.clear();
+                    self.export_targets.insert(t.to_string());
+                }
+            }
+            "set_export_pack" => {
+                if let Some(p) = arg {
+                    self.export_pack = p != "loose";
+                }
+            }
+            "export_release" => self.trigger_export_release(),
+            "set_launch_backend" => {
+                if let Some(b) = arg {
+                    self.launch_backend = b.to_string();
+                    self.push_log(&format!("已设置游戏默认图形后端: {b}"));
+                    self.show_toast(&format!("游戏启动后端已设为 {b}"));
+                }
+            }
+            "new_project" => self.create_new_project(),
+            "new_sks_project" => self.create_new_sks_project(),
+            "clear_logs" => {
+                self.logs.clear();
+                self.dev_state.logs.clear();
+            }
+
+            // ─── 创作工作台工具动作 ───
+            "wb_proj_prev" => self.select_project_delta(-1),
+            "wb_proj_next" => self.select_project_delta(1),
+            "wb_toggle_play" => {
+                if let Some(g) = self.game.as_mut() {
+                    if !g.vm.ui.in_game {
+                        g.paused = false;
+                        g.vm.start_new_game();
+                        g.pump_vm_events();
+                        self.dev_state.sync_stage_from_vm(&g.vm);
+                    } else {
+                        g.paused = !g.paused;
+                    }
+                }
+            }
+            "wb_step_advance" => {
+                if let Some(g) = self.game.as_mut() {
+                    g.paused = false;
+                    if !g.vm.ui.in_game {
+                        g.vm.start_new_game();
+                    } else {
+                        g.vm.dispatch(UiCommand::Advance, None);
+                    }
+                    g.pump_vm_events();
+                    self.dev_state.sync_stage_from_vm(&g.vm);
+                }
+            }
+            "wb_step_rollback" => {
+                if let Some(g) = self.game.as_mut() {
+                    if g.vm.ui.in_game {
+                        g.vm.dispatch(UiCommand::Rollback, None);
+                        g.pump_vm_events();
+                        if g.paused {
+                            g.vm.scene.settle_for_snapshot();
+                        }
+                        self.dev_state.sync_stage_from_vm(&g.vm);
+                    }
+                }
+            }
+            "wb_hot_reload" => {
+                self.pending_dev_actions.push(DevToolsAction::HotReload);
+            }
+            "wb_reset_title" => {
+                if let Some(g) = self.game.as_mut() {
+                    g.vm.ui.in_game = false;
+                    g.vm.ui.screen = ActiveScreen::MainMenu;
+                    g.vm.scene = saki_scene::SceneState::default();
+                    g.vm.dev_play_music(None);
+                    self.last_exec_loc = None;
+                    self.localization_panel.set_current_exec_location(None);
+                    self.dev_state.sync_stage_from_vm(&g.vm);
+                }
+            }
+            "wb_exp" => {
+                if let Some(t) = arg {
+                    self.wb_exp_tab = t.to_string();
+                    if t == "search" {
+                        self.refresh_wb_dialogue_search();
+                    }
+                }
+            }
+            "wb_exp_click" => {
+                if let Some(item_id) = arg {
+                    if let Some(rel) = item_id.strip_prefix("file:") {
+                        let jumped_line = self.game.as_mut().and_then(|g| {
+                            g.paused = false;
+                            if g.vm.jump_to_first_dialogue_in_file(rel) {
+                                g.pump_vm_events();
+                                self.dev_state.sync_stage_from_vm(&g.vm);
+                                g.vm.current_source_location().map(|(_, l, _)| l)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(l) = jumped_line {
+                            self.last_exec_loc = Some((rel.to_string(), l));
+                            self.localization_panel
+                                .set_current_exec_location(Some((rel, l)));
+                        }
+                        self.open_script_in_editor(rel, jumped_line);
+                        self.switch_right_tab("editor");
+                        self.code_editor.focused = true;
+                    } else if let Some(lbl) = item_id.strip_prefix("label:") {
+                        let target_loc = self.game.as_mut().and_then(|g| {
+                            g.paused = false;
+                            if g.vm.jump_to_label(lbl) {
+                                g.pump_vm_events();
+                                self.dev_state.sync_stage_from_vm(&g.vm);
+                                g.vm.current_source_location().map(|(f, l, _)| (f, l))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((f, l)) = target_loc {
+                            self.last_exec_loc = Some((f.clone(), l));
+                            self.localization_panel
+                                .set_current_exec_location(Some((&f, l)));
+                            self.open_script_in_editor(&f, Some(l));
+                            self.switch_right_tab("editor");
+                            self.show_toast(&format!("已跳转至 label {lbl}"));
+                        }
+                    } else if let Some(idx_str) = item_id.strip_prefix("hit:") {
+                        if let Some(hit) = idx_str
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| self.wb_search_hits.get(i).cloned())
+                        {
+                            if let Some(g) = self.game.as_mut() {
+                                g.paused = false;
+                                if g.vm.jump_to_file_line(&hit.file, hit.line) {
+                                    g.pump_vm_events();
+                                    self.dev_state.sync_stage_from_vm(&g.vm);
+                                }
+                            }
+                            self.last_exec_loc = Some((hit.file.clone(), hit.line));
+                            self.localization_panel
+                                .set_current_exec_location(Some((&hit.file, hit.line)));
+                            self.open_script_in_editor(&hit.file, Some(hit.line));
+                            self.switch_right_tab("editor");
+                            self.show_toast(&format!("已跳转至 {}:{}", hit.file, hit.line));
+                        }
+                    }
+                }
+            }
+            "wb_right" => {
+                if let Some(t) = arg {
+                    self.switch_right_tab(t);
+                }
+            }
+            "wb_save_editor" => self.save_editor_and_hot_reload(),
+            _ => {}
+        }
+        self.sync_ui_state();
+    }
+
+    fn process_pending_dev_actions(&mut self, renderer: &mut SakiRenderer) -> bool {
+        let dev_actions = std::mem::take(&mut self.pending_dev_actions);
+        if dev_actions.is_empty() {
+            return false;
+        }
+        let mut applied_vm_action = false;
+        for act in dev_actions {
+            match act {
+                DevToolsAction::CopySnippet(ref s) => {
+                    if copy_to_clipboard(s).is_ok() {
+                        let ext = if self.dev_state.script_syntax_sks {
+                            ".sks"
+                        } else {
+                            ".rpy"
+                        };
+                        self.push_log(&format!("已复制 {ext} 指令: {s}"));
+                        self.show_toast(&format!("已复制 {ext} 指令到剪贴板"));
+                    }
+                }
+                DevToolsAction::InsertSnippet {
+                    ref snippet,
+                    auto_save_reload,
+                } => {
+                    self.switch_right_tab("editor");
+                    if self.code_editor.current_rel_path().is_none() {
+                        if let Some((f, l, _)) =
+                            self.game.as_ref().and_then(|g| g.vm.current_source_location())
+                        {
+                            self.open_script_in_editor(&f, Some(l));
+                        }
+                    }
+                    let inserted_line = self.code_editor.insert_script_snippet(snippet);
+                    self.code_editor.focused = true;
+                    self.push_log(&format!("已插入第 {inserted_line} 行: {snippet}"));
+                    if auto_save_reload {
+                        self.save_editor_and_hot_reload();
+                    } else {
+                        self.show_toast(&format!(
+                            "已插入第 {inserted_line} 行（按 Cmd+S 保存并热重载）"
+                        ));
+                    }
+                }
+                DevToolsAction::HotReload => {
+                    renderer.invalidate_file_textures();
+                    let mut reload_toast = None;
+                    let mut new_default_lang = None;
+                    if let Some(g) = self.game.as_mut() {
+                        reload_toast =
+                            apply_devtools_action(&act, &mut g.vm, &mut self.dev_state);
+                        new_default_lang =
+                            Some(g.vm.ui.settings.default_script_language.clone());
+                        applied_vm_action = true;
+                    }
+                    if let Some(msg) = reload_toast {
+                        self.show_toast(&msg);
+                    }
+                    if let Some(default_lang) = new_default_lang {
+                        self.code_editor.set_default_script_language(&default_lang);
+                    }
+                    self.reload_open_script_if_clean();
+                    if !self.localization_panel.is_dirty() {
+                        self.localization_panel.reload_character_file_from_disk();
+                        if let Some(rel) = self
+                            .localization_panel
+                            .current_file_rel_path()
+                            .map(str::to_string)
+                        {
+                            self.localization_panel.reload_file_from_disk(&rel);
+                        }
+                        if let Some(rel) =
+                            self.code_editor.current_rel_path().map(str::to_string)
+                        {
+                            self.localization_panel.reload_file_from_disk(&rel);
+                        }
+                    }
+                }
+                other => {
+                    if !matches!(other, DevToolsAction::CloseDrawer) {
+                        applied_vm_action = true;
+                    }
+                    if let Some(g) = self.game.as_mut() {
+                        if let Some(msg) =
+                            apply_devtools_action(&other, &mut g.vm, &mut self.dev_state)
+                        {
+                            self.show_toast(&msg);
+                        }
+                    }
+                }
+            }
+        }
+        if applied_vm_action {
+            if let Some(g) = self.game.as_mut() {
+                g.pump_vm_events();
+                if g.paused {
+                    g.vm.scene.settle_for_snapshot();
+                }
+                self.dev_state.sync_stage_from_vm(&g.vm);
+            }
+        }
+        true
+    }
+
+    /// 构建一帧完整 UI 绘制指令（启动器项目中心与独立工作台共用槽位 `0` 字形图集）。
+    fn build_full_frame_commands(
+        &mut self,
+        dt: f32,
+        target_size: (u32, u32),
+        renderer: &mut SakiRenderer,
+    ) -> Vec<UiDrawCommand> {
+        let vt = ViewportTransform::compute(
+            target_size.0.max(1) as f32,
+            target_size.1.max(1) as f32,
+            self.viewport_fit().ui_fit(),
+        );
+        let pixel_scale = [vt.scale_x, vt.scale_y];
+        self.last_pixel_scale = pixel_scale;
+        renderer.set_active_glyph_atlas(0);
+
+        let frame = self.ui_runtime.build_frame(
+            dt,
+            target_size,
+            &self.ui_state,
+            &self.custom_data,
+            renderer,
+        );
+        let mut cmds = frame.draw_commands;
+
+        if self.in_workbench {
+            let vp_rect = self.viewport_rect();
+            let center_rect = self.center_dock_rect();
+            let right_rect = self.right_editor_rect();
+
+            // 1. 中上 16:9 实时游戏视口（纯净边到边）
+            if self.game.is_some() {
+                cmds.push(UiDrawCommand::Quad {
+                    rect: vp_rect,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    border_color: [0.169, 0.271, 0.247, 1.0],
+                    border_width: 1.0,
+                    radius: 0.0,
+                    texture: Some(TextureKey::Named(VIEWPORT_TEX_NAME.into())),
+                });
+            }
+
+            // 2. 中下专职区：宽屏双列舞台调试器（常驻显示，完整 608×294 高度）
+            if let Some(g) = &self.game {
+                let dev_cmds = render_devtools_panel(
+                    &mut self.dev_ui,
+                    center_rect,
+                    &mut self.dev_state,
+                    &g.vm,
+                    &mut self.ui_runtime.text,
+                    pixel_scale,
+                    true,
+                );
+                cmds.extend(dev_cmds);
+            }
+
+            // 3. 右侧全高区：竖向 .rpy 剧本编辑器 或 2 列大图「美术素材库」（变量/日志由外壳渲染）
+            if self.wb_right_tab == "editor" {
+                let exec_line = self
+                    .game
+                    .as_ref()
+                    .and_then(|g| g.vm.current_source_location())
+                    .and_then(|(f, l, _)| {
+                        if self.code_editor.current_rel_path() == Some(f.as_str()) {
+                            Some(l)
+                        } else {
+                            None
+                        }
+                    });
+                let ed_cmds = self.code_editor.render(
+                    right_rect,
+                    exec_line,
+                    &mut self.ui_runtime.text,
+                    pixel_scale,
+                );
+                cmds.extend(ed_cmds);
+            } else if self.wb_right_tab == "localization" {
+                let loc_cmds = self.localization_panel.render(
+                    right_rect,
+                    &mut self.ui_runtime.text,
+                    pixel_scale,
+                );
+                cmds.extend(loc_cmds);
+            } else if self.wb_right_tab == "assets" {
+                let store: Option<Arc<dyn AssetStore>> = self
+                    .game
+                    .as_ref()
+                    .map(|g| g.vm.assets.clone() as Arc<dyn AssetStore>);
+                let ab_cmds = self.asset_browser.render(
+                    right_rect,
+                    store,
+                    renderer,
+                    &mut self.ui_runtime.text,
+                    pixel_scale,
+                );
+                cmds.extend(ab_cmds);
+            }
+        }
+
+        // 4. 跨平台无边框窗口控制（macOS 为沉浸式全幅无独立顶栏返回空命令；Windows/Linux 自绘三大键 + 工作台内嵌菜单）
+        let inline_bar = if self.uses_custom_inline_menu_bar() {
+            Some(self.build_app_menu_bar())
+        } else {
+            None
+        };
+        let title = self.window_title();
+        let show_win = self.shows_win_caption_buttons();
+        let bar_cmds = self.custom_menu_ui.render(
+            &title,
+            inline_bar.as_ref(),
+            show_win,
+            VIRTUAL_WIDTH,
+            &mut self.ui_runtime.text,
+            pixel_scale,
+        );
+        cmds.extend(bar_cmds);
+
+        for up in self.ui_runtime.text.take_uploads() {
+            renderer.update_glyph_atlas_region(up.x, up.y, up.w, up.h, &up.rgba);
+        }
+
+        cmds
+    }
+}
+
+impl AppController for LauncherApp {
+    fn window_title(&self) -> String {
+        if self.in_workbench {
+            if let Some(p) = self.selected_project() {
+                format!("{} — {}", p.display_name, brand::STUDIO_NAME)
+            } else {
+                format!("{} — 创作工作台", brand::STUDIO_NAME)
+            }
+        } else {
+            format!("{} — 项目中心", brand::BRAND_NAME)
+        }
+    }
+
+    fn borderless_chrome(&self) -> bool {
+        true
+    }
+
+    fn on_window_maximized_changed(&mut self, maximized: bool) {
+        self.custom_menu_ui.is_maximized = maximized;
+    }
+
+    fn menu_bar(&self) -> Option<AppMenuBar> {
+        Some(self.build_app_menu_bar())
+    }
+
+    fn on_menu_action(&mut self, action_id: &str) {
+        self.dispatch_menu_action(action_id);
+    }
+
+    fn app_id(&self) -> Option<String> {
+        Some(brand::BUNDLE_ID.into())
+    }
+
+    fn app_icon_bytes(&self) -> Option<Vec<u8>> {
+        Some(brand::LAUNCHER_ICON_PNG.to_vec())
+    }
+
+    fn window_icon(&self) -> Option<(u32, u32, Vec<u8>)> {
+        load_launcher_window_icon()
+    }
+
+    fn preferred_backend(&self) -> GraphicsBackendChoice {
+        GraphicsBackendChoice::Auto
+    }
+
+    fn viewport_fit(&self) -> ViewportFit {
+        ViewportFit::Contain
+    }
+
+    fn wants_pointer_cursor(&self) -> bool {
+        let vp_rect = self.viewport_rect();
+        self.custom_menu_ui.is_hovered_interactive()
+            || self.ui_runtime.has_hovered_target()
+            || (self.in_workbench && self.dev_ui.is_hovered())
+            || (self.in_workbench
+                && self.wb_right_tab == "assets"
+                && self.asset_browser.is_hovered())
+            || (self.in_workbench
+                && self.wb_right_tab == "localization"
+                && self.localization_panel.is_hovered())
+            || (self.in_workbench
+                && self.wb_right_tab == "editor"
+                && self.code_editor.is_hovered_interactive())
+            || (self.in_workbench
+                && point_in_rect(self.pointer[0], self.pointer[1], vp_rect)
+                && self
+                    .game
+                    .as_ref()
+                    .is_some_and(|g| g.ui.has_hovered_target()))
+    }
+
+    fn on_ready(&mut self, active_backend_name: &str, renderer: &mut SakiRenderer) {
+        self.active_backend_name = active_backend_name.to_string();
+        renderer.set_clear_color(wgpu::Color {
+            r: 0.957,
+            g: 0.945,
+            b: 0.910,
+            a: 1.0,
+        });
+        renderer.set_active_glyph_atlas(0);
+        self.ui_runtime.start_warmup(renderer);
+        self.sync_ui_state();
+    }
+
+    fn tick_and_render(
+        &mut self,
+        dt: f32,
+        renderer: &mut SakiRenderer,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+    ) {
+        if let Some(t) = self.ui_state.toast.as_mut() {
+            t.remaining_secs -= dt;
+            if t.remaining_secs <= 0.0 {
+                self.ui_state.toast = None;
+            }
+        }
+
+        // 消费后台任务流式日志与环境探测事件
+        let mut need_sync = false;
+        for ev in self.tasks.poll() {
+            need_sync = true;
+            match ev {
+                TaskEvent::Log(line) => {
+                    self.logs.push(line);
+                    if self.logs.len() > 260 {
+                        self.logs.remove(0);
+                    }
+                }
+                TaskEvent::EnvProbed(st) => {
+                    self.env_status = st;
+                }
+                TaskEvent::SteamAchievements {
+                    request_id,
+                    project_path,
+                    report,
+                } => {
+                    if request_id != self.ach_request_id {
+                        continue;
+                    }
+                    self.ach_busy = false;
+                    self.ach_project_path = Some(project_path);
+                    self.ach_status_msg = report.message.clone();
+                    if report.ok {
+                        self.ach_rows = report.achievements;
+                        let unlocked_set: BTreeSet<String> = self
+                            .ach_rows
+                            .iter()
+                            .filter(|a| a.unlocked)
+                            .map(|a| a.id.clone())
+                            .collect();
+                        self.ach_selected.retain(|id| unlocked_set.contains(id));
+                        self.push_log(&format!("[steam] {}", report.message));
+                        if !report.cleared.is_empty() {
+                            self.show_toast(&report.message);
+                        }
+                    } else {
+                        self.ach_rows.clear();
+                        self.ach_selected.clear();
+                        self.push_log(&format!("[steam] {}", report.message));
+                    }
+                }
+                TaskEvent::ConvertCompleted { out_dir } => {
+                    let prev_selected_path = self.selected_project().map(|p| p.path.clone());
+                    self.projects = discover_projects(&self.workspace_root);
+                    let target_path = if self.in_workbench {
+                        prev_selected_path
+                    } else {
+                        let out_canon = out_dir.canonicalize().ok();
+                        let found_in_discovered = self.projects.iter().any(|p| {
+                            p.path == out_dir
+                                || (out_canon.is_some() && p.path.canonicalize().ok() == out_canon)
+                        });
+                        if !found_in_discovered {
+                            if let Some(meta) = ProjectMeta::load(&out_dir) {
+                                self.projects.push(meta);
+                            }
+                        }
+                        Some(out_dir)
+                    };
+                    if let Some(tp) = target_path {
+                        let tp_canon = tp.canonicalize().ok();
+                        if let Some(idx) = self.projects.iter().position(|p| {
+                            p.path == tp
+                                || (tp_canon.is_some() && p.path.canonicalize().ok() == tp_canon)
+                        }) {
+                            if !self.in_workbench && idx != self.selected_idx {
+                                self.game = None;
+                                self.game_project_idx = None;
+                            }
+                            self.selected_idx = idx;
+                        }
+                    }
+                    if self.selected_idx >= self.projects.len() {
+                        self.selected_idx = self.projects.len().saturating_sub(1);
+                    }
+                }
+                TaskEvent::Finished {
+                    label,
+                    ok,
+                    summary,
+                    refresh_env,
+                } => {
+                    self.last_build_result = summary.clone();
+                    self.push_log(&format!(
+                        "[{}] {}: {summary}",
+                        if ok { "完成" } else { "失败" },
+                        label
+                    ));
+                    self.show_toast(&summary);
+                    if refresh_env {
+                        self.tasks.spawn_probe_env(self.workspace_root.clone());
+                    }
+                }
+            }
+        }
+
+        self.status_poll_timer += dt;
+        if self.dev_server.is_some() && self.status_poll_timer >= 0.5 {
+            self.status_poll_timer = 0.0;
+            need_sync = true;
+        }
+
+        // 消费真 Fluent UI 按钮动作
+        let cmds_pending = std::mem::take(&mut self.pending_commands);
+        for cmd in cmds_pending {
+            if let UiCommand::Custom { action, arg } = cmd {
+                self.handle_custom_action(&action, arg.as_deref());
+                need_sync = false;
+            }
+        }
+
+        if self.in_workbench {
+            self.code_editor.tick(dt);
+
+            let mut script_reloaded_externally = false;
+            if let Some(g) = self.game.as_mut() {
+                let notices = g.poll_file_watcher(renderer, &mut self.dev_state);
+                for n in notices {
+                    if n.contains("剧本") {
+                        script_reloaded_externally = true;
+                    }
+                    self.logs
+                        .push(format!("[{}] {n}", Local::now().format("%H:%M:%S")));
+                    self.show_toast(&n);
+                    need_sync = true;
+                }
+            }
+            if script_reloaded_externally {
+                self.reload_open_script_if_clean();
+                if let Some(g) = self.game.as_ref() {
+                    let default_lang = g.vm.ui.settings.default_script_language.clone();
+                    self.code_editor.set_default_script_language(&default_lang);
+                }
+                if !self.localization_panel.is_dirty() {
+                    self.localization_panel.reload_character_file_from_disk();
+                    if let Some(rel) = self
+                        .localization_panel
+                        .current_file_rel_path()
+                        .map(str::to_string)
+                    {
+                        self.localization_panel.reload_file_from_disk(&rel);
+                    }
+                    if let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) {
+                        self.localization_panel.reload_file_from_disk(&rel);
+                    }
+                }
+            }
+
+            if self.process_pending_dev_actions(renderer) {
+                need_sync = true;
+            }
+
+            // 60fps 离屏渲染嵌入式游戏到槽位 1 -> TextureKey::Named("editor_game_view")
+            if let Some(g) = self.game.as_mut() {
+                g.tick_and_render_into_viewport(dt, renderer);
+                self.dev_state.sync_stage_from_vm(&g.vm);
+            }
+            self.sync_editor_with_vm_location();
+        }
+
+        if need_sync {
+            self.sync_ui_state();
+        }
+
+        let cmds = self.build_full_frame_commands(dt, target_size, renderer);
+        renderer.render_frame(target_view, target_size, None, None, false, &cmds);
+    }
+
+    fn on_pointer_move(&mut self, vx: f32, vy: f32) {
+        self.pointer = [vx, vy];
+        self.custom_menu_ui.on_pointer_move(vx, vy);
+        self.ui_runtime
+            .on_pointer_move(vx, vy, &mut self.pending_commands);
+        if self.in_workbench {
+            let vp_rect = self.viewport_rect();
+            self.dev_ui.on_pointer_move(vx, vy);
+            if self.wb_right_tab == "assets" {
+                self.asset_browser.on_pointer_move(vx, vy);
+            } else if self.wb_right_tab == "localization" {
+                self.localization_panel.on_pointer_move(vx, vy);
+            } else if self.wb_right_tab == "editor" {
+                self.code_editor.on_pointer_move(
+                    vx,
+                    vy,
+                    &mut self.ui_runtime.text,
+                    self.last_pixel_scale,
+                );
+            }
+            if point_in_rect(vx, vy, vp_rect) {
+                let (gx, gy) = self.map_to_viewport_coords(vx, vy);
+                if let Some(g) = self.game.as_mut() {
+                    g.on_viewport_pointer_move(gx, gy);
+                }
+            }
+        }
+    }
+
+    fn on_pointer_down(&mut self, vx: f32, vy: f32, button: PointerButton) {
+        self.pointer = [vx, vy];
+        // 先检查显式窗口控制按键/内嵌菜单/已展开弹窗（Windows/Linux 模式下生效，不截获空白顶栏）
+        if button == PointerButton::Left {
+            match self.custom_menu_ui.on_interactive_pointer_down(vx, vy) {
+                TitleBarEvent::Minimize => {
+                    self.app_actions.push(AppAction::MinimizeWindow);
+                    return;
+                }
+                TitleBarEvent::ToggleMaximize => {
+                    self.app_actions.push(AppAction::ToggleMaximizeWindow);
+                    return;
+                }
+                TitleBarEvent::Close => {
+                    self.app_actions.push(AppAction::Quit);
+                    return;
+                }
+                TitleBarEvent::MenuAction(action_id) => {
+                    self.dispatch_menu_action(&action_id);
+                    return;
+                }
+                TitleBarEvent::Consumed => return,
+                TitleBarEvent::DragWindow | TitleBarEvent::None => {}
+            }
+        }
+        if self.in_workbench {
+            let vp_rect = self.viewport_rect();
+            let center_rect = self.center_dock_rect();
+            let right_rect = self.right_editor_rect();
+
+            if button == PointerButton::Left && point_in_rect(vx, vy, center_rect) {
+                self.viewport_focused = false;
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.asset_browser.filter_focused = false;
+                self.localization_panel.clear_focus();
+                let (consumed, actions) =
+                    self.dev_ui.on_pointer_down(vx, vy, &mut self.dev_state);
+                self.pending_dev_actions.extend(actions);
+                if consumed {
+                    return;
+                }
+            }
+
+            if button == PointerButton::Left
+                && self.wb_right_tab == "assets"
+                && point_in_rect(vx, vy, right_rect)
+            {
+                self.viewport_focused = false;
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.localization_panel.clear_focus();
+                self.dev_state.var_input_focused = false;
+                let (consumed, ev) = self.asset_browser.on_pointer_down(vx, vy);
+                if let Some(e) = ev {
+                    self.handle_asset_browser_event(e);
+                }
+                if consumed {
+                    return;
+                }
+            } else {
+                self.asset_browser.filter_focused = false;
+            }
+
+            if button == PointerButton::Left
+                && self.wb_right_tab == "localization"
+                && (point_in_rect(vx, vy, right_rect) || self.localization_panel.is_hovered())
+            {
+                self.viewport_focused = false;
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.asset_browser.filter_focused = false;
+                self.dev_state.var_input_focused = false;
+                let (consumed, evs) = self.localization_panel.on_pointer_down(vx, vy);
+                self.handle_loc_panel_events(evs);
+                if consumed {
+                    return;
+                }
+            } else {
+                self.localization_panel.clear_focus();
+            }
+
+            if button == PointerButton::Left
+                && self.wb_right_tab == "editor"
+                && point_in_rect(vx, vy, right_rect)
+            {
+                self.viewport_focused = false;
+                self.asset_browser.filter_focused = false;
+                self.localization_panel.clear_focus();
+                self.dev_state.var_input_focused = false;
+                let prev_line = self.code_editor.cursor_line_col().0;
+                let (consumed, evs) = self.code_editor.on_pointer_down(
+                    vx,
+                    vy,
+                    &mut self.ui_runtime.text,
+                    self.last_pixel_scale,
+                );
+                let has_explicit_or_voice = evs.iter().any(|e| {
+                    matches!(e, EditorEvent::JumpToLine(_) | EditorEvent::PlayVoice(_))
+                });
+                self.handle_editor_events(evs);
+                // 点击任意代码行时自动把左侧 16:9 舞台同步预览到该行（所见即所得）
+                let new_line = self.code_editor.cursor_line_col().0;
+                if consumed && !has_explicit_or_voice && new_line != prev_line {
+                    if let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) {
+                        if let Some(g) = self.game.as_mut() {
+                            if g.vm.jump_to_file_line(&rel, new_line) {
+                                if g.paused {
+                                    g.vm.scene.settle_for_snapshot();
+                                } else {
+                                    g.vm.scene.active_transition = None;
+                                }
+                                g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                                g.pump_vm_events();
+                                self.dev_state.sync_stage_from_vm(&g.vm);
+                                self.last_exec_loc = g
+                                    .vm
+                                    .current_source_location()
+                                    .map(|(f, l, _)| (f, l))
+                                    .or(Some((rel, new_line)));
+                                self.localization_panel.set_current_exec_location(
+                                    self.last_exec_loc.as_ref().map(|(f, l)| (f.as_str(), *l)),
+                                );
+                                self.sync_workbench_ui_fields();
+                            }
+                        }
+                    }
+                }
+                if consumed {
+                    return;
+                }
+            } else {
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+            }
+
+            if point_in_rect(vx, vy, vp_rect) {
+                self.viewport_focused = true;
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.asset_browser.filter_focused = false;
+                self.localization_panel.clear_focus();
+                self.dev_state.var_input_focused = false;
+                let (gx, gy) = self.map_to_viewport_coords(vx, vy);
+                if let Some(g) = self.game.as_mut() {
+                    g.on_viewport_pointer_down(gx, gy, button);
+                    self.dev_state.sync_stage_from_vm(&g.vm);
+                }
+                return;
+            }
+            self.viewport_focused = false;
+        }
+
+        if button == PointerButton::Left {
+            let ui_consumed = self
+                .ui_runtime
+                .on_pointer_down(vx, vy, &mut self.pending_commands);
+            if ui_consumed {
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.asset_browser.filter_focused = false;
+                self.localization_panel.clear_focus();
+                self.dev_state.var_input_focused = false;
+                self.viewport_focused = false;
+            } else {
+                let drag_height = if self.in_workbench { 38.0 } else { 56.0 };
+                match self
+                    .custom_menu_ui
+                    .on_drag_area_pointer_down(vx, vy, drag_height)
+                {
+                    TitleBarEvent::DragWindow => {
+                        self.app_actions.push(AppAction::DragWindow);
+                    }
+                    TitleBarEvent::ToggleMaximize => {
+                        self.app_actions.push(AppAction::ToggleMaximizeWindow);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn on_pointer_up(&mut self, vx: f32, vy: f32, button: PointerButton) {
+        self.pointer = [vx, vy];
+        if self.in_workbench {
+            self.code_editor.on_pointer_up();
+            self.localization_panel.on_pointer_up();
+            let vp_rect = self.viewport_rect();
+            if point_in_rect(vx, vy, vp_rect) {
+                let (gx, gy) = self.map_to_viewport_coords(vx, vy);
+                if let Some(g) = self.game.as_mut() {
+                    g.on_viewport_pointer_up(gx, gy, button);
+                }
+                return;
+            }
+        }
+        if button == PointerButton::Left {
+            self.ui_runtime
+                .on_pointer_up(vx, vy, &self.ui_state, &mut self.pending_commands);
+        }
+    }
+
+    fn on_scroll_xy(&mut self, delta_x: f32, delta_y: f32) {
+        if self.in_workbench {
+            let [mx, my] = self.pointer;
+            let right_rect = self.right_editor_rect();
+            if self.wb_right_tab == "editor" && point_in_rect(mx, my, right_rect) {
+                let _ = self.code_editor.on_scroll_xy(delta_x, delta_y);
+                return;
+            }
+        }
+        self.on_scroll(delta_y);
+    }
+
+    fn on_scroll(&mut self, delta_y: f32) {
+        if self.in_workbench {
+            let [mx, my] = self.pointer;
+            let vp_rect = self.viewport_rect();
+            let right_rect = self.right_editor_rect();
+            if self.wb_right_tab == "assets" && self.asset_browser.on_scroll(delta_y) {
+                return;
+            }
+            if self.wb_right_tab == "localization" && self.localization_panel.on_scroll(delta_y) {
+                return;
+            }
+            if self.wb_right_tab == "editor" && point_in_rect(mx, my, right_rect) {
+                let _ = self.code_editor.on_scroll(delta_y);
+                return;
+            }
+            if self.dev_ui.on_scroll(delta_y, &mut self.dev_state) {
+                return;
+            }
+            if point_in_rect(mx, my, vp_rect) {
+                if let Some(g) = self.game.as_mut() {
+                    g.on_viewport_scroll(delta_y);
+                }
+                return;
+            }
+        }
+        self.ui_runtime.on_scroll(delta_y);
+    }
+
+    fn on_key(&mut self, key: AppKey, pressed: bool, modifiers: AppModifiers) {
+        if !pressed {
+            return;
+        }
+        let cmd = modifiers.super_key || modifiers.ctrl;
+
+        if self.uses_custom_inline_menu_bar()
+            && self.custom_menu_ui.is_open()
+            && matches!(key, AppKey::Escape)
+        {
+            self.custom_menu_ui.close();
+            return;
+        }
+
+        // 右侧素材库搜索框聚焦
+        if self.in_workbench
+            && self.wb_right_tab == "assets"
+            && self.asset_browser.filter_focused
+            && self.asset_browser.on_key(key.clone())
+        {
+            return;
+        }
+
+        // 右侧多语言面板输入聚焦（或处于多语言 Tab 下 Cmd+S 保存 / Escape 关闭下拉）
+        if self.in_workbench
+            && self.wb_right_tab == "localization"
+            && (self.localization_panel.is_focused()
+                || (cmd
+                    && matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("s"))
+                    && !self.dev_state.var_input_focused
+                    && !self.ui_runtime.is_input_focused())
+                || matches!(key, AppKey::Escape))
+        {
+            let (consumed, evs) = self.localization_panel.on_key(
+                key.clone(),
+                modifiers,
+                &mut self.ui_runtime.text,
+                self.last_pixel_scale,
+            );
+            self.handle_loc_panel_events(evs);
+            if consumed {
+                return;
+            }
+        }
+
+        // 工作台聚焦在右侧全高代码编辑器时优先处理
+        if self.in_workbench && self.wb_right_tab == "editor" && self.code_editor.focused {
+            let evs = self.code_editor.on_key(key, modifiers);
+            self.handle_editor_events(evs);
+            return;
+        }
+
+        // 工作台聚焦在下方舞台调试器变量输入框时优先处理
+        if self.in_workbench && self.dev_state.var_input_focused {
+            match key {
+                AppKey::Backspace => {
+                    self.dev_ui.on_backspace(&mut self.dev_state);
+                }
+                AppKey::Enter => {
+                    if let Some(act) = self.dev_ui.on_enter(&mut self.dev_state) {
+                        self.pending_dev_actions.push(act);
+                    }
+                }
+                AppKey::Escape => {
+                    self.dev_state.var_input_focused = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 搜索框聚焦（项目中心搜索 / 工作台对白搜索）
+        if self.ui_runtime.is_input_focused() {
+            match key {
+                AppKey::Backspace => {
+                    if let Some((model, val)) = self.ui_runtime.on_backspace(&mut self.custom_data)
+                    {
+                        self.on_fluent_input_changed(&model, val);
+                    }
+                }
+                AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("v") => {
+                    if let Some(clip) = paste_from_clipboard() {
+                        if let Some((model, val)) =
+                            self.ui_runtime.on_text_input(&clip, &mut self.custom_data)
+                        {
+                            self.on_fluent_input_changed(&model, val);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.in_workbench {
+            if cmd
+                && matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("s"))
+                && self.code_editor.current_rel_path().is_some()
+            {
+                self.save_editor_and_hot_reload();
+                return;
+            }
+            if modifiers.shift
+                && !modifiers.ctrl
+                && !modifiers.super_key
+                && matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("r"))
+            {
+                self.pending_dev_actions.push(DevToolsAction::HotReload);
+                return;
+            }
+            if self.viewport_focused {
+                if let Some(g) = self.game.as_mut() {
+                    g.on_viewport_key(key, modifiers);
+                }
+            }
+        }
+    }
+
+    fn on_text_commit(&mut self, text: &str) {
+        if self.in_workbench {
+            if self.wb_right_tab == "assets" && self.asset_browser.on_text_commit(text) {
+                return;
+            }
+            if self.wb_right_tab == "localization" && self.localization_panel.on_text_commit(text)
+            {
+                return;
+            }
+            if self.wb_right_tab == "editor" && self.code_editor.on_text_commit(text) {
+                self.sync_workbench_ui_fields();
+                return;
+            }
+            if self.dev_ui.on_text_commit(text, &mut self.dev_state) {
+                return;
+            }
+        }
+        if let Some((model, val)) = self.ui_runtime.on_text_input(text, &mut self.custom_data) {
+            self.on_fluent_input_changed(&model, val);
+        }
+    }
+
+    fn on_ime_preedit(&mut self, text: &str) {
+        if self.in_workbench
+            && self.wb_right_tab == "localization"
+            && self.localization_panel.is_focused()
+        {
+            self.localization_panel.on_ime_preedit(text);
+        } else if self.in_workbench && self.wb_right_tab == "editor" && self.code_editor.focused {
+            self.code_editor.on_ime_preedit(text);
+        } else {
+            self.ui_runtime.on_ime_preedit(text);
+        }
+    }
+
+    fn take_app_actions(&mut self) -> Vec<AppAction> {
+        std::mem::take(&mut self.app_actions)
+    }
+}
+
+impl LauncherApp {
+    fn on_fluent_input_changed(&mut self, model: &str, val: String) {
+        if model == "search_query" {
+            self.search_query = val;
+            self.sync_ui_state();
+        } else if model == "wb_search_query" {
+            self.wb_search_query = val;
+            self.refresh_wb_dialogue_search();
+            self.sync_workbench_ui_fields();
+        }
+    }
+}
+
+fn point_in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
+    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+}
+
+fn script_display_filename(rel: &str) -> &str {
+    Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel)
+}
+
+fn script_explorer_rank(rel: &str, fname_lower: &str) -> u8 {
+    if matches!(
+        fname_lower,
+        "start.sks" | "script.rpy" | "main.sks" | "main.rpy"
+    ) {
+        return 0;
+    }
+    let norm = format!("/{}", rel.replace('\\', "/").to_ascii_lowercase());
+    let is_config_dir = norm.contains("/configs/")
+        || norm.contains("/config/")
+        || norm.contains("/defs/");
+    let is_config_file = matches!(
+        fname_lower,
+        "configs.sks"
+            | "config.sks"
+            | "characters.sks"
+            | "poses.sks"
+            | "animations.sks"
+            | "animation.sks"
+            | "options.rpy"
+            | "gui.rpy"
+            | "screens.rpy"
+            | "definitions.rpy"
+    );
+    if is_config_dir || is_config_file {
+        return 3;
+    }
+    let is_story_dir = norm.contains("/labels/")
+        || norm.contains("/story/")
+        || norm.contains("/scripts/")
+        || norm.contains("/chapters/");
+    let is_story_name = fname_lower.starts_with("cp")
+        || fname_lower.starts_with("ch")
+        || fname_lower.starts_with("chapter")
+        || fname_lower.starts_with("ep")
+        || fname_lower.starts_with("scene")
+        || fname_lower
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit());
+    if is_story_dir || is_story_name {
+        1
+    } else {
+        2
+    }
+}
+
+fn sort_explorer_script_files(files: &[String]) -> Vec<String> {
+    let mut out = files.to_vec();
+    out.sort_by(|a, b| {
+        let fa = script_display_filename(a).to_ascii_lowercase();
+        let fb = script_display_filename(b).to_ascii_lowercase();
+        script_explorer_rank(a, &fa)
+            .cmp(&script_explorer_rank(b, &fb))
+            .then_with(|| fa.cmp(&fb))
+            .then_with(|| a.cmp(b))
+    });
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn default_export_target() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-arm64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x64"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows-x64"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "linux-x64"
+    }
+}
+
+fn discover_projects(workspace_root: &Path) -> Vec<ProjectMeta> {
+    let mut dirs = vec![workspace_root.join("Examples"), workspace_root.join("Games")];
+    if let Some(parent) = workspace_root.parent() {
+        dirs.push(parent.join("Games"));
+    }
+    ProjectMeta::discover_in(&dirs)
+}
+
+fn project_uses_sks(project: &ProjectMeta) -> bool {
+    if project.path.join("GameScript").is_dir() {
+        return true;
+    }
+    let (rpy_count, sks_count) = count_script_files(&project.game_dir);
+    sks_count > rpy_count
+}
+
+fn safe_converted_script_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let base = dir.join(format!("{stem}.{ext}"));
+    if !base.exists() {
+        return base;
+    }
+    let cand = dir.join(format!("{stem}_converted.{ext}"));
+    if !cand.exists() {
+        return cand;
+    }
+    let mut n = 2usize;
+    loop {
+        let next = dir.join(format!("{stem}_converted_{n}.{ext}"));
+        if !next.exists() {
+            return next;
+        }
+        n += 1;
+    }
+}
+
+fn count_script_files(dir: &Path) -> (usize, usize) {
+    let mut rpy = 0;
+    let mut sks = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with('.')
+                        || matches!(
+                            name,
+                            "saves"
+                                | "ui_baked"
+                                | "build"
+                                | "windows"
+                                | "macos"
+                                | "linux"
+                                | "web"
+                                | "android"
+                                | "ios"
+                                | "test"
+                                | "tools"
+                        )
+                    {
+                        continue;
+                    }
+                }
+                stack.push(p);
+            } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("rpy") {
+                    rpy += 1;
+                } else if ext.eq_ignore_ascii_case("sks") {
+                    sks += 1;
+                }
+            }
+        }
+    }
+    (rpy, sks)
+}
+
+fn find_sibling_binary(name: &str, workspace_root: &Path) -> Option<PathBuf> {
+    let suffix = env::consts::EXE_SUFFIX;
+    let bin_name = if !suffix.is_empty() && !name.ends_with(suffix) {
+        format!("{name}{suffix}")
+    } else {
+        name.to_string()
+    };
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sib = dir.join(&bin_name);
+            if sib.is_file() {
+                return Some(sib);
+            }
+        }
+    }
+    for cand in [
+        workspace_root.join("target/release").join(&bin_name),
+        workspace_root.join("target/debug").join(&bin_name),
+    ] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn locate_workspace_and_resources() -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let exe = env::current_exe().unwrap_or_default();
+    let exe_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+
+    let bundle_res = exe_dir.join("../Resources");
+    if find_manifest_path_in_dir(&bundle_res.join("launcher_ui_baked")).is_some() {
+        let app_parent = exe_dir
+            .join("../../..")
+            .canonicalize()
+            .unwrap_or_else(|_| env::current_dir().unwrap_or_default());
+        let assets = vec![
+            bundle_res.canonicalize().unwrap_or(bundle_res.clone()),
+            app_parent.clone(),
+        ];
+        return (app_parent, bundle_res.join("launcher_ui_baked"), assets);
+    }
+
+    // Windows / Linux 便携独立发布包：exe 同级存在 launcher_ui_baked/ 且无 launcher_ui_src/
+    let portable_baked = exe_dir.join("launcher_ui_baked");
+    if find_manifest_path_in_dir(&portable_baked).is_some()
+        && !exe_dir.join("launcher_ui_src").is_dir()
+    {
+        let ws = exe_dir.canonicalize().unwrap_or_else(|_| exe_dir.clone());
+        let assets = vec![
+            portable_baked
+                .canonicalize()
+                .unwrap_or(portable_baked.clone()),
+            ws.clone(),
+        ];
+        return (ws, portable_baked, assets);
+    }
+
+    let mut ws = env::current_dir().unwrap_or_default();
+    let manifest_ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for cand in [ws.clone(), exe_dir.join("../.."), manifest_ws] {
+        if cand.join("launcher_ui_src").is_dir() {
+            ws = cand.canonicalize().unwrap_or(cand);
+            break;
+        }
+    }
+
+    let baked = ws.join("launcher_ui_baked");
+    let src = ws.join("launcher_ui_src");
+    if src.is_dir() {
+        let chrome_available = saki_ui_compiler::find_chrome_binary().is_some();
+        let need_bake = match (
+            ui_check(&src).ok(),
+            load_manifest_from_dir(&baked).ok().map(|(m, _)| m),
+        ) {
+            (Some(rep), Some(m)) => {
+                rep.source_hash != m.source_hash || (chrome_available && !m.baked_with_chrome)
+            }
+            _ => true,
+        };
+        if need_bake {
+            let extra = vec![ws.clone()];
+            if let Err(e) = bake_ui(&BakeOptions {
+                ui_src_dir: src.clone(),
+                out_baked_dir: baked.clone(),
+                out_rs_path: Some(ws.join("bins/saki_launcher/src/generated_ui.rs")),
+                extra_asset_roots: extra,
+                use_chrome: true,
+            }) {
+                eprintln!("[saki_launcher] 烘焙启动器 UI 失败: {e:#}");
+            }
+        }
+    }
+
+    let asset_roots = vec![src, baked.clone(), ws.clone()];
+    (ws, baked, asset_roots)
+}
+
+fn load_launcher_window_icon() -> Option<(u32, u32, Vec<u8>)> {
+    let (mut w, mut h, mut rgba) = saki_assets::decode_rgba8(brand::LAUNCHER_ICON_PNG).ok()?;
+    while w > 256 || h > 256 {
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let sx = (x * 2).min(w - 1);
+                let sy = (y * 2).min(h - 1);
+                let sx1 = (sx + 1).min(w - 1);
+                let sy1 = (sy + 1).min(h - 1);
+                let idx = [
+                    ((sy * w + sx) * 4) as usize,
+                    ((sy * w + sx1) * 4) as usize,
+                    ((sy1 * w + sx) * 4) as usize,
+                    ((sy1 * w + sx1) * 4) as usize,
+                ];
+                let dst = ((y * nw + x) * 4) as usize;
+                for c in 0..4 {
+                    let sum: u32 = idx.iter().map(|&i| rgba[i + c] as u32).sum();
+                    next[dst + c] = (sum / 4) as u8;
+                }
+            }
+        }
+        w = nw;
+        h = nh;
+        rgba = next;
+    }
+    Some((w, h, rgba))
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape_plist(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(unix)]
+fn prepare_studio_executable(src_exe: &Path, run_root: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let studio_app_name = brand::STUDIO_NAME;
+
+    #[cfg(target_os = "macos")]
+    let dst_bin = {
+        let app_dir = run_root.join(format!("{studio_app_name}.app"));
+        let contents_dir = app_dir.join("Contents");
+        let macos_dir = contents_dir.join("MacOS");
+        fs::create_dir_all(&macos_dir)?;
+
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>{name}</string>
+  <key>CFBundleExecutable</key>
+  <string>{name}</string>
+  <key>CFBundleIdentifier</key>
+  <string>{bundle_id}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>{name}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+"#,
+            name = xml_escape_plist(studio_app_name),
+            bundle_id = xml_escape_plist(brand::BUNDLE_ID),
+            version = xml_escape_plist(brand::BRAND_VERSION),
+        );
+        let plist_path = contents_dir.join("Info.plist");
+        if fs::read_to_string(&plist_path).ok().as_deref() != Some(plist.as_str()) {
+            fs::write(&plist_path, plist)?;
+        }
+        macos_dir.join(studio_app_name)
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let dst_bin = {
+        fs::create_dir_all(run_root)?;
+        run_root.join(studio_app_name)
+    };
+
+    let src_meta = fs::metadata(src_exe)?;
+    let same_inode = fs::metadata(&dst_bin)
+        .map(|dst_meta| dst_meta.dev() == src_meta.dev() && dst_meta.ino() == src_meta.ino())
+        .unwrap_or(false);
+    if !same_inode {
+        match fs::remove_file(&dst_bin) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if fs::hard_link(src_exe, &dst_bin).is_err() {
+            fs::copy(src_exe, &dst_bin)?;
+            let _ = fs::set_permissions(&dst_bin, fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(dst_bin)
+}
+
+#[cfg(unix)]
+fn maybe_reexec_as_studio_app(args: &[String]) {
+    use std::os::unix::process::CommandExt;
+
+    if env::var_os("SAKI_LAUNCHER_RENAMED").is_some() {
+        return;
+    }
+    let Ok(src_exe) = env::current_exe() else {
+        return;
+    };
+    let src_exe = src_exe.canonicalize().unwrap_or(src_exe);
+    let already_named =
+        src_exe.file_name().and_then(|s| s.to_str()) == Some(brand::STUDIO_NAME);
+    let portable_dir = src_exe
+        .parent()
+        .is_some_and(|d| d.join("launcher_ui_baked").is_dir());
+    #[cfg(target_os = "macos")]
+    let already_in_bundle = src_exe
+        .parent()
+        .and_then(|p| p.parent())
+        .is_some_and(|c| c.join("Info.plist").is_file());
+    #[cfg(not(target_os = "macos"))]
+    let already_in_bundle = false;
+
+    if already_in_bundle || already_named || portable_dir {
+        return;
+    }
+
+    let primary_root = src_exe
+        .parent()
+        .map(|d| d.join(".saki_run"))
+        .unwrap_or_else(|| std::env::temp_dir().join("saki_run"));
+    let dst_bin = match prepare_studio_executable(&src_exe, &primary_root) {
+        Ok(p) => p,
+        Err(_) => {
+            let fallback_root = std::env::temp_dir().join("saki_run");
+            match prepare_studio_executable(&src_exe, &fallback_root) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[saki_launcher] 准备 Studio 进程名入口失败，回退默认进程名: {e}");
+                    return;
+                }
+            }
+        }
+    };
+
+    let err = Command::new(&dst_bin)
+        .args(args)
+        .env("SAKI_LAUNCHER_RENAMED", "1")
+        .exec();
+    eprintln!(
+        "[saki_launcher] exec Studio 进程名入口失败 ({}): {err}",
+        dst_bin.display()
+    );
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(unix)]
+    maybe_reexec_as_studio_app(&args);
+    let initial_tab = args.iter().enumerate().find_map(|(i, a)| {
+        if a == "--tab" {
+            args.get(i + 1).cloned()
+        } else {
+            a.strip_prefix("--tab=").map(str::to_string)
+        }
+    });
+    let initial_project = args.iter().enumerate().find_map(|(i, a)| {
+        if a == "--project" {
+            args.get(i + 1).cloned()
+        } else {
+            a.strip_prefix("--project=").map(str::to_string)
+        }
+    });
+    let open_workbench_mode = args.iter().any(|a| a == "--workbench");
+    let auto_start_preview = args.iter().any(|a| a == "--auto-preview");
+
+    let (workspace_root, baked_dir, asset_roots) = locate_workspace_and_resources();
+    let ui_runtime = NativeUiRuntime::load(baked_dir, asset_roots)?;
+    let app = LauncherApp::new(
+        workspace_root,
+        ui_runtime,
+        initial_tab,
+        open_workbench_mode,
+        initial_project,
+        auto_start_preview,
+        None,
+    );
+    run_app(app)
+}
+
+fn find_project_icon_path(p: &ProjectMeta) -> Option<PathBuf> {
+    // 优先满幅方形 `icon.png`（在暗黑扁平列表卡片里最饱满），其次 `.webp`/`.jpg`，最后兜底 `icon-macos.png`
+    const NAMES: &[&str] = &["icon.png", "icon.webp", "icon.jpg", "icon-macos.png"];
+    let mut dirs: Vec<PathBuf> = vec![p.path.clone(), p.game_dir.clone()];
+    for extra in &p.extra_asset_roots {
+        dirs.push(extra.clone());
+        if let Some(parent) = extra.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    for name in NAMES {
+        for dir in &dirs {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::probe_environment_sync;
+
+    fn load_test_fluent_ui(ws: &Path) -> NativeUiRuntime {
+        let baked = ws.join("launcher_ui_baked");
+        let asset_roots = vec![ws.join("launcher_ui_src"), baked.clone(), ws.to_path_buf()];
+        NativeUiRuntime::load(baked, asset_roots).expect("load launcher ui")
+    }
+
+    fn test_rpy_project_root() -> Option<PathBuf> {
+        let raw = env::var("SAKI_TEST_RPY_PROJECT").ok()?;
+        let p = PathBuf::from(raw.trim());
+        p.is_dir().then_some(p)
+    }
+
+    fn test_sks_project_root() -> Option<PathBuf> {
+        let raw = env::var("SAKI_TEST_SKS_PROJECT").ok()?;
+        let p = PathBuf::from(raw.trim());
+        p.is_dir().then_some(p)
+    }
+
+    #[test]
+    fn fluent_launcher_and_workbench_gpu_shots() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let Some(rpy_proj) = test_rpy_project_root() else {
+            return;
+        };
+        if find_manifest_path_in_dir(&ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join("saki_hub_v4_test_saves");
+        let _ = fs::remove_dir_all(&tmp_saves);
+
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(
+            ws.clone(),
+            ui_runtime,
+            None,
+            false,
+            Some(rpy_proj.to_string_lossy().into_owned()),
+            false,
+            Some(tmp_saves.clone()),
+        );
+        assert!(!app.in_workbench);
+        assert_eq!(app.active_tab, "projects");
+        app.env_status = probe_environment_sync(&ws);
+        app.sync_ui_state();
+
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init renderer");
+
+        // 截图 1：全新 Unity Hub / Blockbench 风格启动器项目中心
+        renderer.set_active_glyph_atlas(0);
+        app.ui_runtime.warmup_all_sync((1280, 720), &mut renderer);
+        let hub_proj_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_proj_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &hub_proj_cmds)
+            .expect("render hub projects");
+        assert!(hub_proj_png.len() > 20_000);
+
+        // 截图 2：启动器构建与发布页（多选三平台全部开启）
+        app.active_tab = "build".into();
+        app.handle_custom_action("toggle_export_all", None);
+        let hub_build_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_build_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &hub_build_cmds)
+            .expect("render hub build");
+        assert!(hub_build_png.len() > 18_000);
+
+        // 截图 2.5：模拟 Windows 无边框窗口右上角紧贴三大键（鼠标悬停在关闭键 × 触发经典红 #E81123）
+        app.active_tab = "projects".into();
+        app.force_custom_menu_bar = true;
+        app.custom_menu_ui.on_pointer_move(1258.0, 14.0);
+        app.sync_ui_state();
+        let hub_win_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_win_png = renderer
+            .render_offscreen_png(2560, 1440, None, None, &hub_win_cmds)
+            .expect("render hub win borderless");
+        assert!(hub_win_png.len() > 20_000);
+        app.force_custom_menu_bar = false;
+        app.custom_menu_ui.on_pointer_move(640.0, 360.0);
+
+        // 截图 2.8：Steam 成就管理页（使用本地模拟成就列表做视觉验证，不修改真实 Steam 数据）
+        app.active_tab = "achievements".into();
+        app.ach_status_msg = "已连接 Steam（测试账号 · App 480）：已解锁 2/4 项".into();
+        app.ach_rows = vec![
+            SteamAchievementInfo {
+                id: "ACH_PROLOGUE".into(),
+                name: "初入序章".into(),
+                description: "完成序章开场剧情。".into(),
+                unlocked: true,
+            },
+            SteamAchievementInfo {
+                id: "ACH_CHAPTER_01".into(),
+                name: "第一章·启程".into(),
+                description: "完成第一章全部主线剧情。".into(),
+                unlocked: true,
+            },
+            SteamAchievementInfo {
+                id: "ACH_TRUE_END".into(),
+                name: "黎明破晓".into(),
+                description: "抵达真结局并解锁终章曲目。".into(),
+                unlocked: false,
+            },
+            SteamAchievementInfo {
+                id: "ACH_ALL_CG".into(),
+                name: "全 CG 收集".into(),
+                description: "收集全部章节事件 CG。".into(),
+                unlocked: false,
+            },
+        ];
+        app.ach_selected.insert("ACH_PROLOGUE".into());
+        app.sync_ui_state();
+        let hub_ach_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_ach_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &hub_ach_cmds)
+            .expect("render hub achievements");
+        assert!(hub_ach_png.len() > 18_000);
+        app.ach_rows.clear();
+        app.ach_selected.clear();
+
+        // 进入独立工作台模式：验证对调布局（右侧全高竖向 .rpy 编辑器 + 中下 CG/背景/立绘缩略图 + 双列舞台调试器）
+        app.enter_workbench();
+        assert!(app.menu_bar().is_some());
+        if let Some(g) = app.game.as_mut() {
+            let bgs = g.vm.list_catalog_backgrounds();
+            if let Some(bg) = bgs.first() {
+                g.vm.dev_set_background(bg, Some("night"), Some("none"));
+            }
+            let chars = g.vm.list_catalog_layered_images();
+            if let Some(ch) = chars.first() {
+                g.vm.dev_set_character(
+                    &ch.name,
+                    &["base".into(), "smile".into()],
+                    Some("default"),
+                    Some("none"),
+                );
+            }
+            g.vm.ui.dialogue.visible = true;
+            g.vm.ui.dialogue.speaker = "主角".into();
+            g.vm.ui.dialogue.full_text = "夜半十一点，书馆的灯还亮着。".into();
+            g.vm.ui.dialogue.text = g.vm.ui.dialogue.full_text.clone();
+            g.vm.ui.dialogue.visible_chars = g.vm.ui.dialogue.full_text.chars().count();
+            g.vm.ui.dialogue.typewriter_done = true;
+
+            renderer.set_active_glyph_atlas(1);
+            g.ui.warmup_all_sync((1280, 720), &mut renderer);
+            for _ in 0..16 {
+                g.tick_and_render_into_viewport(0.05, &mut renderer);
+            }
+            app.dev_state.sync_from_vm(&g.vm);
+            if !app.dev_state.characters.is_empty() {
+                app.dev_state.char_idx = 0;
+                app.dev_state.normalize_char_group_selections();
+            }
+        }
+        app.sync_editor_with_vm_location();
+
+        // 截图 3：右侧「美术素材库 · CG（2 列完整合成零拉伸大图）」+ 中下常驻「全高双列舞台调试器」
+        app.wb_right_tab = "assets".into();
+        app.asset_browser.kind = asset_browser::AssetKind::Cg;
+        app.sync_ui_state();
+        for _ in 0..45 {
+            let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
+        let wb_cg_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let wb_cg_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &wb_cg_cmds)
+            .expect("render workbench right cg thumbs");
+        assert!(wb_cg_png.len() > 25_000);
+
+        // 截图 4：右侧「美术素材库 · 背景（双行紧凑筛选条无重叠）」+ 中下「全高双列舞台调试器」
+        app.asset_browser.kind = asset_browser::AssetKind::Background;
+        for _ in 0..30 {
+            let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let wb_bg_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let wb_bg_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &wb_bg_cmds)
+            .expect("render workbench right bg thumbs");
+        assert!(wb_bg_png.len() > 25_000);
+
+        // 截图 5：右侧「全高竖向 .rpy 剧本编辑器」+ 中下「全高双列舞台调试器」+ 性能批绘制校验
+        app.wb_right_tab = "editor".into();
+        app.sync_ui_state();
+        let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let t0 = std::time::Instant::now();
+        let wb_dev_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let wb_dev_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &wb_dev_cmds)
+            .expect("render workbench right editor + bottom devtools");
+        assert!(wb_dev_png.len() > 25_000);
+        let wb_draw_calls = renderer.last_ui_draw_calls();
+        let wb_instances = renderer.last_ui_instances();
+        eprintln!(
+            "[perf] Workbench frame: build={build_ms:.2}ms, draw_calls={wb_draw_calls}, instances={wb_instances}"
+        );
+        assert!(
+            wb_draw_calls < 60,
+            "GPU 实例化批绘制应把工作台整帧 DrawCall 压到 60 以内，实际 {wb_draw_calls} (实例数 {wb_instances})"
+        );
+
+        // 截图 6：模拟非 macOS（Windows/Linux）无边框窗口内嵌菜单栏 + 右上角三大键 + 下拉展开效果
+        app.force_custom_menu_bar = true;
+        app.custom_menu_ui.open_menu_idx = Some(0);
+        app.custom_menu_ui.on_pointer_move(1258.0, 14.0);
+        let wb_menu_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let wb_menu_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &wb_menu_cmds)
+            .expect("render workbench custom menu bar");
+        assert!(wb_menu_png.len() > 25_000);
+        app.force_custom_menu_bar = false;
+        app.custom_menu_ui.close();
+
+        app.exit_workbench(None);
+        assert!(!app.in_workbench);
+
+        if let Ok(dump_dir) = env::var("SAKI_DUMP_SHOTS_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            let _ = fs::create_dir_all(&dir);
+            fs::write(dir.join("v6_hub_projects.png"), &hub_proj_png).unwrap();
+            fs::write(dir.join("v6_hub_win_borderless.png"), &hub_win_png).unwrap();
+            fs::write(dir.join("v6_hub_build_3targets.png"), &hub_build_png).unwrap();
+            fs::write(dir.join("v6_hub_achievements.png"), &hub_ach_png).unwrap();
+            fs::write(dir.join("v6_wb_right_assets_cg.png"), &wb_cg_png).unwrap();
+            fs::write(dir.join("v6_wb_right_assets_bg.png"), &wb_bg_png).unwrap();
+            fs::write(dir.join("v6_wb_right_editor.png"), &wb_dev_png).unwrap();
+            fs::write(dir.join("v6_wb_nonmac_menu.png"), &wb_menu_png).unwrap();
+        }
+        let _ = fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn multi_platform_export_achievements_and_borderless_chrome_logic() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(ws, ui_runtime, None, false, None, false, None);
+
+        // 1. 导出平台多选 + 全选四平台（含 Web WASM）+ 至少保留 1 个平台兜底
+        assert!(app.borderless_chrome());
+        assert_eq!(app.ordered_export_targets().len(), 1);
+        app.handle_custom_action("toggle_export_target", Some("windows-x64"));
+        app.handle_custom_action("toggle_export_target", Some("linux-x64"));
+        app.handle_custom_action("toggle_export_target", Some("web"));
+        app.handle_custom_action("toggle_export_target", Some("macos-arm64"));
+        // 全选四平台可一键全部勾选
+        app.handle_custom_action("toggle_export_all", None);
+        assert_eq!(
+            app.ordered_export_targets(),
+            vec!["macos-arm64", "windows-x64", "linux-x64", "web"]
+        );
+        assert_eq!(
+            app.ui_state.custom.get("export_web").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            app.ui_state.custom.get("export_all_targets").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            app.ui_state.custom.get("export_btn_label").map(String::as_str),
+            Some("一键导出 (4 平台)")
+        );
+        // 再次点击全选，恢复默认单平台，再尝试取消最后一个平台不得清空
+        app.handle_custom_action("toggle_export_all", None);
+        assert_eq!(app.ordered_export_targets().len(), 1);
+        let only = app.ordered_export_targets()[0].clone();
+        app.handle_custom_action("toggle_export_target", Some(&only));
+        assert_eq!(app.ordered_export_targets(), vec![only]);
+
+        // 2. Steam 成就勾选逻辑（仅已解锁可勾选，未解锁忽略，全选/取消全选联动）
+        app.ach_rows = vec![
+            SteamAchievementInfo {
+                id: "A1".into(),
+                name: "成就1".into(),
+                description: "已解锁".into(),
+                unlocked: true,
+            },
+            SteamAchievementInfo {
+                id: "A2".into(),
+                name: "成就2".into(),
+                description: "未解锁".into(),
+                unlocked: false,
+            },
+        ];
+        app.handle_custom_action("ach_toggle", Some("A2"));
+        assert!(app.ach_selected.is_empty());
+        app.handle_custom_action("ach_toggle", Some("A1"));
+        assert!(app.ach_selected.contains("A1"));
+        assert_eq!(
+            app.ui_state.custom.get("ach_clear_btn").map(String::as_str),
+            Some("清除选中 (1)")
+        );
+        app.handle_custom_action("ach_toggle_all", None);
+        assert!(app.ach_selected.is_empty());
+        app.handle_custom_action("ach_toggle_all", None);
+        assert!(app.ach_selected.contains("A1"));
+        assert!(!app.ach_selected.contains("A2"));
+
+        // 3. Windows 右上角紧贴三大键命中与窗口拖拽测试
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .unwrap();
+        app.force_custom_menu_bar = true;
+        let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        assert_eq!(
+            app.custom_menu_ui.on_pointer_down(1160.0, 12.0),
+            TitleBarEvent::Minimize
+        );
+        assert_eq!(
+            app.custom_menu_ui.on_pointer_down(1210.0, 12.0),
+            TitleBarEvent::ToggleMaximize
+        );
+        assert_eq!(
+            app.custom_menu_ui.on_pointer_down(1279.0, 0.0),
+            TitleBarEvent::Close
+        );
+        assert_eq!(
+            app.custom_menu_ui.on_pointer_down(600.0, 14.0),
+            TitleBarEvent::DragWindow
+        );
+
+        // 4. macOS 沉浸式无边框模式（无独立顶栏绘制 + 左上角红黄绿区域不触发拖拽 + 顶部空白可拖拽）
+        app.custom_menu_ui = CustomMenuBarUi::new();
+        let hub_title = format!("{} — 项目中心", brand::BRAND_NAME);
+        let mac_cmds = app.custom_menu_ui.render(
+            &hub_title,
+            None,
+            false,
+            1280.0,
+            &mut app.ui_runtime.text,
+            [1.0, 1.0],
+        );
+        assert!(mac_cmds.is_empty());
+        assert_eq!(
+            app.custom_menu_ui.on_drag_area_pointer_down(20.0, 14.0, 56.0),
+            TitleBarEvent::None
+        );
+        assert_eq!(
+            app.custom_menu_ui.on_drag_area_pointer_down(300.0, 20.0, 56.0),
+            TitleBarEvent::DragWindow
+        );
+    }
+
+    #[test]
+    fn rpy_history_screen_500_entries_culling_and_gpu_batching_perf() {
+        let Some(proj) = test_rpy_project_root() else {
+            return;
+        };
+        let baked_dir = proj.join("game/ui_baked");
+        if find_manifest_path_in_dir(&baked_dir).is_none() {
+            return;
+        }
+        let asset_roots = vec![baked_dir.clone(), proj.join("game"), proj.clone()];
+        let mut ui = NativeUiRuntime::load(baked_dir, asset_roots)
+            .expect("load project ui_baked");
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init renderer");
+        renderer.set_active_glyph_atlas(0);
+        ui.warmup_all_sync((1280, 720), &mut renderer);
+
+        let mut state = UiState::default();
+        state.in_game = true;
+        state.screen = ActiveScreen::History;
+        for i in 0..500 {
+            state.history.push(saki_vm::HistoryEntry {
+                index: i,
+                speaker: if i % 3 == 0 {
+                    "主角".into()
+                } else if i % 3 == 1 {
+                    "伙伴".into()
+                } else {
+                    String::new()
+                },
+                text: format!(
+                    "第 {:03} 条履历回看记录：示例对白文本用于测试历史列表视口剔除与批量合批性能。",
+                    i + 1
+                ),
+                voice: None,
+                can_jump: true,
+                time_label: String::new(),
+            });
+        }
+        let custom = CustomUiData::default();
+
+        // 预热首帧（字形进入图集 & 文本排版进 LRU 缓存）
+        let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+
+        // 连续测 20 帧真实平均耗时（模拟滚动/悬停高频重绘）
+        let t0 = std::time::Instant::now();
+        let mut last_cmds = Vec::new();
+        for _ in 0..20 {
+            let f = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+            last_cmds = f.draw_commands;
+        }
+        let avg_cpu_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        let png = renderer
+            .render_offscreen_png(1280, 720, None, None, &last_cmds)
+            .expect("render 500-entry history screen");
+        let draw_calls = renderer.last_ui_draw_calls();
+        let instances = renderer.last_ui_instances();
+        eprintln!(
+            "[perf] RPY History (500 entries): avg_cpu={avg_cpu_ms:.2}ms, draw_calls={draw_calls}, instances={instances}, cmds={}",
+            last_cmds.len()
+        );
+        assert!(png.len() > 15_000);
+        // 视口剔除生效：500 条履历只绘制可视区 ~6~10 条，总实例数应远低于 2000，DrawCall < 40
+        assert!(
+            instances < 2000,
+            "500 条履历经视口剔除后实例数应 < 2000，实际 {instances}"
+        );
+        assert!(
+            draw_calls < 40,
+            "500 条履历经 GPU 实例化合批后 DrawCall 应 < 40，实际 {draw_calls}"
+        );
+        if let Ok(dump_dir) = env::var("SAKI_DUMP_SHOTS_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            let _ = fs::create_dir_all(&dir);
+            fs::write(dir.join("v6_rpy_history_500.png"), &png).unwrap();
+        }
+    }
+
+    #[test]
+    fn workbench_devtools_insert_snippet_save_and_hot_reload_e2e() {
+        let real_ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        if find_manifest_path_in_dir(&real_ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        let tmp_ws = std::env::temp_dir().join(format!(
+            "saki_fluent_v4_wb_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_ws);
+        let proj_dir = tmp_ws.join("Examples/MiniStudio");
+        let codes_dir = proj_dir.join("game/codes");
+        let ui_src_dir = proj_dir.join("ui_src");
+        let saves_dir = tmp_ws.join("saves");
+        fs::create_dir_all(&codes_dir).unwrap();
+        fs::create_dir_all(&ui_src_dir).unwrap();
+
+        fs::write(
+            proj_dir.join("project.json"),
+            r#"{"name":"MiniStudio","display_name":"迷你工作台测试","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        fs::write(
+            codes_dir.join("script.rpy"),
+            "label start:\n    \"第一句台词\"\n    \"第二句台词\"\n    return\n",
+        )
+        .unwrap();
+        fs::write(
+            ui_src_dir.join("screens.saki.html"),
+            "<section data-saki-screen=\"main_menu\"><button data-saki-action=\"start_game\" data-saki-widget=\"button\">开始</button></section>\n",
+        )
+        .unwrap();
+        fs::write(
+            ui_src_dir.join("style.css"),
+            "section { position:absolute; inset:0; }\n",
+        )
+        .unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&real_ws);
+        let mut app = LauncherApp::new(
+            tmp_ws.clone(),
+            ui_runtime,
+            None,
+            true,
+            Some("MiniStudio".into()),
+            false,
+            Some(saves_dir),
+        );
+        assert!(app.in_workbench && app.game.is_some());
+        assert_eq!(
+            app.window_title(),
+            format!("迷你工作台测试 — {}", brand::STUDIO_NAME)
+        );
+
+        app.dispatch_menu_action("run.toggle_play");
+        app.sync_editor_with_vm_location();
+        assert_eq!(app.code_editor.current_rel_path(), Some("codes/script.rpy"));
+
+        let inserted_line = app.code_editor.insert_rpy_snippet("\"热重载新插入台词\"");
+        assert!(inserted_line >= 2);
+        assert!(app.code_editor.is_dirty());
+        app.dispatch_menu_action("file.save");
+        assert!(!app.code_editor.is_dirty());
+
+        let saved_disk = fs::read_to_string(codes_dir.join("script.rpy")).unwrap();
+        assert!(saved_disk.contains("    \"热重载新插入台词\""));
+
+        let g = app.game.as_mut().unwrap();
+        assert!(!g.vm.search_dialogues("热重载新插入台词", 10).is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[test]
+    fn launcher_home_renders_project_icons_with_monogram_fallback() {
+        let real_ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        if find_manifest_path_in_dir(&real_ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        let tmp_ws = std::env::temp_dir().join(format!(
+            "saki_launcher_icons_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_ws);
+        let p_with_icon = tmp_ws.join("Examples/AlphaIcon");
+        let p_no_icon = tmp_ws.join("Examples/BetaMonogram");
+        fs::create_dir_all(p_with_icon.join("game/codes")).unwrap();
+        fs::create_dir_all(p_no_icon.join("game/codes")).unwrap();
+        fs::write(
+            p_with_icon.join("project.json"),
+            r#"{"name":"AlphaIcon","display_name":"图标测试工程","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        fs::write(
+            p_with_icon.join("game/codes/script.rpy"),
+            "label start:\n    \"hi\"\n    return\n",
+        )
+        .unwrap();
+        // 最小合法 1x1 RGBA PNG（蓝底）
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+            0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x50, 0x8E, 0xDB, 0xFF,
+            0x1F, 0x00, 0x04, 0xE1, 0x01, 0xD3, 0x26, 0xD7, 0x1A, 0xB8, 0x00, 0x00,
+            0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(p_with_icon.join("icon.png"), TINY_PNG).unwrap();
+
+        fs::write(
+            p_no_icon.join("project.json"),
+            r#"{"name":"BetaMonogram","display_name":"无图标工程","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        fs::write(
+            p_no_icon.join("game/codes/script.rpy"),
+            "label start:\n    \"hi\"\n    return\n",
+        )
+        .unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&real_ws);
+        assert!(
+            ui_runtime.manifest.baked_with_chrome,
+            "launcher_ui_baked UI 清单必须由真实 Chrome 烘焙生成"
+        );
+        let mut app = LauncherApp::new(tmp_ws.clone(), ui_runtime, None, false, None, false, None);
+        app.sync_ui_state();
+
+        let proj_items = app.custom_data.lists.get("projects").unwrap();
+        assert_eq!(proj_items.len(), 2);
+        let icon_item = proj_items
+            .iter()
+            .find(|it| it.fields.get("title").is_some_and(|t| t.contains("图标测试工程")))
+            .expect("AlphaIcon row should exist");
+        let proj_icon = icon_item.fields.get("icon").map(String::as_str).unwrap_or("");
+        assert!(
+            proj_icon.starts_with("thumb://") && proj_icon.ends_with("icon.png"),
+            "带图标工程应绑定真实项目图标: {proj_icon}"
+        );
+        assert_eq!(
+            app.ui_state.custom.get("project_icon").map(String::as_str),
+            Some(proj_icon),
+            "顶部选中项目条应同步显示当前选中项目图标"
+        );
+        let mono_item = proj_items
+            .iter()
+            .find(|it| it.fields.get("title").is_some_and(|t| t.contains("无图标工程")))
+            .expect("BetaMonogram row should exist");
+        assert_eq!(
+            mono_item.fields.get("icon").map(String::as_str),
+            Some(""),
+            "无图标项目应回退首字字母方块"
+        );
+
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .unwrap();
+        let frame = app.ui_runtime.build_frame(
+            0.016,
+            (1280, 720),
+            &app.ui_state,
+            &app.custom_data,
+            &mut renderer,
+        );
+        // 确认生成了带项目图标纹理的绘制指令，且保持近似 1:1 方形图标尺寸（未退化成整行拉伸）
+        let icon_rects: Vec<[f32; 4]> = frame
+            .draw_commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                UiDrawCommand::Quad {
+                    rect,
+                    texture: Some(TextureKey::AssetThumb { path, .. }),
+                    ..
+                } if path.ends_with("icon.png") => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        let icon_quads = icon_rects.len();
+        assert!(
+            icon_quads >= 2,
+            "顶部选中条与列表行均应绘制真实项目图标纹理，实际绘制数: {icon_quads}"
+        );
+        for rect in &icon_rects {
+            assert!(
+                rect[2] > 16.0 && rect[2] <= 64.0 && (rect[2] - rect[3]).abs() <= 4.0,
+                "项目图标应保持方形，不得整行横向拉伸: {rect:?}"
+            );
+        }
+
+        let png = renderer
+            .render_offscreen_png(2560, 1440, None, None, &frame.draw_commands)
+            .unwrap();
+        assert!(png.len() > 10_000);
+        if let Ok(out_path) = std::env::var("SAKI_LAUNCHER_QA_PNG") {
+            let _ = fs::write(out_path, &png);
+        }
+        let _ = fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[test]
+    fn workbench_nvl2_squint_voice_hscroll_gpu_qa() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let Some(rpy_proj) = test_rpy_project_root() else {
+            return;
+        };
+        let Ok(squint_script) = env::var("SAKI_TEST_RPY_SQUINT_SCRIPT") else {
+            return;
+        };
+        if !rpy_proj.join("project.json").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "saki_wb_qa_saves_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_saves);
+        fs::create_dir_all(&tmp_saves).unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(
+            ws.clone(),
+            ui_runtime,
+            None,
+            true,
+            Some(rpy_proj.to_string_lossy().into_owned()),
+            false,
+            Some(tmp_saves.clone()),
+        );
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .unwrap();
+        app.on_ready("Metal", &mut renderer);
+
+        let out_dir = std::env::var("SAKI_QA_OUT_DIR").ok().map(PathBuf::from);
+        if let Some(ref d) = out_dir {
+            let _ = fs::create_dir_all(d);
+        }
+
+        let render_game_shot =
+            |app: &mut LauncherApp, renderer: &mut SakiRenderer, total_dt: f32, name: &str| -> Vec<UiDrawCommand> {
+                renderer.set_active_glyph_atlas(1);
+                let g = app.game.as_mut().unwrap();
+                let mut rem = total_dt.max(0.001);
+                let mut last_frame = None;
+                while rem > 0.0001 {
+                    let step = rem.min(0.05);
+                    rem -= step;
+                    g.vm.tick(step);
+                    g.pump_vm_events();
+                    last_frame = Some(g.ui.build_frame(
+                        step,
+                        (1280, 720),
+                        &g.vm.ui,
+                        &g.custom_ui,
+                        renderer,
+                    ));
+                }
+                let frame = last_frame.unwrap();
+                if let Some(ref d) = out_dir {
+                    let png = renderer
+                        .render_offscreen_png(
+                            1280,
+                            720,
+                            Some(&g.vm.scene),
+                            Some(g.vm.assets.as_ref()),
+                            &frame.draw_commands,
+                        )
+                        .unwrap();
+                    let _ = fs::write(d.join(name), png);
+                }
+                frame.draw_commands
+            };
+
+        let glyph_y_bounds = |cmds: &[UiDrawCommand]| -> Option<(f32, f32)> {
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for c in cmds {
+                if let UiDrawCommand::GlyphRun { glyphs } = c {
+                    for gl in glyphs {
+                        // 过滤底部快捷栏（y > 640）
+                        if gl.rect[1] < 620.0 {
+                            min_y = min_y.min(gl.rect[1]);
+                            max_y = max_y.max(gl.rect[1] + gl.rect[3]);
+                        }
+                    }
+                }
+            }
+            if min_y.is_finite() {
+                Some((min_y, max_y))
+            } else {
+                None
+            }
+        };
+
+        // 1. `squint` 转场平滑入场 -> 保持 -> 反向滑出淡出
+        {
+            let g = app.game.as_mut().unwrap();
+            assert!(g.vm.jump_to_file_line(&squint_script, 27));
+            g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+        }
+        // 预热纹理（首帧让异步解码完成）
+        for _ in 0..4 {
+            let _ = render_game_shot(&mut app, &mut renderer, 0.001, "warmup.png");
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let _ = render_game_shot(&mut app, &mut renderer, 0.18, "squint_in.png");
+        let fx_in = app.game.as_ref().unwrap().vm.scene.transition_effects();
+        assert!(
+            fx_in.squint_progress > 0.25 && fx_in.squint_progress < 0.90,
+            "squint 入场中段应平滑滑入: {:?}",
+            fx_in
+        );
+        let _ = render_game_shot(&mut app, &mut renderer, 0.40, "squint_hold.png");
+        let fx_hold = app.game.as_ref().unwrap().vm.scene.transition_effects();
+        assert!((fx_hold.squint_progress - 1.0).abs() < 0.01);
+
+        // 推进到下一句（第 34 行 nvl2 第 1 句）：squint 应同步反向滑出淡出
+        app.game
+            .as_mut()
+            .unwrap()
+            .vm
+            .dispatch(UiCommand::Advance, None);
+        let _ = render_game_shot(&mut app, &mut renderer, 0.18, "squint_out.png");
+        let fx_out = app.game.as_ref().unwrap().vm.scene.transition_effects();
+        assert!(
+            fx_out.squint_progress > 0.10 && fx_out.squint_progress < 0.90,
+            "squint 退出中段应反向滑出: {:?}",
+            fx_out
+        );
+
+        // 2. NVL2 第 1 句 vs 第 1+2 句：第 1 句顶部 Y 不跳动，且最终整块精确垂直居中
+        let cmds_l1 = render_game_shot(&mut app, &mut renderer, 1.0, "nvl2_line1.png");
+        let (l1_top, _) = glyph_y_bounds(&cmds_l1).expect("nvl2 line1 should render glyphs");
+
+        {
+            let g = app.game.as_mut().unwrap();
+            g.vm.dispatch(UiCommand::Advance, None);
+            g.vm.dispatch(UiCommand::Advance, None);
+        }
+        let cmds_l2 = render_game_shot(&mut app, &mut renderer, 1.0, "nvl2_line2.png");
+        let (l2_top, l2_bot) = glyph_y_bounds(&cmds_l2).expect("nvl2 line2 should render glyphs");
+        assert!(
+            (l1_top - l2_top).abs() < 1.5,
+            "nvl2 出第 2 句时第 1 句顶部 Y 不应跳动: line1_top={l1_top}, line2_top={l2_top}"
+        );
+        let mid_y = (l2_top + l2_bot) * 0.5;
+        assert!(
+            (mid_y - 360.0).abs() < 16.0,
+            "nvl2 整块全部显示后应垂直居中于 360px 附近: top={l2_top}, bot={l2_bot}, mid={mid_y}"
+        );
+
+        // 3. 工作台内连续跳转 34 -> 36 -> 41，验证无残留 NVL2、右侧 voice 播放图标与横向滚动
+        app.sync_editor_with_vm_location();
+        for target_line in [34usize, 36, 41] {
+            app.code_editor.goto_line(target_line);
+            app.handle_editor_events(vec![EditorEvent::JumpToLine(target_line)]);
+        }
+        app.code_editor.goto_line(41);
+        {
+            let g = app.game.as_mut().unwrap();
+            assert_eq!(g.vm.ui.dialogue.nvl_mode, None);
+            assert!(g.vm.ui.dialogue.nvl_entries.is_empty());
+            g.tick_and_render_into_viewport(0.016, &mut renderer);
+        }
+
+        // 先滚动使第 26~58 行居中展示（完整覆盖第 33/35/46 行 voice 图标与 >41 执行行）
+        let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        app.code_editor.on_scroll_xy(0.0, -4.0);
+        let cmds_wb1 = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        if let Some(ref d) = out_dir {
+            let png = renderer
+                .render_offscreen_png(2560, 1440, None, None, &cmds_wb1)
+                .unwrap();
+            let _ = fs::write(d.join("workbench_line41.png"), png);
+        }
+
+        // 横向向右滚动编辑器，验证超长行（如第 30/38/43 行）右侧内容完整可见
+        assert!(app.code_editor.max_scroll_x() > 80.0);
+        app.code_editor.on_scroll_xy(-8.0, 0.0);
+        assert!(app.code_editor.scroll_x() > 200.0);
+        let cmds_wb2 = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        if let Some(ref d) = out_dir {
+            let png = renderer
+                .render_offscreen_png(2560, 1440, None, None, &cmds_wb2)
+                .unwrap();
+            let _ = fs::write(d.join("workbench_hscrolled.png"), png);
+        }
+
+        let _ = fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn explorer_scripts_sort_story_first_and_display_filename_only() {
+        let sks_files = vec![
+            "GameScript/configs/poses.sks".to_string(),
+            "GameScript/configs/characters.sks".to_string(),
+            "GameScript/configs/configs.sks".to_string(),
+            "GameScript/labels/cp1_001.sks".to_string(),
+            "GameScript/labels/cp0_001.sks".to_string(),
+            "GameScript/labels/start.sks".to_string(),
+            "GameScript/misc_helper.sks".to_string(),
+        ];
+        let sorted_sks = sort_explorer_script_files(&sks_files);
+        let sks_names: Vec<&str> = sorted_sks
+            .iter()
+            .map(|p| script_display_filename(p))
+            .collect();
+        assert_eq!(
+            sks_names,
+            vec![
+                "start.sks",
+                "cp0_001.sks",
+                "cp1_001.sks",
+                "misc_helper.sks",
+                "characters.sks",
+                "configs.sks",
+                "poses.sks",
+            ]
+        );
+        for name in &sks_names {
+            assert!(!name.contains('/'));
+        }
+
+        let rpy_files = vec![
+            "codes/options.rpy".to_string(),
+            "codes/gui.rpy".to_string(),
+            "codes/story/01_ch1.rpy".to_string(),
+            "codes/screens.rpy".to_string(),
+            "codes/script.rpy".to_string(),
+            "codes/extra_logic.rpy".to_string(),
+        ];
+        let sorted_rpy = sort_explorer_script_files(&rpy_files);
+        let rpy_names: Vec<&str> = sorted_rpy
+            .iter()
+            .map(|p| script_display_filename(p))
+            .collect();
+        assert_eq!(
+            rpy_names,
+            vec![
+                "script.rpy",
+                "01_ch1.rpy",
+                "extra_logic.rpy",
+                "gui.rpy",
+                "options.rpy",
+                "screens.rpy",
+            ]
+        );
+        for name in &rpy_names {
+            assert!(!name.contains('/'));
+        }
+        assert_eq!(script_explorer_rank("animation.sks", "animation.sks"), 3);
+        assert_eq!(script_explorer_rank("config.sks", "config.sks"), 3);
+    }
+
+    #[test]
+    fn project_uses_sks_detects_gamescript_and_extension_counts() {
+        let base = std::env::temp_dir().join(format!("saki_uses_sks_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. 存在 GameScript/ 返回 true
+        let sks_dir = base.join("sks_proj");
+        fs::create_dir_all(sks_dir.join("GameScript/labels")).unwrap();
+        fs::write(sks_dir.join("GameScript/labels/start.sks"), "label start\nreturn\n").unwrap();
+        let sks_meta = ProjectMeta::load(&sks_dir).unwrap();
+        assert!(project_uses_sks(&sks_meta));
+
+        // 2. 纯 .rpy 工程返回 false
+        let rpy_dir = base.join("rpy_proj");
+        fs::create_dir_all(rpy_dir.join("game/codes")).unwrap();
+        fs::write(rpy_dir.join("game/codes/script.rpy"), "label start:\n    return\n").unwrap();
+        let rpy_meta = ProjectMeta::load(&rpy_dir).unwrap();
+        assert!(!project_uses_sks(&rpy_meta));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sks_workbench_stage_sync_pause_editor_and_localization_gpu_shots() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let Some(sks_proj) = test_sks_project_root() else {
+            return;
+        };
+        if !sks_proj.join("GameScript").is_dir()
+            || find_manifest_path_in_dir(&ws.join("launcher_ui_baked")).is_none()
+        {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "saki_wb_sks_saves_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_saves);
+        fs::create_dir_all(&tmp_saves).unwrap();
+
+        let sks_proj_arg = sks_proj.to_string_lossy().into_owned();
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(
+            ws.clone(),
+            ui_runtime,
+            None,
+            true,
+            Some(sks_proj_arg.clone()),
+            false,
+            Some(tmp_saves.clone()),
+        );
+        assert!(app.in_workbench && app.game.is_some());
+
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init renderer");
+
+        // 0. 同步验证 Hub 项目中心与构建页（.sks 工程动态展示 .sks 检查与转 .rpy 按钮）
+        let hub_ui_runtime = load_test_fluent_ui(&ws);
+        let mut hub_app = LauncherApp::new(
+            ws.clone(),
+            hub_ui_runtime,
+            None,
+            false,
+            Some(sks_proj_arg),
+            false,
+            Some(tmp_saves.clone()),
+        );
+        assert!(!hub_app.in_workbench);
+        hub_app.on_ready("Metal", &mut renderer);
+        renderer.set_active_glyph_atlas(0);
+        hub_app.ui_runtime.warmup_all_sync((1280, 720), &mut renderer);
+        hub_app.env_status = probe_environment_sync(&ws);
+        hub_app.sync_ui_state();
+        assert_eq!(
+            hub_app.ui_state.custom.get("lint_btn_label").map(String::as_str),
+            Some("检查 .sks 剧本")
+        );
+        assert_eq!(
+            hub_app.ui_state.custom.get("convert_btn_label").map(String::as_str),
+            Some("转为 .rpy 工程")
+        );
+        let _ = hub_app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_proj_cmds = hub_app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_proj_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &hub_proj_cmds)
+            .expect("render sks hub projects");
+        assert!(hub_proj_png.len() > 20_000);
+
+        hub_app.active_tab = "build".into();
+        hub_app.handle_custom_action("toggle_export_all", None);
+        hub_app.sync_ui_state();
+        let _ = hub_app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_build_cmds = hub_app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_build_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &hub_build_cmds)
+            .expect("render sks hub build");
+        assert!(hub_build_png.len() > 18_000);
+
+        app.on_ready("Metal", &mut renderer);
+        renderer.set_active_glyph_atlas(0);
+        app.ui_runtime.warmup_all_sync((1280, 720), &mut renderer);
+
+        // 1. 跳转到首段剧本并验证舞台同步与编辑器状态
+        let target_rel = "GameScript/labels/cp0_001.sks";
+        app.open_script_in_editor(target_rel, Some(323));
+        app.handle_editor_events(vec![EditorEvent::JumpToLine(323)]);
+        {
+            let g = app.game.as_mut().unwrap();
+            g.vm.scene.settle_for_snapshot();
+            g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+            renderer.set_active_glyph_atlas(1);
+            g.ui.warm_screen_textures(
+                g.vm.ui.screen.as_str(),
+                Some(&g.vm.ui),
+                &mut renderer,
+            );
+            for _ in 0..12 {
+                g.tick_and_render_into_viewport(0.05, &mut renderer);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        app.sync_editor_with_vm_location();
+
+        assert!(!app.dev_state.characters.is_empty());
+        assert!(!app.dev_state.cgs.is_empty());
+
+        // 验证 .sks 剧本编辑器默认 rich_preview == false 且单语言视图默认 zhs
+        assert!(app.code_editor.is_sks_file());
+        assert!(!app.code_editor.rich_preview());
+        assert_eq!(app.code_editor.default_script_language(), "zhs");
+        assert_eq!(
+            app.code_editor.lang_view(),
+            saki_code_editor::ScriptLangView::Lang("zhs")
+        );
+        assert_eq!(app.code_editor.current_display_language(), Some("zhs"));
+
+        // 截图 A：左舞台 + 中下跟随的舞台面板 + 右侧单语言默认显示的剧本编辑器
+        app.switch_right_tab("editor");
+        app.sync_ui_state();
+        let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let stage_editor_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let stage_editor_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &stage_editor_cmds)
+            .expect("render sks stage + editor");
+        assert!(stage_editor_png.len() > 25_000);
+        let stage_draw_calls = renderer.last_ui_draw_calls();
+        assert!(
+            stage_draw_calls < 60,
+            "SKS 工作台剧本页 DrawCall 应小于 60，实际 {stage_draw_calls}"
+        );
+
+        // 2. 切换右侧到「多语言」Tab 并定位到当前执行句，校验正常渲染与 DrawCall
+        app.handle_custom_action("wb_right", Some("localization"));
+        assert_eq!(app.wb_right_tab, "localization");
+        app.localization_panel.locate_current();
+        app.sync_ui_state();
+        let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let loc_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let loc_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &loc_cmds)
+            .expect("render sks localization tab");
+        assert!(loc_png.len() > 25_000);
+        let loc_draw_calls = renderer.last_ui_draw_calls();
+        eprintln!(
+            "[perf] SKS workbench: stage_draw_calls={stage_draw_calls}, loc_draw_calls={loc_draw_calls}"
+        );
+        assert!(
+            loc_draw_calls < 80,
+            "SKS 工作台多语言页 DrawCall 应保持批绘制收敛，实际 {loc_draw_calls}"
+        );
+
+        // 3. 验证暂停态下切换背景/光照/立绘/CG 即时生效（不因 transition="dissolve" 卡在过渡前）
+        app.game.as_mut().unwrap().paused = true;
+        app.dev_state.transition = "dissolve".into();
+        if let Some(bg) = app.dev_state.backgrounds.first().cloned() {
+            app.pending_dev_actions.push(DevToolsAction::ApplyBackground {
+                name: bg,
+                lighting: "dusk".into(),
+                transition: "dissolve".into(),
+            });
+        }
+        if let Some(ch) = app.dev_state.characters.first().cloned() {
+            app.pending_dev_actions.push(DevToolsAction::ApplyCharacter {
+                tag: ch.name,
+                attrs: vec![],
+                position: "left".into(),
+                transition: "dissolve".into(),
+            });
+        }
+        assert!(app.process_pending_dev_actions(&mut renderer));
+        {
+            let g = app.game.as_mut().unwrap();
+            g.tick_and_render_into_viewport(0.016, &mut renderer);
+            assert!(
+                g.vm.scene.active_transition.is_none(),
+                "暂停态切换背景/立绘后应立即定格到终态，不得残留未推进转场"
+            );
+            let master = g.vm.scene.layers.get("master").expect("master layer");
+            assert!(
+                master
+                    .iter()
+                    .all(|o| o.opacity_tween.is_none() && o.pose_tween.is_none()),
+                "暂停态下不得残留未完成的 opacity_tween / pose_tween"
+            );
+        }
+
+        // 暂停态下切换 CG 也应立即生效
+        if let Some((cg_group, variants)) = app.dev_state.cgs.first().cloned() {
+            let cg_name = variants.first().cloned().unwrap_or(cg_group);
+            app.pending_dev_actions.push(DevToolsAction::ApplyCg {
+                name: cg_name.clone(),
+                transition: "dissolve".into(),
+            });
+            assert!(app.process_pending_dev_actions(&mut renderer));
+            {
+                let g = app.game.as_mut().unwrap();
+                g.tick_and_render_into_viewport(0.016, &mut renderer);
+                assert!(g.vm.scene.active_transition.is_none());
+            }
+            assert_eq!(
+                app.dev_state.active_stage_cg.as_deref(),
+                Some(cg_name.as_str())
+            );
+        }
+
+        // 验证多语言面板 JumpToLine 在暂停态同样保留当前 Tab
+        app.handle_loc_panel_events(vec![LocPanelEvent::JumpToLine(target_rel.into(), 323)]);
+        assert_eq!(app.wb_right_tab, "localization");
+
+        app.switch_right_tab("editor");
+        app.sync_editor_with_vm_location();
+        app.sync_ui_state();
+        let exp_items = app
+            .custom_data
+            .lists
+            .get("wb_explorer_items")
+            .expect("wb_explorer_items present");
+        assert!(!exp_items.is_empty(), "左侧脚本资源树不应为空");
+
+        if let Ok(dump_dir) = env::var("SAKI_DUMP_SHOTS_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            let _ = fs::create_dir_all(&dir);
+            fs::write(dir.join("v6_hub_projects.png"), &hub_proj_png).unwrap();
+            fs::write(dir.join("v6_hub_build_3targets.png"), &hub_build_png).unwrap();
+            fs::write(dir.join("v6_wb_sks_stage_editor.png"), &stage_editor_png).unwrap();
+            fs::write(dir.join("v6_wb_sks_localization.png"), &loc_png).unwrap();
+        }
+        let _ = fs::remove_dir_all(&tmp_saves);
+    }
+}

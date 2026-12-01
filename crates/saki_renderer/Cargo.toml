@@ -1,0 +1,26 @@
+[package]
+name = "saki_renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+wgpu.workspace = true
+saki_assets = { path = "../saki_assets" }
+saki_scene = { path = "../saki_scene" }
+saki_video = { path = "../saki_video" }
+saki_vm = { path = "../saki_vm" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
+
+[dev-dependencies]
+saki_script = { path = "../saki_script" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time = "1.1.0"
+wgpu = { workspace = true, features = ["webgpu", "webgl"] }

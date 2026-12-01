@@ -1,0 +1,18 @@
+[package]
+name = "saki_video"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["video-liberika"]
+video-liberika = ["dep:erika", "dep:crossbeam-channel"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crossbeam-channel = { version = "0.5", optional = true }
+erika = { git = "https://github.com/AimesSoft/liberika.git", tag = "v0.3.8", default-features = false, optional = true }

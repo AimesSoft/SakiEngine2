@@ -1,0 +1,13 @@
+# SakiEngine2 跨平台交叉编译配置
+# 支持在 macOS / Linux 上直接交叉编译 Windows x86_64 (MinGW-w64 静态 C/C++/pthread 运行时，零外部 MinGW DLL 依赖)
+
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+ar = "x86_64-w64-mingw32-ar"
+rustflags = [
+    "-C", "link-arg=-static-libgcc",
+    "-C", "link-arg=-static-libstdc++",
+    "-C", "link-arg=-Wl,-Bstatic",
+    "-C", "link-arg=-lwinpthread",
+    "-C", "link-arg=-Wl,-Bdynamic",
+]

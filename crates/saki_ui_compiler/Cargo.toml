@@ -1,0 +1,23 @@
+[package]
+name = "saki_ui_compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+base64.workspace = true
+cssparser.workspace = true
+hex.workspace = true
+notify.workspace = true
+scraper.workspace = true
+sha2.workspace = true
+tiny_http.workspace = true
+tungstenite.workspace = true
+saki_vm = { path = "../saki_vm" }

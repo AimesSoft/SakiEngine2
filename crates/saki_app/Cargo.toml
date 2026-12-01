@@ -1,0 +1,32 @@
+[package]
+name = "saki_app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arboard.workspace = true
+pollster.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+saki_renderer = { path = "../saki_renderer" }
+saki_scene = { path = "../saki_scene" }
+saki_vm = { path = "../saki_vm" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSObject", "NSData", "NSArray", "NSDictionary"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSCell",
+    "NSEvent",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+] }

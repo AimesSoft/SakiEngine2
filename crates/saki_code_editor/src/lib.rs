@@ -1,0 +1,3760 @@
+//! 内置原生 GPU 渲染多行 `.rpy` 代码编辑器（零外部 IDE 依赖，基于 `ropey` + `parley + swash` + `UiDrawCommand`）。
+//!
+//! 核心能力：
+//! - `ropey::Rope` 高性能文本缓冲区 + O(1) 共享快照撤销/重做栈（`Cmd+Z` / `Cmd+Shift+Z`）
+//! - 鼠标点击精确定位 / 拖拽选区 / 双击选词 / 滚轮滚动
+//! - 方向键 / `Home` / `End` / `PageUp` / `PageDown` / `Tab` & `Shift+Tab` 4 空格缩进 / 自动继承缩进
+//! - 中文 IME 预编辑与上屏、复制/剪切/粘贴、全选、页内查找（`Cmd+F`）
+//! - `.rpy` 专属语法着色、4 空格缩进参考线、`GameVm` 当前执行行高亮（`▶`）与点击行号直跳
+//! - 与右侧「舞台调试器」无缝打通：`insert_rpy_snippet` 自动按缩进插入光标行并支持保存热重载。
+
+pub mod syntax;
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::Result;
+use ropey::Rope;
+use saki_app::{AppKey, AppModifiers};
+use saki_renderer::{TextureKey, UiDrawCommand};
+use saki_script::locale::{
+    ALL_SCRIPT_LANGUAGES, DEFAULT_SCRIPT_LANGUAGE, ProjectedSksLine, bcp47_locale_for_lang,
+    language_display_name, normalize_language_tag, project_sks_line, replace_line_localized_value,
+};
+use saki_ui_native::text::{TextEngine, TextRenderOptions};
+
+use crate::syntax::highlight_script_line_with_rich_tags;
+pub use crate::syntax::EditorTheme;
+
+const FONT_CODE: &str = "Menlo, SF Mono, PingFang SC, Hiragino Sans GB";
+const FONT_UI: &str = "PingFang SC";
+const CODE_FONT_SIZE: f32 = 12.0;
+const LINE_HEIGHT: f32 = 18.0;
+const TOOLBAR_H: f32 = 28.0;
+const GUTTER_WIDTH: f32 = 58.0;
+const HSCROLL_HEIGHT: f32 = 10.0;
+const TEXT_PAD_X: f32 = 8.0;
+const TEXT_PAD_Y: f32 = 6.0;
+const RICH_PREVIEW_SIZE_CLAMP: (f32, f32) = (0.7, 1.35);
+
+const fn rgba(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
+}
+
+const TOOLBAR_BG: [f32; 4] = rgba(0xF4, 0xF1, 0xE8, 1.0);
+const TOOLBAR_DIVIDER: [f32; 4] = rgba(0x2B, 0x45, 0x3F, 1.0);
+const TOOLBAR_BTN_BG: [f32; 4] = rgba(0xFA, 0xF8, 0xF2, 1.0);
+const TOOLBAR_BTN_ACTIVE_BG: [f32; 4] = rgba(0xE2, 0xEF, 0xF1, 1.0);
+const TOOLBAR_BTN_HOVER_BG: [f32; 4] = rgba(0xE9, 0xF0, 0xEF, 1.0);
+const TOOLBAR_BTN_ACTIVE_BORDER: [f32; 4] = rgba(0x2C, 0x72, 0x82, 1.0);
+const TOOLBAR_TEXT: [f32; 4] = rgba(0x1E, 0x35, 0x30, 1.0);
+const TOOLBAR_MUTED_TEXT: [f32; 4] = rgba(0x65, 0x72, 0x6D, 1.0);
+const TOOLBAR_ERROR_TEXT: [f32; 4] = rgba(0xA6, 0x42, 0x4B, 1.0);
+
+#[derive(Debug, Clone, Copy)]
+struct EditorPalette {
+    bg: [f32; 4],
+    gutter: [f32; 4],
+    border: [f32; 4],
+    gutter_text: [f32; 4],
+    gutter_active: [f32; 4],
+    cur_line: [f32; 4],
+    exec_line: [f32; 4],
+    exec_accent: [f32; 4],
+    selection: [f32; 4],
+    find_match: [f32; 4],
+    find_active: [f32; 4],
+    indent_guide: [f32; 4],
+    caret: [f32; 4],
+    ime_bg: [f32; 4],
+    ime_text: [f32; 4],
+    scroll_track: [f32; 4],
+    scroll_thumb: [f32; 4],
+    scroll_thumb_hover: [f32; 4],
+    find_bar_bg: [f32; 4],
+    find_bar_border: [f32; 4],
+    find_btn_bg: [f32; 4],
+    find_btn_active_bg: [f32; 4],
+    find_text: [f32; 4],
+    voice_bg: [f32; 4],
+    voice_bg_active: [f32; 4],
+    voice_bg_hover: [f32; 4],
+    voice_border: [f32; 4],
+    voice_border_active: [f32; 4],
+    voice_icon: [f32; 4],
+    voice_icon_hover: [f32; 4],
+    corner_radius: f32,
+}
+
+fn palette(theme: EditorTheme) -> EditorPalette {
+    match theme {
+        EditorTheme::Dark => EditorPalette {
+            bg: [0.122, 0.122, 0.125, 1.0], // #1f1f1f VS Code Dark Modern
+            gutter: [0.105, 0.105, 0.110, 1.0], // #1b1b1c
+            border: [0.17, 0.17, 0.18, 1.0], // #2b2b2b
+            gutter_text: [0.44, 0.44, 0.48, 1.0],
+            gutter_active: [0.82, 0.82, 0.85, 1.0],
+            cur_line: [1.0, 1.0, 1.0, 0.035],
+            exec_line: [0.216, 0.580, 1.0, 0.12],
+            exec_accent: [0.216, 0.580, 1.0, 0.90],
+            selection: [0.15, 0.31, 0.47, 0.55],
+            find_match: [0.62, 0.46, 0.18, 0.30],
+            find_active: [0.76, 0.48, 0.18, 0.52],
+            indent_guide: [1.0, 1.0, 1.0, 0.055],
+            caret: [0.68, 0.80, 0.96, 1.0],
+            ime_bg: [0.055, 0.388, 0.612, 0.35],
+            ime_text: [1.0, 1.0, 1.0, 1.0],
+            scroll_track: [0.09, 0.09, 0.10, 0.92],
+            scroll_thumb: [1.0, 1.0, 1.0, 0.24],
+            scroll_thumb_hover: [1.0, 1.0, 1.0, 0.44],
+            find_bar_bg: [0.10, 0.12, 0.17, 0.97],
+            find_bar_border: [0.35, 0.62, 0.96, 0.65],
+            find_btn_bg: [0.16, 0.19, 0.26, 1.0],
+            find_btn_active_bg: [0.16, 0.19, 0.26, 1.0],
+            find_text: [0.82, 0.82, 0.85, 1.0],
+            voice_bg: [0.14, 0.30, 0.25, 0.78],
+            voice_bg_active: [0.18, 0.44, 0.34, 0.90],
+            voice_bg_hover: [0.20, 0.56, 0.42, 0.96],
+            voice_border: [0.30, 0.74, 0.56, 0.62],
+            voice_border_active: [0.44, 0.94, 0.72, 0.95],
+            voice_icon: [0.46, 0.95, 0.72, 0.98],
+            voice_icon_hover: [1.0, 1.0, 1.0, 1.0],
+            corner_radius: 3.0,
+        },
+        EditorTheme::Light => EditorPalette {
+            bg: rgba(0xFA, 0xF8, 0xF2, 1.0),                 // #FAF8F2 暖象牙纸
+            gutter: rgba(0xF2, 0xEF, 0xE6, 1.0),             // #F2EFE6 暖纸行号槽
+            border: rgba(0xD5, 0xD0, 0xC3, 1.0),             // #D5D0C3 暖石框线
+            gutter_text: rgba(0x7A, 0x87, 0x82, 1.0),        // #7A8782
+            gutter_active: rgba(0x1E, 0x35, 0x30, 1.0),      // #1E3530
+            cur_line: rgba(0xE9, 0xF0, 0xEF, 1.0),           // #E9F0EF 柔和冷青水洗
+            exec_line: rgba(0xE2, 0xEF, 0xF1, 1.0),          // #E2EFF1
+            exec_accent: rgba(0x3E, 0x92, 0xA8, 1.0),        // #3E92A8 矿物青
+            selection: rgba(0x3E, 0x92, 0xA8, 0.22),         // rgba(62, 146, 168, 0.22)
+            find_match: rgba(0xC2, 0x7B, 0x38, 0.24),        // rgba(194, 123, 56, 0.24)
+            find_active: rgba(0xC2, 0x7B, 0x38, 0.46),       // rgba(194, 123, 56, 0.46)
+            indent_guide: rgba(0xE4, 0xDF, 0xD3, 1.0),       // #E4DFD3
+            caret: rgba(0x2C, 0x72, 0x82, 1.0),              // #2C7282
+            ime_bg: rgba(0xE2, 0xEF, 0xF1, 1.0),             // #E2EFF1
+            ime_text: rgba(0x1E, 0x35, 0x30, 1.0),           // #1E3530
+            scroll_track: rgba(0xEE, 0xEC, 0xE3, 1.0),       // #EEECE3
+            scroll_thumb: rgba(0x2B, 0x45, 0x3F, 0.22),      // rgba(43, 69, 63, 0.22)
+            scroll_thumb_hover: rgba(0x2B, 0x45, 0x3F, 0.38),// rgba(43, 69, 63, 0.38)
+            find_bar_bg: rgba(0xF4, 0xF1, 0xE8, 1.0),        // #F4F1E8 暖羊皮纸
+            find_bar_border: rgba(0x2B, 0x45, 0x3F, 1.0),    // #2B453F 深森林板岩框线
+            find_btn_bg: rgba(0xFA, 0xF8, 0xF2, 1.0),        // #FAF8F2
+            find_btn_active_bg: rgba(0xE2, 0xEF, 0xF1, 1.0), // #E2EFF1
+            find_text: rgba(0x1E, 0x35, 0x30, 1.0),          // #1E3530
+            voice_bg: rgba(0xE6, 0xF2, 0xE7, 1.0),           // #E6F2E7 柔鼠尾草绿
+            voice_bg_active: rgba(0xD5, 0xEA, 0xD7, 1.0),    // #D5EAD7
+            voice_bg_hover: rgba(0xD5, 0xEA, 0xD7, 1.0),     // #D5EAD7
+            voice_border: rgba(0x4D, 0x8F, 0x55, 1.0),       // #4D8F55
+            voice_border_active: rgba(0x2B, 0x5A, 0x31, 1.0),// #2B5A31
+            voice_icon: rgba(0x2B, 0x5A, 0x31, 1.0),         // #2B5A31
+            voice_icon_hover: rgba(0x2B, 0x5A, 0x31, 1.0),   // #2B5A31
+            corner_radius: 0.0,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptLangView {
+    All,
+    Lang(&'static str),
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedLineEntry {
+    proj: ProjectedSksLine,
+    view_char_start: usize,
+    view_char_len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedDocCache {
+    lines: Vec<ProjectedLineEntry>,
+    total_chars: usize,
+}
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    rope: Rope,
+    cursor: usize,
+    anchor: Option<usize>,
+    lang_view: ScriptLangView,
+    cursor_line: usize,
+    cursor_col: usize,
+    rev: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorEvent {
+    SaveRequested,
+    JumpToLine(usize),
+    PlayVoice(String),
+    CopyText(String),
+    CutText(String),
+    PasteRequested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindHitKind {
+    Input,
+    Prev,
+    Next,
+    Close,
+}
+
+pub struct RpyCodeEditor {
+    rope: Rope,
+    disk_path: Option<PathBuf>,
+    rel_path: Option<String>,
+
+    /// 光标位置（当前视图字符索引 `0..=view_len_chars()`）
+    cursor: usize,
+    /// 选区锚点（`Some(a)` 且 `a != cursor` 表示有选区，当前视图字符索引）
+    anchor: Option<usize>,
+    preferred_col: Option<usize>,
+
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+    current_rev: u64,
+    saved_rev: u64,
+
+    pub focused: bool,
+    pub ime_preedit: String,
+    scroll_y: f32,
+    scroll_x: f32,
+    content_max_width: f32,
+    measured_max_width_rev: u64,
+    need_ensure_cursor_x: bool,
+    need_ensure_cursor_y: bool,
+    dragging: bool,
+    dragging_hscroll: Option<(f32, f32)>,
+    hscroll_track_rect: [f32; 4],
+    hscroll_thumb_rect: [f32; 4],
+    pointer: [f32; 2],
+    voice_hits: Vec<([f32; 4], String)>,
+    playing_voice: Option<String>,
+    last_click_time: Option<Instant>,
+    last_click_pos: [f32; 2],
+    last_rect: [f32; 4],
+    caret_clock: f32,
+    theme: EditorTheme,
+
+    // 富文本预览与 SKS 单语言投影
+    rich_preview: bool,
+    lang_view: ScriptLangView,
+    default_script_language: &'static str,
+    lang_dropdown_open: bool,
+    toolbar_notice: Option<String>,
+    rich_toggle_rect: [f32; 4],
+    lang_dropdown_btn_rect: [f32; 4],
+    lang_dropdown_menu_rect: [f32; 4],
+    lang_option_hits: Vec<([f32; 4], ScriptLangView)>,
+    projected_cache: Option<ProjectedDocCache>,
+
+    // 页内查找 (Cmd+F)
+    pub find_open: bool,
+    pub find_focused: bool,
+    pub find_query: String,
+    find_matches: Vec<(usize, usize)>,
+    find_active_idx: usize,
+    find_hits: Vec<([f32; 4], FindHitKind)>,
+}
+
+impl Default for RpyCodeEditor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RpyCodeEditor {
+    pub fn new() -> Self {
+        Self {
+            rope: Rope::new(),
+            disk_path: None,
+            rel_path: None,
+            cursor: 0,
+            anchor: None,
+            preferred_col: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            current_rev: 0,
+            saved_rev: 0,
+            focused: false,
+            ime_preedit: String::new(),
+            scroll_y: 0.0,
+            scroll_x: 0.0,
+            content_max_width: 0.0,
+            measured_max_width_rev: u64::MAX,
+            need_ensure_cursor_x: false,
+            need_ensure_cursor_y: false,
+            dragging: false,
+            dragging_hscroll: None,
+            hscroll_track_rect: [0.0; 4],
+            hscroll_thumb_rect: [0.0; 4],
+            pointer: [-100.0, -100.0],
+            voice_hits: Vec::new(),
+            playing_voice: None,
+            last_click_time: None,
+            last_click_pos: [0.0, 0.0],
+            last_rect: [0.0; 4],
+            caret_clock: 0.0,
+            theme: EditorTheme::Dark,
+            rich_preview: false,
+            lang_view: ScriptLangView::All,
+            default_script_language: DEFAULT_SCRIPT_LANGUAGE,
+            lang_dropdown_open: false,
+            toolbar_notice: None,
+            rich_toggle_rect: [0.0; 4],
+            lang_dropdown_btn_rect: [0.0; 4],
+            lang_dropdown_menu_rect: [0.0; 4],
+            lang_option_hits: Vec::new(),
+            projected_cache: None,
+            find_open: false,
+            find_focused: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_active_idx: 0,
+            find_hits: Vec::new(),
+        }
+    }
+
+    pub fn open_file(&mut self, disk_path: PathBuf, rel_path: String) -> Result<()> {
+        let raw = fs::read_to_string(&disk_path)?;
+        let normalized = raw.replace("\r\n", "\n");
+        self.load_from_str(Some(disk_path), Some(rel_path), &normalized);
+        Ok(())
+    }
+
+    pub fn load_from_str(
+        &mut self,
+        disk_path: Option<PathBuf>,
+        rel_path: Option<String>,
+        text: &str,
+    ) {
+        self.rope = Rope::from_str(text);
+        self.disk_path = disk_path;
+        self.rel_path = rel_path;
+        self.cursor = 0;
+        self.anchor = None;
+        self.preferred_col = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.current_rev = 0;
+        self.saved_rev = 0;
+        self.scroll_y = 0.0;
+        self.scroll_x = 0.0;
+        self.content_max_width = 0.0;
+        self.measured_max_width_rev = u64::MAX;
+        self.need_ensure_cursor_x = false;
+        self.need_ensure_cursor_y = false;
+        self.dragging = false;
+        self.dragging_hscroll = None;
+        self.voice_hits.clear();
+        self.playing_voice = None;
+        self.ime_preedit.clear();
+        self.lang_dropdown_open = false;
+        self.toolbar_notice = None;
+        self.lang_view = if self.is_sks_file() {
+            ScriptLangView::Lang(self.default_script_language)
+        } else {
+            ScriptLangView::All
+        };
+        self.rebuild_projected_cache();
+        self.recompute_find_matches();
+    }
+
+    pub fn is_sks_file(&self) -> bool {
+        let is_sks = |p: &str| p.to_ascii_lowercase().ends_with(".sks");
+        self.rel_path.as_deref().is_some_and(is_sks)
+            || self
+                .disk_path
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .is_some_and(is_sks)
+    }
+
+    pub fn set_default_script_language(&mut self, lang: &str) {
+        let norm = normalize_language_tag(lang).unwrap_or(DEFAULT_SCRIPT_LANGUAGE);
+        self.default_script_language = norm;
+        if self.is_sks_file() && matches!(self.lang_view, ScriptLangView::Lang(_)) {
+            let (cur_line, cur_col) = self.view_char_to_line_col(self.cursor);
+            self.rebuild_projected_cache();
+            self.cursor = self.view_line_col_to_char(cur_line, cur_col);
+            self.anchor = None;
+            self.preferred_col = None;
+            self.measured_max_width_rev = u64::MAX;
+            self.need_ensure_cursor_x = true;
+            self.recompute_find_matches();
+        }
+    }
+
+    pub fn default_script_language(&self) -> &'static str {
+        self.default_script_language
+    }
+
+    pub fn set_lang_view(&mut self, view: ScriptLangView) {
+        let target_view = if !self.is_sks_file() {
+            ScriptLangView::All
+        } else {
+            match view {
+                ScriptLangView::All => ScriptLangView::All,
+                ScriptLangView::Lang(raw) => ScriptLangView::Lang(
+                    normalize_language_tag(raw).unwrap_or(self.default_script_language),
+                ),
+            }
+        };
+
+        let (cur_line, old_col) = self.view_char_to_line_col(self.cursor);
+        let old_proj = self
+            .projected_cache
+            .as_ref()
+            .and_then(|c| c.lines.get(cur_line))
+            .map(|e| e.proj.clone());
+
+        self.lang_view = target_view;
+        self.lang_dropdown_open = false;
+        self.toolbar_notice = None;
+        self.rebuild_projected_cache();
+
+        let new_col = self.reproject_col_on_line(cur_line, old_proj.as_ref(), old_col);
+        self.cursor = self.view_line_col_to_char(cur_line, new_col);
+        self.anchor = None;
+        self.preferred_col = None;
+        self.measured_max_width_rev = u64::MAX;
+        self.need_ensure_cursor_x = true;
+        self.recompute_find_matches();
+    }
+
+    pub fn lang_view(&self) -> ScriptLangView {
+        self.lang_view
+    }
+
+    pub fn set_rich_preview(&mut self, enabled: bool) {
+        let (cur_line, cur_col) = self.view_char_to_line_col(self.cursor);
+        self.rich_preview = enabled;
+        self.cursor = self.view_line_col_to_char(cur_line, cur_col);
+        self.anchor = None;
+        self.preferred_col = None;
+        self.measured_max_width_rev = u64::MAX;
+        self.need_ensure_cursor_x = true;
+        self.recompute_find_matches();
+    }
+
+    pub fn rich_preview(&self) -> bool {
+        self.rich_preview
+    }
+
+    pub fn current_display_language(&self) -> Option<&'static str> {
+        if !self.is_sks_file() {
+            return None;
+        }
+        match self.lang_view {
+            ScriptLangView::Lang(lang) => Some(lang),
+            ScriptLangView::All => None,
+        }
+    }
+
+    pub fn toolbar_notice(&self) -> Option<&str> {
+        self.toolbar_notice.as_deref()
+    }
+
+    pub fn set_playing_voice(&mut self, path: Option<String>) {
+        self.playing_voice = path;
+    }
+
+    pub fn set_theme(&mut self, theme: EditorTheme) {
+        self.theme = theme;
+    }
+
+    pub fn theme(&self) -> EditorTheme {
+        self.theme
+    }
+
+    pub fn scroll_x(&self) -> f32 {
+        self.scroll_x
+    }
+
+    pub fn is_hovered_interactive(&self) -> bool {
+        let [px, py] = self.pointer;
+        if !point_in_rect(px, py, self.last_rect) {
+            return false;
+        }
+        if self.lang_dropdown_open
+            && self
+                .lang_option_hits
+                .iter()
+                .any(|(r, _)| point_in_rect(px, py, *r))
+        {
+            return true;
+        }
+        if point_in_rect(px, py, self.rich_toggle_rect) {
+            return true;
+        }
+        if self.is_sks_file() && point_in_rect(px, py, self.lang_dropdown_btn_rect) {
+            return true;
+        }
+        if self.voice_hits.iter().any(|(r, _)| point_in_rect(px, py, *r)) {
+            return true;
+        }
+        if self.find_open && self.find_hits.iter().any(|(r, _)| point_in_rect(px, py, *r)) {
+            return true;
+        }
+        if self.max_scroll_x() > 1.0 && point_in_rect(px, py, self.hscroll_track_rect) {
+            return true;
+        }
+        false
+    }
+
+    pub fn save(&mut self) -> Result<bool> {
+        let Some(path) = &self.disk_path else {
+            return Ok(false);
+        };
+        let content = self.text();
+        fs::write(path, content)?;
+        self.saved_rev = self.current_rev;
+        Ok(true)
+    }
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.current_rev != self.saved_rev
+    }
+
+    pub fn current_rel_path(&self) -> Option<&str> {
+        self.rel_path.as_deref()
+    }
+
+    pub fn current_disk_path(&self) -> Option<&PathBuf> {
+        self.disk_path.as_ref()
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines().max(1)
+    }
+
+    /// 返回 1-based `(line, col)` 光标位置（基于当前视图坐标）。
+    pub fn cursor_line_col(&self) -> (usize, usize) {
+        let (line_idx, col) = self.view_char_to_line_col(self.cursor);
+        (line_idx + 1, col + 1)
+    }
+
+    pub fn goto_line(&mut self, line_1based: usize) {
+        let line_idx = line_1based
+            .saturating_sub(1)
+            .min(self.rope.len_lines().saturating_sub(1));
+        self.cursor = self.view_line_start_char(line_idx);
+        self.anchor = None;
+        self.preferred_col = None;
+        self.need_ensure_cursor_x = true;
+        self.ensure_line_visible(line_idx);
+    }
+
+    /// 供右侧「舞台调试器」一键把 `.rpy` / `.sks` 指令插入当前光标所在行。
+    /// - `.sks` 文件：采用 0 缩进（若当前行已有缩进则仅继承当前行缩进，不套用 `.rpy` 冒号 `+4` 与默认 `4` 空格规则）。
+    /// - `.rpy` 文件：自动匹配当前上下文缩进（4 空格）。
+    pub fn insert_script_snippet(&mut self, snippet: &str) -> usize {
+        let clean = snippet.trim();
+        if clean.is_empty() {
+            return self.cursor_line_col().0;
+        }
+        self.push_undo_checkpoint();
+
+        let (cur_line_idx, _) = self.view_char_to_line_col(self.cursor);
+        let cur_line_str = self.line_text_no_newline(cur_line_idx);
+
+        let cur_indent = leading_spaces(&cur_line_str);
+        let indent = if self.is_sks_file() {
+            if cur_line_str.trim().is_empty() {
+                0
+            } else {
+                cur_indent
+            }
+        } else if cur_line_str.trim_end().ends_with(':') {
+            cur_indent + 4
+        } else if cur_line_str.trim().is_empty() {
+            cur_indent.max(4)
+        } else {
+            cur_indent
+        };
+        let indent_str = " ".repeat(indent);
+
+        let (insert_line_idx, target_raw_col) = if cur_line_str.trim().is_empty() {
+            // 当前行本为空行，直接写入该行
+            let line_start = self.rope.line_to_char(cur_line_idx);
+            let line_end = line_start + cur_line_str.chars().count();
+            if line_end > line_start {
+                self.rope.remove(line_start..line_end);
+            }
+            let formatted = format!("{indent_str}{clean}");
+            let fc = formatted.chars().count();
+            self.rope.insert(line_start, &formatted);
+            (cur_line_idx, fc)
+        } else {
+            // 在当前行末尾换行插入新行
+            let line_start = self.rope.line_to_char(cur_line_idx);
+            let line_end = line_start + cur_line_str.chars().count();
+            let formatted = format!("\n{indent_str}{clean}");
+            let fc = formatted.chars().count().saturating_sub(1);
+            self.rope.insert(line_end, &formatted);
+            (cur_line_idx + 1, fc)
+        };
+
+        self.anchor = None;
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.rebuild_projected_cache();
+        self.cursor = self.view_line_col_to_char(insert_line_idx, target_raw_col);
+        self.recompute_find_matches();
+        self.ensure_line_visible(insert_line_idx);
+        insert_line_idx + 1
+    }
+
+    /// `insert_script_snippet` 的 `.rpy` 兼容命名。
+    pub fn insert_rpy_snippet(&mut self, snippet: &str) -> usize {
+        self.insert_script_snippet(snippet)
+    }
+
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        if a == self.cursor {
+            None
+        } else {
+            Some((a.min(self.cursor), a.max(self.cursor)))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (s, e) = self.selection_range()?;
+        if self.projected_cache.is_none() {
+            return Some(self.rope.slice(s..e).to_string());
+        }
+        let (start_line, start_col) = self.view_char_to_line_col(s);
+        let (end_line, end_col) = self.view_char_to_line_col(e);
+        let mut out = String::new();
+        for line_idx in start_line..=end_line {
+            let line_str = self.view_line_text_no_newline(line_idx);
+            let line_len = line_str.chars().count();
+            let c0 = if line_idx == start_line {
+                start_col.min(line_len)
+            } else {
+                0
+            };
+            let c1 = if line_idx == end_line {
+                end_col.min(line_len)
+            } else {
+                line_len
+            };
+            if c1 > c0 {
+                let slice: String = line_str.chars().skip(c0).take(c1 - c0).collect();
+                out.push_str(&slice);
+            }
+            if line_idx < end_line {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.view_len_chars();
+        self.preferred_col = None;
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let clean = text.replace("\r\n", "\n");
+        self.ime_preedit.clear();
+        if self.projected_cache.is_some() {
+            self.insert_text_projected(&clean);
+            return;
+        }
+        self.push_undo_checkpoint();
+        self.delete_selection_internal();
+        let pos = self.cursor.min(self.rope.len_chars());
+        self.rope.insert(pos, &clean);
+        self.cursor = pos + clean.chars().count();
+        self.anchor = None;
+        self.preferred_col = None;
+        self.caret_clock = 0.0;
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.recompute_find_matches();
+        self.need_ensure_cursor_x = true;
+        let line = self.rope.char_to_line(self.cursor.min(self.rope.len_chars()));
+        self.ensure_line_visible(line);
+    }
+
+    pub fn insert_newline(&mut self) {
+        if self.projected_cache.is_some() {
+            self.insert_newline_projected();
+            return;
+        }
+        self.push_undo_checkpoint();
+        self.delete_selection_internal();
+        let pos = self.cursor.min(self.rope.len_chars());
+        let line_idx = self.rope.char_to_line(pos);
+        let line_start = self.rope.line_to_char(line_idx);
+        let before_cursor: String = self.rope.slice(line_start..pos).to_string();
+        let mut indent = leading_spaces(&before_cursor);
+        if before_cursor.trim_end().ends_with(':') {
+            indent += 4;
+        }
+        let ins = format!("\n{}", " ".repeat(indent));
+        self.rope.insert(pos, &ins);
+        self.cursor = pos + ins.chars().count();
+        self.anchor = None;
+        self.preferred_col = None;
+        self.caret_clock = 0.0;
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.recompute_find_matches();
+        self.need_ensure_cursor_x = true;
+        let new_line = self.rope.char_to_line(self.cursor.min(self.rope.len_chars()));
+        self.ensure_line_visible(new_line);
+    }
+
+    pub fn backspace(&mut self) {
+        if self.projected_cache.is_some() {
+            self.backspace_projected();
+            return;
+        }
+        if self.selection_range().is_some() {
+            self.push_undo_checkpoint();
+            self.delete_selection_internal();
+            self.toolbar_notice = None;
+            self.bump_rev();
+            self.recompute_find_matches();
+            self.need_ensure_cursor_x = true;
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        self.push_undo_checkpoint();
+        let pos = self.cursor.min(self.rope.len_chars());
+        self.rope.remove((pos - 1)..pos);
+        self.cursor = pos - 1;
+        self.preferred_col = None;
+        self.caret_clock = 0.0;
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.recompute_find_matches();
+        self.need_ensure_cursor_x = true;
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.projected_cache.is_some() {
+            self.delete_forward_projected();
+            return;
+        }
+        if self.selection_range().is_some() {
+            self.push_undo_checkpoint();
+            self.delete_selection_internal();
+            self.toolbar_notice = None;
+            self.bump_rev();
+            self.recompute_find_matches();
+            self.need_ensure_cursor_x = true;
+            return;
+        }
+        let len = self.rope.len_chars();
+        if self.cursor >= len {
+            return;
+        }
+        self.push_undo_checkpoint();
+        self.rope.remove(self.cursor..(self.cursor + 1));
+        self.preferred_col = None;
+        self.caret_clock = 0.0;
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.recompute_find_matches();
+        self.need_ensure_cursor_x = true;
+    }
+
+    /// `Tab` / `Shift+Tab` 4 空格缩进与反缩进（兼容单光标与多行选区）。
+    pub fn indent_or_unindent(&mut self, unindent: bool) {
+        if self.projected_cache.is_some() && !unindent && self.selection_range().is_none() {
+            self.insert_text("    ");
+            return;
+        }
+        self.push_undo_checkpoint();
+        if let Some((sel_s, sel_e)) = self.selection_range() {
+            let (start_line, start_col) = self.view_char_to_line_col(sel_s);
+            let (raw_end_line, end_col) = self.view_char_to_line_col(sel_e);
+            let end_line = if end_col > 0 || raw_end_line == start_line {
+                raw_end_line
+            } else {
+                raw_end_line.saturating_sub(1)
+            };
+            let mut first_delta: isize = 0;
+            let mut last_delta: isize = 0;
+            for line_idx in start_line..=end_line {
+                let ls = self.rope.line_to_char(line_idx);
+                let delta = if !unindent {
+                    self.rope.insert(ls, "    ");
+                    4isize
+                } else {
+                    let line_str = self.line_text_no_newline(line_idx);
+                    let rm = leading_spaces(&line_str).min(4);
+                    if rm > 0 {
+                        self.rope.remove(ls..(ls + rm));
+                    }
+                    -(rm as isize)
+                };
+                if line_idx == start_line {
+                    first_delta = delta;
+                }
+                if line_idx == end_line {
+                    last_delta = delta;
+                }
+            }
+            self.toolbar_notice = None;
+            self.bump_rev();
+            self.rebuild_projected_cache();
+            let new_start_col = (start_col as isize + first_delta).max(0) as usize;
+            let new_end_col = if raw_end_line == end_line {
+                (end_col as isize + last_delta).max(0) as usize
+            } else {
+                end_col
+            };
+            self.anchor = Some(self.view_line_col_to_char(start_line, new_start_col));
+            self.cursor = self.view_line_col_to_char(raw_end_line, new_end_col);
+        } else if !unindent {
+            let pos = self.cursor.min(self.rope.len_chars());
+            self.rope.insert(pos, "    ");
+            self.cursor = pos + 4;
+            self.toolbar_notice = None;
+            self.bump_rev();
+        } else {
+            let (line_idx, col) = self.view_char_to_line_col(self.cursor);
+            let ls = self.rope.line_to_char(line_idx);
+            let line_str = self.line_text_no_newline(line_idx);
+            let rm = leading_spaces(&line_str).min(4);
+            if rm > 0 {
+                self.rope.remove(ls..(ls + rm));
+                self.toolbar_notice = None;
+                self.bump_rev();
+                self.rebuild_projected_cache();
+                self.cursor = self.view_line_col_to_char(line_idx, col.saturating_sub(rm));
+            } else {
+                self.undo_stack.pop();
+                return;
+            }
+        }
+        self.preferred_col = None;
+        self.recompute_find_matches();
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let txt = self.selected_text()?;
+        if self.projected_cache.is_some() {
+            if !self.delete_selection_projected() {
+                return None;
+            }
+            self.recompute_find_matches();
+            return Some(txt);
+        }
+        self.push_undo_checkpoint();
+        self.delete_selection_internal();
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.recompute_find_matches();
+        Some(txt)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let (cur_line, cur_col) = self.view_char_to_line_col(self.cursor);
+        self.redo_stack.push(UndoEntry {
+            rope: self.rope.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            lang_view: self.lang_view,
+            cursor_line: cur_line,
+            cursor_col: cur_col,
+            rev: self.current_rev,
+        });
+        self.rope = prev.rope;
+        self.current_rev = prev.rev;
+        self.toolbar_notice = None;
+        self.rebuild_projected_cache();
+        if prev.lang_view == self.lang_view {
+            self.cursor = prev.cursor.min(self.view_len_chars());
+            self.anchor = prev.anchor.map(|a| a.min(self.view_len_chars()));
+        } else {
+            let line = prev.cursor_line.min(self.line_count().saturating_sub(1));
+            self.cursor = self.view_line_col_to_char(line, prev.cursor_col);
+            self.anchor = None;
+        }
+        self.preferred_col = None;
+        self.recompute_find_matches();
+        self.measured_max_width_rev = u64::MAX;
+        self.need_ensure_cursor_x = true;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let (cur_line, cur_col) = self.view_char_to_line_col(self.cursor);
+        self.undo_stack.push(UndoEntry {
+            rope: self.rope.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            lang_view: self.lang_view,
+            cursor_line: cur_line,
+            cursor_col: cur_col,
+            rev: self.current_rev,
+        });
+        self.rope = next.rope;
+        self.current_rev = next.rev;
+        self.toolbar_notice = None;
+        self.rebuild_projected_cache();
+        if next.lang_view == self.lang_view {
+            self.cursor = next.cursor.min(self.view_len_chars());
+            self.anchor = next.anchor.map(|a| a.min(self.view_len_chars()));
+        } else {
+            let line = next.cursor_line.min(self.line_count().saturating_sub(1));
+            self.cursor = self.view_line_col_to_char(line, next.cursor_col);
+            self.anchor = None;
+        }
+        self.preferred_col = None;
+        self.recompute_find_matches();
+        self.measured_max_width_rev = u64::MAX;
+        self.need_ensure_cursor_x = true;
+        true
+    }
+
+    pub fn open_find(&mut self) {
+        self.find_open = true;
+        self.find_focused = true;
+        if let Some(sel) = self.selected_text() {
+            if !sel.contains('\n') && sel.chars().count() <= 40 {
+                self.find_query = sel;
+            }
+        }
+        self.recompute_find_matches();
+    }
+
+    pub fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_focused = false;
+    }
+
+    pub fn set_find_query(&mut self, query: String) {
+        self.find_query = query;
+        self.recompute_find_matches();
+        if !self.find_matches.is_empty() {
+            self.jump_to_find_match(0);
+        }
+    }
+
+    pub fn find_next(&mut self) -> bool {
+        if self.find_matches.is_empty() {
+            return false;
+        }
+        let next = (self.find_active_idx + 1) % self.find_matches.len();
+        self.jump_to_find_match(next);
+        true
+    }
+
+    pub fn find_prev(&mut self) -> bool {
+        if self.find_matches.is_empty() {
+            return false;
+        }
+        let prev = if self.find_active_idx == 0 {
+            self.find_matches.len() - 1
+        } else {
+            self.find_active_idx - 1
+        };
+        self.jump_to_find_match(prev);
+        true
+    }
+
+    pub fn find_match_count(&self) -> usize {
+        self.find_matches.len()
+    }
+
+    fn jump_to_find_match(&mut self, idx: usize) {
+        if let Some(&(s, e)) = self.find_matches.get(idx) {
+            self.find_active_idx = idx;
+            self.anchor = Some(s);
+            self.cursor = e;
+            let (line, _) = self.view_char_to_line_col(s);
+            self.ensure_line_visible(line);
+            self.need_ensure_cursor_x = true;
+        }
+    }
+
+    fn recompute_find_matches(&mut self) {
+        self.find_matches.clear();
+        let q = self.find_query.trim();
+        if q.is_empty() {
+            self.find_active_idx = 0;
+            return;
+        }
+        let q_low = q.to_ascii_lowercase();
+        let q_chars = q_low.chars().count();
+        let full = self.view_full_text();
+        let full_low = full.to_ascii_lowercase();
+        let view_len = self.view_len_chars();
+        let mut search_from = 0usize;
+        while let Some(rel_b) = full_low[search_from..].find(&q_low) {
+            let abs_b = search_from + rel_b;
+            let char_start = full_low[..abs_b].chars().count();
+            let char_end = (char_start + q_chars).min(view_len);
+            self.find_matches.push((char_start, char_end));
+            search_from = abs_b + q_low.len().max(1);
+            if self.find_matches.len() >= 500 {
+                break;
+            }
+        }
+        if self.find_active_idx >= self.find_matches.len() {
+            self.find_active_idx = 0;
+        }
+    }
+
+    pub fn tick(&mut self, dt: f32) {
+        self.caret_clock = (self.caret_clock + dt) % 1.2;
+    }
+
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        point_in_rect(x, y, self.last_rect)
+    }
+
+    pub fn on_scroll(&mut self, delta_y: f32) -> bool {
+        self.on_scroll_xy(0.0, delta_y)
+    }
+
+    pub fn on_scroll_xy(&mut self, delta_x: f32, delta_y: f32) -> bool {
+        let max_y = self.max_scroll_y();
+        let max_x = self.max_scroll_x();
+        if delta_y.abs() > 0.0001 {
+            self.scroll_y = (self.scroll_y - delta_y * LINE_HEIGHT * 2.5).clamp(0.0, max_y);
+        }
+        if delta_x.abs() > 0.0001 {
+            self.scroll_x = (self.scroll_x - delta_x * 42.0).clamp(0.0, max_x);
+        }
+        true
+    }
+
+    pub fn on_pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> (bool, Vec<EditorEvent>) {
+        self.pointer = [x, y];
+        let mut events = Vec::new();
+
+        // 0. 优先检测已展开的 SKS 语言下拉菜单弹层（点击选项切换并收起；点击菜单外任何位置立即收起且零穿透）
+        if self.lang_dropdown_open {
+            for (opt_r, opt_view) in self.lang_option_hits.clone() {
+                if point_in_rect(x, y, opt_r) {
+                    self.lang_dropdown_open = false;
+                    self.set_lang_view(opt_view);
+                    self.focused = true;
+                    self.find_focused = false;
+                    return (true, events);
+                }
+            }
+            self.lang_dropdown_open = false;
+            if point_in_rect(x, y, self.last_rect) {
+                self.focused = true;
+                self.find_focused = false;
+                return (true, events);
+            }
+        }
+
+        if !point_in_rect(x, y, self.last_rect) {
+            self.focused = false;
+            self.find_focused = false;
+            self.dragging = false;
+            self.dragging_hscroll = None;
+            return (false, events);
+        }
+
+        // 0.5 顶部 28px 工具栏命中检测
+        if point_in_rect(x, y, self.rich_toggle_rect) {
+            self.set_rich_preview(!self.rich_preview);
+            self.focused = true;
+            self.find_focused = false;
+            return (true, events);
+        }
+        if self.is_sks_file() && point_in_rect(x, y, self.lang_dropdown_btn_rect) {
+            self.lang_dropdown_open = !self.lang_dropdown_open;
+            self.focused = true;
+            self.find_focused = false;
+            return (true, events);
+        }
+        if y < self.last_rect[1] + TOOLBAR_H {
+            self.focused = true;
+            self.find_focused = false;
+            return (true, events);
+        }
+
+        // 1. 页内查找浮条按钮
+        if self.find_open {
+            for (r, kind) in self.find_hits.clone() {
+                if point_in_rect(x, y, r) {
+                    self.focused = true;
+                    match kind {
+                        FindHitKind::Input => self.find_focused = true,
+                        FindHitKind::Prev => {
+                            self.find_prev();
+                        }
+                        FindHitKind::Next => {
+                            self.find_next();
+                        }
+                        FindHitKind::Close => self.close_find(),
+                    }
+                    return (true, events);
+                }
+            }
+        }
+
+        // 2. `voice` 行左侧语音播放按钮（点击仅试听语音，不破坏光标与剧情位置）
+        for (r, voice_path) in self.voice_hits.clone() {
+            if point_in_rect(x, y, r) {
+                self.playing_voice = Some(voice_path.clone());
+                events.push(EditorEvent::PlayVoice(voice_path));
+                return (true, events);
+            }
+        }
+
+        // 3. 底部水平滚动条（点击滑块拖拽，或点击轨道直达对应横向位置）
+        let max_sx = self.max_scroll_x();
+        if max_sx > 1.0 && point_in_rect(x, y, self.hscroll_track_rect) {
+            if point_in_rect(x, y, self.hscroll_thumb_rect) {
+                self.dragging_hscroll = Some((x, self.scroll_x));
+            } else {
+                let track = self.hscroll_track_rect;
+                let thumb_w = self.hscroll_thumb_rect[2].max(24.0);
+                let avail = (track[2] - thumb_w).max(1.0);
+                let target_left = (x - track[0] - thumb_w * 0.5).clamp(0.0, avail);
+                self.scroll_x = ((target_left / avail) * max_sx).clamp(0.0, max_sx);
+                self.dragging_hscroll = Some((x, self.scroll_x));
+            }
+            self.focused = true;
+            self.find_focused = false;
+            return (true, events);
+        }
+
+        self.focused = true;
+        self.find_focused = false;
+        self.caret_clock = 0.0;
+
+        let [rx, ry, _, _] = self.last_rect;
+        let content_y = ry + TOOLBAR_H;
+        let rel_y = y - (content_y + TEXT_PAD_Y) + self.scroll_y;
+        let line_idx = ((rel_y / LINE_HEIGHT).floor().max(0.0) as usize)
+            .min(self.rope.len_lines().saturating_sub(1));
+
+        // 4. 点击行号槽 -> 直接通知宿主跳转 GameVm 到该行执行！
+        if x < rx + GUTTER_WIDTH {
+            self.goto_line(line_idx + 1);
+            events.push(EditorEvent::JumpToLine(line_idx + 1));
+            return (true, events);
+        }
+
+        let target_char = self.hit_test_char_index(x, y, text, pixel_scale);
+        let now = Instant::now();
+        let is_double_click = self.last_click_time.is_some_and(|prev| {
+            now.duration_since(prev).as_millis() <= 320
+                && (self.last_click_pos[0] - x).abs() <= 6.0
+                && (self.last_click_pos[1] - y).abs() <= 6.0
+        });
+        self.last_click_time = Some(now);
+        self.last_click_pos = [x, y];
+
+        if is_double_click {
+            self.select_word_at(target_char);
+            self.dragging = false;
+        } else {
+            self.cursor = target_char;
+            self.anchor = Some(target_char);
+            self.preferred_col = None;
+            self.dragging = true;
+        }
+
+        (true, events)
+    }
+
+    pub fn on_pointer_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) {
+        self.pointer = [x, y];
+        if let Some((grab_x, start_sx)) = self.dragging_hscroll {
+            let max_sx = self.max_scroll_x();
+            let avail = (self.hscroll_track_rect[2] - self.hscroll_thumb_rect[2]).max(1.0);
+            let delta = ((x - grab_x) / avail) * max_sx;
+            self.scroll_x = (start_sx + delta).clamp(0.0, max_sx);
+            return;
+        }
+        if !self.dragging {
+            return;
+        }
+        // 拖拽选区靠近代码区左右边界时自动平滑横向滚动，方便选中右侧超长文本
+        let code_left = self.last_rect[0] + GUTTER_WIDTH;
+        let code_right = self.last_rect[0] + self.last_rect[2];
+        let max_sx = self.max_scroll_x();
+        if max_sx > 1.0 {
+            if x > code_right - 16.0 {
+                self.scroll_x = (self.scroll_x + 18.0).clamp(0.0, max_sx);
+            } else if x < code_left + 16.0 && self.scroll_x > 0.0 {
+                self.scroll_x = (self.scroll_x - 18.0).clamp(0.0, max_sx);
+            }
+        }
+        let idx = self.hit_test_char_index(x, y, text, pixel_scale);
+        self.cursor = idx;
+        self.caret_clock = 0.0;
+    }
+
+    pub fn on_pointer_up(&mut self) {
+        self.dragging = false;
+        self.dragging_hscroll = None;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+
+    pub fn on_key(&mut self, key: AppKey, modifiers: AppModifiers) -> Vec<EditorEvent> {
+        let mut events = Vec::new();
+        if !self.focused {
+            return events;
+        }
+        let cmd = modifiers.super_key || modifiers.ctrl;
+
+        // 页内查找栏激活时的按键路由
+        if self.find_open && self.find_focused {
+            match key {
+                AppKey::Escape => self.close_find(),
+                AppKey::Enter => {
+                    if modifiers.shift {
+                        self.find_prev();
+                    } else {
+                        self.find_next();
+                    }
+                }
+                AppKey::Backspace => {
+                    self.find_query.pop();
+                    self.recompute_find_matches();
+                    if !self.find_matches.is_empty() {
+                        self.jump_to_find_match(0);
+                    }
+                }
+                AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("f") => {
+                    self.find_focused = true;
+                }
+                _ => {}
+            }
+            return events;
+        }
+
+        self.caret_clock = 0.0;
+        match key {
+            AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("s") => {
+                events.push(EditorEvent::SaveRequested);
+            }
+            AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("f") => {
+                self.open_find();
+            }
+            AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("a") => {
+                self.select_all();
+            }
+            AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("c") => {
+                if let Some(txt) = self.selected_text() {
+                    events.push(EditorEvent::CopyText(txt));
+                }
+            }
+            AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("x") => {
+                if let Some(txt) = self.cut_selection() {
+                    events.push(EditorEvent::CutText(txt));
+                }
+            }
+            AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("v") => {
+                events.push(EditorEvent::PasteRequested);
+            }
+            AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("z") => {
+                if modifiers.shift {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+            }
+            AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("y") => {
+                self.redo();
+            }
+            AppKey::Escape => {
+                if self.lang_dropdown_open {
+                    self.lang_dropdown_open = false;
+                } else if self.find_open {
+                    self.close_find();
+                } else {
+                    self.anchor = None;
+                }
+            }
+            AppKey::Enter => self.insert_newline(),
+            AppKey::Backspace => self.backspace(),
+            AppKey::Delete => self.delete_forward(),
+            AppKey::Tab => self.indent_or_unindent(modifiers.shift),
+            AppKey::Left => {
+                if cmd {
+                    self.move_home(modifiers.shift);
+                } else {
+                    self.move_horizontal(-1, modifiers.shift);
+                }
+            }
+            AppKey::Right => {
+                if cmd {
+                    self.move_end(modifiers.shift);
+                } else {
+                    self.move_horizontal(1, modifiers.shift);
+                }
+            }
+            AppKey::Up => self.move_vertical(-1, modifiers.shift),
+            AppKey::Down => self.move_vertical(1, modifiers.shift),
+            AppKey::Home => self.move_home(modifiers.shift),
+            AppKey::End => self.move_end(modifiers.shift),
+            AppKey::PageUp => self.move_vertical(-10, modifiers.shift),
+            AppKey::PageDown => self.move_vertical(10, modifiers.shift),
+            _ => {}
+        }
+        events
+    }
+
+    pub fn on_text_commit(&mut self, text: &str) -> bool {
+        if !self.focused {
+            return false;
+        }
+        if self.find_open && self.find_focused {
+            self.find_query.push_str(text);
+            self.recompute_find_matches();
+            if !self.find_matches.is_empty() {
+                self.jump_to_find_match(0);
+            }
+            return true;
+        }
+        self.insert_text(text);
+        true
+    }
+
+    pub fn on_ime_preedit(&mut self, text: &str) {
+        if self.focused && !(self.find_open && self.find_focused) {
+            self.ime_preedit = text.to_string();
+        }
+    }
+
+    /// 原生 GPU 渲染 `.rpy` / `.sks` 多行代码编辑器（顶部 28px 工具栏、行号槽、`voice` 试听按钮、语法着色、安全 Live Preview、SKS 单语言投影、选区、执行行标记 `>`、横纵滚动条、光标、IME、Cmd+F 浮条与语言下拉菜单）。
+    pub fn render(
+        &mut self,
+        rect: [f32; 4],
+        exec_line_1based: Option<usize>,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> Vec<UiDrawCommand> {
+        self.last_rect = rect;
+        self.find_hits.clear();
+        self.voice_hits.clear();
+        self.lang_option_hits.clear();
+        self.rich_toggle_rect = [0.0; 4];
+        self.lang_dropdown_btn_rect = [0.0; 4];
+        self.lang_dropdown_menu_rect = [0.0; 4];
+        let mut cmds = Vec::new();
+        let [rx, ry, rw, rh] = rect;
+
+        let toolbar_h = TOOLBAR_H.min(rh.max(0.0));
+        let content_y = ry + toolbar_h;
+        let content_rh = (rh - toolbar_h).max(0.0);
+
+        // 惰性测量全文件最长行宽度（仅在文件/视图变更时测量候选最长的 8 行，零逐帧开销）
+        self.ensure_max_width_measured(text, pixel_scale);
+
+        let (cur_line_1, _cur_col_1) = self.cursor_line_col();
+        let cur_line_idx = cur_line_1 - 1;
+        let sel_range = self.selection_range();
+        let plain_opts = self.line_plain_options();
+
+        if self.need_ensure_cursor_y {
+            self.need_ensure_cursor_y = false;
+            self.ensure_line_visible(cur_line_idx);
+        }
+
+        // 光标移动/输入/查找时自动横向跟随，确保右侧超长行可自由查看与编辑
+        if self.need_ensure_cursor_x {
+            self.need_ensure_cursor_x = false;
+            let cur_str = self.view_line_text_no_newline(cur_line_idx);
+            let line_start = self.view_line_start_char(cur_line_idx);
+            let col_chars = self
+                .cursor
+                .saturating_sub(line_start)
+                .min(cur_str.chars().count());
+            let caret_rel_x = measure_prefix(&cur_str, col_chars, text, pixel_scale, plain_opts);
+            let cur_full_w = text.measure_text_width_with_opts(
+                &cur_str,
+                FONT_CODE,
+                CODE_FONT_SIZE,
+                pixel_scale,
+                plain_opts,
+            );
+            if cur_full_w > self.content_max_width {
+                self.content_max_width = cur_full_w;
+            }
+            let view_w = (rw - GUTTER_WIDTH - TEXT_PAD_X * 2.0 - 12.0).max(40.0);
+            if caret_rel_x < self.scroll_x + 12.0 {
+                self.scroll_x = (caret_rel_x - 24.0).max(0.0);
+            } else if caret_rel_x > self.scroll_x + view_w - 24.0 {
+                self.scroll_x = (caret_rel_x - view_w + 48.0).clamp(0.0, self.max_scroll_x());
+            }
+        }
+        let max_sx = self.max_scroll_x();
+        self.scroll_x = self.scroll_x.clamp(0.0, max_sx);
+        let has_hscroll = max_sx > 1.0;
+        let body_h = if has_hscroll {
+            (content_rh - HSCROLL_HEIGHT).max(LINE_HEIGHT)
+        } else {
+            content_rh
+        };
+
+        // 背景与行号槽底板
+        let pal = palette(self.theme);
+        push_quad(&mut cmds, rect, pal.bg, pal.border, 1.0, 0.0);
+        push_quad(
+            &mut cmds,
+            [rx, content_y, GUTTER_WIDTH, content_rh],
+            pal.gutter,
+            pal.border,
+            1.0,
+            0.0,
+        );
+
+        let total_lines = self.line_count();
+        let first_vis = ((self.scroll_y / LINE_HEIGHT).floor() as usize).min(total_lines - 1);
+        let vis_count = ((body_h / LINE_HEIGHT).ceil() as usize + 2).min(total_lines - first_vis);
+        let code_x = rx + GUTTER_WIDTH + TEXT_PAD_X - self.scroll_x;
+        let code_clip = [
+            rx + GUTTER_WIDTH,
+            content_y,
+            (rw - GUTTER_WIDTH).max(10.0),
+            body_h,
+        ];
+        let space_w = text
+            .measure_text_width_with_opts("    ", FONT_CODE, CODE_FONT_SIZE, pixel_scale, plain_opts)
+            .max(16.0);
+
+        // 1. 裁剪绘制行号槽、`voice` 语音试听按钮与执行行标记
+        cmds.push(UiDrawCommand::PushClip([rx, content_y, GUTTER_WIDTH, body_h]));
+        for line_idx in first_vis..(first_vis + vis_count) {
+            let ly = content_y + TEXT_PAD_Y + line_idx as f32 * LINE_HEIGHT - self.scroll_y;
+            let is_exec = exec_line_1based == Some(line_idx + 1);
+            let is_cur = line_idx == cur_line_idx;
+
+            if is_exec {
+                push_quad(
+                    &mut cmds,
+                    [rx + 1.5, ly + 2.0, 2.5, LINE_HEIGHT - 4.0],
+                    pal.exec_accent,
+                    [0.0; 4],
+                    0.0,
+                    pal.corner_radius * 0.4,
+                );
+            }
+
+            let line_str = self.view_line_text_no_newline(line_idx);
+            if let Some(voice_path) = extract_voice_path(&line_str) {
+                let btn_r = [rx + 5.0, ly + 2.0, 15.0, 14.0];
+                let hovered = point_in_rect(self.pointer[0], self.pointer[1], btn_r);
+                let active = self.playing_voice.as_deref() == Some(voice_path.as_str());
+                let bg = if hovered {
+                    pal.voice_bg_hover
+                } else if active {
+                    pal.voice_bg_active
+                } else {
+                    pal.voice_bg
+                };
+                let border = if hovered || active {
+                    pal.voice_border_active
+                } else {
+                    pal.voice_border
+                };
+                let icon_col = if hovered {
+                    pal.voice_icon_hover
+                } else {
+                    pal.voice_icon
+                };
+                push_quad(&mut cmds, btn_r, bg, border, 1.0, pal.corner_radius);
+                push_text(
+                    &mut cmds,
+                    text,
+                    "▶",
+                    [btn_r[0] + 0.5, btn_r[1] - 0.5, btn_r[2], btn_r[3]],
+                    FONT_UI,
+                    8.5,
+                    600,
+                    "center",
+                    icon_col,
+                    pixel_scale,
+                );
+                self.voice_hits.push((btn_r, voice_path));
+            }
+
+            let num_str = if is_exec {
+                format!(">{}", line_idx + 1)
+            } else {
+                format!("{}", line_idx + 1)
+            };
+            push_text(
+                &mut cmds,
+                text,
+                &num_str,
+                [rx + 21.0, ly, GUTTER_WIDTH - 26.0, LINE_HEIGHT],
+                FONT_CODE,
+                10.5,
+                if is_exec || is_cur { 600 } else { 400 },
+                "right",
+                if is_exec {
+                    pal.exec_accent
+                } else if is_cur {
+                    pal.gutter_active
+                } else {
+                    pal.gutter_text
+                },
+                pixel_scale,
+            );
+        }
+        cmds.push(UiDrawCommand::PopClip);
+
+        // 2. 裁剪绘制代码区（高亮行、选区、查找命中、缩进线、语法着色 token、光标与 IME）
+        cmds.push(UiDrawCommand::PushClip(code_clip));
+        for line_idx in first_vis..(first_vis + vis_count) {
+            let ly = content_y + TEXT_PAD_Y + line_idx as f32 * LINE_HEIGHT - self.scroll_y;
+            let is_exec = exec_line_1based == Some(line_idx + 1);
+            let is_cur = line_idx == cur_line_idx;
+            if is_exec {
+                push_quad(
+                    &mut cmds,
+                    [code_clip[0], ly, code_clip[2], LINE_HEIGHT],
+                    pal.exec_line,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                );
+            } else if is_cur && self.focused {
+                push_quad(
+                    &mut cmds,
+                    [code_clip[0], ly, code_clip[2], LINE_HEIGHT],
+                    pal.cur_line,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                );
+            }
+
+            let line_str = self.view_line_text_no_newline(line_idx);
+            let line_char_start = self.view_line_start_char(line_idx);
+            let line_char_len = line_str.chars().count();
+            let line_char_end = line_char_start + line_char_len;
+            let line_opts = self.line_render_options(line_idx, cur_line_idx, sel_range);
+
+            // 4 空格缩进参考线
+            let indent_levels = leading_spaces(&line_str) / 4;
+            for lv in 1..=indent_levels {
+                let gx = code_x + lv as f32 * space_w;
+                push_quad(
+                    &mut cmds,
+                    [gx, ly, 1.0, LINE_HEIGHT],
+                    pal.indent_guide,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                );
+            }
+
+            // 查找匹配高亮
+            if self.find_open && !self.find_matches.is_empty() {
+                for (mi, &(ms, me)) in self.find_matches.iter().enumerate() {
+                    if me <= line_char_start || ms >= line_char_end {
+                        continue;
+                    }
+                    let c0 = ms.saturating_sub(line_char_start);
+                    let c1 = (me - line_char_start).min(line_char_len);
+                    let x0 = code_x + measure_prefix(&line_str, c0, text, pixel_scale, plain_opts);
+                    let x1 = code_x + measure_prefix(&line_str, c1, text, pixel_scale, plain_opts);
+                    let col = if mi == self.find_active_idx {
+                        pal.find_active
+                    } else {
+                        pal.find_match
+                    };
+                    push_quad(
+                        &mut cmds,
+                        [x0, ly + 1.0, (x1 - x0).max(4.0), LINE_HEIGHT - 2.0],
+                        col,
+                        [0.0; 4],
+                        0.0,
+                        pal.corner_radius.min(2.0),
+                    );
+                }
+            }
+
+            // 选区高亮
+            if let Some((ss, se)) = sel_range {
+                if se > line_char_start && ss <= line_char_end {
+                    let c0 = ss.saturating_sub(line_char_start);
+                    let c1 = (se.saturating_sub(line_char_start)).min(line_char_len);
+                    let x0 = code_x + measure_prefix(&line_str, c0, text, pixel_scale, plain_opts);
+                    let x1 = if se > line_char_end {
+                        code_x
+                            + measure_prefix(&line_str, line_char_len, text, pixel_scale, plain_opts)
+                            + 8.0
+                    } else {
+                        code_x + measure_prefix(&line_str, c1, text, pixel_scale, plain_opts)
+                    };
+                    if x1 > x0 + 0.5 {
+                        push_quad(
+                            &mut cmds,
+                            [x0, ly + 1.0, x1 - x0, LINE_HEIGHT - 2.0],
+                            pal.selection,
+                            [0.0; 4],
+                            0.0,
+                            pal.corner_radius.min(2.0),
+                        );
+                    }
+                }
+            }
+
+            // `.rpy` / `.sks` 语法着色逐 token 线性游标绘制
+            let spans = highlight_script_line_with_rich_tags(
+                self.current_rel_path(),
+                &line_str,
+                !line_opts.parse_rich,
+            );
+            let mut cursor_x = code_x;
+            let mut prev_end = 0usize;
+            for span in spans {
+                if span.byte_start > prev_end {
+                    let gap_txt = &line_str[prev_end..span.byte_start];
+                    cursor_x += text.measure_text_width_with_opts(
+                        gap_txt,
+                        FONT_CODE,
+                        CODE_FONT_SIZE,
+                        pixel_scale,
+                        line_opts,
+                    );
+                }
+                let tok = &line_str[span.byte_start..span.byte_end];
+                prev_end = span.byte_end;
+                if tok.is_empty() {
+                    continue;
+                }
+                let tw = text.measure_text_width_with_opts(
+                    tok,
+                    FONT_CODE,
+                    CODE_FONT_SIZE,
+                    pixel_scale,
+                    line_opts,
+                );
+                // 水平视口剔除：完全滚出代码区左右边界的 token 直接跳过
+                if cursor_x + tw >= code_clip[0] - 8.0 && cursor_x <= code_clip[0] + code_clip[2] + 8.0
+                {
+                    push_text_with_opts(
+                        &mut cmds,
+                        text,
+                        tok,
+                        [cursor_x, ly, tw.max(6.0) + 8.0, LINE_HEIGHT],
+                        FONT_CODE,
+                        CODE_FONT_SIZE,
+                        400,
+                        "left",
+                        span.kind.color_for(self.theme),
+                        pixel_scale,
+                        line_opts,
+                    );
+                }
+                cursor_x += tw;
+            }
+            let rendered_w = cursor_x - code_x;
+            if rendered_w > self.content_max_width {
+                self.content_max_width = rendered_w;
+            }
+
+            // 光标与中文 IME 预编辑下划线（光标行始终为源码直出，与 plain_opts 1:1 对齐）
+            if is_cur && self.focused && !(self.find_open && self.find_focused) {
+                let col_chars = self.cursor.saturating_sub(line_char_start).min(line_char_len);
+                let cx = code_x + measure_prefix(&line_str, col_chars, text, pixel_scale, plain_opts);
+                if !self.ime_preedit.is_empty() {
+                    let iw = text
+                        .measure_text_width_with_opts(
+                            &self.ime_preedit,
+                            FONT_CODE,
+                            CODE_FONT_SIZE,
+                            pixel_scale,
+                            plain_opts,
+                        )
+                        .max(12.0);
+                    push_quad(
+                        &mut cmds,
+                        [cx, ly + 1.0, iw + 4.0, LINE_HEIGHT - 2.0],
+                        pal.ime_bg,
+                        [0.0; 4],
+                        0.0,
+                        pal.corner_radius.min(2.0),
+                    );
+                    push_text_with_opts(
+                        &mut cmds,
+                        text,
+                        &self.ime_preedit,
+                        [cx + 2.0, ly, iw + 6.0, LINE_HEIGHT],
+                        FONT_CODE,
+                        CODE_FONT_SIZE,
+                        500,
+                        "left",
+                        pal.ime_text,
+                        pixel_scale,
+                        plain_opts,
+                    );
+                    push_quad(
+                        &mut cmds,
+                        [cx, ly + LINE_HEIGHT - 2.0, iw + 4.0, 1.5],
+                        pal.caret,
+                        [0.0; 4],
+                        0.0,
+                        0.0,
+                    );
+                } else if self.caret_clock < 0.72 {
+                    push_quad(
+                        &mut cmds,
+                        [cx, ly + 2.0, 1.6, LINE_HEIGHT - 4.0],
+                        pal.caret,
+                        [0.0; 4],
+                        0.0,
+                        0.0,
+                    );
+                }
+            }
+        }
+        cmds.push(UiDrawCommand::PopClip);
+
+        // 3. 垂直滚动条
+        let max_scroll = self.max_scroll_y();
+        if max_scroll > 1.0 {
+            let content_h = total_lines as f32 * LINE_HEIGHT + TEXT_PAD_Y * 2.0;
+            let thumb_h = (body_h * (body_h / content_h)).clamp(20.0, body_h);
+            let frac = self.scroll_y / max_scroll;
+            let ty = content_y + (body_h - thumb_h) * frac;
+            push_quad(
+                &mut cmds,
+                [rx + rw - 5.0, ty, 3.0, thumb_h],
+                pal.scroll_thumb,
+                [0.0; 4],
+                0.0,
+                pal.corner_radius * 0.5,
+            );
+        }
+
+        // 3.5 底部水平滚动条（支持鼠标拖拽与轨道点击，配合触控板双指/Shift+滚轮横向查看与编辑超长行）
+        let max_sx = self.max_scroll_x();
+        if max_sx > 1.0 {
+            let track_x = rx + GUTTER_WIDTH;
+            let track_y = content_y + content_rh - HSCROLL_HEIGHT;
+            let track_w = (rw - GUTTER_WIDTH - 6.0).max(24.0);
+            let track_r = [track_x, track_y, track_w, HSCROLL_HEIGHT];
+            let view_w = (rw - GUTTER_WIDTH - TEXT_PAD_X * 2.0 - 12.0).max(40.0);
+            let content_w = (self.content_max_width + 48.0).max(view_w + 1.0);
+            let thumb_w = (track_w * (view_w / content_w)).clamp(28.0, track_w);
+            let frac = (self.scroll_x / max_sx).clamp(0.0, 1.0);
+            let thumb_x = track_x + (track_w - thumb_w) * frac;
+            let thumb_r = [thumb_x, track_y + 2.0, thumb_w, HSCROLL_HEIGHT - 4.0];
+            let hovered = self.dragging_hscroll.is_some()
+                || point_in_rect(self.pointer[0], self.pointer[1], track_r);
+            push_quad(
+                &mut cmds,
+                track_r,
+                pal.scroll_track,
+                [0.0; 4],
+                0.0,
+                0.0,
+            );
+            push_quad(
+                &mut cmds,
+                [track_x, track_y, track_w + 6.0, 1.0],
+                pal.border,
+                [0.0; 4],
+                0.0,
+                0.0,
+            );
+            push_quad(
+                &mut cmds,
+                thumb_r,
+                if hovered {
+                    pal.scroll_thumb_hover
+                } else {
+                    pal.scroll_thumb
+                },
+                [0.0; 4],
+                0.0,
+                pal.corner_radius,
+            );
+            self.hscroll_track_rect = track_r;
+            self.hscroll_thumb_rect = thumb_r;
+        } else {
+            self.hscroll_track_rect = [0.0; 4];
+            self.hscroll_thumb_rect = [0.0; 4];
+        }
+
+        // 4. 页内查找浮动条 (Cmd+F)
+        if self.find_open {
+            let fw = 304.0;
+            let fh = 32.0;
+            let fx = rx + rw - fw - 10.0;
+            let fy = content_y + 6.0;
+            push_quad(
+                &mut cmds,
+                [fx, fy, fw, fh],
+                pal.find_bar_bg,
+                pal.find_bar_border,
+                1.0,
+                if pal.corner_radius > 0.0 { 5.0 } else { 0.0 },
+            );
+            let input_r = [fx + 6.0, fy + 4.0, 152.0, 24.0];
+            push_quad(
+                &mut cmds,
+                input_r,
+                pal.bg,
+                if self.find_focused { pal.caret } else { pal.border },
+                1.0,
+                pal.corner_radius,
+            );
+            let q_disp = if self.find_query.is_empty() && !self.find_focused {
+                "查找...".into()
+            } else if self.find_focused {
+                format!("{}|", self.find_query)
+            } else {
+                self.find_query.clone()
+            };
+            push_text(
+                &mut cmds,
+                text,
+                &q_disp,
+                [input_r[0] + 5.0, input_r[1], input_r[2] - 10.0, input_r[3]],
+                FONT_UI,
+                11.0,
+                400,
+                "left",
+                if self.find_query.is_empty() { pal.gutter_text } else { pal.find_text },
+                pixel_scale,
+            );
+            self.find_hits.push((input_r, FindHitKind::Input));
+
+            let count_str = if self.find_matches.is_empty() {
+                "0/0".into()
+            } else {
+                format!("{}/{}", self.find_active_idx + 1, self.find_matches.len())
+            };
+            push_text(
+                &mut cmds,
+                text,
+                &count_str,
+                [fx + 162.0, fy + 4.0, 44.0, 24.0],
+                FONT_UI,
+                10.5,
+                500,
+                "center",
+                pal.gutter_text,
+                pixel_scale,
+            );
+
+            for (bx, lbl, kind) in [
+                (fx + 210.0, "上", FindHitKind::Prev),
+                (fx + 240.0, "下", FindHitKind::Next),
+                (fx + 272.0, "×", FindHitKind::Close),
+            ] {
+                let br = [bx, fy + 4.0, 26.0, 24.0];
+                let btn_hovered = point_in_rect(self.pointer[0], self.pointer[1], br);
+                let btn_bg = if btn_hovered {
+                    pal.find_btn_active_bg
+                } else {
+                    pal.find_btn_bg
+                };
+                push_quad(&mut cmds, br, btn_bg, pal.border, 1.0, pal.corner_radius);
+                push_text(
+                    &mut cmds,
+                    text,
+                    lbl,
+                    br,
+                    FONT_UI,
+                    11.0,
+                    500,
+                    "center",
+                    pal.find_text,
+                    pixel_scale,
+                );
+                self.find_hits.push((br, kind));
+            }
+        }
+
+        // 5. 顶部 28px 暖纸建筑风工具栏（#F4F1E8 底色、底部 1px #2B453F 分割线、0px 直角）
+        if toolbar_h >= 12.0 {
+            let tb_rect = [rx, ry, rw, toolbar_h];
+            cmds.push(UiDrawCommand::PushClip(tb_rect));
+            push_quad(&mut cmds, tb_rect, TOOLBAR_BG, [0.0; 4], 0.0, 0.0);
+            push_quad(
+                &mut cmds,
+                [rx, ry + toolbar_h - 1.0, rw, 1.0],
+                TOOLBAR_DIVIDER,
+                [0.0; 4],
+                0.0,
+                0.0,
+            );
+
+            // 左侧：富文本开关按钮
+            let btn_h = (toolbar_h - 8.0).max(12.0);
+            let btn_y = ry + (toolbar_h - btn_h) * 0.5;
+            let rich_r = [rx + 8.0, btn_y, 84.0, btn_h];
+            let rich_hovered = point_in_rect(self.pointer[0], self.pointer[1], rich_r);
+            let rich_bg = if self.rich_preview {
+                TOOLBAR_BTN_ACTIVE_BG
+            } else if rich_hovered {
+                TOOLBAR_BTN_HOVER_BG
+            } else {
+                TOOLBAR_BTN_BG
+            };
+            let rich_border = if self.rich_preview {
+                TOOLBAR_BTN_ACTIVE_BORDER
+            } else {
+                TOOLBAR_DIVIDER
+            };
+            push_quad(&mut cmds, rich_r, rich_bg, rich_border, 1.0, 0.0);
+            let rich_label = if self.rich_preview {
+                "富文本: 开"
+            } else {
+                "富文本: 关"
+            };
+            push_text(
+                &mut cmds,
+                text,
+                rich_label,
+                rich_r,
+                FONT_UI,
+                11.0,
+                if self.rich_preview { 600 } else { 500 },
+                "center",
+                TOOLBAR_TEXT,
+                pixel_scale,
+            );
+            self.rich_toggle_rect = rich_r;
+
+            // 紧邻：SKS 语言下拉触发器（仅 .sks 文件显示）
+            let mut next_x = rich_r[0] + rich_r[2] + 8.0;
+            if self.is_sks_file() {
+                let lang_r = [next_x, btn_y, 134.0, btn_h];
+                let lang_hovered = point_in_rect(self.pointer[0], self.pointer[1], lang_r);
+                let lang_bg = if self.lang_dropdown_open {
+                    TOOLBAR_BTN_ACTIVE_BG
+                } else if lang_hovered {
+                    TOOLBAR_BTN_HOVER_BG
+                } else {
+                    TOOLBAR_BTN_BG
+                };
+                let lang_border = if self.lang_dropdown_open {
+                    TOOLBAR_BTN_ACTIVE_BORDER
+                } else {
+                    TOOLBAR_DIVIDER
+                };
+                push_quad(&mut cmds, lang_r, lang_bg, lang_border, 1.0, 0.0);
+                let lang_label = match self.lang_view {
+                    ScriptLangView::Lang(tag) => {
+                        format!("{} ({tag}) ▾", language_display_name(tag))
+                    }
+                    ScriptLangView::All => "全部源码 ▾".to_string(),
+                };
+                push_text(
+                    &mut cmds,
+                    text,
+                    &lang_label,
+                    [lang_r[0] + 6.0, lang_r[1], lang_r[2] - 12.0, lang_r[3]],
+                    FONT_UI,
+                    11.0,
+                    500,
+                    "center",
+                    TOOLBAR_TEXT,
+                    pixel_scale,
+                );
+                self.lang_dropdown_btn_rect = lang_r;
+                next_x = lang_r[0] + lang_r[2] + 8.0;
+            }
+
+            // 工具栏右侧：错误提示或轻量模式状态
+            let status_w = (rx + rw - 10.0 - next_x).max(0.0);
+            if status_w > 24.0 {
+                let (status_txt, status_col) = if let Some(ref err) = self.toolbar_notice {
+                    (err.as_str(), TOOLBAR_ERROR_TEXT)
+                } else if self.rich_preview {
+                    ("实时富文本 · 光标行展开源码", TOOLBAR_MUTED_TEXT)
+                } else {
+                    ("源码直出", TOOLBAR_MUTED_TEXT)
+                };
+                push_text(
+                    &mut cmds,
+                    text,
+                    status_txt,
+                    [next_x, ry, status_w, toolbar_h],
+                    FONT_UI,
+                    10.5,
+                    if self.toolbar_notice.is_some() { 500 } else { 400 },
+                    "right",
+                    status_col,
+                    pixel_scale,
+                );
+            }
+            cmds.push(UiDrawCommand::PopClip);
+        }
+
+        // 6. SKS 语言下拉菜单弹层（最后绘制，确保零遮挡、零穿透）
+        if self.lang_dropdown_open && self.is_sks_file() {
+            let menu_x = self.lang_dropdown_btn_rect[0];
+            let menu_y = ry + toolbar_h;
+            let menu_w = 154.0;
+            let row_h = 22.0;
+            let mut options: Vec<(String, ScriptLangView)> =
+                Vec::with_capacity(ALL_SCRIPT_LANGUAGES.len() + 1);
+            for &(tag, name, _) in ALL_SCRIPT_LANGUAGES {
+                options.push((format!("{name} ({tag})"), ScriptLangView::Lang(tag)));
+            }
+            options.push(("全部源码".to_string(), ScriptLangView::All));
+
+            let menu_h = options.len() as f32 * row_h;
+            let menu_r = [menu_x, menu_y, menu_w, menu_h];
+            self.lang_dropdown_menu_rect = menu_r;
+            push_quad(&mut cmds, menu_r, TOOLBAR_BTN_BG, TOOLBAR_DIVIDER, 1.0, 0.0);
+
+            for (idx, (label, opt_view)) in options.into_iter().enumerate() {
+                let opt_r = [menu_x + 1.0, menu_y + idx as f32 * row_h, menu_w - 2.0, row_h];
+                let selected = self.lang_view == opt_view;
+                let hovered = point_in_rect(self.pointer[0], self.pointer[1], opt_r);
+                if selected || hovered {
+                    let bg = if selected {
+                        TOOLBAR_BTN_ACTIVE_BG
+                    } else {
+                        TOOLBAR_BTN_HOVER_BG
+                    };
+                    push_quad(&mut cmds, opt_r, bg, [0.0; 4], 0.0, 0.0);
+                }
+                push_text(
+                    &mut cmds,
+                    text,
+                    &label,
+                    [opt_r[0] + 8.0, opt_r[1], opt_r[2] - 16.0, opt_r[3]],
+                    FONT_UI,
+                    11.0,
+                    if selected { 600 } else { 400 },
+                    "left",
+                    TOOLBAR_TEXT,
+                    pixel_scale,
+                );
+                self.lang_option_hits.push((opt_r, opt_view));
+            }
+        }
+
+        cmds
+    }
+
+    fn hit_test_char_index(
+        &self,
+        x: f32,
+        y: f32,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> usize {
+        let [rx, ry, _, _] = self.last_rect;
+        let content_y = ry + TOOLBAR_H;
+        let rel_y = y - (content_y + TEXT_PAD_Y) + self.scroll_y;
+        let line_idx = ((rel_y / LINE_HEIGHT).floor().max(0.0) as usize)
+            .min(self.rope.len_lines().saturating_sub(1));
+        let line_str = self.view_line_text_no_newline(line_idx);
+        let rel_x = (x - (rx + GUTTER_WIDTH + TEXT_PAD_X) + self.scroll_x).max(0.0);
+        let opts = self.line_plain_options();
+
+        let chars: Vec<char> = line_str.chars().collect();
+        let mut best_col = 0usize;
+        let mut best_dist = rel_x;
+        let mut prefix = String::new();
+        for (i, ch) in chars.iter().enumerate() {
+            prefix.push(*ch);
+            let w =
+                text.measure_text_width_with_opts(&prefix, FONT_CODE, CODE_FONT_SIZE, pixel_scale, opts);
+            let d = (w - rel_x).abs();
+            if d <= best_dist {
+                best_dist = d;
+                best_col = i + 1;
+            }
+            if w > rel_x + 24.0 {
+                break;
+            }
+        }
+        self.view_line_start_char(line_idx) + best_col
+    }
+
+    fn select_word_at(&mut self, char_idx: usize) {
+        let (line_idx, col) = self.view_char_to_line_col(char_idx);
+        let line_chars: Vec<char> = self.view_line_text_no_newline(line_idx).chars().collect();
+        if line_chars.is_empty() {
+            self.anchor = None;
+            self.cursor = self.view_line_start_char(line_idx);
+            return;
+        }
+        let idx = col.min(line_chars.len().saturating_sub(1));
+        let ch = line_chars[idx];
+        let class = char_word_class(ch);
+        let mut start = idx;
+        while start > 0 && char_word_class(line_chars[start - 1]) == class {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < line_chars.len() && char_word_class(line_chars[end]) == class {
+            end += 1;
+        }
+        let line_start = self.view_line_start_char(line_idx);
+        self.anchor = Some(line_start + start);
+        self.cursor = line_start + end;
+        self.preferred_col = None;
+    }
+
+    fn move_horizontal(&mut self, delta: isize, extend: bool) {
+        if !extend {
+            if let Some((s, e)) = self.selection_range() {
+                self.cursor = if delta < 0 { s } else { e };
+                self.anchor = None;
+                self.preferred_col = None;
+                self.need_ensure_cursor_x = true;
+                return;
+            }
+        } else if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        let len = self.view_len_chars() as isize;
+        self.cursor = (self.cursor as isize + delta).clamp(0, len) as usize;
+        self.preferred_col = None;
+        let (line, _) = self.view_char_to_line_col(self.cursor);
+        self.ensure_line_visible(line);
+        self.need_ensure_cursor_x = true;
+    }
+
+    fn move_vertical(&mut self, line_delta: isize, extend: bool) {
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        let (cur_line, cur_col) = self.view_char_to_line_col(self.cursor);
+        let target_col = self.preferred_col.unwrap_or(cur_col);
+        self.preferred_col = Some(target_col);
+
+        let max_line = self.rope.len_lines().saturating_sub(1) as isize;
+        let next_line = (cur_line as isize + line_delta).clamp(0, max_line) as usize;
+        self.cursor = self.view_line_col_to_char(next_line, target_col);
+        self.ensure_line_visible(next_line);
+        self.need_ensure_cursor_x = true;
+    }
+
+    fn move_home(&mut self, extend: bool) {
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        let (cur_line, _) = self.view_char_to_line_col(self.cursor);
+        self.cursor = self.view_line_start_char(cur_line);
+        self.preferred_col = None;
+        self.need_ensure_cursor_x = true;
+    }
+
+    fn move_end(&mut self, extend: bool) {
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        let (cur_line, _) = self.view_char_to_line_col(self.cursor);
+        let line_len = self.view_line_char_len(cur_line);
+        self.cursor = self.view_line_start_char(cur_line) + line_len;
+        self.preferred_col = None;
+        self.need_ensure_cursor_x = true;
+    }
+
+    fn line_text_no_newline(&self, line_idx: usize) -> String {
+        if line_idx >= self.rope.len_lines() {
+            return String::new();
+        }
+        let s = self.rope.line(line_idx).to_string();
+        s.trim_end_matches(['\r', '\n']).to_string()
+    }
+
+    fn delete_selection_internal(&mut self) {
+        if let Some((s, e)) = self.selection_range() {
+            self.rope.remove(s..e);
+            self.cursor = s;
+            self.anchor = None;
+        }
+    }
+
+    fn push_undo_checkpoint(&mut self) {
+        if self.undo_stack.len() >= 150 {
+            self.undo_stack.remove(0);
+        }
+        let (cursor_line, cursor_col) = self.view_char_to_line_col(self.cursor);
+        self.undo_stack.push(UndoEntry {
+            rope: self.rope.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            lang_view: self.lang_view,
+            cursor_line,
+            cursor_col,
+            rev: self.current_rev,
+        });
+        self.redo_stack.clear();
+    }
+
+    fn bump_rev(&mut self) {
+        self.current_rev = self.current_rev.wrapping_add(1);
+    }
+
+    fn rebuild_projected_cache(&mut self) {
+        let Some(target_lang) = self.current_display_language() else {
+            self.projected_cache = None;
+            return;
+        };
+        let default_lang = self.default_script_language;
+        let total_lines = self.rope.len_lines();
+        let mut lines = Vec::with_capacity(total_lines);
+        let mut running_chars = 0usize;
+        for line_idx in 0..total_lines {
+            let raw_line = self.line_text_no_newline(line_idx);
+            let proj = project_sks_line(&raw_line, target_lang, default_lang);
+            let view_char_len = proj.view_text.chars().count();
+            lines.push(ProjectedLineEntry {
+                proj,
+                view_char_start: running_chars,
+                view_char_len,
+            });
+            running_chars += view_char_len;
+            if line_idx + 1 < total_lines {
+                running_chars += 1;
+            }
+        }
+        self.projected_cache = Some(ProjectedDocCache {
+            lines,
+            total_chars: running_chars,
+        });
+    }
+
+    fn view_len_chars(&self) -> usize {
+        if let Some(ref cache) = self.projected_cache {
+            cache.total_chars
+        } else {
+            self.rope.len_chars()
+        }
+    }
+
+    fn view_line_start_char(&self, line_idx: usize) -> usize {
+        if let Some(ref cache) = self.projected_cache {
+            cache
+                .lines
+                .get(line_idx)
+                .map(|e| e.view_char_start)
+                .unwrap_or(cache.total_chars)
+        } else {
+            self.rope
+                .line_to_char(line_idx.min(self.rope.len_lines().saturating_sub(1)))
+        }
+    }
+
+    fn view_line_char_len(&self, line_idx: usize) -> usize {
+        if let Some(ref cache) = self.projected_cache {
+            cache.lines.get(line_idx).map(|e| e.view_char_len).unwrap_or(0)
+        } else {
+            self.line_text_no_newline(line_idx).chars().count()
+        }
+    }
+
+    fn view_line_text_no_newline(&self, line_idx: usize) -> String {
+        if let Some(ref cache) = self.projected_cache {
+            cache
+                .lines
+                .get(line_idx)
+                .map(|e| e.proj.view_text.clone())
+                .unwrap_or_default()
+        } else {
+            self.line_text_no_newline(line_idx)
+        }
+    }
+
+    fn view_full_text(&self) -> String {
+        let Some(ref cache) = self.projected_cache else {
+            return self.rope.to_string();
+        };
+        let mut out = String::with_capacity(cache.total_chars + 16);
+        for (idx, entry) in cache.lines.iter().enumerate() {
+            out.push_str(&entry.proj.view_text);
+            if idx + 1 < cache.lines.len() {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn view_char_to_line_col(&self, char_idx: usize) -> (usize, usize) {
+        if let Some(ref cache) = self.projected_cache {
+            if cache.lines.is_empty() {
+                return (0, 0);
+            }
+            let c = char_idx.min(cache.total_chars);
+            let line_idx = cache
+                .lines
+                .partition_point(|e| e.view_char_start <= c)
+                .saturating_sub(1);
+            let entry = &cache.lines[line_idx];
+            let col = c.saturating_sub(entry.view_char_start).min(entry.view_char_len);
+            (line_idx, col)
+        } else {
+            let clamped = char_idx.min(self.rope.len_chars());
+            let line_idx = self.rope.char_to_line(clamped);
+            let col = clamped - self.rope.line_to_char(line_idx);
+            (line_idx, col)
+        }
+    }
+
+    fn view_line_col_to_char(&self, line_idx: usize, col: usize) -> usize {
+        let clamped_line = line_idx.min(self.rope.len_lines().saturating_sub(1));
+        let start = self.view_line_start_char(clamped_line);
+        let len = self.view_line_char_len(clamped_line);
+        start + col.min(len)
+    }
+
+    fn reproject_col_on_line(
+        &self,
+        line_idx: usize,
+        old_proj: Option<&ProjectedSksLine>,
+        old_col: usize,
+    ) -> usize {
+        let new_len = self.view_line_char_len(line_idx);
+        let new_proj = self
+            .projected_cache
+            .as_ref()
+            .and_then(|c| c.lines.get(line_idx))
+            .map(|e| &e.proj);
+
+        match (old_proj, new_proj) {
+            // 原文(All) -> 单语言投影
+            (None, Some(np)) if np.is_localizable => {
+                if old_col <= np.raw_prefix_chars {
+                    old_col
+                } else if old_col >= np.raw_suffix_start_char {
+                    let suffix_len = np.raw_suffix_end_char - np.raw_suffix_start_char;
+                    let view_suffix_start = new_len.saturating_sub(suffix_len);
+                    (view_suffix_start + (old_col - np.raw_suffix_start_char)).min(new_len)
+                } else if let (Some(rr), Some(vr)) =
+                    (&np.target_content_raw_chars, &np.target_content_view_chars)
+                {
+                    if old_col >= rr.start && old_col <= rr.end {
+                        (vr.start + (old_col - rr.start)).min(vr.end)
+                    } else {
+                        vr.end
+                    }
+                } else if let Some(vr) = &np.target_content_view_chars {
+                    vr.end
+                } else {
+                    old_col.min(new_len)
+                }
+            }
+            // 单语言投影 -> 原文(All)
+            (Some(op), None) if op.is_localizable => {
+                let op_len = op.view_text.chars().count();
+                let suffix_len = op.raw_suffix_end_char - op.raw_suffix_start_char;
+                let op_suffix_start = op_len.saturating_sub(suffix_len);
+                if old_col <= op.raw_prefix_chars {
+                    old_col.min(new_len)
+                } else if old_col >= op_suffix_start {
+                    (op.raw_suffix_start_char + (old_col - op_suffix_start)).min(new_len)
+                } else if let (Some(vr), Some(rr)) =
+                    (&op.target_content_view_chars, &op.target_content_raw_chars)
+                {
+                    if old_col >= vr.start && old_col <= vr.end {
+                        (rr.start + (old_col - vr.start)).min(rr.end)
+                    } else {
+                        op.raw_suffix_start_char.min(new_len)
+                    }
+                } else {
+                    op.raw_suffix_start_char.min(new_len)
+                }
+            }
+            // 语言 A -> 语言 B
+            (Some(op), Some(np)) if op.is_localizable && np.is_localizable => {
+                let op_len = op.view_text.chars().count();
+                let suffix_len = op.raw_suffix_end_char - op.raw_suffix_start_char;
+                let op_suffix_start = op_len.saturating_sub(suffix_len);
+                let np_suffix_start = new_len.saturating_sub(suffix_len);
+                if old_col <= op.raw_prefix_chars {
+                    old_col.min(np.raw_prefix_chars)
+                } else if old_col >= op_suffix_start {
+                    (np_suffix_start + (old_col - op_suffix_start)).min(new_len)
+                } else if let (Some(ovr), Some(nvr)) =
+                    (&op.target_content_view_chars, &np.target_content_view_chars)
+                {
+                    let rel = old_col.saturating_sub(ovr.start);
+                    (nvr.start + rel).min(nvr.end)
+                } else if let Some(nvr) = &np.target_content_view_chars {
+                    nvr.end
+                } else {
+                    old_col.min(new_len)
+                }
+            }
+            _ => old_col.min(new_len),
+        }
+    }
+
+    fn current_locale_override(&self) -> Option<&'static str> {
+        self.current_display_language().map(bcp47_locale_for_lang)
+    }
+
+    fn line_plain_options(&self) -> TextRenderOptions<'static> {
+        TextRenderOptions {
+            parse_rich: false,
+            rich_size_clamp: None,
+            locale_override: self.current_locale_override(),
+        }
+    }
+
+    fn is_line_expanded_to_source(
+        &self,
+        line_idx: usize,
+        cur_line_idx: usize,
+        sel_range: Option<(usize, usize)>,
+    ) -> bool {
+        if !self.rich_preview || line_idx == cur_line_idx {
+            return true;
+        }
+        if let Some((ss, se)) = sel_range {
+            let line_start = self.view_line_start_char(line_idx);
+            let line_end = line_start + self.view_line_char_len(line_idx);
+            if se > line_start && ss <= line_end {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn line_render_options(
+        &self,
+        line_idx: usize,
+        cur_line_idx: usize,
+        sel_range: Option<(usize, usize)>,
+    ) -> TextRenderOptions<'static> {
+        let locale_override = self.current_locale_override();
+        let parse_rich = !self.is_line_expanded_to_source(line_idx, cur_line_idx, sel_range);
+        TextRenderOptions {
+            parse_rich,
+            rich_size_clamp: if parse_rich {
+                Some(RICH_PREVIEW_SIZE_CLAMP)
+            } else {
+                None
+            },
+            locale_override,
+        }
+    }
+
+    fn edit_projected_single_line(
+        &mut self,
+        line_idx: usize,
+        start_col: usize,
+        end_col: usize,
+        replacement: &str,
+        new_cursor_col_after: usize,
+    ) -> bool {
+        let Some(target_lang) = self.current_display_language() else {
+            return false;
+        };
+        let Some(proj) = self
+            .projected_cache
+            .as_ref()
+            .and_then(|c| c.lines.get(line_idx))
+            .map(|e| e.proj.clone())
+        else {
+            return false;
+        };
+        let raw_line = self.line_text_no_newline(line_idx);
+        let raw_len = raw_line.chars().count();
+        let line_raw_start = self.rope.line_to_char(line_idx);
+
+        if !proj.is_localizable {
+            self.push_undo_checkpoint();
+            self.rope
+                .remove((line_raw_start + start_col)..(line_raw_start + end_col));
+            if !replacement.is_empty() {
+                self.rope.insert(line_raw_start + start_col, replacement);
+            }
+            self.toolbar_notice = None;
+            self.bump_rev();
+            self.rebuild_projected_cache();
+            if replacement.contains('\n') {
+                let raw_pos = line_raw_start + start_col + replacement.chars().count();
+                let new_line = self.rope.char_to_line(raw_pos.min(self.rope.len_chars()));
+                let new_col = raw_pos.saturating_sub(self.rope.line_to_char(new_line));
+                self.cursor = self.view_line_col_to_char(new_line, new_col);
+            } else {
+                self.cursor = self.view_line_col_to_char(line_idx, new_cursor_col_after);
+            }
+            self.anchor = None;
+            self.preferred_col = None;
+            self.caret_clock = 0.0;
+            self.recompute_find_matches();
+            self.need_ensure_cursor_x = true;
+            let cur_line = self.view_char_to_line_col(self.cursor).0;
+            self.ensure_line_visible(cur_line);
+            return true;
+        }
+
+        let view_len = proj.view_text.chars().count();
+        let q_open = proj.raw_prefix_chars;
+        let suffix_len = proj.raw_suffix_end_char - proj.raw_suffix_start_char;
+        let q_close = view_len.saturating_sub(suffix_len + 1);
+        let has_nl = replacement.contains('\n') || replacement.contains('\r');
+
+        // 1. 前缀区编辑（引号前）
+        if end_col <= q_open {
+            if has_nl && !(start_col == 0 && end_col == 0) {
+                self.toolbar_notice =
+                    Some("单语言视图不支持在台词行内部换行，请切换到「全部源码」".into());
+                return false;
+            }
+            if replacement.contains('"') {
+                self.toolbar_notice =
+                    Some("单语言视图禁止在行首前缀插入引号，请切换到「全部源码」".into());
+                return false;
+            }
+            self.push_undo_checkpoint();
+            self.rope
+                .remove((line_raw_start + start_col)..(line_raw_start + end_col));
+            if !replacement.is_empty() {
+                self.rope.insert(line_raw_start + start_col, replacement);
+            }
+            self.toolbar_notice = None;
+            self.bump_rev();
+            self.rebuild_projected_cache();
+            if has_nl {
+                let raw_pos = line_raw_start + start_col + replacement.chars().count();
+                let new_line = self.rope.char_to_line(raw_pos.min(self.rope.len_chars()));
+                let new_col = raw_pos.saturating_sub(self.rope.line_to_char(new_line));
+                self.cursor = self.view_line_col_to_char(new_line, new_col);
+            } else {
+                self.cursor = self.view_line_col_to_char(line_idx, new_cursor_col_after);
+            }
+            self.anchor = None;
+            self.preferred_col = None;
+            self.caret_clock = 0.0;
+            self.recompute_find_matches();
+            self.need_ensure_cursor_x = true;
+            let cur_line = self.view_char_to_line_col(self.cursor).0;
+            self.ensure_line_visible(cur_line);
+            return true;
+        }
+
+        // 2. 后缀区编辑（闭合引号之后）
+        if start_col >= q_close + 1 {
+            if has_nl && !(start_col == view_len && end_col == view_len) {
+                self.toolbar_notice =
+                    Some("单语言视图不支持在台词行内部换行，请切换到「全部源码」".into());
+                return false;
+            }
+            if replacement.contains('"') {
+                self.toolbar_notice =
+                    Some("单语言视图禁止在行尾参数插入引号，请切换到「全部源码」".into());
+                return false;
+            }
+            let rel_s = start_col - (q_close + 1);
+            let rel_e = end_col - (q_close + 1);
+            let raw_s = line_raw_start + proj.raw_suffix_start_char + rel_s;
+            let raw_e = line_raw_start + proj.raw_suffix_start_char + rel_e;
+            self.push_undo_checkpoint();
+            self.rope.remove(raw_s..raw_e);
+            if !replacement.is_empty() {
+                self.rope.insert(raw_s, replacement);
+            }
+            self.toolbar_notice = None;
+            self.bump_rev();
+            self.rebuild_projected_cache();
+            if has_nl {
+                let raw_pos = raw_s + replacement.chars().count();
+                let new_line = self.rope.char_to_line(raw_pos.min(self.rope.len_chars()));
+                let new_col = raw_pos.saturating_sub(self.rope.line_to_char(new_line));
+                self.cursor = self.view_line_col_to_char(new_line, new_col);
+            } else {
+                self.cursor = self.view_line_col_to_char(line_idx, new_cursor_col_after);
+            }
+            self.anchor = None;
+            self.preferred_col = None;
+            self.caret_clock = 0.0;
+            self.recompute_find_matches();
+            self.need_ensure_cursor_x = true;
+            let cur_line = self.view_char_to_line_col(self.cursor).0;
+            self.ensure_line_visible(cur_line);
+            return true;
+        }
+
+        // 3. 目标语种译文内部编辑（含 missing_target 占位 "" 内部）
+        if let Some(vr) = proj.target_content_view_chars.clone() {
+            if start_col >= vr.start && end_col <= vr.end {
+                if has_nl {
+                    self.toolbar_notice = Some("多语言文本不能包含换行符".into());
+                    return false;
+                }
+                let old_chars: Vec<char> = proj
+                    .view_text
+                    .chars()
+                    .skip(vr.start)
+                    .take(vr.end - vr.start)
+                    .collect();
+                let rel_s = start_col - vr.start;
+                let rel_e = end_col - vr.start;
+                let mut new_val = String::new();
+                for ch in &old_chars[..rel_s] {
+                    new_val.push(*ch);
+                }
+                new_val.push_str(replacement);
+                for ch in &old_chars[rel_e..] {
+                    new_val.push(*ch);
+                }
+
+                match replace_line_localized_value(
+                    &raw_line,
+                    target_lang,
+                    self.default_script_language,
+                    &new_val,
+                ) {
+                    Ok(updated_raw_line) => {
+                        self.push_undo_checkpoint();
+                        self.rope
+                            .remove(line_raw_start..(line_raw_start + raw_len));
+                        self.rope.insert(line_raw_start, &updated_raw_line);
+                        self.toolbar_notice = None;
+                        self.bump_rev();
+                        self.rebuild_projected_cache();
+                        self.cursor = self.view_line_col_to_char(line_idx, new_cursor_col_after);
+                        self.anchor = None;
+                        self.preferred_col = None;
+                        self.caret_clock = 0.0;
+                        self.recompute_find_matches();
+                        self.need_ensure_cursor_x = true;
+                        self.ensure_line_visible(line_idx);
+                        return true;
+                    }
+                    Err(err_msg) => {
+                        self.toolbar_notice = Some(err_msg);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // 4. 整行删除/清空
+        if start_col == 0 && end_col == view_len && replacement.is_empty() {
+            self.push_undo_checkpoint();
+            self.rope
+                .remove(line_raw_start..(line_raw_start + raw_len));
+            self.toolbar_notice = None;
+            self.bump_rev();
+            self.rebuild_projected_cache();
+            self.cursor = self.view_line_col_to_char(line_idx, 0);
+            self.anchor = None;
+            self.preferred_col = None;
+            self.caret_clock = 0.0;
+            self.recompute_find_matches();
+            self.need_ensure_cursor_x = true;
+            return true;
+        }
+
+        // 5. 边界/未标注行保护拦截
+        if proj.target_content_view_chars.is_none()
+            && start_col >= q_open + 1
+            && end_col <= q_close
+        {
+            self.toolbar_notice =
+                Some("该行尚未标注多语言标签，请切到默认语言或「全部源码」编辑".into());
+        } else {
+            self.toolbar_notice =
+                Some("单语言视图已锁定引号边界，跨区修改请切换到「全部源码」".into());
+        }
+        false
+    }
+
+    fn delete_selection_projected(&mut self) -> bool {
+        let Some((sel_s, sel_e)) = self.selection_range() else {
+            return true;
+        };
+        let (start_line, start_col) = self.view_char_to_line_col(sel_s);
+        let (end_line, end_col) = self.view_char_to_line_col(sel_e);
+        if start_line == end_line {
+            return self.edit_projected_single_line(start_line, start_col, end_col, "", start_col);
+        }
+
+        let end_view_len = self.view_line_char_len(end_line);
+        let whole_lines = start_col == 0 && (end_col == 0 || end_col == end_view_len);
+        let both_non_localizable = self.projected_cache.as_ref().is_some_and(|c| {
+            let s_loc = c.lines.get(start_line).is_some_and(|e| e.proj.is_localizable);
+            let e_loc = c.lines.get(end_line).is_some_and(|e| e.proj.is_localizable);
+            !s_loc && !e_loc
+        });
+
+        if !whole_lines && !both_non_localizable {
+            self.toolbar_notice =
+                Some("跨行选区包含局部多语言台词，请整行选择或切换到「全部源码」".into());
+            return false;
+        }
+
+        let raw_s = if start_col == 0 {
+            self.rope.line_to_char(start_line)
+        } else {
+            self.rope.line_to_char(start_line) + start_col
+        };
+        let raw_e = if end_col == 0 {
+            self.rope.line_to_char(end_line)
+        } else if whole_lines {
+            self.rope.line_to_char(end_line) + self.line_text_no_newline(end_line).chars().count()
+        } else {
+            self.rope.line_to_char(end_line) + end_col
+        };
+
+        self.push_undo_checkpoint();
+        self.rope.remove(raw_s..raw_e);
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.rebuild_projected_cache();
+        self.cursor = self.view_line_col_to_char(start_line, start_col);
+        self.anchor = None;
+        self.preferred_col = None;
+        self.caret_clock = 0.0;
+        self.need_ensure_cursor_x = true;
+        true
+    }
+
+    fn insert_text_projected(&mut self, clean: &str) {
+        if let Some((sel_s, sel_e)) = self.selection_range() {
+            let (start_line, start_col) = self.view_char_to_line_col(sel_s);
+            let (end_line, end_col) = self.view_char_to_line_col(sel_e);
+            if start_line == end_line {
+                let new_col = start_col + clean.chars().count();
+                self.edit_projected_single_line(start_line, start_col, end_col, clean, new_col);
+                return;
+            }
+            if !self.delete_selection_projected() {
+                return;
+            }
+        }
+        let (line_idx, col) = self.view_char_to_line_col(self.cursor);
+        let new_col = col + clean.chars().count();
+        self.edit_projected_single_line(line_idx, col, col, clean, new_col);
+    }
+
+    fn insert_newline_projected(&mut self) {
+        if self.selection_range().is_some() && !self.delete_selection_projected() {
+            return;
+        }
+        let (line_idx, col) = self.view_char_to_line_col(self.cursor);
+        let Some(proj) = self
+            .projected_cache
+            .as_ref()
+            .and_then(|c| c.lines.get(line_idx))
+            .map(|e| e.proj.clone())
+        else {
+            return;
+        };
+        let raw_line = self.line_text_no_newline(line_idx);
+        let view_len = proj.view_text.chars().count();
+
+        if !proj.is_localizable {
+            let before_chars: String = raw_line.chars().take(col).collect();
+            let mut indent = leading_spaces(&before_chars);
+            if before_chars.trim_end().ends_with(':') {
+                indent += 4;
+            }
+            let ins = format!("\n{}", " ".repeat(indent));
+            self.edit_projected_single_line(line_idx, col, col, &ins, col);
+            return;
+        }
+
+        if col == 0 {
+            self.edit_projected_single_line(line_idx, 0, 0, "\n", 0);
+        } else if col == view_len {
+            let mut indent = leading_spaces(&raw_line);
+            if raw_line.trim_end().ends_with(':') {
+                indent += 4;
+            }
+            let ins = format!("\n{}", " ".repeat(indent));
+            self.edit_projected_single_line(line_idx, view_len, view_len, &ins, view_len);
+        } else {
+            self.toolbar_notice =
+                Some("单语言视图不支持在台词行内部换行，请切换到「全部源码」".into());
+        }
+    }
+
+    fn backspace_projected(&mut self) {
+        if self.selection_range().is_some() {
+            if self.delete_selection_projected() {
+                self.recompute_find_matches();
+            }
+            return;
+        }
+        let (line_idx, col) = self.view_char_to_line_col(self.cursor);
+        if col > 0 {
+            self.edit_projected_single_line(line_idx, col - 1, col, "", col - 1);
+            return;
+        }
+        if line_idx == 0 {
+            return;
+        }
+        self.merge_with_prev_line_projected(line_idx);
+    }
+
+    fn delete_forward_projected(&mut self) {
+        if self.selection_range().is_some() {
+            if self.delete_selection_projected() {
+                self.recompute_find_matches();
+            }
+            return;
+        }
+        let (line_idx, col) = self.view_char_to_line_col(self.cursor);
+        let view_len = self.view_line_char_len(line_idx);
+        if col < view_len {
+            self.edit_projected_single_line(line_idx, col, col + 1, "", col);
+            return;
+        }
+        if line_idx + 1 >= self.rope.len_lines() {
+            return;
+        }
+        self.merge_with_prev_line_projected(line_idx + 1);
+    }
+
+    fn merge_with_prev_line_projected(&mut self, line_idx: usize) {
+        let prev_idx = line_idx - 1;
+        let prev_empty = self.line_text_no_newline(prev_idx).is_empty();
+        let cur_empty = self.line_text_no_newline(line_idx).is_empty();
+        let both_non_localizable = self.projected_cache.as_ref().is_some_and(|c| {
+            let p_loc = c.lines.get(prev_idx).is_some_and(|e| e.proj.is_localizable);
+            let c_loc = c.lines.get(line_idx).is_some_and(|e| e.proj.is_localizable);
+            !p_loc && !c_loc
+        });
+        if !prev_empty && !cur_empty && !both_non_localizable {
+            self.toolbar_notice =
+                Some("单语言视图禁止跨行合并台词，请切换到「全部源码」".into());
+            return;
+        }
+
+        let prev_view_len = self.view_line_char_len(prev_idx);
+        let line_start = self.rope.line_to_char(line_idx);
+        if line_start == 0 {
+            return;
+        }
+        self.push_undo_checkpoint();
+        self.rope.remove((line_start - 1)..line_start);
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.rebuild_projected_cache();
+        self.cursor = self.view_line_col_to_char(prev_idx, prev_view_len);
+        self.anchor = None;
+        self.preferred_col = None;
+        self.caret_clock = 0.0;
+        self.recompute_find_matches();
+        self.need_ensure_cursor_x = true;
+        self.ensure_line_visible(prev_idx);
+    }
+
+    fn max_scroll_y(&self) -> f32 {
+        let content_h = self.line_count() as f32 * LINE_HEIGHT + TEXT_PAD_Y * 2.0;
+        let reserve_h = if self.max_scroll_x() > 1.0 {
+            HSCROLL_HEIGHT
+        } else {
+            0.0
+        };
+        let content_rh = (self.last_rect[3] - TOOLBAR_H).max(0.0);
+        let view_h = (content_rh - reserve_h).max(LINE_HEIGHT * 4.0);
+        (content_h - view_h).max(0.0)
+    }
+
+    pub fn max_scroll_x(&self) -> f32 {
+        let view_w = (self.last_rect[2] - GUTTER_WIDTH - TEXT_PAD_X * 2.0 - 12.0).max(40.0);
+        (self.content_max_width + 48.0 - view_w).max(0.0)
+    }
+
+    fn ensure_max_width_measured(&mut self, text: &mut TextEngine, pixel_scale: [f32; 2]) {
+        if self.measured_max_width_rev == self.current_rev {
+            return;
+        }
+        self.measured_max_width_rev = self.current_rev;
+        let (cur_line_1, _) = self.cursor_line_col();
+        let cur_line_idx = cur_line_1 - 1;
+        let sel_range = self.selection_range();
+
+        // O(N) 粗估挑出当前投影下字符加权最长的 8 行再精确测量，万行脚本也只需 <0.1ms
+        let total_lines = self.rope.len_lines();
+        let mut top: Vec<(usize, usize)> = Vec::with_capacity(9);
+        for line_idx in 0..total_lines {
+            let line = self.view_line_text_no_newline(line_idx);
+            let mut weight = 0usize;
+            for ch in line.chars() {
+                weight += if (ch as u32) >= 0x80 { 2 } else { 1 };
+            }
+            if top.len() < 8 || top.last().is_some_and(|&(w, _)| weight > w) {
+                top.push((weight, line_idx));
+                top.sort_by(|a, b| b.0.cmp(&a.0));
+                if top.len() > 8 {
+                    top.pop();
+                }
+            }
+        }
+        let mut max_w = 0.0f32;
+        for (_, idx) in top {
+            let s = self.view_line_text_no_newline(idx);
+            if !s.is_empty() {
+                let opts = self.line_render_options(idx, cur_line_idx, sel_range);
+                let w = text.measure_text_width_with_opts(
+                    &s,
+                    FONT_CODE,
+                    CODE_FONT_SIZE,
+                    pixel_scale,
+                    opts,
+                );
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+        }
+        self.content_max_width = max_w;
+    }
+
+    fn ensure_line_visible(&mut self, line_idx: usize) {
+        let reserve_h = if self.max_scroll_x() > 1.0 {
+            HSCROLL_HEIGHT
+        } else {
+            0.0
+        };
+        let content_rh = (self.last_rect[3] - TOOLBAR_H).max(0.0);
+        let view_h = (content_rh - reserve_h).max(0.0);
+        if view_h <= LINE_HEIGHT {
+            self.need_ensure_cursor_y = true;
+            return;
+        }
+        let top = line_idx as f32 * LINE_HEIGHT;
+        let bot = top + LINE_HEIGHT;
+        if top < self.scroll_y {
+            self.scroll_y = top.max(0.0);
+        } else if bot > self.scroll_y + view_h - TEXT_PAD_Y * 2.0 {
+            self.scroll_y = (bot - (view_h - TEXT_PAD_Y * 2.0)).clamp(0.0, self.max_scroll_y());
+        }
+    }
+}
+
+/// 解析 `.rpy` `voice "..."` / `voice '...'` 以及 `.sks` `voice <id>` 语句中的语音路径（忽略注释与 `voice sustain`）。
+pub fn extract_voice_path(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("voice")?;
+    let first = rest.chars().next()?;
+    if !first.is_whitespace() {
+        return None;
+    }
+    let after_ws = rest.trim_start();
+    let quote = after_ws.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in after_ws[quote.len_utf8()..].chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                let trimmed_out = out.trim();
+                return if trimmed_out.is_empty() {
+                    None
+                } else {
+                    Some(trimmed_out.to_string())
+                };
+            }
+            out.push(ch);
+        }
+        return None;
+    }
+    // SKS 无引号语音标识：`voice ch1_001`（忽略 `voice sustain` 与注释）
+    let before_comment = after_ws
+        .split("//")
+        .next()
+        .unwrap_or(after_ws)
+        .split('#')
+        .next()
+        .unwrap_or(after_ws)
+        .trim();
+    let tok = before_comment.split_whitespace().next()?;
+    if tok.is_empty() || tok.eq_ignore_ascii_case("sustain") {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
+fn leading_spaces(s: &str) -> usize {
+    s.chars().take_while(|&c| c == ' ').count()
+}
+
+fn char_word_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_ascii_alphanumeric() || c == '_' {
+        1
+    } else if c as u32 >= 0x4E00 {
+        2
+    } else {
+        3
+    }
+}
+
+fn measure_prefix(
+    line: &str,
+    char_count: usize,
+    text: &mut TextEngine,
+    pixel_scale: [f32; 2],
+    opts: TextRenderOptions<'_>,
+) -> f32 {
+    if char_count == 0 {
+        return 0.0;
+    }
+    let byte_end = line
+        .char_indices()
+        .nth(char_count)
+        .map(|(b, _)| b)
+        .unwrap_or(line.len());
+    text.measure_text_width_with_opts(&line[..byte_end], FONT_CODE, CODE_FONT_SIZE, pixel_scale, opts)
+}
+
+fn point_in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
+    r[2] > 0.0 && r[3] > 0.0 && x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+}
+
+fn push_quad(
+    cmds: &mut Vec<UiDrawCommand>,
+    rect: [f32; 4],
+    color: [f32; 4],
+    border_color: [f32; 4],
+    border_width: f32,
+    radius: f32,
+) {
+    cmds.push(UiDrawCommand::Quad {
+        rect,
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color,
+        border_color,
+        border_width,
+        radius,
+        texture: Option::<TextureKey>::None,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_text(
+    cmds: &mut Vec<UiDrawCommand>,
+    text: &mut TextEngine,
+    content: &str,
+    rect: [f32; 4],
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    align: &str,
+    color: [f32; 4],
+    pixel_scale: [f32; 2],
+) {
+    push_text_with_opts(
+        cmds,
+        text,
+        content,
+        rect,
+        font_family,
+        font_size,
+        font_weight,
+        align,
+        color,
+        pixel_scale,
+        TextRenderOptions::plain(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_text_with_opts(
+    cmds: &mut Vec<UiDrawCommand>,
+    text: &mut TextEngine,
+    content: &str,
+    rect: [f32; 4],
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    align: &str,
+    color: [f32; 4],
+    pixel_scale: [f32; 2],
+    opts: TextRenderOptions<'_>,
+) {
+    if content.is_empty() || rect[2] <= 1.0 || rect[3] <= 1.0 {
+        return;
+    }
+    let glyphs = text.layout_text_with_opts(
+        content,
+        rect,
+        [0.0; 4],
+        font_family,
+        font_size,
+        font_weight,
+        LINE_HEIGHT,
+        0.0,
+        align,
+        color,
+        None,
+        None,
+        true,
+        true,
+        pixel_scale,
+        opts,
+    );
+    if !glyphs.is_empty() {
+        cmds.push(UiDrawCommand::GlyphRun { glyphs });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpy_editor_edit_selection_undo_redo_indent_find_insert_and_save() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_code_editor_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("ch1.rpy");
+        fs::write(
+            &file,
+            "label start:\n    scene bg library\n    y \"夜半十一点。\"\n",
+        )
+        .unwrap();
+
+        let mut ed = RpyCodeEditor::new();
+        ed.open_file(file.clone(), "codes/ch1.rpy".into()).unwrap();
+        assert!(!ed.is_dirty());
+        assert_eq!(ed.line_count(), 4);
+
+        // 跳转行并从舞台调试器插入 .rpy 指令（自动保持 4 空格缩进）
+        ed.goto_line(2);
+        let inserted_line = ed.insert_rpy_snippet("show hero base smile with dissolve");
+        assert_eq!(inserted_line, 3);
+        assert!(ed.is_dirty());
+        assert!(ed.text().contains("    show hero base smile with dissolve\n"));
+
+        // 撤销 / 重做
+        assert!(ed.undo());
+        assert!(!ed.text().contains("show hero base smile with dissolve"));
+        assert!(!ed.is_dirty());
+        assert!(ed.redo());
+        assert!(ed.text().contains("show hero base smile with dissolve"));
+        assert!(ed.is_dirty());
+
+        // 选区 + Tab / Shift+Tab 缩进与反缩进
+        ed.goto_line(3);
+        ed.indent_or_unindent(false);
+        assert!(ed.text().contains("        show hero base smile with dissolve"));
+        ed.indent_or_unindent(true);
+        assert!(ed.text().contains("    show hero base smile with dissolve"));
+
+        // 全选 + 复制文本验证
+        ed.select_all();
+        assert_eq!(ed.selected_text().unwrap(), ed.text());
+
+        // 页内查找 (Cmd+F)
+        ed.open_find();
+        ed.set_find_query("hero".into());
+        assert_eq!(ed.find_match_count(), 1);
+        assert!(ed.find_next());
+
+        // 语法高亮验证
+        let spans = syntax::highlight_rpy_line("    show hero base smile with dissolve # 注释");
+        assert!(spans.iter().any(|s| s.kind == syntax::TokenKind::Directive));
+        assert!(spans.iter().any(|s| s.kind == syntax::TokenKind::IdentifierGold));
+        assert!(spans.iter().any(|s| s.kind == syntax::TokenKind::Comment));
+
+        // 保存落盘并清除脏标记
+        assert!(ed.save().unwrap());
+        assert!(!ed.is_dirty());
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("    show hero base smile with dissolve"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn insert_script_snippet_respects_sks_zero_indent_and_rpy_four_spaces() {
+        let mut sks_ed = RpyCodeEditor::new();
+        sks_ed.load_from_str(
+            None,
+            Some("GameScript/labels/start.sks".into()),
+            "label start\n\nscene sky with diss\n",
+        );
+        // 1. 在 `label start` 后插入应为 0 缩进
+        sks_ed.goto_line(1);
+        let l1 = sks_ed.insert_script_snippet("x at pose1");
+        assert_eq!(l1, 2);
+        assert!(sks_ed.text().contains("label start\nx at pose1\n"));
+
+        // 2. 在空行插入同样保持 0 缩进（不套用 max(4)）
+        sks_ed.goto_line(3);
+        let l2 = sks_ed.insert_script_snippet("play bgm \"theme.ogg\"");
+        assert_eq!(l2, 3);
+        assert!(sks_ed.text().contains("\nplay bgm \"theme.ogg\"\n"));
+        assert!(!sks_ed.text().contains("    play bgm"));
+
+        // 3. `.rpy` 文件保持冒号后 +4 与空行默认 4 空格缩进
+        let mut rpy_ed = RpyCodeEditor::new();
+        rpy_ed.load_from_str(
+            None,
+            Some("codes/script.rpy".into()),
+            "label start:\n\n    return\n",
+        );
+        rpy_ed.goto_line(1);
+        let rl1 = rpy_ed.insert_script_snippet("scene sky with dissolve");
+        assert_eq!(rl1, 2);
+        assert!(rpy_ed.text().contains("label start:\n    scene sky with dissolve\n"));
+
+        rpy_ed.goto_line(3);
+        let rl2 = rpy_ed.insert_rpy_snippet("show x at center");
+        assert_eq!(rl2, 3);
+        assert!(rpy_ed.text().contains("\n    show x at center\n"));
+    }
+
+    #[test]
+    fn rpy_editor_voice_play_button_and_horizontal_scroll() {
+        assert_eq!(
+            extract_voice_path("    voice \"assets/voice/cp1_001.ogg\""),
+            Some("assets/voice/cp1_001.ogg".into())
+        );
+        assert_eq!(
+            extract_voice_path("    voice 'assets/voice/cp1_002.ogg'"),
+            Some("assets/voice/cp1_002.ogg".into())
+        );
+        assert_eq!(extract_voice_path("    voice sustain"), None);
+        assert_eq!(extract_voice_path("    # voice \"ignored.ogg\""), None);
+
+        let mut text = TextEngine::new();
+        let mut ed = RpyCodeEditor::new();
+        ed.load_from_str(
+            None,
+            Some("codes/ch1.rpy".into()),
+            "label start:\n    voice \"assets/voice/cp1_001.ogg\"\n    \"这是一句非常非常非常非常非常非常非常非常长、一定会超出右侧编辑器视口边界的剧本台词。\"\n",
+        );
+        let rect = [0.0, 0.0, 320.0, 240.0];
+        let _ = ed.render(rect, Some(2), &mut text, [1.0, 1.0]);
+        assert!(
+            ed.max_scroll_x() > 100.0,
+            "超长行应计算出可向右滚动距离: {}",
+            ed.max_scroll_x()
+        );
+
+        // 1. 点击第 2 行左侧 voice 播放按钮应发出 PlayVoice 而非 JumpToLine
+        let (btn_r, _) = ed.voice_hits.first().expect("应记录 voice 播放按钮命中区").clone();
+        let (consumed, evs) = ed.on_pointer_down(
+            btn_r[0] + btn_r[2] * 0.5,
+            btn_r[1] + btn_r[3] * 0.5,
+            &mut text,
+            [1.0, 1.0],
+        );
+        assert!(consumed);
+        assert_eq!(evs, vec![EditorEvent::PlayVoice("assets/voice/cp1_001.ogg".into())]);
+
+        // 2. 横向滚动应增加 scroll_x，且按 End 键到超长行末尾时自动横向跟随
+        ed.on_scroll_xy(-2.0, 0.0);
+        assert!(ed.scroll_x() > 50.0, "横向滚轮应向右滚动: {}", ed.scroll_x());
+
+        ed.scroll_x = 0.0;
+        ed.focused = true;
+        ed.goto_line(3);
+        let _ = ed.on_key(AppKey::End, AppModifiers::default());
+        let _ = ed.render(rect, Some(2), &mut text, [1.0, 1.0]);
+        assert!(
+            ed.scroll_x() > 80.0,
+            "按 End 移到超长行末尾后应自动向右滚动使光标可见: {}",
+            ed.scroll_x()
+        );
+    }
+
+    #[test]
+    fn sks_syntax_highlight_and_unquoted_voice_extraction() {
+        assert_eq!(
+            extract_voice_path("    voice ch1_001 // 旁白"),
+            Some("ch1_001".into())
+        );
+        assert_eq!(extract_voice_path("// voice ignored"), None);
+
+        let spans = syntax::highlight_script_line(
+            Some("labels/start.sks"),
+            "yk [happy,0.3,sad] \"你好\" with pixel // 注释",
+        );
+        assert!(spans.iter().any(|s| s.kind == syntax::TokenKind::IdentifierGold));
+        assert!(spans.iter().any(|s| s.kind == syntax::TokenKind::PythonDollar));
+        assert!(spans.iter().any(|s| s.kind == syntax::TokenKind::StringLit));
+        assert!(spans.iter().any(|s| s.kind == syntax::TokenKind::Directive));
+        assert!(spans.iter().any(|s| s.kind == syntax::TokenKind::Comment));
+    }
+
+    fn rel_luminance(rgb: [f32; 4]) -> f32 {
+        fn lin(c: f32) -> f32 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+    }
+
+    #[test]
+    fn theme_defaults_to_dark_and_light_palette_uses_warm_ivory_and_sharp_corners() {
+        let mut text = TextEngine::new();
+        let mut ed = RpyCodeEditor::new();
+        assert_eq!(ed.theme(), EditorTheme::Dark);
+
+        ed.load_from_str(
+            None,
+            Some("codes/ch1.rpy".into()),
+            "label start:\n    voice \"assets/voice/cp1_001.ogg\"\n    $ flag = True\n    y \"你好，这是一行足够长用来触发横向与纵向滚动条的测试台词内容，确保滚动条锐利直角也能被检查到。\" # 注释\n",
+        );
+        ed.focused = true;
+        ed.goto_line(1);
+        let rect = [0.0, 0.0, 420.0, 64.0];
+
+        // 默认深色主题：背景为 #1f1f1f
+        let dark_cmds = ed.render(rect, Some(2), &mut text, [1.0, 1.0]);
+        let dark_bg = dark_cmds
+            .iter()
+            .find_map(|c| match c {
+                UiDrawCommand::Quad { rect: r, color, .. } if *r == rect => Some(*color),
+                _ => None,
+            })
+            .expect("应绘制编辑器背景 Quad");
+        assert_eq!(dark_bg, [0.122, 0.122, 0.125, 1.0]);
+        assert!(palette(EditorTheme::Dark).corner_radius > 0.0);
+
+        // 切换为浅色（暖象牙纸 + 莫兰迪矿物青 + 0px 锐利直角）主题
+        ed.set_theme(EditorTheme::Light);
+        assert_eq!(ed.theme(), EditorTheme::Light);
+        ed.open_find();
+        ed.set_find_query("flag".into());
+        ed.find_focused = false;
+        ed.ime_preedit = "nihao".into();
+        let light_cmds = ed.render(rect, Some(2), &mut text, [1.0, 1.0]);
+
+        let light_pal = palette(EditorTheme::Light);
+        assert_eq!(light_pal.corner_radius, 0.0);
+        assert_eq!(light_pal.bg, rgba(0xFA, 0xF8, 0xF2, 1.0));
+
+        let light_bg = light_cmds
+            .iter()
+            .find_map(|c| match c {
+                UiDrawCommand::Quad { rect: r, color, .. } if *r == rect => Some(*color),
+                _ => None,
+            })
+            .expect("浅色模式应绘制背景 Quad");
+        assert_eq!(light_bg, light_pal.bg);
+
+        // 浅色模式下所有 Quad（查找条、查找按钮、voice 按钮、IME 底框、滚动条等）均为 0px 直角
+        assert!(light_cmds.iter().all(|c| match c {
+            UiDrawCommand::Quad { radius, .. } => *radius == 0.0,
+            _ => true,
+        }));
+
+        // 当前行高亮为 #E9F0EF，执行行高亮为 #E2EFF1
+        let has_cur_line = light_cmds.iter().any(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { color, .. } if *color == light_pal.cur_line
+            )
+        });
+        let has_exec_line = light_cmds.iter().any(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { color, .. } if *color == light_pal.exec_line
+            )
+        });
+        assert!(has_cur_line, "浅色模式应绘制柔和冷青当前行高亮");
+        assert!(has_exec_line, "浅色模式应绘制矿物青浅底执行行高亮");
+        assert!(light_pal.cur_line[2] > light_pal.cur_line[0] && light_pal.cur_line[1] > light_pal.cur_line[0]);
+        assert!(light_pal.exec_line[2] > light_pal.exec_line[0] && light_pal.exec_line[1] > light_pal.exec_line[0]);
+
+        // TokenKind::color() 兼容保持 Dark；color_for(Light) 全部变体在 #FAF8F2 暖象牙底对比度 >= 4.5
+        let bg_lum = rel_luminance(light_pal.bg);
+        let all_kinds = [
+            syntax::TokenKind::Plain,
+            syntax::TokenKind::Keyword,
+            syntax::TokenKind::Directive,
+            syntax::TokenKind::StringLit,
+            syntax::TokenKind::Comment,
+            syntax::TokenKind::Number,
+            syntax::TokenKind::IdentifierGold,
+            syntax::TokenKind::PythonDollar,
+        ];
+        for kind in all_kinds {
+            assert_eq!(kind.color(), kind.color_for(EditorTheme::Dark));
+            let c = kind.color_for(EditorTheme::Light);
+            let contrast = (bg_lum + 0.05) / (rel_luminance(c) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "{kind:?} 在暖象牙底 #FAF8F2 上的对比度应 >= 4.5，实际 {contrast:.2}"
+            );
+        }
+    }
+
+    fn count_glyphs_in_code_body(cmds: &[UiDrawCommand], body_min_y: f32) -> usize {
+        cmds.iter()
+            .filter_map(|c| match c {
+                UiDrawCommand::GlyphRun { glyphs } => Some(
+                    glyphs
+                        .iter()
+                        .filter(|g| g.rect[1] >= body_min_y && g.rect[0] >= GUTTER_WIDTH)
+                        .count(),
+                ),
+                _ => None,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn rich_preview_defaults_off_renders_literal_tags_and_expands_cursor_line_when_enabled() {
+        let mut text = TextEngine::new();
+        let mut ed = RpyCodeEditor::new();
+        assert!(!ed.rich_preview(), "富文本预览必须默认关闭");
+
+        ed.load_from_str(
+            None,
+            Some("labels/ch1.sks".into()),
+            "label start\nnan \"/zhs [size=1.3]放大[／size]/\"\n",
+        );
+        ed.focused = true;
+        ed.goto_line(1);
+        let rect = [0.0, 0.0, 640.0, 200.0];
+
+        // 1. 默认关闭：源码直出，[size=1.3] 与 [／size] 原样绘制，且语法着色将标签染色为 PythonDollar
+        let plain_spans = syntax::highlight_script_line_with_rich_tags(
+            Some("labels/ch1.sks"),
+            "nan \"[size=1.3]放大[／size]\"",
+            true,
+        );
+        assert!(plain_spans
+            .iter()
+            .any(|s| s.kind == syntax::TokenKind::PythonDollar));
+        assert!(plain_spans
+            .iter()
+            .any(|s| s.kind == syntax::TokenKind::StringLit));
+
+        let cmds_off = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        // 验证顶部 28px 工具栏底色 #F4F1E8 与底部 1px #2B453F 分割线存在
+        assert!(cmds_off.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect: r, color, radius, .. }
+                if *r == [0.0, 0.0, 640.0, TOOLBAR_H] && *color == TOOLBAR_BG && *radius == 0.0
+        )));
+        assert!(cmds_off.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect: r, color, .. }
+                if *r == [0.0, TOOLBAR_H - 1.0, 640.0, 1.0] && *color == TOOLBAR_DIVIDER
+        )));
+        let glyphs_off = count_glyphs_in_code_body(&cmds_off, TOOLBAR_H);
+
+        // 点击工具栏左侧「富文本: 关」开关 -> 开启富文本预览
+        let toggle_r = ed.rich_toggle_rect;
+        let (consumed, _) = ed.on_pointer_down(
+            toggle_r[0] + toggle_r[2] * 0.5,
+            toggle_r[1] + toggle_r[3] * 0.5,
+            &mut text,
+            [1.0, 1.0],
+        );
+        assert!(consumed);
+        assert!(ed.rich_preview());
+
+        // 2. 开启后且光标在第 1 行：第 2 行作为非光标行启用安全 Live Preview，隐藏标签并缩放字号
+        let cmds_on_line1 = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        let glyphs_on_line1 = count_glyphs_in_code_body(&cmds_on_line1, TOOLBAR_H);
+        assert!(
+            glyphs_on_line1 < glyphs_off,
+            "开启富文本预览后非光标行应隐藏 [size=1.3][／size] 标签：off={glyphs_off}, on={glyphs_on_line1}"
+        );
+
+        // 3. 光标移至第 2 行：自动展开为源码直出，确保光标与点击命中 100% 对齐
+        ed.goto_line(2);
+        let cmds_on_line2 = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        let glyphs_on_line2 = count_glyphs_in_code_body(&cmds_on_line2, TOOLBAR_H);
+        assert_eq!(
+            glyphs_on_line2, glyphs_off,
+            "光标落在第 2 行时应自动展开为源码直出"
+        );
+    }
+
+    #[test]
+    fn sks_defaults_to_project_language_projection_and_dropdown_prevents_click_through() {
+        let mut text = TextEngine::new();
+        let mut ed = RpyCodeEditor::new();
+        let rect = [0.0, 0.0, 640.0, 260.0];
+
+        // 1. 加载 .rpy 时自动退回 ScriptLangView::All 且隐藏语言下拉触发器
+        ed.load_from_str(None, Some("codes/ch1.rpy".into()), "label start:\n    \"你好\"\n");
+        assert_eq!(ed.lang_view(), ScriptLangView::All);
+        assert_eq!(ed.current_display_language(), None);
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        assert_eq!(ed.lang_dropdown_btn_rect, [0.0; 4]);
+
+        // 2. 加载 .sks 时默认选中项目默认语言 zhs，仅显示简体中文投影，不出现 /zhc /en /jp /ko
+        ed.load_from_str(
+            None,
+            Some("labels/ch1.sks".into()),
+            "label start\nnan \"/zhs 简体你好/ /zhc 繁體妳好/ /en Hello/ /jp こんにちは/ /ko 안녕/\" happy // 注释\n",
+        );
+        assert_eq!(ed.lang_view(), ScriptLangView::Lang("zhs"));
+        assert_eq!(ed.current_display_language(), Some("zhs"));
+        assert_eq!(
+            ed.view_line_text_no_newline(1),
+            "nan \"简体你好\" happy // 注释"
+        );
+        assert!(!ed.view_line_text_no_newline(1).contains("/zhc"));
+        assert!(!ed.view_line_text_no_newline(1).contains("/en"));
+        assert!(!ed.view_line_text_no_newline(1).contains("/jp"));
+        assert!(!ed.view_line_text_no_newline(1).contains("/ko"));
+
+        // 3. 点击语言下拉触发器打开弹层，再点击 English (en) 切换语种；点击外部区域仅收起菜单且零穿透
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        let btn_r = ed.lang_dropdown_btn_rect;
+        assert!(btn_r[2] > 0.0);
+        let (consumed, _) = ed.on_pointer_down(
+            btn_r[0] + btn_r[2] * 0.5,
+            btn_r[1] + btn_r[3] * 0.5,
+            &mut text,
+            [1.0, 1.0],
+        );
+        assert!(consumed);
+        assert!(ed.lang_dropdown_open);
+
+        let cmds_open = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        assert_eq!(ed.lang_option_hits.len(), 6);
+        // 确认下拉框绘制在最后（最后一个 Quad 属于下拉选项或边框）
+        assert!(matches!(cmds_open.last(), Some(UiDrawCommand::GlyphRun { .. } | UiDrawCommand::Quad { .. })));
+
+        // 点击 English (en)
+        let (en_r, _) = ed
+            .lang_option_hits
+            .iter()
+            .find(|(_, v)| *v == ScriptLangView::Lang("en"))
+            .expect("应存在 English (en) 选项")
+            .clone();
+        let (consumed_en, _) = ed.on_pointer_down(
+            en_r[0] + en_r[2] * 0.5,
+            en_r[1] + en_r[3] * 0.5,
+            &mut text,
+            [1.0, 1.0],
+        );
+        assert!(consumed_en);
+        assert!(!ed.lang_dropdown_open);
+        assert_eq!(ed.lang_view(), ScriptLangView::Lang("en"));
+        assert_eq!(
+            ed.view_line_text_no_newline(1),
+            "nan \"Hello\" happy // 注释"
+        );
+
+        // 再打开下拉框，点击代码区空白位置：仅收起菜单且不移动光标/不穿透触发行号跳转
+        ed.goto_line(1);
+        let (c1, _) = ed.on_pointer_down(
+            btn_r[0] + btn_r[2] * 0.5,
+            btn_r[1] + btn_r[3] * 0.5,
+            &mut text,
+            [1.0, 1.0],
+        );
+        assert!(c1 && ed.lang_dropdown_open);
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        let (c_dismiss, evs_dismiss) = ed.on_pointer_down(12.0, 56.0, &mut text, [1.0, 1.0]);
+        assert!(c_dismiss);
+        assert!(!ed.lang_dropdown_open);
+        assert!(evs_dismiss.is_empty(), "点击外部收起菜单不应穿透触发行号跳转");
+        assert_eq!(ed.cursor_line_col().0, 1);
+    }
+
+    #[test]
+    fn sks_lossless_single_lang_edit_missing_fill_undo_find_and_guardrails() {
+        let mut text = TextEngine::new();
+        let mut ed = RpyCodeEditor::new();
+        let raw_doc = concat!(
+            "label start\n",
+            "  nan\"/zhs 原文/ /en Hello/ /ja こんにちは/\" happy // 注释\n",
+            "  nan\"/zhs 缺英文/\" sad // 尾注\n",
+        );
+        ed.load_from_str(None, Some("labels/ch1.sks".into()), raw_doc);
+        ed.focused = true;
+
+        // 1. zhs 下 Cmd+F 只匹配投影文本，不匹配被隐藏的 /en Hello/
+        ed.open_find();
+        ed.set_find_query("原文".into());
+        assert_eq!(ed.find_match_count(), 1);
+        ed.set_lang_view(ScriptLangView::Lang("en"));
+        assert_eq!(ed.find_match_count(), 0, "切到 en 后应自动重算查找并隐藏 zhs 命中");
+
+        // 2. 在 en 下搜索 Hello 命中 1 处，切回 zhs 变为 0
+        ed.set_find_query("Hello".into());
+        assert_eq!(ed.find_match_count(), 1);
+        ed.set_lang_view(ScriptLangView::Lang("zhs"));
+        assert_eq!(ed.find_match_count(), 0);
+        ed.set_lang_view(ScriptLangView::Lang("en"));
+        assert_eq!(ed.find_match_count(), 1);
+        ed.close_find();
+        assert_eq!(
+            ed.view_line_text_no_newline(1),
+            "  nan\"Hello\" happy // 注释"
+        );
+        assert_eq!(
+            ed.view_line_text_no_newline(2),
+            "  nan\"\" sad // 尾注"
+        );
+
+        // 3. 在 en 视图修改第 2 行（1-based）译文，完整保留 nan"..."、/zhs、/ja 缩写、happy // 注释
+        ed.goto_line(2);
+        // 移至闭合引号前（"  nan\"Hello" 中 H=6, o=10, end_of_content=11）
+        for _ in 0..11 {
+            ed.on_key(AppKey::Right, AppModifiers::default());
+        }
+        // 在 target_content 末尾按 Delete 应被边界保护拦截，不能误删闭合引号
+        ed.on_key(AppKey::Delete, AppModifiers::default());
+        assert!(ed.toolbar_notice().is_some());
+        assert_eq!(ed.text(), raw_doc);
+
+        // 退回至开引号后第 1 个字符位置（col=7 -> start=6），按 Backspace 同样应被拦截
+        ed.goto_line(2);
+        for _ in 0..6 {
+            ed.on_key(AppKey::Right, AppModifiers::default());
+        }
+        ed.on_key(AppKey::Backspace, AppModifiers::default());
+        assert!(ed.toolbar_notice().is_some());
+        assert_eq!(ed.text(), raw_doc);
+
+        // 非法裸 `/` 拦截生效
+        ed.on_text_commit("a/b");
+        assert!(ed.toolbar_notice().is_some());
+        assert_eq!(ed.text(), raw_doc);
+
+        // 合法修改 en 译文（包含 [/size] 自动转全角 [／size]）
+        for _ in 0..5 {
+            ed.on_key(AppKey::Delete, AppModifiers::default());
+        }
+        ed.on_text_commit("[size=1.2]World[/size]");
+        assert_eq!(ed.toolbar_notice(), None);
+        assert!(ed.text().contains(
+            "  nan\"/zhs 原文/ /en [size=1.2]World[／size]/ /ja こんにちは/\" happy // 注释"
+        ));
+
+        // 4. 在第 3 行缺失英文的占位 "" 内补全译文，完整保留 /zhs 缺英文/ 与 sad // 尾注
+        ed.goto_line(3);
+        for _ in 0..6 {
+            ed.on_key(AppKey::Right, AppModifiers::default());
+        }
+        ed.on_text_commit("Missing Filled");
+        assert_eq!(ed.toolbar_notice(), None);
+        assert!(ed.text().contains(
+            "  nan\"/zhs 缺英文/ /en Missing Filled/\" sad // 尾注"
+        ));
+
+        // 5. 跨语言无损 Undo / Redo：切回 zhs 再 Undo 仍恢复整行完整多语言源码
+        ed.set_lang_view(ScriptLangView::Lang("zhs"));
+        assert!(ed.undo());
+        assert!(!ed.text().contains("Missing Filled"));
+        assert!(ed.text().contains("  nan\"/zhs 缺英文/\" sad // 尾注"));
+        assert!(ed.redo());
+        assert!(ed.text().contains("Missing Filled"));
+
+        // 6. 切换至 jp 时仅传递 locale_override = Some("ja-JP")，不污染全局 TextEngine 默认 locale
+        let baseline_glyphs = text.layout_text_with_opts(
+            "直骨",
+            [0.0, 0.0, 200.0, 40.0],
+            [0.0; 4],
+            FONT_CODE,
+            CODE_FONT_SIZE,
+            400,
+            LINE_HEIGHT,
+            0.0,
+            "left",
+            [1.0; 4],
+            None,
+            None,
+            true,
+            true,
+            [1.0, 1.0],
+            TextRenderOptions::plain(),
+        );
+        ed.set_lang_view(ScriptLangView::Lang("jp"));
+        assert_eq!(ed.current_locale_override(), Some("ja-JP"));
+        let _ = ed.render([0.0, 0.0, 640.0, 200.0], None, &mut text, [1.0, 1.0]);
+        let after_glyphs = text.layout_text_with_opts(
+            "直骨",
+            [0.0, 0.0, 200.0, 40.0],
+            [0.0; 4],
+            FONT_CODE,
+            CODE_FONT_SIZE,
+            400,
+            LINE_HEIGHT,
+            0.0,
+            "left",
+            [1.0; 4],
+            None,
+            None,
+            true,
+            true,
+            [1.0, 1.0],
+            TextRenderOptions::plain(),
+        );
+        assert_eq!(baseline_glyphs.len(), after_glyphs.len());
+        assert!(baseline_glyphs
+            .iter()
+            .zip(after_glyphs.iter())
+            .all(|(a, b)| a.uv == b.uv && a.rect == b.rect));
+
+        // 7. 切回全部源码显示完整多语种原文
+        ed.set_lang_view(ScriptLangView::All);
+        assert_eq!(ed.current_display_language(), None);
+        assert!(ed
+            .view_line_text_no_newline(1)
+            .contains("/zhs 原文/ /en [size=1.2]World[／size]/ /ja こんにちは/"));
+    }
+}

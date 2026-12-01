@@ -1,0 +1,20 @@
+[package]
+name = "saki_web_packer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+image.workspace = true
+rayon = "1.12.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symphonia.workspace = true
+vorbis_rs = { version = "0.5.6", default-features = false }
+webp = { version = "0.3.1", default-features = false }
+saki_assets = { path = "../saki_assets" }
+saki_ui_compiler = { path = "../saki_ui_compiler" }

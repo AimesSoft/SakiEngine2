@@ -1,0 +1,25 @@
+[package]
+name = "saki_vm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true
+saki_assets = { path = "../saki_assets" }
+saki_audio = { path = "../saki_audio" }
+saki_legacy_save = { path = "../saki_legacy_save" }
+saki_script = { path = "../saki_script" }
+saki_scene = { path = "../saki_scene" }
+saki_steam = { path = "../saki_steam" }
+saki_video = { path = "../saki_video" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { workspace = true, features = ["wasmbind"] }

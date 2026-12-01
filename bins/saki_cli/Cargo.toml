@@ -1,0 +1,24 @@
+[package]
+name = "saki_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+serde_json.workspace = true
+saki_assets = { path = "../../crates/saki_assets" }
+saki_legacy_save = { path = "../../crates/saki_legacy_save" }
+saki_script = { path = "../../crates/saki_script" }
+saki_steam = { path = "../../crates/saki_steam" }
+saki_ui_compiler = { path = "../../crates/saki_ui_compiler" }
+saki_vm = { path = "../../crates/saki_vm" }
+saki_web_packer = { path = "../../crates/saki_web_packer" }
+
+[dev-dependencies]
+wgpu.workspace = true
+saki_audio = { path = "../../crates/saki_audio" }
+saki_renderer = { path = "../../crates/saki_renderer" }
+saki_ui_native = { path = "../../crates/saki_ui_native" }

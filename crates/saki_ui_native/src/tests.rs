@@ -1,0 +1,4520 @@
+use super::*;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use saki_assets::{LocalAssetStore, SakipakOptions, SakipakWriter};
+use saki_renderer::{SakiRenderer, TextureKey, UiBlurStyle, UiDrawCommand};
+use saki_ui_compiler::{
+    BakedSkinSpec, CompiledNode, CompiledScreen, FontAsset, NodeBinding, NodeVisualStyle,
+    UI_MANIFEST_COMPACT_FILE, UI_MANIFEST_LEGACY_JSON_FILE, UiManifest, encode_manifest_compact,
+};
+use saki_vm::{
+    ActiveScreen, FlowchartNodeKind, FlowchartNodeView, GraphicsBackendChoice, UiCommand,
+    UiSoundKind, UiState, parse_ui_action,
+};
+
+use crate::bindings::{
+    build_list_items, eval_visibility, slider_model_to_command, toggle_model_to_command,
+};
+use crate::geom::{compute_contain_rect, lerp_color};
+use crate::theme::{lerp_sks_dark_color, remap_sks_dark_color};
+use crate::widgets::dropdown::dropdown_options_for_model;
+
+#[test]
+fn load_from_store_emits_asset_skin_keys_and_renders() {
+    let base = std::env::temp_dir().join(format!(
+        "saki_ui_store_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // 生成一张 4x4 纯色 PNG 皮肤
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([60, 120, 220, 255]));
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "test_hash".into(),
+        baked_with_chrome: true,
+        fonts: vec![FontAsset {
+            family: "FeiHuaSongTi-2".into(),
+            path: "/nonexistent/dev/assets/web_overlay/fonts/FeiHuaSongTi-2.ttf".into(),
+        }],
+        screens: vec![CompiledScreen {
+            id: "main_menu".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "btn_start".into(),
+                tag: "button".into(),
+                classes: vec![],
+                rect: [100.0, 100.0, 220.0, 48.0],
+                style: NodeVisualStyle::default(),
+                static_text: Some("开始游戏".into()),
+                image_src: None,
+                baked_skin: Some(BakedSkinSpec {
+                    normal_png: "skins/btn_start.png".into(),
+                    hover_png: None,
+                    active_png: None,
+                    mask_png: None,
+                    slice9: None,
+                }),
+                binding: NodeBinding {
+                    action: Some("start_game".into()),
+                    widget: Some("button".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            }],
+        }],
+    };
+
+    let pak_path = base.join("game.sakipak");
+    let mut writer = SakipakWriter::create(&pak_path, SakipakOptions::default()).unwrap();
+    writer
+        .add_bytes(
+            "ui_baked/ui_manifest.json",
+            &serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    writer
+        .add_bytes("ui_baked/skins/btn_start.png", &png_bytes)
+        .unwrap();
+    writer.finish().unwrap();
+
+    let store = Arc::new(LocalAssetStore::new(&base));
+    let mut ui = NativeUiRuntime::load_from_store(store.as_ref(), "ui_baked").unwrap();
+    ui.attach_asset_store(store.clone());
+    assert!(ui.is_store_backed());
+    assert_eq!(
+        ui.collect_all_ui_asset_paths(),
+        vec!["ui_baked/skins/btn_start.png".to_string()]
+    );
+
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let state = UiState::default();
+    let custom = CustomUiData::default();
+    let frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+
+    let has_asset_skin = frame.draw_commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            UiDrawCommand::Quad {
+                texture: Some(TextureKey::Asset(p)),
+                ..
+            } if p == "ui_baked/skins/btn_start.png"
+        )
+    });
+    assert!(has_asset_skin, "应通过 TextureKey::Asset 发射烘焙皮肤");
+
+    let rendered = renderer
+        .render_offscreen_png(
+            320,
+            180,
+            None,
+            Some(store.as_ref()),
+            &frame.draw_commands,
+        )
+        .unwrap();
+    assert!(rendered.len() > 200);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn dropdown_interaction_and_ui_sound_dispatch() {
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "dropdown_test".into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![CompiledScreen {
+            id: "settings".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![
+                CompiledNode {
+                    id: "btn_back".into(),
+                    tag: "button".into(),
+                    classes: vec!["pill-back-btn".into()],
+                    rect: [40.0, 40.0, 120.0, 34.0],
+                    style: NodeVisualStyle::default(),
+                    static_text: Some("返回".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        action: Some("close_overlay".into()),
+                        widget: Some("button".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                },
+                CompiledNode {
+                    id: "tab_audio".into(),
+                    tag: "button".into(),
+                    classes: vec!["settings-page-tab".into()],
+                    rect: [40.0, 100.0, 120.0, 36.0],
+                    style: NodeVisualStyle::default(),
+                    static_text: Some("声音".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        action: Some("settings_tab:audio".into()),
+                        widget: Some("button".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                },
+                CompiledNode {
+                    id: "vol_slider".into(),
+                    tag: "div".into(),
+                    classes: vec!["star-slider".into()],
+                    rect: [40.0, 160.0, 240.0, 34.0],
+                    style: NodeVisualStyle::default(),
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        widget: Some("slider".into()),
+                        model: Some("settings.master_volume".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                },
+                CompiledNode {
+                    id: "backend_dd".into(),
+                    tag: "div".into(),
+                    classes: vec!["settings-dropdown".into()],
+                    rect: [400.0, 200.0, 188.0, 30.0],
+                    style: NodeVisualStyle::default(),
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        widget: Some("dropdown".into()),
+                        model: Some("settings.graphics_backend".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                },
+            ],
+        }],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Settings;
+    state.settings.supported_backends = vec![
+        GraphicsBackendChoice::Dx12,
+        GraphicsBackendChoice::Vulkan,
+        GraphicsBackendChoice::Opengl,
+    ];
+    state.settings.active_backend_name = "DirectX 12".into();
+    state.settings.graphics_backend = GraphicsBackendChoice::Auto;
+    let custom = CustomUiData::default();
+
+    // 首帧建立命中表
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let mut cmds = Vec::new();
+
+    // 1. 悬停并点击普通返回按钮 -> Hover + Button
+    ui.on_pointer_move(80.0, 56.0, &mut cmds);
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Hover]);
+    assert!(ui.on_pointer_down(80.0, 56.0, &mut cmds));
+    assert!(ui.on_pointer_up(80.0, 56.0, &state, &mut cmds));
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Button]);
+    assert_eq!(cmds.pop(), Some(UiCommand::CloseOverlay));
+
+    // 2. 点击设置页 Tab -> Switch
+    assert!(ui.on_pointer_down(80.0, 118.0, &mut cmds));
+    assert!(ui.on_pointer_up(80.0, 118.0, &state, &mut cmds));
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Switch]);
+    assert_eq!(cmds.pop(), Some(UiCommand::SetSettingsTab("audio".into())));
+
+    // 3. 按下滑块 -> Slider
+    assert!(ui.on_pointer_down(140.0, 176.0, &mut cmds));
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Slider]);
+    ui.on_pointer_up(140.0, 176.0, &state, &mut cmds);
+    cmds.clear();
+
+    // 4. 点击下拉菜单触发器展开，验证渲染后有 4 个选项 (Auto, DX12, Vulkan, OpenGL)
+    assert!(ui.on_pointer_down(460.0, 215.0, &mut cmds));
+    assert!(ui.on_pointer_up(460.0, 215.0, &state, &mut cmds));
+    assert!(ui.has_open_dropdown());
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Switch]);
+
+    // 渲染展开帧（触发菜单与选项 HitTarget 注册）
+    let _ = ui.build_frame(0.2, (1280, 720), &state, &custom, &mut renderer);
+
+    // 5. 点击第一项（当前已选的 Auto）-> 收起但不派发重复重启命令
+    // menu top = 200 + 30 + 4 = 234, pad = 5 -> opt 0 y=[239, 273]
+    assert!(ui.on_pointer_down(460.0, 255.0, &mut cmds));
+    assert!(ui.on_pointer_up(460.0, 255.0, &state, &mut cmds));
+    assert!(!ui.has_open_dropdown());
+    assert!(cmds.is_empty(), "重复点当前后端不应触发多余重启");
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Switch]);
+
+    // 6. 再次展开并选择第 3 项 (Vulkan): opt 2 y=[239 + 68, 239 + 102] = [307, 341]
+    assert!(ui.on_pointer_down(460.0, 215.0, &mut cmds));
+    assert!(ui.on_pointer_up(460.0, 215.0, &state, &mut cmds));
+    let _ = ui.take_ui_sounds();
+    let _ = ui.build_frame(0.2, (1280, 720), &state, &custom, &mut renderer);
+    assert!(ui.on_pointer_down(460.0, 322.0, &mut cmds));
+    assert!(ui.on_pointer_up(460.0, 322.0, &state, &mut cmds));
+    assert!(!ui.has_open_dropdown());
+    assert_eq!(
+        cmds.pop(),
+        Some(UiCommand::RequestGraphicsBackend(GraphicsBackendChoice::Vulkan))
+    );
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Switch]);
+
+    // 7. 再次展开后点击外部空白区域 -> 收起且吞掉点击
+    assert!(ui.on_pointer_down(460.0, 215.0, &mut cmds));
+    assert!(ui.on_pointer_up(460.0, 215.0, &state, &mut cmds));
+    let _ = ui.build_frame(0.2, (1280, 720), &state, &custom, &mut renderer);
+    assert!(ui.on_pointer_down(80.0, 56.0, &mut cmds));
+    assert!(!ui.has_open_dropdown());
+    assert!(cmds.is_empty());
+
+    // 8. 验证 compute_contain_rect 对 1920x1047 studio_logo 的 1:1 比例
+    let r = compute_contain_rect(1920.0, 1047.0, 1280.0, 720.0);
+    assert!((r[0] - 0.0).abs() < 0.01);
+    assert!((r[1] - 11.0).abs() < 0.1);
+    assert!((r[2] - 1280.0).abs() < 0.01);
+    assert!((r[3] - 698.0).abs() < 0.1);
+}
+
+#[test]
+fn rich_text_size_layout_and_nvlm_cinema_bars() {
+    let mut engine = text::TextEngine::new();
+    let plain_glyphs = engine.layout_text(
+        "普通文字",
+        [0.0, 0.0, 800.0, 120.0],
+        [0.0; 4],
+        "PingFang SC",
+        24.0,
+        400,
+        34.0,
+        0.0,
+        "left",
+        [1.0; 4],
+        None,
+        None,
+        false,
+        false,
+        [1.0, 1.0],
+    );
+    let sized_glyphs = engine.layout_text(
+        "普[size=1.8]大[/size]字",
+        [0.0, 0.0, 800.0, 120.0],
+        [0.0; 4],
+        "PingFang SC",
+        24.0,
+        400,
+        34.0,
+        0.0,
+        "left",
+        [1.0; 4],
+        None,
+        None,
+        false,
+        false,
+        [1.0, 1.0],
+    );
+    assert!(plain_glyphs.len() >= 4);
+    assert!(sized_glyphs.len() >= 3);
+    let max_plain_h = plain_glyphs
+        .iter()
+        .map(|g| g.rect[3])
+        .fold(0.0f32, f32::max);
+    let max_sized_h = sized_glyphs
+        .iter()
+        .map(|g| g.rect[3])
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_sized_h > max_plain_h * 1.4,
+        "[size=1.8] 应光栅化出明显更大的字形: plain={max_plain_h}, sized={max_sized_h}"
+    );
+
+    assert_eq!(
+        text::slice_rich_text_by_chars("普[size=1.8]大字[/size]尾", 2),
+        "普[size=1.800]大[/size]"
+    );
+
+    // 验证 nvlm 影院黑边与底部字幕指令输出
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init renderer");
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "nvlm_test".into(),
+        baked_with_chrome: false,
+        fonts: Vec::new(),
+        screens: vec![CompiledScreen {
+            id: "dialogue".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: Vec::new(),
+        }],
+    };
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.screen = saki_vm::ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.nvl_mode = Some("nvlm".into());
+    state.dialogue.speaker = "有纪".into();
+    state.dialogue.full_text = "天色暗下来了".into();
+    state.dialogue.text = "天色暗下来了".into();
+    state.dialogue.rich_text = "天色[size=1.5]暗[/size]下来了".into();
+    state.dialogue.visible_chars = 6;
+    let frame = ui.build_frame(0.016, (1280, 720), &state, &CustomUiData::default(), &mut renderer);
+    let black_bars = frame
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::Quad { rect, .. } if (rect[2] - 1280.0).abs() < 1.0 && (rect[3] - 88.0).abs() < 1.0))
+        .count();
+    assert_eq!(black_bars, 2, "nvlm 应绘制上下两条 88px 影院黑边");
+    assert!(
+        frame.draw_commands.iter().any(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty())),
+        "nvlm 应在底部黑边内渲染字幕字形"
+    );
+}
+
+#[test]
+fn canonical_font_alias_and_settings_dropdowns_for_language_and_wheel() {
+    assert_eq!(canonical_font_alias("SourceHanSansCN"), "SourceHanSansCN-Bold");
+    assert_eq!(canonical_font_alias("sourcehansanscn"), "SourceHanSansCN-Bold");
+    assert_eq!(
+        canonical_font_alias("SourceHanSansCN-Bold"),
+        "SourceHanSansCN-Bold"
+    );
+    assert_eq!(
+        canonical_font_alias("ChillJinshuSongPro_Soft"),
+        "ChillJinshuSongPro_Soft"
+    );
+    assert_eq!(
+        canonical_font_alias("chilljinshusongpro_soft"),
+        "ChillJinshuSongPro_Soft"
+    );
+
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "sks_dd_test".into(),
+        baked_with_chrome: false,
+        fonts: vec![],
+        screens: vec![CompiledScreen {
+            id: "settings".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![
+                CompiledNode {
+                    id: "lang_dd".into(),
+                    tag: "div".into(),
+                    classes: vec!["g-dropdown".into()],
+                    rect: [120.0, 120.0, 200.0, 32.0],
+                    style: NodeVisualStyle::default(),
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        widget: Some("dropdown".into()),
+                        model: Some("settings.script_language".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                },
+                CompiledNode {
+                    id: "wheel_dd".into(),
+                    tag: "div".into(),
+                    classes: vec!["g-dropdown".into()],
+                    rect: [520.0, 120.0, 200.0, 32.0],
+                    style: NodeVisualStyle::default(),
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        widget: Some("dropdown".into()),
+                        model: Some("settings.mouse_wheel_mode".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                },
+            ],
+        }],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Settings;
+    state.settings.script_language = "zhs".into();
+    state.settings.mouse_wheel_mode = "history".into();
+    let custom = CustomUiData::default();
+
+    // 校验选项生成
+    let (lang_label, lang_opts) = dropdown_options_for_model("settings.script_language", &state);
+    assert_eq!(lang_label, "简体中文");
+    assert_eq!(lang_opts.len(), 5);
+    assert_eq!(
+        lang_opts.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+        vec!["简体中文", "繁體中文", "English", "日本語", "한국어"]
+    );
+    assert!(lang_opts[0].selected);
+
+    let (wheel_label, wheel_opts) =
+        dropdown_options_for_model("settings.mouse_wheel_mode", &state);
+    assert_eq!(wheel_label, "打开观看记录");
+    assert_eq!(wheel_opts.len(), 2);
+    assert_eq!(
+        wheel_opts.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+        vec!["回退剧情", "打开观看记录"]
+    );
+    assert!(wheel_opts[1].selected);
+
+    // 1. 展开语言下拉框并点选第 4 项（日本語 -> jp）
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let mut cmds = Vec::new();
+    assert!(ui.on_pointer_down(200.0, 136.0, &mut cmds));
+    assert!(ui.on_pointer_up(200.0, 136.0, &state, &mut cmds));
+    assert!(ui.has_open_dropdown());
+    let _ = ui.build_frame(0.2, (1280, 720), &state, &custom, &mut renderer);
+    // menu top = 120 + 32 + 4 = 156, pad = 5 -> opt 3 (jp) y = 161 + 3*34 + 17 = 280
+    assert!(ui.on_pointer_down(200.0, 280.0, &mut cmds));
+    assert!(ui.on_pointer_up(200.0, 280.0, &state, &mut cmds));
+    assert!(!ui.has_open_dropdown());
+    assert_eq!(cmds.pop(), Some(UiCommand::SetScriptLanguage("jp".into())));
+
+    // 2. 展开滚轮模式下拉框并点选第 1 项（回退剧情 -> rollback）
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(ui.on_pointer_down(600.0, 136.0, &mut cmds));
+    assert!(ui.on_pointer_up(600.0, 136.0, &state, &mut cmds));
+    assert!(ui.has_open_dropdown());
+    let _ = ui.build_frame(0.2, (1280, 720), &state, &custom, &mut renderer);
+    // opt 0 (rollback) y = 161 + 17 = 178
+    assert!(ui.on_pointer_down(600.0, 178.0, &mut cmds));
+    assert!(ui.on_pointer_up(600.0, 178.0, &state, &mut cmds));
+    assert!(!ui.has_open_dropdown());
+    assert_eq!(cmds.pop(), Some(UiCommand::SetMouseWheelMode("rollback".into())));
+}
+
+#[test]
+fn theme_adaptive_widgets_border_bottom_dynamic_speaker_and_sks_slot_labels() {
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "adaptive_widgets_test".into(),
+        baked_with_chrome: false,
+        fonts: vec![],
+        screens: vec![
+            CompiledScreen {
+                id: "settings".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![
+                    CompiledNode {
+                        id: "header_row".into(),
+                        tag: "div".into(),
+                        classes: vec![],
+                        rect: [40.0, 20.0, 600.0, 44.0],
+                        style: NodeVisualStyle {
+                            border_width: 0.0,
+                            border_bottom_width: 1.5,
+                            border_bottom_color: [0.541, 0.392, 0.325, 0.35],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "opacity_slider".into(),
+                        tag: "div".into(),
+                        classes: vec!["g-slider".into()],
+                        rect: [100.0, 100.0, 230.0, 44.0],
+                        style: NodeVisualStyle {
+                            border_radius: 0.0,
+                            color: [0.541, 0.392, 0.325, 1.0],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            widget: Some("slider".into()),
+                            model: Some("settings.dialog_opacity".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "punct_toggle".into(),
+                        tag: "button".into(),
+                        classes: vec!["g-switch".into()],
+                        rect: [100.0, 180.0, 64.0, 26.0],
+                        style: NodeVisualStyle {
+                            border_radius: 0.0,
+                            color: [0.541, 0.392, 0.325, 1.0],
+                            border_color: [0.541, 0.392, 0.325, 0.5],
+                            border_width: 1.33,
+                            background: [0.97, 0.95, 0.93, 0.7],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            widget: Some("toggle".into()),
+                            model: Some("settings.punctuation_pause".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "light_dd".into(),
+                        tag: "button".into(),
+                        classes: vec!["g-dropdown-trigger".into()],
+                        rect: [400.0, 100.0, 160.0, 34.0],
+                        style: NodeVisualStyle {
+                            border_radius: 0.0,
+                            background: [0.97, 0.95, 0.92, 1.0],
+                            border_color: [0.541, 0.392, 0.325, 0.4],
+                            border_width: 1.0,
+                            color: [0.541, 0.392, 0.325, 1.0],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            widget: Some("dropdown".into()),
+                            model: Some("settings.mouse_wheel_mode".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                ],
+            },
+            CompiledScreen {
+                id: "dialogue".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "speaker_badge".into(),
+                    tag: "span".into(),
+                    classes: vec!["dlg-speaker".into()],
+                    rect: [228.0, 520.0, 56.0, 32.0],
+                    style: NodeVisualStyle {
+                        background: [0.0, 0.0, 0.0, 1.0],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        font_size: 26.0,
+                        padding: [1.0, 4.0, 1.0, 4.0],
+                        ..Default::default()
+                    },
+                    static_text: Some("角色A".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        bind: Some("dialogue.speaker".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                }],
+            },
+        ],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Settings;
+    let out = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+
+    // 1. 底边框线绘制验证
+    assert!(
+        out.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, .. }
+                if (rect[0] - 40.0).abs() < 0.5
+                    && (rect[2] - 600.0).abs() < 0.5
+                    && (rect[3] - 1.5).abs() < 0.2
+        )),
+        "border_bottom_width 应在底缘绘制对应高度细线"
+    );
+
+    // 2. settings.dialog_opacity 滑块交互映射 0.3..=1.0
+    let mut cmds = Vec::new();
+    // 滑块中点 x = 100 + 230/2 = 215 -> ratio = 0.5 -> 0.3 + 0.35 = 0.65
+    assert!(ui.on_pointer_down(215.0, 122.0, &mut cmds));
+    assert!(
+        matches!(cmds.last(), Some(UiCommand::SetDialogOpacity(v)) if (*v - 0.65).abs() < 0.02),
+        "滑块中点应映射到 dialog_opacity≈0.65，实际={:?}",
+        cmds.last()
+    );
+    let _ = ui.on_pointer_up(215.0, 122.0, &state, &mut cmds);
+
+    // 3. settings.punctuation_pause 方形开关交互
+    cmds.clear();
+    assert!(ui.on_pointer_down(132.0, 193.0, &mut cmds));
+    assert!(ui.on_pointer_up(132.0, 193.0, &state, &mut cmds));
+    assert_eq!(cmds.last(), Some(&UiCommand::SetPunctuationPause(false)));
+
+    // 4. 亮主题下拉菜单展开使用浅色底而非深色档案底色
+    cmds.clear();
+    assert!(ui.on_pointer_down(480.0, 117.0, &mut cmds));
+    assert!(ui.on_pointer_up(480.0, 117.0, &state, &mut cmds));
+    assert!(ui.has_open_dropdown());
+    let dd_out = ui.build_frame(0.2, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        dd_out.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { color, border_width, .. }
+                if *border_width >= 0.9 && color[0] > 0.9 && color[1] > 0.9 && color[2] > 0.85
+        )),
+        "亮主题下拉面板应沿用节点浅米底色"
+    );
+
+    // 5. 说话人名牌动态宽度扩张（4 字人名撑开背景黑框 > 烘焙宽 56px）
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.speaker = "测试角色".into();
+    let dlg_out = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let badge_w = dlg_out
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad { rect, color, .. }
+                if color[3] > 0.9 && color[0] < 0.05 && (rect[0] - 228.0).abs() < 0.5 =>
+            {
+                Some(rect[2])
+            }
+            _ => None,
+        })
+        .expect("应绘制黑色说话人名牌底框");
+    assert!(
+        badge_w > 90.0,
+        "4 字说话人名牌宽度应动态扩张（原烘焙 56px），实际={badge_w}"
+    );
+
+    // 6. SKS 与 RPY 存档槽标签隔离验证
+    let mut sks_state = UiState::default();
+    sks_state.is_sks_project = true;
+    sks_state.save_slots = (1..=16)
+        .map(|i| saki_vm::SaveSlotInfo {
+            slot_id: format!("1-{i}"),
+            page: 1,
+            index_in_page: i,
+            exists: false,
+            save_name: String::new(),
+            excerpt: String::new(),
+            timestamp: String::new(),
+            thumbnail_path: None,
+            thumbnail_png: None,
+            is_legacy: false,
+            is_locked: i == 1,
+        })
+        .collect();
+    let sks_items = build_list_items("save_slots", &sks_state, &custom);
+    assert_eq!(sks_items.len(), 16);
+    assert_eq!(sks_items[0].fields.get("slot_label").map(String::as_str), Some("档位 01"));
+    assert_eq!(sks_items[0].fields.get("is_locked").map(String::as_str), Some("true"));
+    assert_eq!(sks_items[1].fields.get("is_locked").map(String::as_str), Some(""));
+    assert_eq!(sks_items[15].fields.get("slot_label").map(String::as_str), Some("档位 16"));
+
+    let mut rpy_state = UiState::default();
+    rpy_state.is_sks_project = false;
+    rpy_state.save_slots = (1..=6)
+        .map(|i| saki_vm::SaveSlotInfo {
+            slot_id: format!("1-{i}"),
+            page: 1,
+            index_in_page: i,
+            exists: false,
+            save_name: String::new(),
+            excerpt: String::new(),
+            timestamp: String::new(),
+            thumbnail_path: None,
+            thumbnail_png: None,
+            is_legacy: false,
+            is_locked: false,
+        })
+        .collect();
+    let rpy_items = build_list_items("save_slots", &rpy_state, &custom);
+    assert_eq!(rpy_items[0].fields.get("slot_label").map(String::as_str), Some("NO. 01"));
+}
+
+#[test]
+fn wave2a_no_purple_glow_toggle_anim_dropdowns_tabs_tooltip_nvl_and_magnetic_wait() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+
+    // 1. 全部 6 个设置项下拉框 + toggle/slider 命令绑定验证
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::Settings;
+    for (model, min_opts) in [
+        ("settings.script_language", 5),
+        ("settings.dialogue_font", 2),
+        ("settings.menu_display_mode", 2),
+        ("settings.aspect_ratio", 3),
+        ("settings.mouse_wheel_mode", 2),
+        ("settings.fast_forward_mode", 2),
+    ] {
+        let (label, opts) = dropdown_options_for_model(model, &state);
+        assert!(!label.is_empty(), "{model} 当前标签不应为空");
+        assert_eq!(opts.len(), min_opts, "{model} 选项数量不匹配");
+        for o in &opts {
+            assert!(
+                parse_ui_action(&o.action).is_some(),
+                "{model} 选项动作 {:?} 应可被 parse_ui_action 解析",
+                o.action
+            );
+        }
+    }
+    assert_eq!(
+        toggle_model_to_command("settings.speaker_animation", false),
+        Some(UiCommand::SetSpeakerAnimation(false))
+    );
+    assert_eq!(
+        toggle_model_to_command("settings.auto_hide_quick_menu", true),
+        Some(UiCommand::SetAutoHideQuickMenu(true))
+    );
+    assert_eq!(
+        toggle_model_to_command("settings.music_enabled", false),
+        Some(UiCommand::SetMusicEnabled(false))
+    );
+    assert_eq!(
+        toggle_model_to_command("settings.show_fps", true),
+        Some(UiCommand::SetShowFps(true))
+    );
+    assert_eq!(
+        toggle_model_to_command("settings.file_logging", true),
+        Some(UiCommand::SetFileLogging(true))
+    );
+    assert_eq!(
+        slider_model_to_command("settings.char_voice_hero", 0.7),
+        Some(UiCommand::SetCharVoice {
+            character: "hero".into(),
+            value: 0.7
+        })
+    );
+    assert_eq!(
+        slider_model_to_command("settings.char_voice_alice", 0.5),
+        Some(UiCommand::SetCharVoice {
+            character: "alice".into(),
+            value: 0.5
+        })
+    );
+    assert_eq!(
+        slider_model_to_command("settings.char_voice_bob", 0.3),
+        Some(UiCommand::SetCharVoice {
+            character: "bob".into(),
+            value: 0.3
+        })
+    );
+
+    // 2. 构建涵盖：无紫色光晕按钮、平滑开关、active_border_width Tab、独立子按钮卡片、兄弟 tooltip、顶对齐 typewriter
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "wave2a_test".into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![
+            CompiledScreen {
+                id: "settings".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![
+                    CompiledNode {
+                        id: "tab_sys".into(),
+                        tag: "button".into(),
+                        classes: vec!["st-tab".into()],
+                        rect: [40.0, 20.0, 120.0, 36.0],
+                        style: NodeVisualStyle {
+                            color: [0.54, 0.39, 0.32, 1.0],
+                            border_color: [0.54, 0.39, 0.32, 0.8],
+                            border_width: 0.0,
+                            active_border_width: Some(2.0),
+                            ..Default::default()
+                        },
+                        static_text: Some("画面设置".into()),
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            action: Some("settings_tab:system".into()),
+                            selected: Some("settings.tab == 'system'".into()),
+                            widget: Some("button".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "sw_anim".into(),
+                        tag: "button".into(),
+                        classes: vec!["g-switch".into()],
+                        rect: [40.0, 90.0, 64.0, 26.0],
+                        style: NodeVisualStyle {
+                            border_radius: 0.0,
+                            color: [0.54, 0.39, 0.32, 1.0],
+                            border_color: [0.54, 0.39, 0.32, 0.6],
+                            border_width: 1.33,
+                            background: [0.97, 0.95, 0.93, 0.8],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            widget: Some("toggle".into()),
+                            model: Some("settings.speaker_animation".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "dd_font".into(),
+                        tag: "button".into(),
+                        classes: vec!["g-dropdown-trigger".into()],
+                        rect: [200.0, 90.0, 180.0, 32.0],
+                        style: NodeVisualStyle {
+                            border_radius: 0.0,
+                            background: [0.97, 0.95, 0.92, 1.0],
+                            border_color: [0.54, 0.39, 0.32, 0.4],
+                            border_width: 1.0,
+                            color: [0.54, 0.39, 0.32, 1.0],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            widget: Some("dropdown".into()),
+                            model: Some("settings.dialogue_font".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                ],
+            },
+            CompiledScreen {
+                id: "dialogue".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![
+                    CompiledNode {
+                        id: "qm_item_0".into(),
+                        tag: "div".into(),
+                        classes: vec!["qm-item".into()],
+                        rect: [10.0, 10.0, 34.0, 34.0],
+                        style: NodeVisualStyle::default(),
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![
+                            CompiledNode {
+                                id: "qm_btn_0".into(),
+                                tag: "button".into(),
+                                classes: vec!["qm-btn".into()],
+                                rect: [10.0, 10.0, 34.0, 34.0],
+                                style: NodeVisualStyle {
+                                    color: [0.54, 0.39, 0.32, 1.0],
+                                    ..Default::default()
+                                },
+                                static_text: Some("S".into()),
+                                image_src: None,
+                                baked_skin: None,
+                                binding: NodeBinding {
+                                    action: Some("quick_save".into()),
+                                    widget: Some("button".into()),
+                                    ..Default::default()
+                                },
+                                children: vec![],
+                            },
+                            CompiledNode {
+                                id: "qm_tip_0".into(),
+                                tag: "div".into(),
+                                classes: vec!["qm-tooltip".into()],
+                                rect: [52.0, 12.0, 96.0, 30.0],
+                                style: NodeVisualStyle {
+                                    opacity: 0.0,
+                                    background: [0.97, 0.95, 0.92, 0.95],
+                                    border_color: [0.54, 0.39, 0.32, 0.4],
+                                    border_width: 1.0,
+                                    ..Default::default()
+                                },
+                                static_text: None,
+                                image_src: None,
+                                baked_skin: None,
+                                binding: NodeBinding::default(),
+                                children: vec![CompiledNode {
+                                    id: "qm_tip_txt".into(),
+                                    tag: "span".into(),
+                                    classes: vec!["qm-tooltip-text".into()],
+                                    rect: [60.0, 16.0, 80.0, 22.0],
+                                    style: NodeVisualStyle {
+                                        color: [0.54, 0.39, 0.32, 1.0],
+                                        font_size: 16.0,
+                                        ..Default::default()
+                                    },
+                                    static_text: Some("快速存档".into()),
+                                    image_src: None,
+                                    baked_skin: None,
+                                    binding: NodeBinding::default(),
+                                    children: vec![],
+                                }],
+                            },
+                        ],
+                    },
+                    CompiledNode {
+                        id: "dlg_text".into(),
+                        tag: "span".into(),
+                        classes: vec!["dlg-text".into()],
+                        rect: [240.0, 560.0, 800.0, 120.0],
+                        style: NodeVisualStyle {
+                            color: [0.2, 0.2, 0.2, 1.0],
+                            font_size: 20.0,
+                            line_height: 30.0,
+                            v_center: false,
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            bind: Some("dialogue.text".into()),
+                            widget: Some("typewriter".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                ],
+            },
+        ],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+
+    // 2a. active_border_width 在选中 Tab 上生效（2.0px）
+    let f0 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f0.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, border_width, .. }
+                if (rect[0] - 40.0).abs() < 0.5 && (*border_width - 2.0).abs() < 0.05
+        )),
+        "选中 Tab 应绘制 active_border_width = 2.0"
+    );
+
+    // 2b. 悬停在无 hover_text_glow 的按钮上不得注入紫色光晕 ([0.56, 0.48, 1.0])
+    let mut cmds = Vec::new();
+    ui.on_pointer_move(80.0, 36.0, &mut cmds);
+    let f_hov = ui.build_frame(0.2, (1280, 720), &state, &custom, &mut renderer);
+    let has_purple_glyph = f_hov.draw_commands.iter().any(|c| match c {
+        UiDrawCommand::GlyphRun { glyphs } => glyphs
+            .iter()
+            .any(|g| (g.color[0] - 0.56).abs() < 0.04 && (g.color[2] - 1.0).abs() < 0.04),
+        _ => false,
+    });
+    assert!(!has_purple_glyph, "悬停无 hover_text_glow 按钮严禁注入紫色发光");
+
+    // 2c. 开关平滑滑动动画：从 true 切 false 时在 140ms 处于中间位置而非瞬间跳变
+    state.settings.speaker_animation = false;
+    let f_mid = ui.build_frame(0.10, (1280, 720), &state, &custom, &mut renderer);
+    let f_mid2 = ui.build_frame(0.06, (1280, 720), &state, &custom, &mut renderer);
+    let knob_x_mid = f_mid2
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad { rect, border_width, .. }
+                if (*border_width - 1.33).abs() < 0.05 && rect[2] < 24.0 =>
+            {
+                Some(rect[0])
+            }
+            _ => None,
+        })
+        .expect("应绘制开关内部滑块");
+    let _ = f_mid;
+    assert!(
+        knob_x_mid > 43.0 && knob_x_mid < 80.0,
+        "开关切换中段应位于中间位置而非瞬间跳到端点，实际 kx={knob_x_mid}"
+    );
+
+    // 2d. 下拉框展开后滚动自动收起
+    assert!(ui.on_pointer_down(280.0, 106.0, &mut cmds));
+    assert!(ui.on_pointer_up(280.0, 106.0, &state, &mut cmds));
+    assert!(ui.has_open_dropdown());
+    ui.on_scroll(-1.0);
+    assert!(!ui.has_open_dropdown(), "滚动页面应立即收起下拉框");
+
+    // 3. Dialogue 屏：兄弟 tooltip 悬停显示 + 对白顶对齐（非垂直居中压偏下）
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = true;
+    state.dialogue.full_text = "早上好呀！".into();
+    state.dialogue.text = "早上好呀！".into();
+    state.dialogue.visible_chars = 5;
+    state.dialogue.typewriter_done = true;
+
+    let f_dlg0 = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    let tip_bg_count_before = f_dlg0
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::Quad { rect, .. } if (rect[2] - 96.0).abs() < 1.0))
+        .count();
+    assert_eq!(tip_bg_count_before, 0, "未悬停按钮时 tooltip 不应显示");
+
+    // 对白正文顶对齐验证：rect y=560 h=120，顶对齐时 glyph.y 应接近 560（远小于居中 605+）
+    let dlg_glyph_min_y = f_dlg0
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => glyphs
+                .iter()
+                .filter(|g| g.rect[0] >= 230.0)
+                .map(|g| g.rect[1])
+                .reduce(f32::min),
+            _ => None,
+        })
+        .reduce(f32::min)
+        .expect("应渲染对白正文");
+    assert!(
+        dlg_glyph_min_y < 590.0,
+        "对白正文应顶对齐于 rect.y=560，而非垂直居中压偏下，实际 min_y={dlg_glyph_min_y}"
+    );
+
+    // 悬停到 QuickMenu 按钮后 tooltip 应出现在延迟绘制队列顶部
+    ui.on_pointer_move(25.0, 25.0, &mut cmds);
+    let _ = ui.build_frame(0.15, (1280, 720), &state, &custom, &mut renderer);
+    let f_dlg_hov = ui.build_frame(0.15, (1280, 720), &state, &custom, &mut renderer);
+    let tip_bg_count_after = f_dlg_hov
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::Quad { rect, .. } if (rect[2] - 96.0).abs() < 1.0))
+        .count();
+    assert_eq!(tip_bg_count_after, 1, "悬停 qm-btn 后兄弟 qm-tooltip 应显示");
+
+    // 4. `.sks` 累积式 NVLM 与 `builtin.magnetic_wait` 开场画布验证
+    state.dialogue.nvl_mode = Some("nvlm".into());
+    state.dialogue.nvl_entries = (0..6)
+        .map(|i| NvlEntry {
+            who: String::new(),
+            speaker_id: String::new(),
+            who_color: String::new(),
+            text: format!("开场独白第 {} 句。", i + 1),
+            rich_text: String::new(),
+            visible_chars: 12,
+            is_current: i == 5,
+        })
+        .collect();
+    let _ = ui.build_frame(0.1, (1280, 720), &state, &custom, &mut renderer);
+    let f_nvl = ui.build_frame(0.45, (1280, 720), &state, &custom, &mut renderer);
+    let nvlm_bars = f_nvl
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::Quad { rect, color, .. } if (rect[2] - 1280.0).abs() < 1.0 && (rect[3] - 86.4).abs() < 0.5 && color[3] > 0.99))
+        .count();
+    assert_eq!(nvlm_bars, 2, ".sks nvlm 应绘制上下各 86.4px 纯黑电影黑边");
+
+    state
+        .custom
+        .insert("magnetic_wait.line1".into(), "第一行等待文案，".into());
+    state
+        .custom
+        .insert("magnetic_wait.line2".into(), "第二行等待文案。".into());
+    state.script_canvas = Some(saki_vm::ScriptCanvasView {
+        id: "builtin.magnetic_wait".into(),
+        elapsed: 3.5,
+        duration: 9.6,
+        progress: 3.5 / 9.6,
+    });
+    let f_mag = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_mag.draw_commands.iter().any(|c| matches!(c, UiDrawCommand::Particles { instances } if !instances.is_empty())),
+        "magnetic_wait 应调用 push_magnetic_wait_backdrop 绘制磁环与磁针粒子"
+    );
+    assert!(
+        f_mag.draw_commands.iter().any(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty())),
+        "magnetic_wait 应绘制调用参数提供的双行文案"
+    );
+
+    // 5. 16:10 (1440×900) 双轨 Contain + 全幅底板/电影黑边外扩至 full_rect=[0, -40, 1280, 800] 验证
+    let f_mag_16_10 = ui.build_frame(0.016, (1440, 900), &state, &custom, &mut renderer);
+    assert!(
+        f_mag_16_10.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if rect[0].abs() < 0.5
+                    && (rect[1] - (-40.0)).abs() < 0.5
+                    && (rect[2] - 1280.0).abs() < 0.5
+                    && (rect[3] - 800.0).abs() < 0.5
+        )),
+        "16:10 下 magnetic_wait 深炭底板应外扩至 full_rect [0, -40, 1280, 800]"
+    );
+
+    state.script_canvas = None;
+    let f_nvl_16_10 = ui.build_frame(0.45, (1440, 900), &state, &custom, &mut renderer);
+    assert!(
+        f_nvl_16_10.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if (rect[1] - (-40.0)).abs() < 0.5
+                    && (rect[3] - 800.0).abs() < 0.5
+                    && (color[3] - 0.70).abs() < 0.02
+        )),
+        "16:10 下 nvlm 0.70 暗罩应外扩至 full_rect [0, -40, 1280, 800]"
+    );
+    let has_top_bar_16_10 = f_nvl_16_10.draw_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::Quad { rect, color, texture: None, .. }
+            if (rect[1] - (-40.0)).abs() < 0.5
+                && (rect[1] + rect[3] - 86.4).abs() < 0.5
+                && color[3] > 0.99
+    ));
+    let has_bot_bar_16_10 = f_nvl_16_10.draw_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::Quad { rect, color, texture: None, .. }
+            if (rect[1] - (720.0 - 86.4)).abs() < 0.5
+                && (rect[1] + rect[3] - 760.0).abs() < 0.5
+                && color[3] > 0.99
+    ));
+    assert!(
+        has_top_bar_16_10 && has_bot_bar_16_10,
+        "16:10 下 nvlm 电影黑边应从 full_rect 顶(-40)/底(760)无缝延展至 86.4 / 633.6 内缘"
+    );
+}
+
+#[test]
+fn wave_b1_fireflies_dark_theme_windowed_qm_speaker_tw_fps_cps_voice_gallery_flowchart() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+
+    // 1. remap_sks_dark_color 色表精准映射
+    let bg_dark = remap_sks_dark_color([0.953, 0.949, 0.945, 1.0], false);
+    assert!((bg_dark[0] - 0.094).abs() < 0.01 && (bg_dark[2] - 0.106).abs() < 0.01);
+    let surf_dark = remap_sks_dark_color([0.937, 0.914, 0.906, 1.0], false);
+    assert!((surf_dark[0] - 0.125).abs() < 0.01 && (surf_dark[2] - 0.173).abs() < 0.01);
+    let prim_dark = remap_sks_dark_color([0.541, 0.392, 0.325, 1.0], false);
+    assert!((prim_dark[0] - 0.349).abs() < 0.01 && (prim_dark[2] - 0.518).abs() < 0.01);
+    let txt_dark = remap_sks_dark_color([0.345, 0.282, 0.255, 1.0], true);
+    assert!((txt_dark[0] - 0.890).abs() < 0.01 && (txt_dark[2] - 0.910).abs() < 0.01);
+
+    // 2. 语速量程 10..=200（ratio >= 0.99 传 200）
+    assert_eq!(slider_model_to_command("settings.text_cps", 0.0), Some(UiCommand::SetTextCps(10.0)));
+    assert_eq!(slider_model_to_command("settings.text_cps", 0.5), Some(UiCommand::SetTextCps(105.0)));
+    assert_eq!(slider_model_to_command("settings.text_cps", 0.99), Some(UiCommand::SetTextCps(200.0)));
+
+    // 3. flowchart.chapter 下拉菜单选项
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.main_menu_theme_unlocked = true;
+    state.main_menu_theme_light = false;
+    let (fc_lbl, fc_opts) = dropdown_options_for_model("flowchart.chapter", &state);
+    assert_eq!(fc_lbl, "第0章");
+    assert_eq!(fc_opts.len(), 2);
+    assert_eq!(fc_opts[0].action, "flowchart_chapter:prologue");
+    assert_eq!(fc_opts[1].action, "flowchart_chapter:chapter1");
+
+    // 4. 鉴赏列表数据源（stickers / backgrounds / char_poses / char_exprs）
+    state.gallery.catalog.stickers.push(saki_vm::GalleryStickerEntry {
+        id: "001".into(),
+        title: "Bug".into(),
+        path: "stickers/sticker_001.gif".into(),
+    });
+    state.gallery.catalog.backgrounds.push(saki_vm::GalleryBackgroundEntry {
+        id: "bamboo".into(),
+        title: "竹林".into(),
+        path: "images/backgrounds/bamboo.webp".into(),
+        variants: Vec::new(),
+    });
+    state.gallery.catalog.characters.push(saki_vm::GalleryCharacterEntry {
+        id: "hero1".into(),
+        title: "主角".into(),
+        size: [1080, 1920],
+        default_expression: "star".into(),
+        outfits: vec![saki_vm::GalleryOutfit {
+            id: "pose6".into(),
+            title: "姿势 6".into(),
+            path: "images/characters/story1/pose/hero1-pose6.webp".into(),
+            lighting: Default::default(),
+            overlay_path: Some("images/characters/story1/pose/hero1-hat.webp".into()),
+            y_offset: 0.028,
+        }],
+        expressions: vec![saki_vm::GalleryNamedAsset {
+            id: "star".into(),
+            title: "星星眼".into(),
+            path: "images/characters/story1/emoji/hero1-star.webp".into(),
+        }],
+        extras: vec![],
+        details: vec![],
+    });
+    assert_eq!(build_list_items("custom.gallery_stickers", &state, &custom).len(), 1);
+    assert_eq!(build_list_items("custom.gallery_backgrounds", &state, &custom).len(), 1);
+    assert_eq!(build_list_items("custom.gallery_char_poses", &state, &custom).len(), 1);
+    assert_eq!(build_list_items("custom.gallery_char_exprs", &state, &custom).len(), 1);
+
+    // 5. 构建涵盖萤火虫、深色对白/不透明度/擦除/自动隐藏 QM、窗口模式设置/FPS/打字预览/角色试听的合成清单
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "wave_b1_test".into(),
+        baked_with_chrome: false,
+        fonts: vec![],
+        screens: vec![
+            CompiledScreen {
+                id: "main_menu".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "mm_root".into(),
+                    tag: "section".into(),
+                    classes: vec![],
+                    rect: [0.0, 0.0, 1280.0, 720.0],
+                    style: NodeVisualStyle::default(),
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        particles: Some("fireflies".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                }],
+            },
+            CompiledScreen {
+                id: "dialogue".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![
+                    CompiledNode {
+                        id: "qm".into(),
+                        tag: "aside".into(),
+                        classes: vec!["qm-bar".into()],
+                        rect: [14.0, 14.0, 38.0, 420.0],
+                        style: NodeVisualStyle {
+                            background: [0.953, 0.949, 0.945, 0.9],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "dlg_box".into(),
+                        tag: "div".into(),
+                        classes: vec!["dlg-box".into()],
+                        rect: [96.0, 540.0, 1088.0, 168.0],
+                        style: NodeVisualStyle {
+                            background: [0.953, 0.949, 0.945, 0.9],
+                            border_color: [0.541, 0.392, 0.325, 0.2],
+                            border_width: 1.0,
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![CompiledNode {
+                            id: "dlg_back".into(),
+                            tag: "div".into(),
+                            classes: vec!["dlg-back-svg".into()],
+                            rect: [97.0, 541.0, 1086.0, 166.0],
+                            style: NodeVisualStyle::default(),
+                            static_text: None,
+                            image_src: None,
+                            baked_skin: Some(BakedSkinSpec {
+                                normal_png: "skins/back.png".into(),
+                                hover_png: None,
+                                active_png: None,
+                                mask_png: None,
+                                slice9: None,
+                            }),
+                            binding: NodeBinding::default(),
+                            children: vec![],
+                        }],
+                    },
+                    CompiledNode {
+                        id: "spk".into(),
+                        tag: "span".into(),
+                        classes: vec!["dlg-speaker".into()],
+                        rect: [228.0, 525.0, 80.0, 32.0],
+                        style: NodeVisualStyle {
+                            background: [0.0, 0.0, 0.0, 1.0],
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            font_size: 24.0,
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            bind: Some("dialogue.speaker".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                ],
+            },
+            CompiledScreen {
+                id: "settings".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "bd".into(),
+                    tag: "div".into(),
+                    classes: vec!["ov-backdrop".into()],
+                    rect: [0.0, 0.0, 1280.0, 720.0],
+                    style: NodeVisualStyle {
+                        background: [0.290, 0.212, 0.176, 0.5],
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![CompiledNode {
+                        id: "panel".into(),
+                        tag: "div".into(),
+                        classes: vec!["ov-panel".into()],
+                        rect: [0.0, 0.0, 1280.0, 720.0],
+                        style: NodeVisualStyle {
+                            background: [0.953, 0.949, 0.945, 1.0],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![
+                            CompiledNode {
+                                id: "tw_txt".into(),
+                                tag: "span".into(),
+                                classes: vec!["st-tw-text".into()],
+                                rect: [48.0, 560.0, 440.0, 14.5],
+                                style: NodeVisualStyle {
+                                    color: [0.345, 0.282, 0.255, 1.0],
+                                    font_size: 16.0,
+                                    ..Default::default()
+                                },
+                                static_text: None,
+                                image_src: None,
+                                baked_skin: None,
+                                binding: NodeBinding {
+                                    bind: Some("custom.typewriter_preview".into()),
+                                    ..Default::default()
+                                },
+                                children: vec![],
+                            },
+                            CompiledNode {
+                                id: "voice_hero".into(),
+                                tag: "div".into(),
+                                classes: vec!["g-slider".into()],
+                                rect: [700.0, 400.0, 400.0, 30.0],
+                                style: NodeVisualStyle {
+                                    border_radius: 0.0,
+                                    color: [0.541, 0.392, 0.325, 1.0],
+                                    ..Default::default()
+                                },
+                                static_text: None,
+                                image_src: None,
+                                baked_skin: None,
+                                binding: NodeBinding {
+                                    widget: Some("slider".into()),
+                                    model: Some("settings.char_voice_hero".into()),
+                                    ..Default::default()
+                                },
+                                children: vec![],
+                            },
+                        ],
+                    }],
+                }],
+            },
+        ],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+
+    // 5a. 主菜单萤火虫同时输出 RadialGlow 外晕 + Particles 高亮点
+    state.screen = ActiveScreen::MainMenu;
+    let f_mm = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(f_mm.draw_commands.iter().any(|c| matches!(c, UiDrawCommand::RadialGlow { .. })));
+    assert!(f_mm.draw_commands.iter().any(|c| matches!(c, UiDrawCommand::Particles { instances } if instances.len() == 8)));
+
+    // 5b. 深色对白屏：dlg-box 50% 不透明度 + 深底 #181A1B + dlg-back-svg 冷蓝调 + 名牌反白 + 擦除 PushClip + QM 自动隐藏左移
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = true;
+    state.dialogue.speaker = "主角".into();
+    state.settings.dialog_opacity = 0.50;
+    state.settings.speaker_animation = true;
+    state.settings.auto_hide_quick_menu = true;
+
+    let mut cmds = Vec::new();
+    ui.on_pointer_move(640.0, 360.0, &mut cmds);
+    // 第 1 帧刚变更说话人（speaker_wipe_t 刚开始），推进 0.05s 处于擦除中段
+    let f_dlg1 = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    let f_dlg2 = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    let _ = f_dlg1;
+    assert!(
+        f_dlg2.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if (rect[2] - 1088.0).abs() < 1.0
+                    && (color[0] - 0.094).abs() < 0.02
+                    && (color[3] - 0.50).abs() < 0.03
+        )),
+        "深色模式下 dlg-box 应映射为 #181A1B 且实时响应 50% 不透明度"
+    );
+    assert!(
+        f_dlg2.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { color, texture: Some(_), .. }
+                if (color[0] - 1.0).abs() < 0.02
+                    && (color[1] - 1.0).abs() < 0.02
+                    && (color[2] - 1.0).abs() < 0.02
+                    && (color[3] - 0.25).abs() < 0.02
+        )),
+        "深色模式下 dlg-back-svg 应保留烘焙冷紫罗兰原色 [1.0, 1.0, 1.0, ...] 且仅乘 0.5 * dialog_opacity"
+    );
+    assert!(
+        f_dlg2.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if (rect[0] - 228.0).abs() < 1.0 && color[0] > 0.95 && color[1] > 0.95 && color[2] > 0.95
+        )),
+        "深色模式下说话人名牌底色应反转为纯白 #FFFFFF"
+    );
+    assert!(
+        f_dlg2.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::PushClip(r) if (r[0] - 228.0).abs() < 1.0 && r[2] < 80.0
+        )),
+        "speaker_animation 擦除中段应对 dlg-speaker 施加水平 PushClip"
+    );
+    // 鼠标离开左缘超过 0.7s 后 .qm-bar 应向左收缩 -64px
+    let f_qm_hide = ui.build_frame(0.80, (1280, 720), &state, &custom, &mut renderer);
+    let f_qm_hide2 = ui.build_frame(0.30, (1280, 720), &state, &custom, &mut renderer);
+    let _ = f_qm_hide;
+    assert!(
+        f_qm_hide2.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if (rect[2] - 38.0).abs() < 1.0 && rect[0] < -20.0
+        )),
+        "auto_hide_quick_menu 离开超过 0.5s 后 qm-bar 应向左滑出收缩"
+    );
+
+    // 5c. 窗口模式设置页 (1088×576 居中) + FPS 徽章 + TypewriterPreview 实时输出 + 角色语音松手试听
+    state.screen = ActiveScreen::Settings;
+    state.settings.menu_display_mode = "windowed".into();
+    state.settings.show_fps = true;
+    state.settings.text_cps = 40.0;
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let f_set = ui.build_frame(0.25, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_set.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if (rect[0] - 96.0).abs() < 1.0
+                    && (rect[1] - 72.0).abs() < 1.0
+                    && (rect[2] - 1088.0).abs() < 1.0
+                    && (rect[3] - 576.0).abs() < 1.0
+        )),
+        "windowed 模式应将 ov-panel 居中缩放为精确 1088×576 ([96, 72, 1088, 576])"
+    );
+    assert!(
+        f_set.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if (rect[0] - 1184.0).abs() < 1.0 && (rect[2] - 84.0).abs() < 1.0
+        )),
+        "show_fps 开启时应在右上角绘制 FPS 徽章"
+    );
+    assert!(
+        !ui.current_tw_preview_text(&state).is_empty(),
+        "TypewriterPreview 推进后应输出实时打字切片"
+    );
+    // 角色语音滑块缩放后位于 x = 96 + 700*0.85 = 691, w = 400*0.85 = 340, y = 72 + 400*0.80 = 392, h = 24
+    cmds.clear();
+    assert!(ui.on_pointer_down(820.0, 404.0, &mut cmds));
+    assert!(ui.on_pointer_up(820.0, 404.0, &state, &mut cmds));
+    assert!(
+        cmds.contains(&UiCommand::PreviewCharVoice("hero".into())),
+        "角色语音滑块松手后应触发 PreviewCharVoice(\"hero\")，实际={cmds:?}"
+    );
+}
+
+#[test]
+fn gal_pills_wrap_vertical_flow_dy_scrollbar_and_track_selection() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init renderer");
+
+    let pill_style = NodeVisualStyle {
+        background: [0.937, 0.914, 0.906, 0.45],
+        active_background: Some([0.541, 0.392, 0.325, 0.82]),
+        border_color: [0.541, 0.392, 0.325, 0.25],
+        active_border_color: Some([0.541, 0.392, 0.325, 1.0]),
+        border_width: 1.0,
+        border_radius: 4.0,
+        color: [0.345, 0.282, 0.255, 1.0],
+        active_color: Some([1.0, 1.0, 1.0, 1.0]),
+        font_size: 12.0,
+        line_height: 14.4,
+        text_align: "center".into(),
+        padding: [7.0, 12.0, 7.0, 12.0],
+        v_center: true,
+        ..Default::default()
+    };
+    let make_pill_tpl = |id: &str, action: &str| CompiledNode {
+        id: id.into(),
+        tag: "button".into(),
+        classes: vec!["gal-pill".into()],
+        rect: [945.0, 192.0, 58.0, 30.4],
+        style: pill_style.clone(),
+        static_text: Some("姿势 1".into()),
+        image_src: None,
+        baked_skin: None,
+        binding: NodeBinding {
+            bind: Some("item.label".into()),
+            selected: Some("item.selected".into()),
+            action: Some(action.into()),
+            widget: Some("button".into()),
+            ..Default::default()
+        },
+        children: vec![],
+    };
+
+    // 1. 验证 .gal-pills 在 302px 宽下 8 个短胶囊排为 2 行 (<75px)，且 "含泪微笑 1" > 80px
+    let mut expr_tpl = make_pill_tpl("expr_tpl", "custom:gal_expr:{{item.id}}");
+    expr_tpl.rect = [945.0, 317.0, 58.0, 30.4];
+
+    let gallery_nodes = vec![
+        CompiledNode {
+            id: "char_controls".into(),
+            tag: "div".into(),
+            classes: vec!["gal-glass".into(), "gal-char-controls".into()],
+            rect: [928.0, 139.0, 330.0, 320.0],
+            style: NodeVisualStyle {
+                overflow_scroll: true,
+                border_color: [0.541, 0.392, 0.325, 0.22],
+                border_width: 1.0,
+                padding: [16.0, 12.0, 16.0, 16.0],
+                ..Default::default()
+            },
+            static_text: None,
+            image_src: None,
+            baked_skin: None,
+            binding: NodeBinding {
+                widget: Some("scroll".into()),
+                ..Default::default()
+            },
+            children: vec![
+                CompiledNode {
+                    id: "head_pose".into(),
+                    tag: "div".into(),
+                    classes: vec!["gal-ctrl-head".into()],
+                    rect: [944.0, 155.0, 302.0, 26.0],
+                    style: NodeVisualStyle::default(),
+                    static_text: Some("姿势".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![],
+                },
+                CompiledNode {
+                    id: "pills_pose".into(),
+                    tag: "div".into(),
+                    classes: vec!["gal-pills".into()],
+                    rect: [944.0, 191.0, 302.0, 68.8],
+                    style: NodeVisualStyle::default(),
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        for_source: Some("custom.gallery_char_poses".into()),
+                        widget: Some("grid".into()),
+                        ..Default::default()
+                    },
+                    children: vec![make_pill_tpl("pose_tpl", "custom:gal_pose:{{item.id}}")],
+                },
+                CompiledNode {
+                    id: "head_expr".into(),
+                    tag: "div".into(),
+                    classes: vec!["gal-ctrl-head".into(), "gal-ctrl-head-expr".into()],
+                    rect: [944.0, 279.8, 302.0, 26.0],
+                    style: NodeVisualStyle {
+                        color: [0.541, 0.392, 0.325, 1.0],
+                        ..Default::default()
+                    },
+                    static_text: Some("表情差分".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![],
+                },
+                CompiledNode {
+                    id: "pills_expr".into(),
+                    tag: "div".into(),
+                    classes: vec!["gal-pills".into()],
+                    rect: [944.0, 315.8, 302.0, 68.8],
+                    style: NodeVisualStyle::default(),
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        for_source: Some("custom.gallery_char_exprs".into()),
+                        widget: Some("grid".into()),
+                        ..Default::default()
+                    },
+                    children: vec![expr_tpl],
+                },
+            ],
+        },
+        CompiledNode {
+            id: "track_list".into(),
+            tag: "div".into(),
+            classes: vec!["gal-track-list".into()],
+            rect: [371.0, 140.0, 886.0, 300.0],
+            style: NodeVisualStyle {
+                overflow_scroll: true,
+                ..Default::default()
+            },
+            static_text: None,
+            image_src: None,
+            baked_skin: None,
+            binding: NodeBinding {
+                for_source: Some("gallery_tracks".into()),
+                widget: Some("scroll".into()),
+                ..Default::default()
+            },
+            children: vec![CompiledNode {
+                id: "track_row".into(),
+                tag: "button".into(),
+                classes: vec!["gal-track-row".into()],
+                rect: [371.0, 140.0, 886.0, 52.0],
+                style: NodeVisualStyle {
+                    background: [0.0, 0.0, 0.0, 0.0],
+                    active_background: Some([0.541, 0.392, 0.325, 0.1]),
+                    ..Default::default()
+                },
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    action: Some("gallery:music_track:{{item.index}}".into()),
+                    widget: Some("button".into()),
+                    ..Default::default()
+                },
+                children: vec![
+                    CompiledNode {
+                        id: "track_num".into(),
+                        tag: "span".into(),
+                        classes: vec!["gal-track-num".into()],
+                        rect: [387.0, 158.0, 34.0, 16.0],
+                        style: NodeVisualStyle {
+                            color: [0.549, 0.482, 0.451, 1.0],
+                            ..Default::default()
+                        },
+                        static_text: Some("01".into()),
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            bind: Some("item.number".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "track_play".into(),
+                        tag: "span".into(),
+                        classes: vec!["gal-track-play".into()],
+                        rect: [421.0, 149.0, 34.0, 34.0],
+                        style: NodeVisualStyle {
+                            background: [0.937, 0.914, 0.906, 0.5],
+                            border_radius: 17.0,
+                            color: [0.549, 0.482, 0.451, 1.0],
+                            ..Default::default()
+                        },
+                        static_text: Some("▶".into()),
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "track_title".into(),
+                        tag: "span".into(),
+                        classes: vec!["gal-track-title".into()],
+                        rect: [468.0, 150.0, 400.0, 18.0],
+                        style: NodeVisualStyle {
+                            color: [0.345, 0.282, 0.255, 1.0],
+                            ..Default::default()
+                        },
+                        static_text: Some("清晨".into()),
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            bind: Some("item.title".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                ],
+            }],
+        },
+    ];
+
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "pills_wrap_test".into(),
+        baked_with_chrome: false,
+        fonts: vec![],
+        screens: vec![CompiledScreen {
+            id: "gallery".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: gallery_nodes,
+        }],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.main_menu_theme_light = true;
+    state.screen = ActiveScreen::Gallery;
+    state.gallery.catalog.music = vec![
+        saki_vm::GalleryMusicEntry {
+            id: "asa".into(),
+            title: "清晨".into(),
+            path: "bgm/asa.ogg".into(),
+            collection: "".into(),
+            duration: 120.0,
+            cover: "".into(),
+            mixes: vec![],
+        },
+        saki_vm::GalleryMusicEntry {
+            id: "dream".into(),
+            title: "梦".into(),
+            path: "bgm/dream.ogg".into(),
+            collection: "".into(),
+            duration: 140.0,
+            cover: "".into(),
+            mixes: vec![],
+        },
+    ];
+    state.gallery.music_track = Some(1);
+
+    let make_item = |id: &str, label: &str, selected: bool| {
+        let mut fields = BTreeMap::new();
+        fields.insert("id".into(), id.into());
+        fields.insert("label".into(), label.into());
+        CustomListItem {
+            id: id.into(),
+            fields,
+            selected,
+            accent_color: None,
+        }
+    };
+
+    // Case A: 8 个短姿势胶囊 + 包含 "含泪微笑 1" 的表情列表
+    let mut custom = CustomUiData::default();
+    custom.lists.insert(
+        "gallery_char_poses".into(),
+        (1..=8)
+            .map(|i| make_item(&format!("pose{i}"), &format!("姿势 {i}"), i == 1))
+            .collect(),
+    );
+    custom.lists.insert(
+        "gallery_char_exprs".into(),
+        vec![
+            make_item("smile", "微笑", true),
+            make_item("smilenaka1", "含泪微笑 1", false),
+        ],
+    );
+
+    let f_case_a = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let pose_hits: Vec<&HitTarget> = ui
+        .hit_targets
+        .iter()
+        .filter(|h| h.action.as_deref().is_some_and(|a| a.starts_with("custom:gal_pose:")))
+        .collect();
+    assert_eq!(pose_hits.len(), 8);
+    let mut pose_rows: Vec<f32> = pose_hits.iter().map(|h| h.rect[1]).collect();
+    pose_rows.sort_by(|a, b| a.total_cmp(b));
+    pose_rows.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    assert_eq!(pose_rows.len(), 2, "8 个短姿势胶囊在 302px 宽下应排为 2 行");
+    let poses_total_h = pose_rows[1] + pose_hits[0].rect[3] - pose_rows[0];
+    assert!(
+        poses_total_h < 75.0,
+        "8 个短姿势胶囊 2 行总高应 < 75px，实际={poses_total_h}"
+    );
+    for h in &pose_hits {
+        assert!(
+            h.rect[0] >= 944.0 && h.rect[0] + h.rect[2] <= 944.0 + 302.0 + 0.5,
+            "姿势胶囊不应溢出 302px 容器: {:?}",
+            h.rect
+        );
+    }
+
+    let tear_smile_hit = ui
+        .hit_targets
+        .iter()
+        .find(|h| h.action.as_deref() == Some("custom:gal_expr:smilenaka1"))
+        .expect("含泪微笑 1 命中区");
+    assert!(
+        tear_smile_hit.rect[2] > 80.0 && tear_smile_hit.rect[2] <= 302.0,
+        "含泪微笑 1 胶囊应获得 >80px 且不超过容器宽的自适应宽度，实际={}",
+        tear_smile_hit.rect[2]
+    );
+    // Case A 中第 1 个列表刚好 68.8px == 烘焙高度，表情标题保持在 279.8 与第 1 列表零重叠
+    assert!(
+        tear_smile_hit.rect[1] >= 315.8 - 0.5,
+        "第二列表 y 不应上移叠压第一列表: {}",
+        tear_smile_hit.rect[1]
+    );
+    let _ = f_case_a;
+
+    // Case B: 首列表超长换行（16 个姿势 = 4 行，flow_dy > 0）+ 第二列表 42 个表情
+    custom.lists.insert(
+        "gallery_char_poses".into(),
+        (1..=16)
+            .map(|i| make_item(&format!("pose{i}"), &format!("姿势 {i}"), i == 1))
+            .collect(),
+    );
+    custom.lists.insert(
+        "gallery_char_exprs".into(),
+        (1..=42)
+            .map(|i| make_item(&format!("expr{i}"), &format!("表情 {i}"), i == 1))
+            .collect(),
+    );
+    let f_case_b = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let pose_hits_b: Vec<&HitTarget> = ui
+        .hit_targets
+        .iter()
+        .filter(|h| h.action.as_deref().is_some_and(|a| a.starts_with("custom:gal_pose:")))
+        .collect();
+    let poses_bottom_b = pose_hits_b
+        .iter()
+        .map(|h| h.rect[1] + h.rect[3])
+        .fold(0.0f32, f32::max);
+    let first_expr_b = ui
+        .hit_targets
+        .iter()
+        .find(|h| h.action.as_deref() == Some("custom:gal_expr:expr1"))
+        .expect("第二列表首胶囊");
+    // 16 个姿势 4 行 = 30.4 * 4 + 8 * 3 = 145.6px -> delta = 145.6 - 68.8 = +76.8px
+    // head_expr 原 y=279.8 (+26高=305.8)，second pills 原 y=315.8 -> 下移后 >= 315.8 + 76.0
+    assert!(
+        first_expr_b.rect[1] > poses_bottom_b + 30.0,
+        "首列表超长换行后第二列表应被 flow_dy 精确下移且与首列表底部(含标题)零重叠: poses_bottom={poses_bottom_b}, second_y={}",
+        first_expr_b.rect[1]
+    );
+
+    // 验证滚动范围包含 flow_dy 且普通滚动容器绘制 4px 圆角滚动条滑块
+    let char_scroll = ui
+        .scroll_regions
+        .iter()
+        .find(|(uid, _, _)| uid.ends_with("/char_controls"))
+        .expect("char_controls 滚动区");
+    assert!(
+        char_scroll.2 > 300.0,
+        "42 个表情展开后 char_controls max_scroll 应计入 flow_dy 并覆盖底部，实际={}",
+        char_scroll.2
+    );
+    assert!(
+        f_case_b.draw_commands.iter().any(|cmd| matches!(
+            cmd,
+            UiDrawCommand::Quad { rect, radius, texture: None, .. }
+                if (rect[2] - 4.0).abs() < 0.5 && (*radius - 2.0).abs() < 0.5 && rect[0] > 1240.0
+        )),
+        "普通滚动容器 max_scroll > 1.0 时应在右缘绘制 4px 圆角滚动条滑块"
+    );
+
+    // 3. 验证 eval_visibility("item.selected" / "!item.selected")、gallery_tracks is_playing 与行选中继承视觉
+    let sel_item = make_item("t1", "曲目", true);
+    let unsel_item = make_item("t2", "曲目2", false);
+    assert!(eval_visibility("item.selected", &state, Some(&sel_item)));
+    assert!(!eval_visibility("item.selected", &state, Some(&unsel_item)));
+    assert!(!eval_visibility("!item.selected", &state, Some(&sel_item)));
+    assert!(eval_visibility("!item.selected", &state, Some(&unsel_item)));
+
+    let track_items = build_list_items("gallery_tracks", &state, &custom);
+    assert_eq!(track_items.len(), 2);
+    assert_eq!(
+        track_items[0].fields.get("is_playing").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        track_items[1].fields.get("is_playing").map(String::as_str),
+        Some("true")
+    );
+
+    // 选中第 2 行曲目时，.gal-track-play 圆背景应跟随选中态切换为 SKS 主色 [0.541, 0.392, 0.325, 1.0]，
+    // 且 .gal-track-num / .gal-track-title 的字形颜色切换为主色
+    let play_circles_primary = f_case_b
+        .draw_commands
+        .iter()
+        .filter(|cmd| matches!(
+            cmd,
+            UiDrawCommand::Quad { rect, color, radius, texture: None, .. }
+                if (rect[2] - 34.0).abs() < 0.5
+                    && (rect[3] - 34.0).abs() < 0.5
+                    && (*radius - 17.0).abs() < 0.5
+                    && (color[0] - 0.541).abs() < 0.02
+                    && (color[1] - 0.392).abs() < 0.02
+        ))
+        .count();
+    assert_eq!(
+        play_circles_primary, 1,
+        "仅当前播放行的 .gal-track-play 应继承选中态主色圆底"
+    );
+    let has_selected_track_title_glyphs = f_case_b.draw_commands.iter().any(|cmd| {
+        if let UiDrawCommand::GlyphRun { glyphs } = cmd {
+            glyphs.iter().any(|g| {
+                (g.color[0] - 0.541).abs() < 0.02
+                    && (g.color[1] - 0.392).abs() < 0.02
+                    && g.rect[1] > 190.0
+            })
+        } else {
+            false
+        }
+    });
+    assert!(
+        has_selected_track_title_glyphs,
+        "当前播放行的 .gal-track-num / .gal-track-title 应继承选中态主色"
+    );
+}
+
+#[test]
+fn sks_parity_p0_p1_overlay_backdrop_magnetic_tw_cursor_gallery_dropdown() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init renderer");
+
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "sks_parity_test".into(),
+        baked_with_chrome: false,
+        fonts: vec![],
+        screens: vec![
+            CompiledScreen {
+                id: "main_menu".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "mm_copy".into(),
+                    tag: "span".into(),
+                    classes: vec!["mm-copyright".into(), "mm-copyright-light".into()],
+                    rect: [760.0, 668.0, 500.0, 32.0],
+                    style: NodeVisualStyle {
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        font_size: 24.0,
+                        line_height: 28.8,
+                        text_align: "right".into(),
+                        ..Default::default()
+                    },
+                    static_text: Some("Ⓒ Copyright 2023-2026 Aimes Soft".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        bind: Some("custom.main_menu_copyright".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                }],
+            },
+            CompiledScreen {
+                id: "settings".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![
+                    CompiledNode {
+                        id: "ov_bd".into(),
+                        tag: "div".into(),
+                        classes: vec!["ov-backdrop".into()],
+                        rect: [0.0, 0.0, 1280.0, 720.0],
+                        style: NodeVisualStyle::default(),
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![CompiledNode {
+                            id: "ov_p".into(),
+                            tag: "div".into(),
+                            classes: vec!["ov-panel".into()],
+                            rect: [0.0, 0.0, 1280.0, 720.0],
+                            style: NodeVisualStyle {
+                                background: [0.953, 0.949, 0.945, 1.0],
+                                ..Default::default()
+                            },
+                            static_text: None,
+                            image_src: None,
+                            baked_skin: None,
+                            binding: NodeBinding::default(),
+                            children: vec![
+                                CompiledNode {
+                                    id: "tw_box".into(),
+                                    tag: "span".into(),
+                                    classes: vec!["st-tw-text".into()],
+                                    rect: [160.0, 320.0, 380.0, 44.0],
+                                    style: NodeVisualStyle {
+                                        color: [0.345, 0.282, 0.255, 1.0],
+                                        font_size: 12.0,
+                                        line_height: 17.4,
+                                        ..Default::default()
+                                    },
+                                    static_text: None,
+                                    image_src: None,
+                                    baked_skin: None,
+                                    binding: NodeBinding {
+                                        bind: Some("custom.typewriter_preview".into()),
+                                        ..Default::default()
+                                    },
+                                    children: vec![],
+                                },
+                                CompiledNode {
+                                    id: "dd_menu_disp".into(),
+                                    tag: "button".into(),
+                                    classes: vec!["g-dropdown-trigger".into()],
+                                    rect: [720.0, 220.0, 133.33, 32.0],
+                                    style: NodeVisualStyle {
+                                        background: [0.953, 0.949, 0.945, 1.0],
+                                        border_color: [0.541, 0.392, 0.325, 0.35],
+                                        border_width: 1.0,
+                                        color: [0.541, 0.392, 0.325, 1.0],
+                                        font_size: 12.0,
+                                        ..Default::default()
+                                    },
+                                    static_text: None,
+                                    image_src: None,
+                                    baked_skin: None,
+                                    binding: NodeBinding {
+                                        widget: Some("dropdown".into()),
+                                        model: Some("settings.menu_display_mode".into()),
+                                        ..Default::default()
+                                    },
+                                    children: vec![],
+                                },
+                            ],
+                        }],
+                    },
+                ],
+            },
+            CompiledScreen {
+                id: "gallery".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![
+                    CompiledNode {
+                        id: "tab_chars".into(),
+                        tag: "button".into(),
+                        classes: vec!["gal-tab".into()],
+                        rect: [40.0, 80.0, 110.0, 40.0],
+                        style: NodeVisualStyle {
+                            border_width: 0.0,
+                            border_bottom_width: 2.0,
+                            border_bottom_color: [0.0; 4],
+                            active_background: Some([0.541, 0.392, 0.325, 0.16]),
+                            active_border_color: Some([0.541, 0.392, 0.325, 1.0]),
+                            active_border_width: Some(2.0),
+                            color: [0.345, 0.282, 0.255, 1.0],
+                            active_color: Some([0.541, 0.392, 0.325, 1.0]),
+                            font_size: 13.0,
+                            ..Default::default()
+                        },
+                        static_text: Some("角色立绘".into()),
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            action: Some("gallery:tab:chars".into()),
+                            selected: Some("gallery.tab == 'chars'".into()),
+                            widget: Some("button".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "pill_pose1".into(),
+                        tag: "button".into(),
+                        classes: vec!["gal-pill".into()],
+                        rect: [940.0, 190.0, 72.0, 30.0],
+                        style: NodeVisualStyle {
+                            background: [0.937, 0.914, 0.906, 0.45],
+                            hover_background: Some([0.541, 0.392, 0.325, 0.14]),
+                            active_background: Some([0.541, 0.392, 0.325, 0.82]),
+                            color: [0.345, 0.282, 0.255, 1.0],
+                            active_color: Some([1.0, 1.0, 1.0, 1.0]),
+                            font_size: 12.0,
+                            ..Default::default()
+                        },
+                        static_text: Some("姿势 1".into()),
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            action: Some("custom:gal_pose:pose1".into()),
+                            selected: Some("gallery.tab == 'chars'".into()),
+                            widget: Some("button".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                ],
+            },
+            CompiledScreen {
+                id: "dialogue".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "dlg_t".into(),
+                    tag: "span".into(),
+                    classes: vec!["dlg-text".into()],
+                    rect: [240.0, 560.0, 800.0, 120.0],
+                    style: NodeVisualStyle {
+                        color: [0.345, 0.282, 0.255, 1.0],
+                        font_size: 20.0,
+                        line_height: 32.0,
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        bind: Some("dialogue.text".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                }],
+            },
+        ],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.main_menu_theme_light = true;
+    state.screen = ActiveScreen::Settings;
+    state.settings.menu_display_mode = "windowed".into();
+    state.settings.text_cps = 20.0;
+    let custom = CustomUiData::default();
+    state.custom.insert(
+        "main_menu_copyright".into(),
+        "Ⓒ Copyright 950-2050 Aimes Soft".into(),
+    );
+
+    // 1. 窗口化覆盖层下持续渲染底层主菜单并输出 MaskedBackdrop，同时打字中动态绘制实时预览光标
+    let f_set = ui.build_frame(0.15, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_set.draw_commands.iter().any(|c| matches!(c, UiDrawCommand::MaskedBackdrop { .. })),
+        "windowed 设置页应对 .ov-backdrop 发出 MaskedBackdrop"
+    );
+    assert!(
+        f_set.draw_commands.iter().any(|c| matches!(c, UiDrawCommand::GlyphRun { .. })),
+        "windowed 设置页下方应持续绘制底层主菜单版权与文字"
+    );
+    assert!(
+        f_set.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if (rect[2] - 1.5).abs() < 0.05 && rect[0] > 160.0 && rect[0] < 320.0
+        )),
+        "实时预览打字中应在末字符紧右侧绘出动态竖线光标"
+    );
+
+    // 2. SKS 下拉菜单宽度严格等于触发按钮 width (133.33)
+    let mut cmds = Vec::new();
+    // windowed ov-panel 居中 0.85 缩放：left=96 + 720*0.85=708, top=72 + 220*0.85=259
+    assert!(ui.on_pointer_down(750.0, 272.0, &mut cmds));
+    assert!(ui.on_pointer_up(750.0, 272.0, &state, &mut cmds));
+    assert!(ui.has_open_dropdown());
+    let f_dd = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_dd.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if (rect[2] - 133.33 * 0.85).abs() < 1.5 && rect[3] < 80.0
+        )),
+        "SKS 下拉菜单宽度应严格等于触发按钮宽度而不被强行撑宽到 196px"
+    );
+
+    // 3. 鉴赏：选中 .gal-tab 绘出 2px 底边框，选中 .gal-pill 悬停不被洗白
+    state.screen = ActiveScreen::Gallery;
+    state.gallery.tab = "chars".into();
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    ui.on_pointer_move(960.0, 200.0, &mut cmds);
+    let f_gal = ui.build_frame(0.5, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_gal.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if (rect[0] - 40.0).abs() < 0.5 && (rect[2] - 110.0).abs() < 0.5 && (rect[3] - 2.0).abs() < 0.2
+        )),
+        "选中 .gal-tab 应绘出 2px 底部强调下划线"
+    );
+    assert!(
+        f_gal.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if (rect[0] - 940.0).abs() < 0.5 && (color[3] - 0.82).abs() < 0.05
+        )),
+        "已选中 .gal-pill 悬停时应保持 active_background(alpha=0.82) 不被 hover_background 洗白"
+    );
+
+    // 4. 开场 builtin.magnetic_wait 时序验证（p=0.38 显现第 1 行、p=0.55 双行皆现）
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state
+        .custom
+        .insert("magnetic_wait.line1".into(), "第一行等待文案，".into());
+    state
+        .custom
+        .insert("magnetic_wait.line2".into(), "第二行等待文案。".into());
+    state.script_canvas = Some(saki_vm::ScriptCanvasView {
+        id: "builtin.magnetic_wait".into(),
+        progress: 0.38,
+        elapsed: 3.8,
+        duration: 10.0,
+    });
+    let f_mag1 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let glyph_runs_38 = f_mag1
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::GlyphRun { .. }))
+        .count();
+    assert!(
+        glyph_runs_38 >= 1,
+        "magnetic_wait 在 p=0.38 时应显现第 1 行文案"
+    );
+    state.script_canvas = Some(saki_vm::ScriptCanvasView {
+        id: "builtin.magnetic_wait".into(),
+        progress: 0.55,
+        elapsed: 5.5,
+        duration: 10.0,
+    });
+    let f_mag2 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let glyph_runs_55 = f_mag2
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::GlyphRun { .. }))
+        .count();
+    assert!(
+        glyph_runs_55 > glyph_runs_38,
+        "magnetic_wait 在 p=0.55 时应双行文案皆现"
+    );
+
+    // 5. 列表字段验证：history 正序 +「」引号 + time_label、gallery_cgs 动画/差分、gallery_films ID·时长
+    state.history.push(saki_vm::HistoryEntry {
+        index: 0,
+        speaker: "主角".into(),
+        text: "早安".into(),
+        voice: None,
+        can_jump: true,
+        time_label: "2 分钟前".into(),
+    });
+    state.history.push(saki_vm::HistoryEntry {
+        index: 1,
+        speaker: String::new(),
+        text: "旁白".into(),
+        voice: None,
+        can_jump: true,
+        time_label: "刚刚".into(),
+    });
+    state.gallery.catalog.cgs.push(saki_vm::GalleryCgEntry {
+        id: "cg1".into(),
+        title: "CG".into(),
+        base: "cg/base.webp".into(),
+        thumbnail: "cg/base.webp".into(),
+        variants: vec![
+            saki_vm::GalleryCgVariant { id: "a".into(), path: None },
+            saki_vm::GalleryCgVariant { id: "b".into(), path: None },
+        ],
+        ..Default::default()
+    });
+    state.gallery.catalog.cgs.push(saki_vm::GalleryCgEntry {
+        id: "cg_anim".into(),
+        title: "动态CG".into(),
+        base: "cg/anim.webp".into(),
+        thumbnail: "cg/anim.webp".into(),
+        is_animated: true,
+        ..Default::default()
+    });
+    state.gallery.catalog.films.push(saki_vm::GalleryFilmEntry {
+        id: "op".into(),
+        title: "OP".into(),
+        collection: "opening".into(),
+        path: "video/op.mp4".into(),
+        thumbnail: String::new(),
+        duration: 87.0,
+    });
+    let hist_items = build_list_items("history", &state, &custom);
+    assert_eq!(hist_items.len(), 2);
+    assert_eq!(
+        hist_items[0].fields.get("time_label").map(String::as_str),
+        Some("2 分钟前")
+    );
+    assert_eq!(
+        hist_items[0].fields.get("text").map(String::as_str),
+        Some("「早安」")
+    );
+    assert_eq!(
+        hist_items[1].fields.get("text").map(String::as_str),
+        Some("旁白")
+    );
+    let cg_items = build_list_items("gallery_cgs", &state, &custom);
+    assert_eq!(
+        cg_items[0].fields.get("meta").map(String::as_str),
+        Some("2 个差分")
+    );
+    assert_eq!(
+        cg_items[1].fields.get("meta").map(String::as_str),
+        Some("动画")
+    );
+    let film_items = build_list_items("gallery_films", &state, &custom);
+    assert_eq!(
+        film_items[0].fields.get("duration").map(String::as_str),
+        Some("OP · 1:27")
+    );
+
+    // 6. 带前导图标下拉框保留右侧箭头与展开翻转 + 历史页首帧自动滚到底部
+    let f2_manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "f2_extra".into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![
+            CompiledScreen {
+                id: "settings".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "dd_aspect".into(),
+                    tag: "button".into(),
+                    classes: vec!["g-dropdown-trigger".into()],
+                    rect: [100.0, 100.0, 140.0, 32.0],
+                    style: NodeVisualStyle {
+                        background: [0.953, 0.949, 0.945, 1.0],
+                        border_color: [0.541, 0.392, 0.325, 0.35],
+                        border_width: 1.0,
+                        color: [0.541, 0.392, 0.325, 1.0],
+                        font_size: 12.0,
+                        v_center: true,
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        widget: Some("dropdown".into()),
+                        model: Some("settings.aspect_ratio".into()),
+                        ..Default::default()
+                    },
+                    children: vec![
+                        CompiledNode {
+                            id: "lead_ic".into(),
+                            tag: "svg".into(),
+                            classes: vec!["g-dd-lead-icon".into()],
+                            rect: [109.0, 109.0, 14.0, 14.0],
+                            style: NodeVisualStyle {
+                                color: [0.541, 0.392, 0.325, 1.0],
+                                ..Default::default()
+                            },
+                            static_text: None,
+                            image_src: None,
+                            baked_skin: Some(BakedSkinSpec {
+                                normal_png: "skins/lead.png".into(),
+                                hover_png: None,
+                                active_png: None,
+                                mask_png: None,
+                                slice9: None,
+                            }),
+                            binding: NodeBinding::default(),
+                            children: vec![],
+                        },
+                        CompiledNode {
+                            id: "arrow_ic".into(),
+                            tag: "svg".into(),
+                            classes: vec!["g-dropdown-arrow".into()],
+                            rect: [218.0, 109.0, 13.33, 13.33],
+                            style: NodeVisualStyle {
+                                color: [0.541, 0.392, 0.325, 1.0],
+                                ..Default::default()
+                            },
+                            static_text: None,
+                            image_src: None,
+                            baked_skin: Some(BakedSkinSpec {
+                                normal_png: "skins/arrow.png".into(),
+                                hover_png: None,
+                                active_png: None,
+                                mask_png: None,
+                                slice9: None,
+                            }),
+                            binding: NodeBinding::default(),
+                            children: vec![],
+                        },
+                    ],
+                }],
+            },
+            CompiledScreen {
+                id: "history".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "rev_list".into(),
+                    tag: "div".into(),
+                    classes: vec!["rev-list".into()],
+                    rect: [0.0, 65.0, 1280.0, 180.0],
+                    style: NodeVisualStyle {
+                        overflow_scroll: true,
+                        padding: [10.67, 21.33, 10.67, 21.33],
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        widget: Some("scroll".into()),
+                        for_source: Some("history".into()),
+                        ..Default::default()
+                    },
+                    children: vec![CompiledNode {
+                        id: "rev_entry".into(),
+                        tag: "article".into(),
+                        classes: vec!["rev-entry".into()],
+                        rect: [21.33, 75.67, 1237.34, 70.66],
+                        style: NodeVisualStyle {
+                            border_bottom_width: 1.0,
+                            border_bottom_color: [0.541, 0.392, 0.325, 0.1],
+                            padding: [8.0, 13.33, 8.0, 13.33],
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![CompiledNode {
+                            id: "rev_txt".into(),
+                            tag: "p".into(),
+                            classes: vec!["rev-text".into()],
+                            rect: [34.65, 113.33, 1210.68, 24.0],
+                            style: NodeVisualStyle {
+                                font_size: 15.0,
+                                line_height: 24.0,
+                                v_center: true,
+                                ..Default::default()
+                            },
+                            static_text: None,
+                            image_src: None,
+                            baked_skin: None,
+                            binding: NodeBinding {
+                                bind: Some("item.text".into()),
+                                ..Default::default()
+                            },
+                            children: vec![],
+                        }],
+                    }],
+                }],
+            },
+        ],
+    };
+    let mut f2_ui = NativeUiRuntime::from_parts(
+        f2_manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    state.screen = ActiveScreen::Settings;
+    state.main_menu_theme_light = false;
+    let f_dd_closed = f2_ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_dd_closed.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, uv, texture: Some(TextureKey::FilePath(p)), .. }
+                if p.ends_with("skins/arrow.png")
+                    && (rect[0] - 218.0).abs() < 0.5
+                    && (uv[1] - 0.0).abs() < 0.01
+        )),
+        "深色模式下带前导图标的下拉框也应绘制右侧 .g-dropdown-arrow 箭头"
+    );
+    assert!(f2_ui.on_pointer_down(150.0, 116.0, &mut cmds));
+    assert!(f2_ui.on_pointer_up(150.0, 116.0, &state, &mut cmds));
+    let f_dd_open = f2_ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_dd_open.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { uv, texture: Some(TextureKey::FilePath(p)), .. }
+                if p.ends_with("skins/arrow.png") && (uv[1] - 1.0).abs() < 0.01 && (uv[3] - 0.0).abs() < 0.01
+        )),
+        "下拉框展开时 .g-dropdown-arrow 应通过 UV 纵向翻转为朝上 ^"
+    );
+
+    for idx in 2..8 {
+        state.history.push(saki_vm::HistoryEntry {
+            index: idx,
+            speaker: "林澄".into(),
+            text: format!("第 {idx} 句对话"),
+            voice: None,
+            can_jump: true,
+            time_label: "刚刚".into(),
+        });
+    }
+    state.screen = ActiveScreen::History;
+    let _ = f2_ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let hist_scroll = f2_ui
+        .scroll_offsets
+        .get("history/rev_list")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        hist_scroll > 100.0,
+        "进入 history 屏幕首帧应自动滚动到底部 max_scroll，实际 scroll={hist_scroll}"
+    );
+}
+
+#[test]
+fn p2_warmup_pruning_tab_scoping_opaque_overlay_skip_and_path_cache() {
+    let base = std::env::temp_dir().join(format!(
+        "saki_ui_p2_opt_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let baked_dir = base.join("ui_baked");
+    let skins_dir = baked_dir.join("skins");
+    let bg_dir = base.join("assets/images/backgrounds");
+    fs::create_dir_all(&skins_dir).unwrap();
+    fs::create_dir_all(&bg_dir).unwrap();
+    fs::write(bg_dir.join("stone-asa.webp"), b"placeholder_tpl").unwrap();
+    fs::write(bg_dir.join("kichi.webp"), b"placeholder_dead").unwrap();
+    fs::write(bg_dir.join("sky.webp"), b"placeholder_hidden_tab").unwrap();
+    fs::write(skins_dir.join("ov_back.png"), b"skin").unwrap();
+    fs::write(skins_dir.join("tab_stickers.png"), b"skin").unwrap();
+    fs::write(skins_dir.join("tab_cgs.png"), b"skin").unwrap();
+
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "p2_test".into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![
+            CompiledScreen {
+                id: "main_menu".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "mm_plate".into(),
+                    tag: "div".into(),
+                    classes: vec!["mm-plate".into()],
+                    rect: [0.0, 0.0, 1280.0, 720.0],
+                    style: NodeVisualStyle {
+                        background: [0.12, 0.24, 0.36, 1.0],
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![],
+                }],
+            },
+            CompiledScreen {
+                id: "save_load".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "sl_panel".into(),
+                    tag: "div".into(),
+                    classes: vec!["ov-panel".into()],
+                    rect: [0.0, 0.0, 1280.0, 720.0],
+                    style: NodeVisualStyle {
+                        background: [0.953, 0.949, 0.945, 1.0],
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: Some(BakedSkinSpec {
+                        normal_png: "skins/ov_back.png".into(),
+                        hover_png: None,
+                        active_png: None,
+                        mask_png: None,
+                        slice9: None,
+                    }),
+                    binding: NodeBinding::default(),
+                    children: vec![CompiledNode {
+                        id: "sl_grid".into(),
+                        tag: "div".into(),
+                        classes: vec!["sl-grid".into()],
+                        rect: [40.0, 80.0, 1200.0, 560.0],
+                        style: NodeVisualStyle::default(),
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            widget: Some("grid".into()),
+                            for_source: Some("save_slots".into()),
+                            ..Default::default()
+                        },
+                        children: vec![
+                            CompiledNode {
+                                id: "slot_tpl".into(),
+                                tag: "div".into(),
+                                classes: vec!["sl-card".into()],
+                                rect: [40.0, 80.0, 280.0, 120.0],
+                                style: NodeVisualStyle::default(),
+                                static_text: None,
+                                image_src: None,
+                                baked_skin: None,
+                                binding: NodeBinding::default(),
+                                children: vec![CompiledNode {
+                                    id: "slot_img_tpl".into(),
+                                    tag: "img".into(),
+                                    classes: vec![],
+                                    rect: [48.0, 90.0, 100.0, 60.0],
+                                    style: NodeVisualStyle::default(),
+                                    static_text: None,
+                                    image_src: Some("/assets/images/backgrounds/stone-asa.webp".into()),
+                                    baked_skin: None,
+                                    binding: NodeBinding {
+                                        bind: Some("item.thumb".into()),
+                                        visible: Some("item.has_thumb".into()),
+                                        ..Default::default()
+                                    },
+                                    children: vec![],
+                                }],
+                            },
+                            CompiledNode {
+                                id: "slot_dead_2".into(),
+                                tag: "div".into(),
+                                classes: vec!["sl-card".into()],
+                                rect: [340.0, 80.0, 280.0, 120.0],
+                                style: NodeVisualStyle::default(),
+                                static_text: None,
+                                image_src: Some("/assets/images/backgrounds/kichi.webp".into()),
+                                baked_skin: None,
+                                binding: NodeBinding::default(),
+                                children: vec![],
+                            },
+                        ],
+                    }],
+                }],
+            },
+            CompiledScreen {
+                id: "gallery".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![
+                    CompiledNode {
+                        id: "pane_stickers".into(),
+                        tag: "div".into(),
+                        classes: vec![],
+                        rect: [0.0, 0.0, 1280.0, 720.0],
+                        style: NodeVisualStyle::default(),
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: Some(BakedSkinSpec {
+                            normal_png: "skins/tab_stickers.png".into(),
+                            hover_png: None,
+                            active_png: None,
+                            mask_png: None,
+                            slice9: None,
+                        }),
+                        binding: NodeBinding {
+                            visible: Some("gallery.tab == 'stickers'".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "pane_cgs".into(),
+                        tag: "div".into(),
+                        classes: vec![],
+                        rect: [0.0, 0.0, 1280.0, 720.0],
+                        style: NodeVisualStyle::default(),
+                        static_text: None,
+                        image_src: Some("/assets/images/backgrounds/sky.webp".into()),
+                        baked_skin: Some(BakedSkinSpec {
+                            normal_png: "skins/tab_cgs.png".into(),
+                            hover_png: None,
+                            active_png: None,
+                            mask_png: None,
+                            slice9: None,
+                        }),
+                        binding: NodeBinding {
+                            visible: Some("gallery.tab == 'cgs'".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                ],
+            },
+            CompiledScreen {
+                id: "flowchart".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "fc_panel".into(),
+                    tag: "div".into(),
+                    classes: vec!["ov-panel".into()],
+                    rect: [0.0, 0.0, 1280.0, 720.0],
+                    style: NodeVisualStyle {
+                        background: [0.953, 0.949, 0.945, 1.0],
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![],
+                }],
+            },
+        ],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        baked_dir.clone(),
+        vec![base.clone()],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.main_menu_theme_light = true;
+    let custom = CustomUiData::default();
+
+    // 1. canonical_screen_id("save" | "load") -> "save_load", 且剪枝 data-saki-for 死节点与 item.thumb 占位图
+    let save_paths = ui.collect_ui_texture_paths_filtered(Some("save"), Some(&state));
+    assert_eq!(save_paths.len(), 1);
+    assert!(save_paths[0].ends_with("skins/ov_back.png"));
+    assert!(!save_paths.iter().any(|p| p.contains("stone-asa") || p.contains("kichi")));
+
+    // 2. gallery 页签严格按当前 tab 过滤，不预热隐藏 tab 资产
+    state.gallery.tab = "stickers".into();
+    let gal_sticker_paths = ui.collect_ui_texture_paths_filtered(Some("gallery"), Some(&state));
+    assert_eq!(gal_sticker_paths.len(), 1);
+    assert!(gal_sticker_paths[0].ends_with("skins/tab_stickers.png"));
+    assert!(!gal_sticker_paths.iter().any(|p| p.contains("tab_cgs") || p.contains("sky.webp")));
+
+    // 3. warm_screen_textures 使用复合 key，切换 gallery.tab 时可增量预热新 tab
+    ui.warm_screen_textures("gallery", Some(&state), &mut renderer);
+    assert!(ui.warmed_texture_screens.contains("gallery:stickers"));
+    assert!(!ui.warmed_texture_screens.contains("gallery:cgs"));
+    state.gallery.tab = "cgs".into();
+    ui.warm_screen_textures("gallery", Some(&state), &mut renderer);
+    assert!(ui.warmed_texture_screens.contains("gallery:cgs"));
+
+    // 4. resolve_image_key_cached 命中缓存（删除磁盘原文件后仍命中缓存；热重载清空后重新探测）
+    let k1 = ui.resolve_image_key_cached("/assets/images/backgrounds/stone-asa.webp");
+    assert!(matches!(k1, Some(TextureKey::FilePath(ref p)) if p.ends_with("stone-asa.webp")));
+    assert!(ui.image_path_cache.contains_key("/assets/images/backgrounds/stone-asa.webp"));
+    fs::remove_file(bg_dir.join("stone-asa.webp")).unwrap();
+    let k2 = ui.resolve_image_key_cached("/assets/images/backgrounds/stone-asa.webp");
+    assert_eq!(k1, k2);
+
+    // 5. 全屏不透明 .ov-panel 在 screen_elapsed >= 0.35 后跳过底屏重绘；flowchart 保留底屏
+    state.screen = ActiveScreen::Load;
+    let f_load_enter = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    let has_mm_plate = |cmds: &[UiDrawCommand]| {
+        cmds.iter().any(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { color, texture: None, .. }
+                    if (color[0] - 0.12).abs() < 0.01 && (color[1] - 0.24).abs() < 0.01
+            )
+        })
+    };
+    assert!(has_mm_plate(&f_load_enter.draw_commands), "进场阶段应保留底屏");
+    let _ = ui.build_frame(0.30, (1280, 720), &state, &custom, &mut renderer);
+    let f_load_settled = ui.build_frame(0.20, (1280, 720), &state, &custom, &mut renderer);
+    assert!(!has_mm_plate(&f_load_settled.draw_commands), "全屏不透明 ov-panel 稳定后应跳过底屏重绘");
+
+    state.screen = ActiveScreen::Flowchart;
+    let _ = ui.build_frame(0.40, (1280, 720), &state, &custom, &mut renderer);
+    let f_fc = ui.build_frame(0.40, (1280, 720), &state, &custom, &mut renderer);
+    assert!(has_mm_plate(&f_fc.draw_commands), "flowchart 应稳妥保留底屏");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn tex_matches_suffix(tex: &Option<TextureKey>, suffix: &str) -> bool {
+    match tex {
+        Some(TextureKey::FilePath(p)) | Some(TextureKey::Asset(p)) => {
+            p.replace('\\', "/").ends_with(suffix)
+        }
+        _ => false,
+    }
+}
+
+fn test_sks_project_root() -> Option<PathBuf> {
+    let raw = std::env::var("SAKI_TEST_SKS_PROJECT").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let root = PathBuf::from(trimmed);
+    root.join("ui_baked").is_dir().then_some(root)
+}
+
+fn try_load_sks_main_menu_runtime() -> Option<NativeUiRuntime> {
+    let root = test_sks_project_root()?;
+    let baked_dir = root.join("ui_baked");
+    NativeUiRuntime::load(baked_dir, vec![root]).ok()
+}
+
+#[test]
+fn main_menu_fireflies_render_above_background() {
+    if test_sks_project_root().is_none() {
+        return;
+    }
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+
+    for (is_light, bg_suffix) in [(true, "gui/main.png"), (false, "gui/main_yoru.png")] {
+        let Some(mut ui) = try_load_sks_main_menu_runtime() else {
+            return;
+        };
+        let mut state = UiState::default();
+        state.is_sks_project = true;
+        state.screen = ActiveScreen::MainMenu;
+        state.main_menu_theme_light = is_light;
+        state.main_menu_theme_unlocked = true;
+
+        let frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+        let bg_idx = frame
+            .draw_commands
+            .iter()
+            .rposition(|c| match c {
+                UiDrawCommand::Quad { texture, .. } => tex_matches_suffix(texture, bg_suffix),
+                _ => false,
+            })
+            .expect("main_menu 应绘制背景图 Quad");
+
+        let glow_indices: Vec<usize> = frame
+            .draw_commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| matches!(c, UiDrawCommand::RadialGlow { .. }).then_some(i))
+            .collect();
+        assert_eq!(glow_indices.len(), 8, "应绘制 8 条萤火虫 RadialGlow");
+        assert!(
+            glow_indices.iter().all(|&i| i > bg_idx),
+            "所有萤火虫 RadialGlow 下标 {glow_indices:?} 必须大于背景图下标 {bg_idx}"
+        );
+
+        let particle_cmds: Vec<(usize, usize)> = frame
+            .draw_commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| match c {
+                UiDrawCommand::Particles { instances } => Some((i, instances.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(particle_cmds.len(), 1, "应存在 1 条 Particles 指令");
+        assert_eq!(particle_cmds[0].1, 8, "Particles 指令应含 8 个萤火虫实例");
+        assert!(
+            particle_cmds[0].0 > bg_idx,
+            "Particles 指令下标 {} 必须大于背景图下标 {bg_idx}",
+            particle_cmds[0].0
+        );
+    }
+}
+
+#[test]
+fn main_menu_theme_transition_crossfades_bg_and_rotates_icon() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+    let Some(mut ui) = try_load_sks_main_menu_runtime() else {
+        return;
+    };
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::MainMenu;
+    state.main_menu_theme_light = true;
+    state.main_menu_theme_unlocked = true;
+
+    // 首帧稳定浅色：只有 main.png，无 main_yoru.png，零 RotatedQuad
+    let f0 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(f0.draw_commands.iter().any(|c| match c {
+        UiDrawCommand::Quad { texture, color, .. } => {
+            tex_matches_suffix(texture, "gui/main.png") && (color[3] - 1.0).abs() < 0.01
+        }
+        _ => false,
+    }));
+    assert!(!f0.draw_commands.iter().any(|c| match c {
+        UiDrawCommand::Quad { texture, .. } => tex_matches_suffix(texture, "gui/main_yoru.png"),
+        _ => false,
+    }));
+    assert!(
+        !f0.draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::RotatedQuad { .. }))
+    );
+
+    // 切换到深色主题，分 4 帧推进总计 0.20s
+    state.main_menu_theme_light = false;
+    let mut f_mid = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    for _ in 0..3 {
+        f_mid = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    }
+
+    let light_bg = f_mid.draw_commands.iter().enumerate().find_map(|(i, c)| match c {
+        UiDrawCommand::Quad { texture, color, .. }
+            if tex_matches_suffix(texture, "gui/main.png") =>
+        {
+            Some((i, color[3]))
+        }
+        _ => None,
+    });
+    let dark_bg = f_mid.draw_commands.iter().enumerate().find_map(|(i, c)| match c {
+        UiDrawCommand::Quad { texture, color, .. }
+            if tex_matches_suffix(texture, "gui/main_yoru.png") =>
+        {
+            Some((i, color[3]))
+        }
+        _ => None,
+    });
+    let (light_idx, light_a) = light_bg.expect("过渡期应保留浅色底图防黑闪");
+    let (dark_idx, dark_a) = dark_bg.expect("过渡期应叠绘深色顶图交叉淡入");
+    assert!(
+        (light_a - 1.0).abs() < 0.01,
+        "浅色底图 alpha 应保持 ≈ 1.0，实际={light_a}"
+    );
+    assert!(
+        dark_a > 0.1 && dark_a < 0.9,
+        "深色背景 alpha 应在 (0.1, 0.9) 之间，实际={dark_a}"
+    );
+    assert!(dark_idx > light_idx, "深色背景应绘制在浅色背景之上");
+
+    let first_glow_idx = f_mid
+        .draw_commands
+        .iter()
+        .position(|c| matches!(c, UiDrawCommand::RadialGlow { .. }))
+        .expect("过渡期应持续绘制萤火虫 RadialGlow");
+    assert!(
+        light_idx < first_glow_idx && dark_idx < first_glow_idx,
+        "双背景图下标 ({light_idx}, {dark_idx}) 均应小于萤火虫下标 {first_glow_idx}"
+    );
+
+    let rotated_cnt = f_mid
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::RotatedQuad { rotation_rad, .. } if rotation_rad.abs() > 0.01))
+        .count();
+    assert!(
+        rotated_cnt >= 2,
+        "过渡期应至少有 2 条旋转角度非零的 RotatedQuad，实际={rotated_cnt}"
+    );
+
+    // 再推进 5 帧（总计 0.45s），动画完成
+    let mut f_end = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    for _ in 0..4 {
+        f_end = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    }
+    assert!(
+        !f_end.draw_commands.iter().any(|c| match c {
+            UiDrawCommand::Quad { texture, .. } => tex_matches_suffix(texture, "gui/main.png"),
+            _ => false,
+        }),
+        "过渡完成后不应再绘制 main.png"
+    );
+    let end_dark_a = f_end
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad { texture, color, .. }
+                if tex_matches_suffix(texture, "gui/main_yoru.png") =>
+            {
+                Some(color[3])
+            }
+            _ => None,
+        })
+        .expect("过渡完成后应绘制 main_yoru.png");
+    assert!(
+        (end_dark_a - 1.0).abs() < 0.01,
+        "过渡完成后 main_yoru.png alpha 应 ≈ 1.0，实际={end_dark_a}"
+    );
+    assert!(
+        !f_end
+            .draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::RotatedQuad { .. })),
+        "过渡完成后不应再发射 RotatedQuad"
+    );
+}
+
+#[test]
+fn sks_dark_color_lerps_smoothly() {
+    let bg_light = [0.953, 0.949, 0.945, 1.0];
+    let bg_dark = remap_sks_dark_color(bg_light, false);
+    assert_eq!(lerp_sks_dark_color(bg_light, false, 0.0), bg_light);
+    assert_eq!(lerp_sks_dark_color(bg_light, false, 1.0), bg_dark);
+    let bg_mid = lerp_sks_dark_color(bg_light, false, 0.5);
+    for ch in 0..4 {
+        let expected = (bg_light[ch] + bg_dark[ch]) * 0.5;
+        assert!(
+            (bg_mid[ch] - expected).abs() < 1e-5,
+            "bg mid[{ch}]={} != {expected}",
+            bg_mid[ch]
+        );
+    }
+
+    let txt_light = [0.541, 0.392, 0.325, 0.9];
+    let txt_dark = remap_sks_dark_color(txt_light, true);
+    assert_eq!(lerp_sks_dark_color(txt_light, true, 0.0), txt_light);
+    assert_eq!(lerp_sks_dark_color(txt_light, true, 1.0), txt_dark);
+    let txt_mid = lerp_sks_dark_color(txt_light, true, 0.5);
+    for ch in 0..4 {
+        let expected = (txt_light[ch] + txt_dark[ch]) * 0.5;
+        assert!(
+            (txt_mid[ch] - expected).abs() < 1e-5,
+            "txt mid[{ch}]={} != {expected}",
+            txt_mid[ch]
+        );
+    }
+}
+
+#[test]
+fn dark_main_menu_shadows_emit_single_pass_without_aliasing_hacks() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+    let Some(mut ui) = try_load_sks_main_menu_runtime() else {
+        return;
+    };
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::MainMenu;
+    state.main_menu_theme_light = false;
+    state.main_menu_theme_unlocked = true;
+    state.has_continue_save = true;
+    state.settings.script_language = "zhs".into();
+
+    // 先进入主菜单再推进 0.5s 让 .mm-menu-wrap (fade-in 340ms) 完全显现
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let frame = ui.build_frame(0.5, (1280, 720), &state, &custom, &mut renderer);
+
+    let count_tex = |suffix: &str| -> usize {
+        frame
+            .draw_commands
+            .iter()
+            .filter(|cmd| match cmd {
+                UiDrawCommand::Quad { texture, .. }
+                | UiDrawCommand::RotatedQuad { texture, .. } => {
+                    tex_matches_suffix(texture, suffix)
+                }
+                UiDrawCommand::StateBlend { tex_a, tex_b, .. } => {
+                    let ok_a = match tex_a {
+                        TextureKey::FilePath(p) | TextureKey::Asset(p) => {
+                            p.replace('\\', "/").ends_with(suffix)
+                        }
+                        _ => false,
+                    };
+                    let ok_b = match tex_b {
+                        TextureKey::FilePath(p) | TextureKey::Asset(p) => {
+                            p.replace('\\', "/").ends_with(suffix)
+                        }
+                        _ => false,
+                    };
+                    ok_a || ok_b
+                }
+                _ => false,
+            })
+            .count()
+    };
+
+    // 1. 无 .mm-title-light 8 次硬偏移重绘；.mm-title-dark 跳过冗余烘焙皮肤，直接单次渲染原图 title_chs.png
+    for light_title in [
+        "skins/main_menu_n_6_normal.png",
+        "skins/main_menu_n_9_normal.png",
+        "skins/main_menu_n_12_normal.png",
+        "skins/main_menu_n_15_normal.png",
+    ] {
+        assert_eq!(
+            count_tex(light_title),
+            0,
+            "纯深色主菜单不应再叠绘亮色标题皮肤 {light_title}"
+        );
+    }
+    assert_eq!(
+        count_tex("skins/main_menu_n_7_normal.png"),
+        0,
+        "深色主菜单标题 .mm-title-dark 不应依赖冗余烘焙皮肤"
+    );
+    assert_eq!(
+        count_tex("gui/title_chs.png"),
+        1,
+        "深色主菜单标题 .mm-title-dark 应直接单次渲染原图 gui/title_chs.png"
+    );
+
+    // 2. 夜间阴影皮肤各自严格单次绘制（无 ±1.5px 5 遍叠绘）
+    for dark_shadow in [
+        "skins/main_menu_n_41_normal.png",
+        "skins/main_menu_n_46_normal.png",
+        "skins/main_menu_n_90_normal.png",
+        "skins/main_menu_n_98_normal.png",
+        "skins/main_menu_n_111_normal.png",
+    ] {
+        let cnt = count_tex(dark_shadow);
+        assert!(
+            cnt == 1,
+            "夜间阴影皮肤 {dark_shadow} 应恰好单次绘制，实际={cnt}"
+        );
+    }
+
+    // 3. .mm-btn-dark / .mm-copyright-dark 等文本不注入强制字形发光（无 blur > 0.0）
+    let blurred_glyphs = frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => Some(glyphs),
+            _ => None,
+        })
+        .flatten()
+        .filter(|g| g.blur > 0.0)
+        .count();
+    assert_eq!(
+        blurred_glyphs, 0,
+        "深色主菜单静止态不应出现强制 text_glow 模糊字形，实际={blurred_glyphs}"
+    );
+
+    // 4. 切换回浅色主菜单后，带 filter: invert(1) 的 .mm-title-light 仍保留烘焙皮肤单次渲染
+    state.main_menu_theme_light = true;
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let light_frame = ui.build_frame(1.0, (1280, 720), &state, &custom, &mut renderer);
+    let count_light_tex = |suffix: &str| -> usize {
+        light_frame
+            .draw_commands
+            .iter()
+            .filter(|cmd| match cmd {
+                UiDrawCommand::Quad { texture, .. }
+                | UiDrawCommand::RotatedQuad { texture, .. } => {
+                    tex_matches_suffix(texture, suffix)
+                }
+                UiDrawCommand::StateBlend { tex_a, tex_b, .. } => {
+                    let ok_a = match tex_a {
+                        TextureKey::FilePath(p) | TextureKey::Asset(p) => {
+                            p.replace('\\', "/").ends_with(suffix)
+                        }
+                        _ => false,
+                    };
+                    let ok_b = match tex_b {
+                        TextureKey::FilePath(p) | TextureKey::Asset(p) => {
+                            p.replace('\\', "/").ends_with(suffix)
+                        }
+                        _ => false,
+                    };
+                    ok_a || ok_b
+                }
+                _ => false,
+            })
+            .count()
+    };
+    assert_eq!(
+        count_light_tex("skins/main_menu_n_6_normal.png"),
+        1,
+        "浅色主菜单标题 .mm-title-light (filter: invert(1)) 应保留烘焙皮肤单次渲染"
+    );
+    assert_eq!(
+        count_light_tex("gui/title_chs.png"),
+        0,
+        "纯浅色主菜单不应再叠绘深色标题原图 gui/title_chs.png"
+    );
+}
+
+#[test]
+fn flowchart_canvas_renders_dynamic_nodes_edges_and_pan_zoom() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+    let Some(mut ui) = try_load_sks_main_menu_runtime() else {
+        return;
+    };
+
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::Flowchart;
+    state.flowchart = saki_vm::FlowchartState {
+        chapter: "chapter1".into(),
+        reset_counter: 1,
+        unlocked_nodes: vec!["ch1_root".into(), "ch1_branch".into(), "ch1_opt".into()],
+        chapters: vec![
+            saki_vm::FlowchartChapterOption {
+                id: "prologue".into(),
+                label: "第0章".into(),
+            },
+            saki_vm::FlowchartChapterOption {
+                id: "chapter1".into(),
+                label: "第一章".into(),
+            },
+            saki_vm::FlowchartChapterOption {
+                id: "chapter2".into(),
+                label: "第二章".into(),
+            },
+        ],
+        current_node_id: Some("ch1_branch".into()),
+        nodes: vec![
+            FlowchartNodeView {
+                id: "ch1_root".into(),
+                kind: FlowchartNodeKind::Chapter,
+                display_name: "第一章开端".into(),
+                type_label: "章节起点".into(),
+                chapter_id: "chapter1".into(),
+                target_label: "ch1_start".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 240.0,
+                h: 72.0,
+                unlocked: true,
+                is_current: false,
+                clickable: true,
+            },
+            FlowchartNodeView {
+                id: "ch1_branch".into(),
+                kind: FlowchartNodeKind::Branch,
+                display_name: "天台分歧".into(),
+                type_label: "剧情分支".into(),
+                chapter_id: "chapter1".into(),
+                target_label: "ch1_roof".into(),
+                x: 340.0,
+                y: 0.0,
+                w: 240.0,
+                h: 72.0,
+                unlocked: true,
+                is_current: true,
+                clickable: true,
+            },
+            FlowchartNodeView {
+                id: "ch1_opt".into(),
+                kind: FlowchartNodeKind::Option,
+                display_name: "去天文台".into(),
+                type_label: "选项".into(),
+                chapter_id: "chapter1".into(),
+                target_label: "ch1_obs".into(),
+                x: 680.0,
+                y: -60.0,
+                w: 180.0,
+                h: 44.0,
+                unlocked: true,
+                is_current: false,
+                clickable: false,
+            },
+            FlowchartNodeView {
+                id: "ch1_end".into(),
+                kind: FlowchartNodeKind::Ending,
+                display_name: "未解锁结局".into(),
+                type_label: "结局".into(),
+                chapter_id: "chapter1".into(),
+                target_label: "ch1_end".into(),
+                x: 680.0,
+                y: 70.0,
+                w: 220.0,
+                h: 72.0,
+                unlocked: false,
+                is_current: false,
+                clickable: false,
+            },
+        ],
+        edges: vec![
+            saki_vm::FlowchartEdgeView {
+                from_id: "ch1_root".into(),
+                to_id: "ch1_branch".into(),
+            },
+            saki_vm::FlowchartEdgeView {
+                from_id: "ch1_branch".into(),
+                to_id: "ch1_opt".into(),
+            },
+            saki_vm::FlowchartEdgeView {
+                from_id: "ch1_branch".into(),
+                to_id: "ch1_end".into(),
+            },
+        ],
+    };
+
+    // 验证动态章节下拉列表反映 state.flowchart.chapters
+    let (ch_lbl, ch_opts) = dropdown_options_for_model("flowchart.chapter", &state);
+    assert_eq!(ch_lbl, "第一章");
+    assert_eq!(ch_opts.len(), 3);
+    assert_eq!(ch_opts[2].label, "第二章");
+    assert_eq!(ch_opts[2].action, "flowchart_chapter:chapter2");
+    assert!(ch_opts[1].selected);
+
+    // 首帧进入 Flowchart 后推进 screen_elapsed 超过 panel-enter (300ms)，检查 PushClip / PopClip / 连线与 HitTarget
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let f0 = ui.build_frame(0.5, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f0.draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::PushClip(_)))
+    );
+    assert!(
+        f0.draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::PopClip))
+    );
+    let edge_segs = f0
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::RotatedQuad { .. }))
+        .count();
+    assert!(
+        edge_segs >= 18 * 3,
+        "3 条贝塞尔连线应产出至少 54 段 RotatedQuad，实际={edge_segs}"
+    );
+
+    let find_node_rect = |runtime: &NativeUiRuntime, action: &str| -> [f32; 4] {
+        runtime
+            .hit_targets
+            .iter()
+            .find(|h| h.action.as_deref() == Some(action))
+            .expect("应注册可点击流程图节点 HitTarget")
+            .rect
+    };
+    let init_rect = find_node_rect(&ui, "flowchart_jump:ch1_root");
+    assert!(init_rect[2] > 200.0 && init_rect[3] > 50.0);
+
+    // 验证平移（注意 pan_flowchart 传入屏幕像素 dx, dy）
+    ui.pan_flowchart(120.0, -40.0);
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let panned_rect = find_node_rect(&ui, "flowchart_jump:ch1_root");
+    assert!(
+        (panned_rect[0] - (init_rect[0] + 120.0)).abs() < 0.05,
+        "水平平移偏差: {} vs {}",
+        panned_rect[0],
+        init_rect[0] + 120.0
+    );
+    assert!(
+        (panned_rect[1] - (init_rect[1] - 40.0)).abs() < 0.05,
+        "垂直平移偏差: {} vs {}",
+        panned_rect[1],
+        init_rect[1] - 40.0
+    );
+
+    // 验证以节点中心为锚点缩放：尺寸按 1.5x 变化且中心点纹丝不动
+    let anchor = [
+        panned_rect[0] + panned_rect[2] * 0.5,
+        panned_rect[1] + panned_rect[3] * 0.5,
+    ];
+    ui.zoom_flowchart(0.5, anchor);
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let zoomed_rect = find_node_rect(&ui, "flowchart_jump:ch1_root");
+    let zoomed_cx = zoomed_rect[0] + zoomed_rect[2] * 0.5;
+    let zoomed_cy = zoomed_rect[1] + zoomed_rect[3] * 0.5;
+    assert!(
+        (zoomed_cx - anchor[0]).abs() < 0.1 && (zoomed_cy - anchor[1]).abs() < 0.1,
+        "锚点缩放后节点中心应保持不变: ({zoomed_cx}, {zoomed_cy}) vs {:?}",
+        anchor
+    );
+    assert!(
+        (zoomed_rect[2] - panned_rect[2] * 1.5).abs() < 0.2,
+        "缩放后节点宽度应放大 1.5 倍: {} vs {}",
+        zoomed_rect[2],
+        panned_rect[2] * 1.5
+    );
+
+    // 验证复位视图
+    ui.reset_flowchart_view();
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let reset_rect = find_node_rect(&ui, "flowchart_jump:ch1_root");
+    assert!(
+        (reset_rect[0] - init_rect[0]).abs() < 0.05
+            && (reset_rect[1] - init_rect[1]).abs() < 0.05
+            && (reset_rect[2] - init_rect[2]).abs() < 0.05,
+        "reset_flowchart_view 后应精准回到初始居中矩形: {:?} vs {:?}",
+        reset_rect,
+        init_rect
+    );
+}
+
+#[test]
+fn dark_mode_preserves_white_text_and_lifts_low_alpha_descriptions() {
+    let srgb_to_linear = |c: f32| -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let rel_luminance = |rgb: [f32; 3]| -> f32 {
+        0.2126 * srgb_to_linear(rgb[0])
+            + 0.7152 * srgb_to_linear(rgb[1])
+            + 0.0722 * srgb_to_linear(rgb[2])
+    };
+    let wcag_contrast = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    };
+
+    // 1. 纯白与半透明白文字在深色重映射下保持纯白 RGB 不变
+    for alpha in [1.0f32, 0.67] {
+        let out = remap_sks_dark_color([1.0, 1.0, 1.0, alpha], true);
+        assert!(
+            (out[0] - 1.0).abs() < 1e-5
+                && (out[1] - 1.0).abs() < 1e-5
+                && (out[2] - 1.0).abs() < 1e-5
+                && (out[3] - alpha).abs() < 1e-5,
+            "#FFFFFF (a={alpha}) 应保持纯白 RGB 与原 alpha 不变，实际={out:?}"
+        );
+    }
+
+    // 2. #EFE9E7 (a=1.0) 依然精确映射至 #20292C
+    let surf_light = [0.937, 0.914, 0.906, 1.0];
+    let surf_dark = remap_sks_dark_color(surf_light, false);
+    assert!(
+        (surf_dark[0] - 0.125).abs() < 1e-3
+            && (surf_dark[1] - 0.161).abs() < 1e-3
+            && (surf_dark[2] - 0.173).abs() < 1e-3
+            && (surf_dark[3] - 1.0).abs() < 1e-5,
+        "#EFE9E7 应映射至 #20292C，实际={surf_dark:?}"
+    );
+
+    // 3. #8A6453 (a=0.60) 描述文本提亮并在 [0.110, 0.133, 0.141] 背景上满足 WCAG >= 4.5
+    let desc_dark = remap_sks_dark_color([0.541, 0.392, 0.325, 0.60], true);
+    let bg = [0.110f32, 0.133, 0.141];
+    let a = desc_dark[3].clamp(0.0, 1.0);
+    let composited = [
+        desc_dark[0] * a + bg[0] * (1.0 - a),
+        desc_dark[1] * a + bg[1] * (1.0 - a),
+        desc_dark[2] * a + bg[2] * (1.0 - a),
+    ];
+    let ratio = wcag_contrast(composited, bg);
+    assert!(
+        ratio >= 4.5,
+        "低 Alpha 主色描述文本在深色底上的 WCAG 对比度应 >= 4.5，实际={ratio:.2} (desc_dark={desc_dark:?})"
+    );
+}
+
+#[test]
+fn gallery_variant_switch_emits_composite_blend_crossfade() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+    let Some(mut ui) = try_load_sks_main_menu_runtime() else {
+        return;
+    };
+
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::Gallery;
+    state.main_menu_theme_light = false;
+    state.main_menu_theme_unlocked = true;
+    state.gallery.unlocked = true;
+    state.gallery.tab = "characters".into();
+    state.gallery.catalog.characters.push(saki_vm::GalleryCharacterEntry {
+        id: "hero1".into(),
+        title: "主角".into(),
+        size: [1080, 1920],
+        default_expression: "expr_a".into(),
+        outfits: vec![saki_vm::GalleryOutfit {
+            id: "pose6".into(),
+            title: "姿势 6".into(),
+            path: "skins/gallery_n_31_normal.png".into(),
+            lighting: Default::default(),
+            overlay_path: None,
+            y_offset: 0.028,
+        }],
+        expressions: vec![
+            saki_vm::GalleryNamedAsset {
+                id: "expr_a".into(),
+                title: "表情 A".into(),
+                path: "skins/main_menu_n_6_normal.png".into(),
+            },
+            saki_vm::GalleryNamedAsset {
+                id: "expr_b".into(),
+                title: "表情 B".into(),
+                path: "skins/main_menu_n_15_normal.png".into(),
+            },
+        ],
+        extras: vec![],
+        details: vec![],
+    });
+    state.gallery.catalog.cgs.push(saki_vm::GalleryCgEntry {
+        id: "cg_01".into(),
+        title: "CG 01".into(),
+        base: "skins/main_menu_n_9_normal.png".into(),
+        thumbnail: "skins/main_menu_n_9_normal.png".into(),
+        variants: vec![
+            saki_vm::GalleryCgVariant {
+                id: "v0".into(),
+                path: Some("skins/main_menu_n_9_normal.png".into()),
+            },
+            saki_vm::GalleryCgVariant {
+                id: "v1".into(),
+                path: Some("skins/main_menu_n_12_normal.png".into()),
+            },
+        ],
+        ..Default::default()
+    });
+    state.gallery.catalog.backgrounds.push(saki_vm::GalleryBackgroundEntry {
+        id: "bg_01".into(),
+        title: "背景 01".into(),
+        path: "skins/main_menu_n_22_normal.png".into(),
+        variants: vec![
+            saki_vm::GalleryBackgroundVariant {
+                id: "day".into(),
+                title: "白昼".into(),
+                time: "day".into(),
+                path: "skins/main_menu_n_22_normal.png".into(),
+            },
+            saki_vm::GalleryBackgroundVariant {
+                id: "night".into(),
+                title: "夜晚".into(),
+                time: "night".into(),
+                path: "skins/main_menu_n_27_normal.png".into(),
+            },
+        ],
+    });
+
+    let assert_steady = |cmds: &[UiDrawCommand], label: &str| {
+        let blends: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                UiDrawCommand::CompositeBlend {
+                    from_layers,
+                    to_layers,
+                    blend_t,
+                    ..
+                } => Some((from_layers, to_layers, *blend_t)),
+                _ => None,
+            })
+            .collect();
+        assert!(!blends.is_empty(), "{label}: 应发出 CompositeBlend");
+        for (from, to, t) in blends {
+            assert!(!to.is_empty(), "{label}: to_layers 不应为空");
+            assert!(
+                from.is_empty() || (t - 1.0).abs() < 1e-4,
+                "{label}: 稳态下不应含跨阶段残影 (from_len={}, blend_t={t})",
+                from.len()
+            );
+        }
+    };
+
+    let assert_mid_crossfade = |cmds: &[UiDrawCommand], label: &str| {
+        let found = cmds.iter().any(|c| match c {
+            UiDrawCommand::CompositeBlend {
+                from_layers,
+                to_layers,
+                blend_t,
+                ..
+            } => {
+                !from_layers.is_empty()
+                    && from_layers != to_layers
+                    && *blend_t > 0.05
+                    && *blend_t < 0.95
+            }
+            _ => false,
+        });
+        assert!(
+            found,
+            "{label}: 过渡中应包含 from_layers 非空、from != to 且 0.05 < blend_t < 0.95 的 CompositeBlend"
+        );
+    };
+
+    // 1. 立绘舞台切差分（先推进超过 panel-enter 入场淡入，0.30s ease_in_out_cubic）
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let f_char_0 = ui.build_frame(0.5, (1280, 720), &state, &custom, &mut renderer);
+    assert_steady(&f_char_0.draw_commands, "立绘首帧");
+    state.gallery.char_expression = 1;
+    let f_char_mid = ui.build_frame(0.15, (1280, 720), &state, &custom, &mut renderer);
+    assert_mid_crossfade(&f_char_mid.draw_commands, "立绘切差分 0.15s");
+    let f_char_end = ui.build_frame(0.25, (1280, 720), &state, &custom, &mut renderer);
+    assert_steady(&f_char_end.draw_commands, "立绘切差分结束");
+
+    // 2. CG 大图切差分（0.30s ease_in_out_cubic）
+    state.gallery.tab = "cgs".into();
+    state.gallery.viewer_kind = Some("cg".into());
+    state.gallery.viewer_index = 0;
+    state.gallery.viewer_variant = 0;
+    let f_cg_0 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert_steady(&f_cg_0.draw_commands, "CG 首帧");
+    state.gallery.viewer_variant = 1;
+    let f_cg_mid = ui.build_frame(0.15, (1280, 720), &state, &custom, &mut renderer);
+    assert_mid_crossfade(&f_cg_mid.draw_commands, "CG 切差分 0.15s");
+    let f_cg_end = ui.build_frame(0.25, (1280, 720), &state, &custom, &mut renderer);
+    assert_steady(&f_cg_end.draw_commands, "CG 切差分结束");
+
+    // 3. 背景大图切差分（关闭 CG 后打开背景，0.18s 线性）
+    state.gallery.viewer_kind = None;
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    state.gallery.tab = "backgrounds".into();
+    state.gallery.viewer_kind = Some("background".into());
+    state.gallery.viewer_index = 0;
+    state.gallery.viewer_variant = 0;
+    let f_bg_0 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert_steady(&f_bg_0.draw_commands, "背景首帧");
+    state.gallery.viewer_variant = 1;
+    let f_bg_mid = ui.build_frame(0.09, (1280, 720), &state, &custom, &mut renderer);
+    assert_mid_crossfade(&f_bg_mid.draw_commands, "背景切差分 0.09s");
+    let f_bg_end = ui.build_frame(0.15, (1280, 720), &state, &custom, &mut renderer);
+    assert_steady(&f_bg_end.draw_commands, "背景切差分结束");
+}
+
+#[test]
+fn sks_character_stage_scenes_blur_fullscreen_and_no_clickthrough() {
+    let Some(project) = test_sks_project_root() else {
+        return;
+    };
+    if !project.join("GameScript").is_dir() {
+        return;
+    }
+    let save_dir = std::env::temp_dir().join(format!(
+        "saki_ui_sks_stage_scenes_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&save_dir);
+    let mut vm = saki_vm::GameVm::load_project(
+        project,
+        Box::new(saki_assets::LocalSaveStorage::new(save_dir.clone()).unwrap()),
+    )
+    .expect("load real SKS project");
+    let Some(mut ui) = try_load_sks_main_menu_runtime() else {
+        return;
+    };
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+
+    vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Gallery), None);
+    vm.dispatch(UiCommand::GallerySetTab("characters".into()), None);
+
+    // 1. 校验 custom.gallery_scenes 返回 20 项（1 项 "无背景" + 19 组真实场景），默认仅 "无背景" selected == true
+    let scene_items = build_list_items("custom.gallery_scenes", &vm.ui, &custom);
+    assert_eq!(scene_items.len(), 20, "应包含 1 项无背景 + 19 组真实场景");
+    assert_eq!(scene_items[0].id, "none");
+    assert_eq!(
+        scene_items[0].fields.get("label").map(String::as_str),
+        Some("无背景")
+    );
+    assert!(scene_items[0].selected, "默认应选中 无背景");
+    assert!(
+        scene_items[1..].iter().all(|it| !it.selected),
+        "默认其余 19 项场景不应被选中"
+    );
+
+    // 2. 切至 characters 页签并推进过入场动画：未选场景时 gallery.scene_blur 未出现，且「场景背景」上方与右侧滚动高度不留空洞
+    let _ = ui.build_frame(0.016, (1280, 720), &vm.ui, &custom, &mut renderer);
+    let f_no_scene = ui.build_frame(0.8, (1280, 720), &vm.ui, &custom, &mut renderer);
+    assert!(
+        !ui.hit_targets
+            .iter()
+            .any(|h| h.model.as_deref() == Some("gallery.scene_blur")),
+        "未选场景时 gallery.scene_blur 滑块不应出现在 hit_targets"
+    );
+    assert!(
+        !ui.hit_targets
+            .iter()
+            .any(|h| h.action.as_deref() == Some("gallery:toggle_scene_blur")),
+        "未选场景时模糊开关不应出现在 hit_targets"
+    );
+    assert!(
+        !f_no_scene.draw_commands.iter().any(|cmd| matches!(
+            cmd,
+            UiDrawCommand::BlurredTexture { rect, .. } if rect[0] >= 200.0 && rect[0] < 920.0
+        )),
+        "未选场景时舞台不应发出 BlurredTexture"
+    );
+    let (_, _, max_scroll_no_scene) = ui
+        .scroll_regions
+        .iter()
+        .find(|(uid, _, _)| uid.contains("n_72"))
+        .expect("gal-char-controls 滚动区域")
+        .clone();
+    // 验证滚动到最底部时最后一个场景胶囊刚好落在控制区底缘内，无 193px 隐藏块空洞
+    let ctrl_uid = ui
+        .scroll_regions
+        .iter()
+        .find(|(uid, _, _)| uid.contains("n_72"))
+        .map(|(uid, _, _)| uid.clone())
+        .unwrap();
+    ui.scroll_offsets.insert(ctrl_uid.clone(), max_scroll_no_scene);
+    let _ = ui.build_frame(0.016, (1280, 720), &vm.ui, &custom, &mut renderer);
+    let expr_bottom = ui
+        .hit_targets
+        .iter()
+        .filter(|h| h.action.as_deref().is_some_and(|a| a.starts_with("custom:gal_expr:")))
+        .map(|h| h.rect[1] + h.rect[3])
+        .fold(0.0f32, f32::max);
+    let first_scene_top = ui
+        .hit_targets
+        .iter()
+        .find(|h| h.action.as_deref() == Some("custom:gal_scene:none"))
+        .expect("custom:gal_scene:none 胶囊")
+        .rect[1];
+    let scene_gap = first_scene_top - expr_bottom;
+    assert!(
+        scene_gap >= 40.0 && scene_gap <= 68.0,
+        "「场景背景」标题与表情列表之间间距应正常紧凑无空洞 (gap={scene_gap})"
+    );
+    let last_scene_bottom = ui
+        .hit_targets
+        .iter()
+        .filter(|h| h.action.as_deref().is_some_and(|a| a.starts_with("custom:gal_scene:")))
+        .map(|h| h.rect[1] + h.rect[3])
+        .fold(0.0f32, f32::max);
+    assert!(
+        (last_scene_bottom - (664.0 - 20.0)).abs() <= 2.5,
+        "无场景时折叠隐藏区块后 max_scroll 应紧贴场景胶囊底部 (last_scene_bottom={last_scene_bottom})"
+    );
+
+    // 额外验证单张场景（无时段差分 gallery.has_scene_variants == false）时，模糊控件向上折叠无 86px 空洞
+    vm.dispatch(parse_ui_action("custom:gal_scene:sun").unwrap(), None);
+    ui.scroll_offsets.insert(ctrl_uid.clone(), 0.0);
+    let _ = ui.build_frame(0.016, (1280, 720), &vm.ui, &custom, &mut renderer);
+    let (_, _, max_scroll_sun) = ui
+        .scroll_regions
+        .iter()
+        .find(|(uid, _, _)| uid == &ctrl_uid)
+        .unwrap()
+        .clone();
+    ui.scroll_offsets.insert(ctrl_uid.clone(), max_scroll_sun);
+    let _ = ui.build_frame(0.016, (1280, 720), &vm.ui, &custom, &mut renderer);
+    let sun_scenes_bottom = ui
+        .hit_targets
+        .iter()
+        .filter(|h| h.action.as_deref().is_some_and(|a| a.starts_with("custom:gal_scene:")))
+        .map(|h| h.rect[1] + h.rect[3])
+        .fold(0.0f32, f32::max);
+    let sun_blur_mode_y = ui
+        .hit_targets
+        .iter()
+        .find(|h| h.action.as_deref() == Some("gallery:blur_style:gaussian"))
+        .expect("单张场景下模糊风格按钮应可见")
+        .rect[1];
+    let sun_blur_slider_y = ui
+        .hit_targets
+        .iter()
+        .find(|h| h.model.as_deref() == Some("gallery.scene_blur"))
+        .expect("单张场景下模糊滑块应可见")
+        .rect[1];
+    // n_122 内含 20px margin-top + 31.4px head + 10px gap = ~61.4px（到模糊风格按钮）；
+    // 再加 30.4px gal-blur-modes + 10px gap = ~101.8px（到模糊滑块）；未折叠则会多出 86.4px (~148px / ~188px)
+    let sun_gap_to_modes = sun_blur_mode_y - sun_scenes_bottom;
+    assert!(
+        sun_gap_to_modes < 80.0,
+        "单张场景隐藏「时段差分」后模糊风格行应上移折叠无 86px 空洞 (gap={sun_gap_to_modes})"
+    );
+    let sun_gap_to_slider = sun_blur_slider_y - sun_scenes_bottom;
+    assert!(
+        sun_gap_to_slider < 120.0,
+        "单张场景隐藏「时段差分」后模糊滑块应上移折叠无 86px 空洞 (gap={sun_gap_to_slider})"
+    );
+
+    // 3. 选中多差分场景 home（4 差分）并开启模糊 char_scene_blur = 45.0
+    vm.dispatch(parse_ui_action("custom:gal_scene:home").unwrap(), None);
+    vm.dispatch(UiCommand::GallerySetSceneBlur(45.0), None);
+    let variant_items = build_list_items("custom.gallery_scene_variants", &vm.ui, &custom);
+    assert_eq!(variant_items.len(), 4, "home 场景应输出 4 个时段差分");
+
+    ui.scroll_offsets.insert(ctrl_uid.clone(), 0.0);
+    let _ = ui.build_frame(0.016, (1280, 720), &vm.ui, &custom, &mut renderer);
+    let (_, _, max_scroll_home) = ui
+        .scroll_regions
+        .iter()
+        .find(|(uid, _, _)| uid == &ctrl_uid)
+        .unwrap()
+        .clone();
+    ui.scroll_offsets.insert(ctrl_uid.clone(), max_scroll_home);
+    let f_home_blur = ui.build_frame(0.016, (1280, 720), &vm.ui, &custom, &mut renderer);
+
+    let slider_hit = ui
+        .hit_targets
+        .iter()
+        .find(|h| h.model.as_deref() == Some("gallery.scene_blur"))
+        .expect("滚动到底部后 gallery.scene_blur 滑块应可命中")
+        .clone();
+    let slider_cx = slider_hit.rect[0] + slider_hit.rect[2] * 0.5;
+    let slider_cy = slider_hit.rect[1] + slider_hit.rect[3] * 0.5;
+    assert_eq!(
+        ui.hit_test(slider_cx, slider_cy).and_then(|h| h.model.as_deref()),
+        Some("gallery.scene_blur"),
+        "hit_test 滑块中心应精确命中 gallery.scene_blur"
+    );
+    let mut drag_cmds = Vec::new();
+    assert!(ui.on_pointer_down(slider_cx, slider_cy, &mut drag_cmds));
+    assert_eq!(
+        ui.dragging_slider.as_ref().map(|(_, m, r)| (m.as_str(), *r)),
+        Some(("gallery.scene_blur", slider_hit.rect)),
+        "dragging_slider 的 rect 应与滚动+流式下移后的 HitTarget 100% 对齐"
+    );
+    ui.on_pointer_move(slider_hit.rect[0] + slider_hit.rect[2] * 0.75, slider_cy, &mut drag_cmds);
+    assert!(
+        drag_cmds.iter().any(|c| matches!(c, UiCommand::GallerySetSceneBlur(_))),
+        "拖动模糊滑块应发出 GallerySetSceneBlur 指令"
+    );
+    ui.on_pointer_up(slider_cx, slider_cy, &vm.ui, &mut drag_cmds);
+
+    assert!(
+        f_home_blur.draw_commands.iter().any(|cmd| matches!(
+            cmd,
+            UiDrawCommand::BlurredTexture { rect, blur_uv, style, .. }
+                if rect[0] >= 200.0
+                    && rect[0] < 920.0
+                    && *blur_uv > 0.01
+                    && *style == UiBlurStyle::Gaussian
+        )),
+        "开启模糊后舞台区域应发出 UiDrawCommand::BlurredTexture (Gaussian)"
+    );
+    for style_act in ["gallery:blur_style:gaussian", "gallery:blur_style:frosted"] {
+        let hit = ui
+            .hit_targets
+            .iter()
+            .find(|h| h.action.as_deref() == Some(style_act))
+            .unwrap_or_else(|| panic!("右侧栏应包含 {style_act} 命中区域"));
+        assert!(
+            hit.rect[2] > 0.0 && hit.rect[3] > 0.0,
+            "{style_act} 命中区域尺寸应有效: {:?}",
+            hit.rect
+        );
+        let cx = hit.rect[0] + hit.rect[2] * 0.5;
+        let cy = hit.rect[1] + hit.rect[3] * 0.5;
+        assert_eq!(
+            ui.hit_test(cx, cy).and_then(|h| h.action.as_deref()),
+            Some(style_act),
+            "右侧栏按钮 {style_act} 中心应可命中"
+        );
+    }
+
+    let stage_char_rect = |cmds: &[UiDrawCommand]| -> [f32; 4] {
+        cmds.iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                UiDrawCommand::CompositeBlend { rect, .. }
+                    if rect[0] > 200.0 && rect[2] < 900.0 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("舞台立绘 CompositeBlend")
+    };
+    let char_rect_base = stage_char_rect(&f_home_blur.draw_commands);
+    vm.ui.gallery.char_zoom = 1.4;
+    vm.ui.gallery.char_pan = [32.0, -18.0];
+    let f_home_zoomed = ui.build_frame(0.016, (1280, 720), &vm.ui, &custom, &mut renderer);
+    let char_rect_zoomed = stage_char_rect(&f_home_zoomed.draw_commands);
+    assert!(
+        char_rect_zoomed[2] > char_rect_base[2] * 1.25
+            && (char_rect_zoomed[0] - char_rect_base[0]).abs() > 1.0
+            && (char_rect_zoomed[1] - char_rect_base[1]).abs() > 1.0,
+        "立绘绘制矩形应受 char_zoom/char_pan 影响: base={char_rect_base:?}, zoomed={char_rect_zoomed:?}"
+    );
+
+    vm.ui.gallery.char_scene_blur_style = "frosted".into();
+    let f_home_frosted = ui.build_frame(0.016, (1280, 720), &vm.ui, &custom, &mut renderer);
+    assert!(
+        f_home_frosted.draw_commands.iter().any(|cmd| matches!(
+            cmd,
+            UiDrawCommand::BlurredTexture { rect, blur_uv, style, .. }
+                if rect[0] >= 200.0
+                    && rect[0] < 920.0
+                    && *blur_uv > 0.01
+                    && *style == UiBlurStyle::FrostedGlass
+        )),
+        "切换为 frosted 后舞台区域应发出 UiDrawCommand::BlurredTexture (FrostedGlass)"
+    );
+
+    // 4. 打开全屏立绘 viewer_kind = Some("portrait")，验证零穿透与工具条可命中
+    vm.dispatch(parse_ui_action("gallery:portrait_fullscreen").unwrap(), None);
+    assert_eq!(vm.ui.gallery.viewer_kind.as_deref(), Some("portrait"));
+    let f_fullscreen = ui.build_frame(0.5, (1280, 720), &vm.ui, &custom, &mut renderer);
+    assert!(
+        f_fullscreen.draw_commands.iter().any(|cmd| matches!(
+            cmd,
+            UiDrawCommand::BlurredTexture { rect, blur_uv, style, .. }
+                if rect[2] > 900.0 && *blur_uv > 0.01 && *style == UiBlurStyle::FrostedGlass
+        )),
+        "全屏查看器下应维持 FrostedGlass 模糊风格"
+    );
+
+    assert!(
+        !ui.hit_targets.iter().any(|h| {
+            h.action.as_deref().is_some_and(|a| {
+                a.starts_with("custom:gal_char:")
+                    || a.starts_with("custom:gal_pose:")
+                    || a.starts_with("custom:gal_expr:")
+                    || a.starts_with("custom:gal_scene:")
+                    || a.starts_with("gallery:tab:")
+            })
+        }),
+        "全屏查看器打开时底层角色/姿势/表情/场景/页签 HitTarget 应全部清除，避免点击穿透"
+    );
+    assert!(
+        !ui.scroll_regions.iter().any(|(uid, _, _)| uid.contains("n_72")),
+        "全屏查看器打开时底层滚动区应清除"
+    );
+    for required_act in [
+        "gallery:close_viewer",
+        "gallery:reset_camera",
+        "gallery:zoom:0.2",
+        "gallery:toggle_scene_blur",
+        "gallery:toggle_blur_style",
+    ] {
+        let btn = ui
+            .hit_targets
+            .iter()
+            .find(|h| h.action.as_deref() == Some(required_act))
+            .unwrap_or_else(|| panic!("全屏查看器工具条应包含 {required_act}"));
+        assert!(
+            btn.rect[2] > 0.0 && btn.rect[3] > 0.0,
+            "全屏查看器按钮 {required_act} 尺寸应有效: {:?}",
+            btn.rect
+        );
+        let bx = btn.rect[0] + btn.rect[2] * 0.5;
+        let by = btn.rect[1] + btn.rect[3] * 0.5;
+        assert_eq!(
+            ui.hit_test(bx, by).and_then(|h| h.action.as_deref()),
+            Some(required_act),
+            "全屏查看器按钮 {required_act} 中心应可命中"
+        );
+    }
+    assert!(
+        ui.is_pointer_in_gallery_stage(640.0, 360.0),
+        "全屏查看器下舞台中心 (640, 360) 应处于 gallery_stage_rect 内"
+    );
+
+    let _ = fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn sks_dialogue_and_nvl_next_arrow_uses_material_icons_and_clockwork_anim() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+
+    // 用例 1：NVLM 旁白 (use_default_arrow == true)
+    let Some(mut ui) = try_load_sks_main_menu_runtime() else {
+        return;
+    };
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = true;
+    state.dialogue.typewriter_done = true;
+    state.dialogue.use_default_arrow = true;
+    state.dialogue.nvl_mode = Some("nvlm".into());
+    state.dialogue.nvl_entries = vec![NvlEntry {
+        who: String::new(),
+        speaker_id: String::new(),
+        who_color: String::new(),
+        text: "开场独白第一句。".into(),
+        rich_text: String::new(),
+        visible_chars: 8,
+        is_current: true,
+    }];
+
+    let f_nvl_1 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let nvl_glyph_runs = f_nvl_1
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::GlyphRun { .. }))
+        .count();
+    assert_eq!(
+        nvl_glyph_runs, 1,
+        "NVLM 只有 1 条正文时只应有 1 条 GlyphRun，绝不能再发出硬编码 \">\" 的 GlyphRun"
+    );
+    let nvl_arrow_rect_1 = f_nvl_1
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad {
+                rect,
+                color,
+                texture,
+                ..
+            } if tex_matches_suffix(texture, "skins/dialogue_n_127_normal.png")
+                && color[0] > 0.5 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("NVLM 旁白应发出带 dialogue_n_127_normal.png 纹理的 Quad");
+
+    let f_nvl_2 = ui.build_frame(0.60, (1280, 720), &state, &custom, &mut renderer);
+    let nvl_arrow_rect_2 = f_nvl_2
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad {
+                rect,
+                color,
+                texture,
+                ..
+            } if tex_matches_suffix(texture, "skins/dialogue_n_127_normal.png")
+                && color[0] > 0.5 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("步进时间后 NVLM 旁白仍应发出 dialogue_n_127_normal.png Quad");
+    assert!(
+        (nvl_arrow_rect_2[0] - nvl_arrow_rect_1[0]).abs() > 1.0,
+        "默认续行箭头应沿 X 轴水平往复呼吸: r1={nvl_arrow_rect_1:?}, r2={nvl_arrow_rect_2:?}"
+    );
+    assert!(
+        (nvl_arrow_rect_2[1] - nvl_arrow_rect_1[1]).abs() < 1e-4,
+        "默认续行箭头 Y 坐标应保持不变: r1={nvl_arrow_rect_1:?}, r2={nvl_arrow_rect_2:?}"
+    );
+
+    // 用例 2：ADV 旁白 (use_default_arrow == true)
+    state.dialogue.nvl_mode = None;
+    state.dialogue.nvl_entries.clear();
+    state.dialogue.speaker.clear();
+    state.dialogue.speaker_id.clear();
+    state.dialogue.full_text = "早上好呀！".into();
+    state.dialogue.text = "早上好呀！".into();
+    state.dialogue.visible_chars = 5;
+    state.dialogue.typewriter_done = false;
+    let f_adv_typing = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let adv_runs_typing = f_adv_typing
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::GlyphRun { .. }))
+        .count();
+
+    state.dialogue.typewriter_done = true;
+    let f_adv_done = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let adv_runs_done = f_adv_done
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::GlyphRun { .. }))
+        .count();
+    assert_eq!(
+        adv_runs_done, adv_runs_typing,
+        "ADV 打字完成后不应额外发射硬编码 \">\" GlyphRun"
+    );
+    assert!(
+        f_adv_done.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { texture, .. }
+                if tex_matches_suffix(texture, "skins/dialogue_n_127_normal.png")
+        )),
+        "ADV 旁白打字完成后应发出带 dialogue_n_127_normal.png 纹理的 Quad"
+    );
+
+    // 用例 3：角色说话 (use_default_arrow == false) — 发条式 90° 旋转 + 弹性缩放
+    let Some(mut ui_alt) = try_load_sks_main_menu_runtime() else {
+        return;
+    };
+    state.dialogue.use_default_arrow = false;
+    state.dialogue.speaker = "主角".into();
+    state.dialogue.speaker_id = "hero".into();
+
+    // clock = 0.08s -> step_p = 0.1333 < 0.4（处于旋转+放大窗口期）
+    let f_x1 = ui_alt.build_frame(0.08, (1280, 720), &state, &custom, &mut renderer);
+    let x1_rect = f_x1
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::RotatedQuad {
+                rect,
+                rotation_rad,
+                texture,
+                ..
+            } if tex_matches_suffix(texture, "skins/dialogue_n_125_normal.png")
+                && rotation_rad.abs() > 0.01 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("角色说话在旋转窗口期应发出带 dialogue_n_125_normal.png 且角度非零的 RotatedQuad");
+
+    // clock = 0.17s -> t ≈ 0.708（处于弹性收缩 0.85x 阶段，与 clock=0.08s 明显不同）
+    let f_x2 = ui_alt.build_frame(0.09, (1280, 720), &state, &custom, &mut renderer);
+    let x2_rect = f_x2
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::RotatedQuad {
+                rect,
+                rotation_rad,
+                texture,
+                ..
+            } if tex_matches_suffix(texture, "skins/dialogue_n_125_normal.png")
+                && rotation_rad.abs() > 0.01 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("角色说话在缩放阶段应继续发出 dialogue_n_125_normal.png RotatedQuad");
+    assert!(
+        (x2_rect[2] - x1_rect[2]).abs() > 1.0,
+        "角色续行图标在缩放阶段 rect[2] 应随时间变化: r1={x1_rect:?}, r2={x2_rect:?}"
+    );
+}
+
+#[test]
+fn sks_nvl_hides_overlay_and_text_when_dialogue_not_visible() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+    let Some(mut ui) = try_load_sks_main_menu_runtime() else {
+        return;
+    };
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = true;
+    state.dialogue.typewriter_done = true;
+    state.dialogue.nvl_mode = Some("nvlm".into());
+    state.dialogue.nvl_entries = vec![NvlEntry {
+        who: String::new(),
+        speaker_id: String::new(),
+        who_color: String::new(),
+        text: "转场前的独白文本。".into(),
+        rich_text: String::new(),
+        visible_chars: 9,
+        is_current: true,
+    }];
+
+    // 正常显示时应绘制 NVLM 全幅暗色遮罩、上下电影黑边与正文文本
+    let _ = ui.build_frame(0.1, (1280, 720), &state, &custom, &mut renderer);
+    let f_visible = ui.build_frame(0.45, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_visible.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if (rect[2] - 1280.0).abs() < 1.0
+                    && (rect[3] - 720.0).abs() < 1.0
+                    && color[3] > 0.5
+        )),
+        "visible=true 时应绘制 NVLM 全幅暗色遮罩"
+    );
+    assert_eq!(
+        f_visible
+            .draw_commands
+            .iter()
+            .filter(|c| matches!(
+                c,
+                UiDrawCommand::Quad { rect, color, texture: None, .. }
+                    if (rect[2] - 1280.0).abs() < 1.0
+                        && (rect[3] - 86.4).abs() < 0.5
+                        && color[3] > 0.99
+            ))
+            .count(),
+        2,
+        "visible=true 时应绘制上下两条 86.4px 电影黑边"
+    );
+    assert!(
+        f_visible
+            .draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty())),
+        "visible=true 时应绘制 NVLM 文本"
+    );
+
+    // 切景转场期间 dialogue.visible = false，即使 nvl_mode / nvl_entries 仍保留也不得绘制黑底与文本
+    state.dialogue.visible = false;
+    let f_hidden_transition = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        !f_hidden_transition.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if (rect[2] - 1280.0).abs() < 1.0
+                    && (rect[3] - 720.0).abs() < 1.0
+                    && color[3] > 0.5
+        )),
+        "visible=false 转场期间不应绘制 NVL 全幅黑底遮罩"
+    );
+    assert_eq!(
+        f_hidden_transition
+            .draw_commands
+            .iter()
+            .filter(|c| matches!(
+                c,
+                UiDrawCommand::Quad { rect, color, texture: None, .. }
+                    if (rect[2] - 1280.0).abs() < 1.0
+                        && (rect[3] - 86.4).abs() < 0.5
+                        && color[3] > 0.99
+            ))
+            .count(),
+        0,
+        "visible=false 转场期间不应绘制 NVLM 上下电影黑边"
+    );
+    assert!(
+        !f_hidden_transition
+            .draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty())),
+        "visible=false 转场期间不应绘制 NVL 文本"
+    );
+}
+
+#[test]
+fn lerp_color_from_transparent_keeps_target_rgb() {
+    let mid = lerp_color([0.0; 4], [0.89, 0.94, 0.95, 1.0], 0.5);
+    assert!((mid[0] - 0.89).abs() < 1e-5);
+    assert!((mid[1] - 0.94).abs() < 1e-5);
+    assert!((mid[2] - 0.95).abs() < 1e-5);
+    assert!((mid[3] - 0.5).abs() < 1e-5);
+
+    let fade_out = lerp_color([0.89, 0.94, 0.95, 0.8], [0.0; 4], 0.5);
+    assert!((fade_out[0] - 0.89).abs() < 1e-5);
+    assert!((fade_out[1] - 0.94).abs() < 1e-5);
+    assert!((fade_out[2] - 0.95).abs() < 1e-5);
+    assert!((fade_out[3] - 0.4).abs() < 1e-5);
+}
+
+#[test]
+fn load_and_hot_reload_compact_sakiui_manifest() {
+    let base = std::env::temp_dir().join(format!(
+        "saki_ui_compact_hot_reload_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let make_manifest = |tag_hash: &str| UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: tag_hash.into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![CompiledScreen {
+            id: "main_menu".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "n0".into(),
+                tag: "div".into(),
+                classes: vec![],
+                rect: [0.0, 0.0, 1280.0, 720.0],
+                static_text: Some(tag_hash.into()),
+                image_src: None,
+                style: NodeVisualStyle::default(),
+                binding: NodeBinding::default(),
+                baked_skin: None,
+                children: vec![],
+            }],
+        }],
+    };
+
+    // 1. 仅有旧版 ui_manifest.json 时向下兼容加载
+    let legacy_manifest = make_manifest("LegacyJsonTitle");
+    let legacy_path = base.join(UI_MANIFEST_LEGACY_JSON_FILE);
+    fs::write(&legacy_path, serde_json::to_string(&legacy_manifest).unwrap()).unwrap();
+
+    let mut ui = NativeUiRuntime::load(base.clone(), vec![]).unwrap();
+    assert_eq!(ui.manifest.source_hash, "LegacyJsonTitle");
+
+    // 2. 写入紧凑 ui_manifest.sakiui：check_hot_reload 应立即检测路径切换并热重载为紧凑版
+    let compact_manifest_v1 = make_manifest("CompactIrV1");
+    let compact_path = base.join(UI_MANIFEST_COMPACT_FILE);
+    fs::write(
+        &compact_path,
+        encode_manifest_compact(&compact_manifest_v1).unwrap(),
+    )
+    .unwrap();
+
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    assert!(
+        ui.check_hot_reload(&mut renderer),
+        "从 ui_manifest.json 切换到 ui_manifest.sakiui 应触发热重载"
+    );
+    assert_eq!(ui.manifest.source_hash, "CompactIrV1");
+    assert!(
+        !ui.check_hot_reload(&mut renderer),
+        "未再变更时不应重复触发热重载"
+    );
+
+    // 3. 重新从目录 load 时优先读取 ui_manifest.sakiui 而非旧版 ui_manifest.json
+    let reloaded = NativeUiRuntime::load(base.clone(), vec![]).unwrap();
+    assert_eq!(reloaded.manifest.source_hash, "CompactIrV1");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn load_from_store_reads_compact_sakiui_and_falls_back_to_json() {
+    let base = std::env::temp_dir().join(format!(
+        "saki_ui_store_compact_fallback_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let make_manifest = |tag_hash: &str| UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: tag_hash.into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![CompiledScreen {
+            id: "main_menu".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![],
+        }],
+    };
+
+    // 场景 A：仅包含旧版 ui_manifest.json 时应正常回退读取
+    let json_only_dir = base.join("json_only");
+    fs::create_dir_all(json_only_dir.join("ui_baked")).unwrap();
+    fs::write(
+        json_only_dir
+            .join("ui_baked")
+            .join(UI_MANIFEST_LEGACY_JSON_FILE),
+        serde_json::to_string(&make_manifest("StoreJsonFallback")).unwrap(),
+    )
+    .unwrap();
+    let json_store = LocalAssetStore::new(&json_only_dir);
+    let ui_json = NativeUiRuntime::load_from_store(&json_store, "ui_baked").unwrap();
+    assert!(ui_json.is_store_backed());
+    assert_eq!(ui_json.manifest.source_hash, "StoreJsonFallback");
+
+    // 场景 B：同时存在 ui_manifest.sakiui 与 ui_manifest.json 时应优先读取紧凑 IR
+    let both_dir = base.join("both");
+    fs::create_dir_all(both_dir.join("ui_baked")).unwrap();
+    fs::write(
+        both_dir
+            .join("ui_baked")
+            .join(UI_MANIFEST_LEGACY_JSON_FILE),
+        serde_json::to_string(&make_manifest("StoreOldJson")).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        both_dir.join("ui_baked").join(UI_MANIFEST_COMPACT_FILE),
+        encode_manifest_compact(&make_manifest("StoreCompactSakiui")).unwrap(),
+    )
+    .unwrap();
+    let both_store = LocalAssetStore::new(&both_dir);
+    let ui_compact = NativeUiRuntime::load_from_store(&both_store, "ui_baked").unwrap();
+    assert!(ui_compact.is_store_backed());
+    assert_eq!(ui_compact.manifest.source_hash, "StoreCompactSakiui");
+
+    let _ = fs::remove_dir_all(&base);
+}

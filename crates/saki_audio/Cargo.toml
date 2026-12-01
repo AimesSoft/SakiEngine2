@@ -1,0 +1,15 @@
+[package]
+name = "saki_audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+symphonia.workspace = true
+saki_assets = { path = "../saki_assets" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cpal.workspace = true

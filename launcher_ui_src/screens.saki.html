@@ -1,0 +1,444 @@
+<!-- SakiEngine2 — 暖纸 + 矿物青 + 0px 建筑线框生产力桌面启动器与创作工作台 -->
+
+<section class="sk-root" data-saki-screen="launcher">
+  <!-- ====================================================================== -->
+  <!-- 模式 A：启动器项目中心（左窄导航轨 + 主内容双栏工作区）                     -->
+  <!-- ====================================================================== -->
+  <div class="sk-layer sk-hub" data-saki-visible="custom.mode == 'home'">
+    <!-- 左侧窄轨导航 (188px) -->
+    <aside class="sk-rail">
+      <div class="sk-rail-project">
+        <div class="sk-card-accent"></div>
+        <span class="sk-rail-proj-label">当前项目</span>
+        <span class="sk-rail-proj-name" data-saki-bind="custom.project_title">示例项目</span>
+      </div>
+
+      <nav class="sk-nav">
+        <button class="sk-nav-item" data-saki-action="custom:tab:projects" data-saki-selected="custom.tab == 'projects'" data-saki-widget="button">项目</button>
+        <button class="sk-nav-item" data-saki-action="custom:tab:build" data-saki-selected="custom.tab == 'build'" data-saki-widget="button">构建与发布</button>
+        <button class="sk-nav-item" data-saki-action="custom:tab:achievements" data-saki-selected="custom.tab == 'achievements'" data-saki-widget="button">Steam 成就</button>
+        <button class="sk-nav-item" data-saki-action="custom:tab:ui_preview" data-saki-selected="custom.tab == 'ui_preview'" data-saki-widget="button">UI 预览</button>
+        <button class="sk-nav-item" data-saki-action="custom:tab:config" data-saki-selected="custom.tab == 'config'" data-saki-widget="button">引擎配置</button>
+        <button class="sk-nav-item" data-saki-action="custom:tab:terminal" data-saki-selected="custom.tab == 'terminal'" data-saki-widget="button">输出日志</button>
+      </nav>
+
+      <div class="sk-rail-foot">
+        <span class="sk-rail-meta" data-saki-bind="custom.hub_engine_meta">Metal</span>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 (1092x688) -->
+    <main class="sk-main">
+      <!-- 页面 1：项目中心（左主列表 + 右详情检查器双栏） -->
+      <div class="sk-page" data-saki-visible="custom.tab == 'projects'">
+        <header class="sk-topbar">
+          <div class="sk-topbar-left">
+            <span class="sk-page-title">项目</span>
+            <span class="sk-count-pill" data-saki-bind="custom.project_count">3</span>
+          </div>
+          <div class="sk-topbar-right">
+            <div class="sk-search" data-saki-widget="input" data-saki-model="search_query" placeholder="搜索项目..."></div>
+            <button class="sk-btn" data-saki-action="custom:open_workspace" data-saki-widget="button">打开工作区</button>
+            <button class="sk-btn" data-saki-action="custom:new_project" data-saki-widget="button">+ 新建 RPY</button>
+            <button class="sk-btn" data-saki-action="custom:new_sks_project" data-saki-widget="button">+ 新建 SKS</button>
+          </div>
+        </header>
+
+        <!-- 左栏项目卡片列表 (696x604) -->
+        <div class="sk-proj-list" data-saki-for="custom.projects" data-saki-widget="scroll">
+          <div class="sk-proj-card">
+            <button class="sk-proj-select" data-saki-action="custom:select_project:{{item.id}}" data-saki-widget="button">
+              <div class="sk-row-avatar">
+                <span class="sk-row-mono" data-saki-visible="!item.icon" data-saki-bind="item.monogram">S</span>
+                <img class="sk-row-icon" data-saki-visible="item.icon" data-saki-bind="item.icon" />
+              </div>
+              <div class="sk-row-text">
+                <span class="sk-row-title" data-saki-bind="item.title">示例项目</span>
+                <span class="sk-row-path" data-saki-bind="item.rel_path">Examples/MyProject</span>
+              </div>
+            </button>
+            <div class="sk-row-ops">
+              <button class="sk-chip-btn" data-saki-action="custom:launch_game_proj:{{item.id}}" data-saki-widget="button">运行</button>
+              <button class="sk-chip-btn sk-chip-cyan" data-saki-action="custom:open_workbench_proj:{{item.id}}" data-saki-widget="button">工作台</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右栏项目检查器 (396x604) -->
+        <aside class="sk-inspector-pane">
+          <div class="sk-inspector-card">
+            <div class="sk-card-accent"></div>
+            <div class="sk-insp-head">
+              <div class="sk-insp-avatar">
+                <span class="sk-insp-mono" data-saki-visible="!custom.project_icon" data-saki-bind="custom.project_monogram">S</span>
+                <img class="sk-insp-icon" data-saki-visible="custom.project_icon" data-saki-bind="custom.project_icon" />
+              </div>
+              <div class="sk-insp-titles">
+                <span class="sk-insp-title" data-saki-bind="custom.project_title">示例项目</span>
+                <span class="sk-insp-meta" data-saki-bind="custom.project_meta_line">Examples/MyProject · 3 脚本 · 7 界面</span>
+              </div>
+            </div>
+
+            <div class="sk-insp-primary-ops">
+              <button class="sk-btn sk-btn-primary sk-btn-block" data-saki-action="custom:open_workbench" data-saki-widget="button">打开创作工作台</button>
+              <button class="sk-btn sk-btn-block" data-saki-action="custom:launch_game" data-saki-widget="button">运行游戏</button>
+            </div>
+
+            <div class="sk-insp-divider"></div>
+
+            <div class="sk-insp-utils">
+              <button class="sk-btn sk-btn-util" data-saki-action="custom:tab:build" data-saki-widget="button">构建发布</button>
+              <button class="sk-btn sk-btn-util" data-saki-action="custom:open_achievements" data-saki-widget="button">Steam 成就</button>
+              <button class="sk-btn sk-btn-util" data-saki-action="custom:lint_scripts" data-saki-widget="button" data-saki-bind="custom.lint_btn_label">检查剧本语法</button>
+              <button class="sk-btn sk-btn-util" data-saki-action="custom:convert_scripts" data-saki-widget="button" data-saki-bind="custom.convert_btn_label">剧本格式互转</button>
+              <button class="sk-btn sk-btn-util sk-btn-util-full" data-saki-action="custom:open_project_dir" data-saki-widget="button">在访达中打开</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- 页面 2：构建与发布 -->
+      <div class="sk-page" data-saki-visible="custom.tab == 'build'">
+        <header class="sk-topbar">
+          <div class="sk-topbar-left">
+            <span class="sk-page-title">构建与发布</span>
+            <span class="sk-status-pill" data-saki-bind="custom.busy_badge">就绪</span>
+          </div>
+          <div class="sk-topbar-right">
+            <button class="sk-btn" data-saki-action="custom:open_dist_dir" data-saki-widget="button">打开 dist</button>
+            <button class="sk-btn sk-btn-primary sk-btn-export" data-saki-action="custom:export_release" data-saki-widget="button" data-saki-bind="custom.export_btn_label">导出发布版</button>
+          </div>
+        </header>
+
+        <div class="sk-content sk-grid-2">
+          <div class="sk-card sk-card-col">
+            <div class="sk-card-accent"></div>
+            <div class="sk-card-head">
+              <span class="sk-card-title">工具链与运行时模板</span>
+              <span class="sk-badge" data-saki-bind="custom.env_mode_badge">检测中...</span>
+            </div>
+            <div class="sk-kv-table">
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">Rust / Cargo</span>
+                <span class="sk-kv-v" data-saki-bind="custom.env_rust">检测中...</span>
+              </div>
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">FFmpeg / Chrome</span>
+                <span class="sk-kv-v" data-saki-bind="custom.env_tools">检测中...</span>
+              </div>
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">macOS 模板</span>
+                <span class="sk-kv-v sk-kv-accent" data-saki-bind="custom.env_tpl_macos">检测中...</span>
+              </div>
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">Win / Linux / Web</span>
+                <span class="sk-kv-v" data-saki-bind="custom.env_tpl_other">检测中...</span>
+              </div>
+            </div>
+            <div class="sk-action-wrap">
+              <button class="sk-btn" data-saki-action="custom:build_templates" data-saki-widget="button">编译引擎模板</button>
+              <button class="sk-btn" data-saki-action="custom:probe_env" data-saki-widget="button">重新检测</button>
+              <button class="sk-btn" data-saki-action="custom:lint_scripts" data-saki-widget="button" data-saki-bind="custom.lint_btn_label">检查剧本语法</button>
+              <button class="sk-btn" data-saki-action="custom:convert_scripts" data-saki-widget="button" data-saki-bind="custom.convert_btn_label">剧本格式互转</button>
+              <button class="sk-btn" data-saki-action="custom:ui_check_now" data-saki-widget="button">静态检查 UI</button>
+              <button class="sk-btn" data-saki-action="custom:bake_ui" data-saki-widget="button">烘焙 UI</button>
+            </div>
+          </div>
+
+          <div class="sk-card sk-card-col">
+            <div class="sk-card-accent sk-card-accent-sand"></div>
+            <div class="sk-card-head">
+              <span class="sk-card-title">导出配置</span>
+            </div>
+            <div class="sk-kv-table">
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">目标与封包</span>
+                <span class="sk-kv-v sk-kv-accent" data-saki-bind="custom.export_summary">macos-arm64 · .sakipak</span>
+              </div>
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">最近结果</span>
+                <span class="sk-kv-v" data-saki-bind="custom.last_build_result">尚未执行</span>
+              </div>
+            </div>
+
+            <div class="sk-group-label">目标平台</div>
+            <div class="sk-action-wrap">
+              <button class="sk-seg" data-saki-action="custom:toggle_export_target:macos-arm64" data-saki-selected="custom.export_macos == '1'" data-saki-widget="button">macOS arm64</button>
+              <button class="sk-seg" data-saki-action="custom:toggle_export_target:windows-x64" data-saki-selected="custom.export_windows == '1'" data-saki-widget="button">Windows x64</button>
+              <button class="sk-seg" data-saki-action="custom:toggle_export_target:linux-x64" data-saki-selected="custom.export_linux == '1'" data-saki-widget="button">Linux x64</button>
+              <button class="sk-seg" data-saki-action="custom:toggle_export_target:web" data-saki-selected="custom.export_web == '1'" data-saki-widget="button">Web (WASM)</button>
+              <button class="sk-seg" data-saki-action="custom:toggle_export_all" data-saki-selected="custom.export_all_targets == '1'" data-saki-widget="button">全选全部</button>
+            </div>
+
+            <div class="sk-group-label">封包模式</div>
+            <div class="sk-action-wrap">
+              <button class="sk-seg" data-saki-action="custom:set_export_pack:pak" data-saki-selected="custom.export_pack == 'pak'" data-saki-widget="button">.sakipak</button>
+              <button class="sk-seg" data-saki-action="custom:set_export_pack:loose" data-saki-selected="custom.export_pack == 'loose'" data-saki-widget="button">散文件目录</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 页面 3：Steam 成就 -->
+      <div class="sk-page" data-saki-visible="custom.tab == 'achievements'">
+        <header class="sk-topbar">
+          <div class="sk-topbar-left">
+            <span class="sk-page-title">Steam 成就</span>
+            <span class="sk-status-pill" data-saki-bind="custom.ach_appid_badge">App ID: -</span>
+          </div>
+          <div class="sk-topbar-right">
+            <button class="sk-btn" data-saki-action="custom:ach_refresh" data-saki-widget="button">刷新成就</button>
+            <button class="sk-btn" data-saki-action="custom:ach_toggle_all" data-saki-widget="button" data-saki-bind="custom.ach_toggle_all_label">全选已解锁</button>
+            <button class="sk-btn sk-btn-danger" data-saki-action="custom:ach_clear_selected" data-saki-widget="button" data-saki-bind="custom.ach_clear_btn">清除选中</button>
+          </div>
+        </header>
+
+        <div class="sk-ach-strip">
+          <span class="sk-ach-tag">状态</span>
+          <span class="sk-ach-status" data-saki-bind="custom.ach_status_msg">点击「刷新成就」读取当前项目状态</span>
+        </div>
+
+        <div class="sk-ach-empty" data-saki-visible="custom.ach_empty == '1'">
+          <span class="sk-ach-empty-title" data-saki-bind="custom.ach_empty_title">暂无 Steam 成就</span>
+          <span class="sk-ach-empty-desc" data-saki-bind="custom.ach_empty_hint">未检测到 steam_appid.txt 或本地 Steam 会话</span>
+        </div>
+
+        <div class="sk-ach-list" data-saki-visible="custom.ach_empty != '1'" data-saki-for="custom.achievements" data-saki-widget="scroll">
+          <button class="sk-ach-row" data-saki-action="custom:ach_toggle:{{item.id}}" data-saki-widget="button">
+            <span class="sk-ach-check" data-saki-bind="item.check_mark">-</span>
+            <div class="sk-ach-info">
+              <span class="sk-ach-name" data-saki-bind="item.name">成就名称</span>
+              <span class="sk-ach-desc" data-saki-bind="item.desc">成就描述</span>
+            </div>
+            <span class="sk-ach-id" data-saki-bind="item.ach_id">ACH_ID</span>
+            <span class="sk-ach-badge" data-saki-bind="item.status_label">已解锁</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 页面 4：UI 预览 -->
+      <div class="sk-page" data-saki-visible="custom.tab == 'ui_preview'">
+        <header class="sk-topbar">
+          <div class="sk-topbar-left">
+            <span class="sk-page-title">UI 预览</span>
+            <span class="sk-status-pill" data-saki-bind="custom.preview_badge">未启动</span>
+          </div>
+          <div class="sk-topbar-right">
+            <button class="sk-btn" data-saki-action="custom:copy_ai_prompt" data-saki-widget="button">复制给 AI</button>
+            <button class="sk-btn sk-btn-primary" data-saki-action="custom:toggle_ui_dev" data-saki-widget="button" data-saki-bind="custom.preview_btn_label">启动 UI 预览</button>
+          </div>
+        </header>
+
+        <div class="sk-content sk-stack">
+          <div class="sk-card">
+            <div class="sk-card-accent"></div>
+            <div class="sk-card-head">
+              <span class="sk-card-title">热更新沙盒</span>
+              <span class="sk-badge" data-saki-bind="custom.preview_check_summary">就绪</span>
+            </div>
+            <div class="sk-kv-table">
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">预览地址</span>
+                <span class="sk-kv-v sk-kv-accent" data-saki-bind="custom.preview_url">未启动</span>
+              </div>
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">UI 源码目录</span>
+                <span class="sk-kv-v" data-saki-bind="custom.ui_src_path">-</span>
+              </div>
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">AI 规范文档</span>
+                <span class="sk-kv-v" data-saki-bind="custom.spec_path">UI_AUTHORING_SPEC.md</span>
+              </div>
+            </div>
+            <div class="sk-action-wrap">
+              <button class="sk-btn" data-saki-action="custom:open_preview_browser" data-saki-widget="button">浏览器打开</button>
+              <button class="sk-btn" data-saki-action="custom:open_ui_src_dir" data-saki-widget="button">打开 ui_src</button>
+              <button class="sk-btn" data-saki-action="custom:bake_ui" data-saki-widget="button">立即烘焙 UI</button>
+            </div>
+          </div>
+
+          <div class="sk-card sk-card-grow">
+            <div class="sk-card-accent sk-card-accent-sand"></div>
+            <div class="sk-card-head">
+              <span class="sk-card-title">AI 上下文</span>
+            </div>
+            <p class="sk-mono-body" data-saki-bind="custom.ai_prompt_preview">启动预览服务后显示上下文摘要</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 页面 5：引擎配置 -->
+      <div class="sk-page" data-saki-visible="custom.tab == 'config'">
+        <header class="sk-topbar">
+          <div class="sk-topbar-left">
+            <span class="sk-page-title">引擎配置</span>
+          </div>
+          <div class="sk-topbar-right">
+            <button class="sk-btn sk-btn-primary" data-saki-action="custom:open_config_file" data-saki-widget="button">打开 project.json</button>
+          </div>
+        </header>
+
+        <div class="sk-content sk-stack">
+          <div class="sk-card">
+            <div class="sk-card-accent"></div>
+            <div class="sk-card-head">
+              <span class="sk-card-title">启动与渲染后端</span>
+            </div>
+            <div class="sk-kv-table">
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">入口标签</span>
+                <span class="sk-kv-v" data-saki-bind="custom.start_label">start</span>
+              </div>
+              <div class="sk-kv-row">
+                <span class="sk-kv-k">图形后端</span>
+                <span class="sk-kv-v sk-kv-accent" data-saki-bind="custom.launch_backend">auto</span>
+              </div>
+            </div>
+            <div class="sk-action-wrap">
+              <button class="sk-seg" data-saki-action="custom:set_launch_backend:auto" data-saki-selected="custom.launch_backend == 'auto'" data-saki-widget="button">自动</button>
+              <button class="sk-seg" data-saki-action="custom:set_launch_backend:metal" data-saki-selected="custom.launch_backend == 'metal'" data-saki-widget="button">Metal</button>
+              <button class="sk-seg" data-saki-action="custom:set_launch_backend:vulkan" data-saki-selected="custom.launch_backend == 'vulkan'" data-saki-widget="button">Vulkan</button>
+              <button class="sk-seg" data-saki-action="custom:set_launch_backend:dx12" data-saki-selected="custom.launch_backend == 'dx12'" data-saki-widget="button">DX12</button>
+              <button class="sk-seg" data-saki-action="custom:set_launch_backend:opengl" data-saki-selected="custom.launch_backend == 'opengl'" data-saki-widget="button">OpenGL</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 页面 6：输出日志 -->
+      <div class="sk-page" data-saki-visible="custom.tab == 'terminal'">
+        <header class="sk-topbar">
+          <div class="sk-topbar-left">
+            <span class="sk-page-title">输出日志</span>
+          </div>
+          <div class="sk-topbar-right">
+            <button class="sk-btn" data-saki-action="custom:clear_logs" data-saki-widget="button">清空</button>
+          </div>
+        </header>
+
+        <div class="sk-term-wrap">
+          <div class="sk-term-box" data-saki-for="custom.logs" data-saki-widget="scroll">
+            <div class="sk-log-line">
+              <span class="sk-log-text" data-saki-bind="item.line">[ready] SakiEngine2 就绪</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 底部极简状态条 (28px) -->
+      <footer class="sk-statusbar">
+        <div class="sk-dot"></div>
+        <span class="sk-status-msg" data-saki-bind="custom.status_text">就绪</span>
+        <span class="sk-status-right" data-saki-bind="custom.status_right">Metal | SakiEngine2</span>
+      </footer>
+    </main>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- 模式 B：独立创作工作台（严丝合缝对齐 Rust 3 大嵌入矩形区域）                 -->
+  <!-- ====================================================================== -->
+  <div class="sk-layer sk-wb-root" data-saki-visible="custom.mode == 'workbench'">
+    <!-- 顶栏 (局部 0,0 · 1280x36；全局 y=32..68) -->
+    <header class="sk-wb-topbar">
+      <div class="sk-wb-bar-left">
+        <button class="sk-wb-tool sk-wb-tool-icon" data-saki-action="custom:wb_proj_prev" data-saki-widget="button">&lt;</button>
+        <span class="sk-wb-proj-title" data-saki-bind="custom.wb_project_label">示例项目 (1/1)</span>
+        <button class="sk-wb-tool sk-wb-tool-icon" data-saki-action="custom:wb_proj_next" data-saki-widget="button">&gt;</button>
+        <div class="sk-wb-sep"></div>
+        <button class="sk-wb-tool" data-saki-action="custom:wb_toggle_play" data-saki-selected="custom.wb_playing == '1'" data-saki-widget="button" data-saki-bind="custom.wb_play_label">▶ 播放</button>
+        <button class="sk-wb-tool" data-saki-action="custom:wb_step_rollback" data-saki-widget="button">上一句</button>
+        <button class="sk-wb-tool" data-saki-action="custom:wb_step_advance" data-saki-widget="button">下一句</button>
+        <button class="sk-wb-tool" data-saki-action="custom:wb_hot_reload" data-saki-widget="button">热重载</button>
+      </div>
+
+      <span class="sk-wb-loc-text" data-saki-bind="custom.wb_loc_badge">script:1</span>
+
+      <div class="sk-wb-bar-right">
+        <button class="sk-wb-tool" data-saki-action="custom:launch_game" data-saki-widget="button">独立运行</button>
+        <button class="sk-wb-tool" data-saki-action="custom:open_hub_window" data-saki-widget="button">项目中心</button>
+        <button class="sk-wb-cta" data-saki-action="custom:export_release" data-saki-widget="button">导出</button>
+      </div>
+    </header>
+
+    <!-- 左侧资源树 (局部 0,36 · 184x652；全局 x=0..184, y=68..720) -->
+    <aside class="sk-wb-explorer">
+      <div class="sk-wb-exp-tabs">
+        <button class="sk-wb-utab" data-saki-action="custom:wb_exp:scripts" data-saki-selected="custom.wb_exp_tab == 'scripts'" data-saki-widget="button">脚本</button>
+        <button class="sk-wb-utab" data-saki-action="custom:wb_exp:labels" data-saki-selected="custom.wb_exp_tab == 'labels'" data-saki-widget="button">标签</button>
+        <button class="sk-wb-utab" data-saki-action="custom:wb_exp:search" data-saki-selected="custom.wb_exp_tab == 'search'" data-saki-widget="button">搜索</button>
+      </div>
+
+      <div class="sk-wb-search-input" data-saki-visible="custom.wb_exp_tab == 'search'" data-saki-widget="input" data-saki-model="wb_search_query" placeholder="搜索台词..."></div>
+
+      <div class="sk-wb-exp-list" data-saki-visible="custom.wb_exp_tab != 'search'" data-saki-for="custom.wb_explorer_items" data-saki-widget="scroll">
+        <button class="sk-wb-exp-row" data-saki-action="custom:wb_exp_click:{{item.id}}" data-saki-widget="button">
+          <span class="sk-wb-exp-label" data-saki-bind="item.label">脚本文件</span>
+        </button>
+      </div>
+
+      <div class="sk-wb-exp-list sk-wb-exp-list-search" data-saki-visible="custom.wb_exp_tab == 'search'" data-saki-for="custom.wb_explorer_items" data-saki-widget="scroll">
+        <button class="sk-wb-exp-row" data-saki-action="custom:wb_exp_click:{{item.id}}" data-saki-widget="button">
+          <span class="sk-wb-exp-label" data-saki-bind="item.label">示例台词...</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 中上 16:9 实时舞台 (局部 184,36 · 608x358；槽位 BASE_VIEWPORT_RECT [192,72,592,333]) -->
+    <div class="sk-wb-stage">
+      <div class="sk-wb-vp-slot"></div>
+      <div class="sk-wb-stage-bar">
+        <span class="sk-wb-vp-status" data-saki-bind="custom.wb_vp_status">实时预览</span>
+        <button class="sk-wb-tool sk-wb-tool-xs" data-saki-action="custom:wb_reset_title" data-saki-widget="button">返回标题</button>
+      </div>
+    </div>
+
+    <!-- 中下调试坞 (局部 184,394 · 608x294；全局 [184,426,608,294] = BASE_CENTER_DOCK_RECT) -->
+    <div class="sk-wb-center-dock"></div>
+
+    <!-- 右侧编辑器 / 检查面板 (局部 792,36 · 488x652；内容区 [793,98,487,622] = BASE_RIGHT_EDITOR_RECT) -->
+    <aside class="sk-wb-right-pane">
+      <div class="sk-wb-right-bar">
+        <div class="sk-wb-dock-tabs">
+          <button class="sk-wb-utab" data-saki-action="custom:wb_right:editor" data-saki-selected="custom.wb_right_tab == 'editor'" data-saki-widget="button">剧本</button>
+          <button class="sk-wb-utab" data-saki-action="custom:wb_right:localization" data-saki-selected="custom.wb_right_tab == 'localization'" data-saki-widget="button">多语言</button>
+          <button class="sk-wb-utab" data-saki-action="custom:wb_right:assets" data-saki-selected="custom.wb_right_tab == 'assets'" data-saki-widget="button">美术素材库</button>
+          <button class="sk-wb-utab" data-saki-action="custom:wb_right:vars" data-saki-selected="custom.wb_right_tab == 'vars'" data-saki-widget="button">变量</button>
+          <button class="sk-wb-utab" data-saki-action="custom:wb_right:terminal" data-saki-selected="custom.wb_right_tab == 'terminal'" data-saki-widget="button">日志</button>
+        </div>
+        <div class="sk-wb-dock-right" data-saki-visible="custom.wb_right_tab == 'editor'">
+          <span class="sk-wb-editor-file" data-saki-bind="custom.wb_editor_file">未打开脚本</span>
+          <button class="sk-wb-tool sk-wb-tool-xs sk-wb-tool-cyan" data-saki-action="custom:wb_save_editor" data-saki-widget="button">保存</button>
+        </div>
+        <div class="sk-wb-dock-right" data-saki-visible="custom.wb_right_tab == 'terminal'">
+          <button class="sk-wb-tool sk-wb-tool-xs" data-saki-action="custom:clear_logs" data-saki-widget="button">清空</button>
+        </div>
+      </div>
+
+      <!-- 变量列表 -->
+      <div class="sk-wb-vars-list" data-saki-visible="custom.wb_right_tab == 'vars'" data-saki-for="custom.wb_vars" data-saki-widget="scroll">
+        <div class="sk-wb-var-row">
+          <span class="sk-wb-var-k" data-saki-bind="item.key">save_name</span>
+          <span class="sk-wb-var-v" data-saki-bind="item.val">"start"</span>
+        </div>
+      </div>
+
+      <!-- 日志列表 -->
+      <div class="sk-wb-term-box" data-saki-visible="custom.wb_right_tab == 'terminal'" data-saki-for="custom.logs" data-saki-widget="scroll">
+        <div class="sk-wb-log-line">
+          <span class="sk-log-text" data-saki-bind="item.line">[ready] 工作台就绪</span>
+        </div>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<!-- ======================================================================== -->
+<!-- 全局 Toast 提示浮层 (避开 y=0..32px 标题栏)                                -->
+<!-- ======================================================================== -->
+<section class="sk-toast-layer" data-saki-screen="toast" data-saki-visible="toast.visible">
+  <div class="sk-toast-pill">
+    <div class="sk-toast-accent"></div>
+    <span class="sk-toast-tag">提示</span>
+    <span class="sk-toast-text" data-saki-bind="toast.message">操作已完成</span>
+  </div>
+</section>

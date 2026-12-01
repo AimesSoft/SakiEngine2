@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 通用白标 macOS .app 打包脚本
+# 支持环境变量与命令行参数覆盖品牌名称、Bundle ID、版本号、About 信息、图标及 Steamworks 预编译目录。
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RELEASE_DIR="$ROOT/target/release"
+
+BRAND_NAME="${SAKI_BRAND_NAME:-SakiEngine2}"
+BRAND_STUDIO_NAME="${SAKI_BRAND_STUDIO_NAME:-}"
+BRAND_BUNDLE_ID="${SAKI_BRAND_BUNDLE_ID:-com.aimessoft.sakiengine2}"
+BRAND_VERSION="${SAKI_BRAND_VERSION:-0.1.0}"
+BRAND_ABOUT="${SAKI_BRAND_ABOUT:-}"
+BRAND_ICON="${SAKI_BRAND_ICON:-}"
+BRAND_ICNS=""
+STEAM_DIR="${SAKI_STEAM_PREBUILT_DIR:-$ROOT/native_steam/prebuilt}"
+OUT_DIR="$ROOT"
+DO_BUILD=0
+
+usage() {
+  cat << 'EOF'
+用法: ./scripts/package_macos_app.sh [选项]
+
+选项（也可通过对应环境变量设置，命令行优先）:
+  --name <name>           应用名称（环境变量: SAKI_BRAND_NAME，默认: SakiEngine2）
+  --studio-name <name>    工作台名称（环境变量: SAKI_BRAND_STUDIO_NAME，默认: "${SAKI_BRAND_NAME} Studio"）
+  --bundle-id <id>        CFBundleIdentifier（环境变量: SAKI_BRAND_BUNDLE_ID，默认: com.aimessoft.sakiengine2）
+  --version <ver>         CFBundleShortVersionString（环境变量: SAKI_BRAND_VERSION，默认: 0.1.0）
+  --about <text>          关于/版权文本（环境变量: SAKI_BRAND_ABOUT，非空时写入 NSHumanReadableCopyright 与 Credits.html）
+  --icon <path>           品牌图标 .png 或 .icns（环境变量: SAKI_BRAND_ICON；.png 会用 sips + iconutil 自动生成 icon.icns）
+  --icns <path>           直接指定现成 .icns 文件作为 App 包图标
+  --steam-dir <dir>       Steamworks 预编译目录（环境变量: SAKI_STEAM_PREBUILT_DIR，默认: $ROOT/native_steam/prebuilt）
+  --out-dir <dir>         输出目录（默认: 仓库根目录，输出 $OUT_DIR/${SAKI_BRAND_NAME}.app）
+  --build                 打包前自动携带全部 SAKI_BRAND_* 执行 cargo build --release 并烘焙启动器 UI
+  -h, --help              显示此帮助信息
+EOF
+}
+
+resolve_path() {
+  local p="$1"
+  if [ -z "$p" ]; then
+    echo ""
+  elif [[ "$p" = /* ]]; then
+    echo "$p"
+  else
+    echo "$(pwd)/$p"
+  fi
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --name)
+      BRAND_NAME="$2"; shift 2 ;;
+    --name=*)
+      BRAND_NAME="${1#*=}"; shift ;;
+    --studio-name)
+      BRAND_STUDIO_NAME="$2"; shift 2 ;;
+    --studio-name=*)
+      BRAND_STUDIO_NAME="${1#*=}"; shift ;;
+    --bundle-id)
+      BRAND_BUNDLE_ID="$2"; shift 2 ;;
+    --bundle-id=*)
+      BRAND_BUNDLE_ID="${1#*=}"; shift ;;
+    --version)
+      BRAND_VERSION="$2"; shift 2 ;;
+    --version=*)
+      BRAND_VERSION="${1#*=}"; shift ;;
+    --about)
+      BRAND_ABOUT="$2"; shift 2 ;;
+    --about=*)
+      BRAND_ABOUT="${1#*=}"; shift ;;
+    --icon)
+      BRAND_ICON="$2"; shift 2 ;;
+    --icon=*)
+      BRAND_ICON="${1#*=}"; shift ;;
+    --icns)
+      BRAND_ICNS="$2"; shift 2 ;;
+    --icns=*)
+      BRAND_ICNS="${1#*=}"; shift ;;
+    --steam-dir)
+      STEAM_DIR="$2"; shift 2 ;;
+    --steam-dir=*)
+      STEAM_DIR="${1#*=}"; shift ;;
+    --out-dir)
+      OUT_DIR="$2"; shift 2 ;;
+    --out-dir=*)
+      OUT_DIR="${1#*=}"; shift ;;
+    --build)
+      DO_BUILD=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    *)
+      echo "[package] 未知参数: $1" >&2
+      usage >&2
+      exit 1 ;;
+  esac
+done
+
+if [ -z "$BRAND_STUDIO_NAME" ]; then
+  BRAND_STUDIO_NAME="${BRAND_NAME} Studio"
+fi
+
+[ -n "$BRAND_ICON" ] && BRAND_ICON="$(resolve_path "$BRAND_ICON")"
+[ -n "$BRAND_ICNS" ] && BRAND_ICNS="$(resolve_path "$BRAND_ICNS")"
+[ -n "$STEAM_DIR" ] && STEAM_DIR="$(resolve_path "$STEAM_DIR")"
+OUT_DIR="$(resolve_path "$OUT_DIR")"
+
+# 区分用于 build.rs 的 PNG 图标与用于 .app 的 .icns 来源
+PNG_ICON_FOR_BUILD=""
+ICNS_SRC=""
+PNG_FOR_ICNS=""
+
+if [ -n "$BRAND_ICNS" ]; then
+  if [ ! -f "$BRAND_ICNS" ]; then
+    echo "[package] 错误: --icns 指向的文件不存在: $BRAND_ICNS" >&2
+    exit 1
+  fi
+  ICNS_SRC="$BRAND_ICNS"
+fi
+
+if [ -n "$BRAND_ICON" ]; then
+  if [ ! -f "$BRAND_ICON" ]; then
+    echo "[package] 错误: --icon 指向的文件不存在: $BRAND_ICON" >&2
+    exit 1
+  fi
+  icon_ext_lower="$(printf '%s' "${BRAND_ICON##*.}" | tr '[:upper:]' '[:lower:]')"
+  case "$icon_ext_lower" in
+    png)
+      PNG_ICON_FOR_BUILD="$BRAND_ICON"
+      if [ -z "$ICNS_SRC" ]; then
+        PNG_FOR_ICNS="$BRAND_ICON"
+      fi
+      ;;
+    icns)
+      if [ -z "$ICNS_SRC" ]; then
+        ICNS_SRC="$BRAND_ICON"
+      fi
+      ;;
+    *)
+      echo "[package] 错误: --icon 仅支持 .png 或 .icns 文件: $BRAND_ICON" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [ -z "$ICNS_SRC" ] && [ -z "$PNG_FOR_ICNS" ]; then
+  if [ -f "$ROOT/launcher_ui_src/icon.icns" ]; then
+    ICNS_SRC="$ROOT/launcher_ui_src/icon.icns"
+  elif [ -f "$ROOT/launcher_ui_src/icon.png" ]; then
+    PNG_FOR_ICNS="$ROOT/launcher_ui_src/icon.png"
+  fi
+fi
+
+APP="$OUT_DIR/${BRAND_NAME}.app"
+
+run_cargo_build() {
+  (
+    cd "$ROOT"
+    export SAKI_BRAND_NAME="$BRAND_NAME"
+    export SAKI_BRAND_STUDIO_NAME="$BRAND_STUDIO_NAME"
+    export SAKI_BRAND_BUNDLE_ID="$BRAND_BUNDLE_ID"
+    export SAKI_BRAND_VERSION="$BRAND_VERSION"
+    export SAKI_BRAND_ABOUT="$BRAND_ABOUT"
+    if [ -n "$PNG_ICON_FOR_BUILD" ]; then
+      export SAKI_BRAND_ICON="$PNG_ICON_FOR_BUILD"
+    else
+      unset SAKI_BRAND_ICON || true
+    fi
+    cargo build --release "$@"
+  )
+}
+
+generate_icns_from_png() {
+  local png_src="$1"
+  local icns_dst="$2"
+  local tmp_dir iconset_dir
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/saki_iconset.XXXXXX")"
+  iconset_dir="$tmp_dir/icon.iconset"
+  mkdir -p "$iconset_dir"
+  # 清理临时目录
+  local sizes=(
+    "16:icon_16x16.png"
+    "32:icon_16x16@2x.png"
+    "32:icon_32x32.png"
+    "64:icon_32x32@2x.png"
+    "128:icon_128x128.png"
+    "256:icon_128x128@2x.png"
+    "256:icon_256x256.png"
+    "512:icon_256x256@2x.png"
+    "512:icon_512x512.png"
+    "1024:icon_512x512@2x.png"
+  )
+  local entry sz fname
+  for entry in "${sizes[@]}"; do
+    sz="${entry%%:*}"
+    fname="${entry#*:}"
+    sips -z "$sz" "$sz" "$png_src" --out "$iconset_dir/$fname" >/dev/null
+  done
+  iconutil -c icns "$iconset_dir" -o "$icns_dst"
+  rm -rf "$tmp_dir"
+}
+
+if [ "$DO_BUILD" -eq 1 ]; then
+  echo "[package] 0/4 编译本机 Release CLI（白标: ${BRAND_NAME} / ${BRAND_BUNDLE_ID}）..."
+  run_cargo_build -p saki_cli
+fi
+
+if [ ! -x "$RELEASE_DIR/saki_cli" ]; then
+  echo "[package] 错误: 未找到 $RELEASE_DIR/saki_cli，请先编译或传入 --build。" >&2
+  exit 1
+fi
+
+echo "[package] 1/4 使用 Release CLI 校验并烘焙启动器 UI..."
+"$RELEASE_DIR/saki_cli" ui-check "$ROOT/launcher_ui_src"
+"$RELEASE_DIR/saki_cli" bake-ui "$ROOT" \
+  --ui-src "$ROOT/launcher_ui_src" \
+  --out "$ROOT/launcher_ui_baked" \
+  --out-rs "$ROOT/bins/saki_launcher/src/generated_ui.rs"
+
+if [ "$DO_BUILD" -eq 1 ]; then
+  echo "[package] 1.5/4 编译 Release 二进制 (saki_cli / saki_runtime / saki_launcher)..."
+  run_cargo_build -p saki_cli -p saki_runtime -p saki_launcher
+fi
+
+for bin in saki_launcher saki_runtime saki_cli; do
+  if [ ! -x "$RELEASE_DIR/$bin" ]; then
+    echo "[package] 错误: 未找到 $RELEASE_DIR/${bin}，请先编译或传入 --build。" >&2
+    exit 1
+  fi
+done
+
+echo "[package] 2/4 组装 macOS Bundle: $APP"
+mkdir -p "$OUT_DIR"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" \
+  "$APP/Contents/Resources/fonts" \
+  "$APP/Contents/Resources/runtime_templates/macos-arm64"
+
+cp "$RELEASE_DIR/saki_launcher" "$APP/Contents/MacOS/saki_launcher"
+cp "$RELEASE_DIR/saki_runtime" "$APP/Contents/MacOS/saki_runtime"
+cp "$RELEASE_DIR/saki_cli" "$APP/Contents/MacOS/saki_cli"
+cp "$RELEASE_DIR/saki_runtime" "$APP/Contents/Resources/runtime_templates/macos-arm64/saki_runtime"
+chmod +x "$APP/Contents/MacOS/"* "$APP/Contents/Resources/runtime_templates/macos-arm64/saki_runtime"
+
+# 若工作区 runtime_templates/ 下存在跨平台模板（如 windows-x64 / linux-x64 / web），一并打入发布包
+if [ -d "$ROOT/runtime_templates" ]; then
+  for tgt_dir in "$ROOT/runtime_templates"/*; do
+    [ -d "$tgt_dir" ] || continue
+    tgt_name="$(basename "$tgt_dir")"
+    if [ "$tgt_name" != "macos-arm64" ]; then
+      cp -R "$tgt_dir" "$APP/Contents/Resources/runtime_templates/$tgt_name"
+    fi
+  done
+fi
+
+cp -R "$ROOT/launcher_ui_baked" "$APP/Contents/Resources/launcher_ui_baked"
+
+# Steamworks macOS 动态库（安全处理目录不存在或无 .dylib）
+steam_macos_dir=""
+if [ -d "$STEAM_DIR/macos" ]; then
+  steam_macos_dir="$STEAM_DIR/macos"
+elif [ -d "$STEAM_DIR" ]; then
+  steam_macos_dir="$STEAM_DIR"
+fi
+
+steam_dylibs=()
+if [ -n "$steam_macos_dir" ]; then
+  shopt -s nullglob
+  steam_dylibs=("$steam_macos_dir"/*.dylib)
+  shopt -u nullglob
+fi
+
+if [ "${#steam_dylibs[@]}" -gt 0 ]; then
+  mkdir -p "$APP/Contents/Resources/native_steam/macos"
+  cp "${steam_dylibs[@]}" "$APP/Contents/Resources/native_steam/macos/"
+  echo "[package] 已打包 ${#steam_dylibs[@]} 个 macOS Steam 动态库（来源: ${steam_macos_dir}）。"
+else
+  echo "[package] 提示: 未在 $STEAM_DIR 找到 macOS Steam .dylib，已跳过 Steam 库打包。"
+fi
+
+# 图标处理
+if [ -n "$ICNS_SRC" ]; then
+  cp "$ICNS_SRC" "$APP/Contents/Resources/icon.icns"
+  echo "[package] 已复制 App 图标: $ICNS_SRC"
+elif [ -n "$PNG_FOR_ICNS" ]; then
+  echo "[package] 正在通过 sips + iconutil 从 PNG 生成 icon.icns: $PNG_FOR_ICNS"
+  generate_icns_from_png "$PNG_FOR_ICNS" "$APP/Contents/Resources/icon.icns"
+fi
+
+echo "[package] 3/4 写入 Info.plist 与 Credits.html..."
+python3 - "$APP/Contents/Info.plist" "$APP/Contents/Resources/Credits.html" \
+  "$BRAND_NAME" "$BRAND_BUNDLE_ID" "$BRAND_VERSION" "$BRAND_ABOUT" << 'PY'
+import html
+import os
+import sys
+from xml.sax.saxutils import escape as xml_escape
+
+plist_path, credits_path, brand_name, bundle_id, version, about = sys.argv[1:7]
+
+copyright_entry = ""
+if about.strip():
+    copyright_entry = (
+        "  <key>NSHumanReadableCopyright</key>\n"
+        f"  <string>{xml_escape(about)}</string>\n"
+    )
+
+plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>{xml_escape(brand_name)}</string>
+  <key>CFBundleExecutable</key>
+  <string>saki_launcher</string>
+  <key>CFBundleIconFile</key>
+  <string>icon.icns</string>
+  <key>CFBundleIdentifier</key>
+  <string>{xml_escape(bundle_id)}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>{xml_escape(brand_name)}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{xml_escape(version)}</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+{copyright_entry}</dict>
+</plist>
+"""
+
+with open(plist_path, "w", encoding="utf-8") as f:
+    f.write(plist_content)
+
+if about.strip():
+    credits_html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+      font-size: 11px;
+      text-align: center;
+      color: #666666;
+      margin: 4px 0;
+    }}
+  </style>
+</head>
+<body>
+  <p>{html.escape(about)}</p>
+</body>
+</html>
+"""
+    with open(credits_path, "w", encoding="utf-8") as f:
+        f.write(credits_html)
+elif os.path.exists(credits_path):
+    os.remove(credits_path)
+PY
+
+find "$APP" -name '.DS_Store' -delete
+
+echo "[package] 4/4 Ad-hoc 签名 ${BRAND_NAME}.app..."
+codesign --force --deep --sign - "$APP"
+echo "[package] 完成: $APP"
+ls -lh "$APP/Contents/MacOS/"

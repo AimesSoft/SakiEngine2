@@ -1,0 +1,360 @@
+use saki_renderer::{SakiRenderer, UiDrawCommand};
+use saki_ui_compiler::CompiledNode;
+use saki_vm::UiState;
+
+use crate::geom::lerp_color;
+use crate::text;
+use crate::theme::{has_any_class, has_class, lerp_sks_dark_color};
+use crate::types::{CustomListItem, RenderCtx};
+use crate::NativeUiRuntime;
+
+pub(super) struct TextNodeRenderArgs<'a> {
+    pub(super) node: &'a CompiledNode,
+    pub(super) rect: [f32; 4],
+    pub(super) eff_scale: [f32; 2],
+    pub(super) alpha: f32,
+    pub(super) eff_hover_t: f32,
+    pub(super) is_selected: bool,
+    pub(super) is_speaker_badge: bool,
+    pub(super) is_dynamic_speaker_badge: bool,
+    pub(super) eff_widget_str: Option<&'a str>,
+    pub(super) item_ctx: Option<&'a CustomListItem>,
+    pub(super) ctx: RenderCtx,
+}
+
+impl NativeUiRuntime {
+    pub(super) fn render_node_text(
+        &mut self,
+        args: &TextNodeRenderArgs<'_>,
+        state: &UiState,
+        renderer: &mut SakiRenderer,
+        cmds: &mut Vec<UiDrawCommand>,
+    ) {
+        let node = args.node;
+        let rect = args.rect;
+        let eff_scale = args.eff_scale;
+        let alpha = args.alpha;
+        let eff_hover_t = args.eff_hover_t;
+        let is_selected = args.is_selected;
+        let ctx = args.ctx;
+
+        // 动态/静态文本绘制（<img> 不把 item.thumb 路径当文本画出来）
+        let is_tw_preview_bind = node.binding.bind.as_deref() == Some("custom.typewriter_preview");
+        let is_dialogue_text_bind = node.binding.bind.as_deref() == Some("dialogue.text");
+        let resolved_text: Option<String> = if node.tag == "img" {
+            None
+        } else if is_tw_preview_bind {
+            let s = self.current_tw_preview_text(state);
+            if s.is_empty() { None } else { Some(s) }
+        } else if let Some(bind_path) = &node.binding.bind {
+            if let Some(item_key) = bind_path.strip_prefix("item.") {
+                args.item_ctx.and_then(|it| it.fields.get(item_key).cloned())
+            } else if bind_path == "dialogue.text"
+                && text::has_rich_size_tag(&state.dialogue.rich_text)
+            {
+                let s = text::slice_rich_text_by_chars(
+                    &state.dialogue.rich_text,
+                    state.dialogue.visible_chars,
+                );
+                if s.is_empty() { None } else { Some(s) }
+            } else if bind_path == "custom.main_menu_copyright" {
+                Some(
+                    state
+                        .custom
+                        .get("main_menu_copyright")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "Ⓒ Copyright 2023-2026 Aimes Soft".into()),
+                )
+            } else if bind_path == "custom.menu_display_desc" {
+                let mode_lbl = if state.settings.menu_display_mode == "windowed" {
+                    "窗口"
+                } else {
+                    "铺满"
+                };
+                Some(format!("控制菜单页面的显示范围模式 (当前: {mode_lbl})"))
+            } else if bind_path == "custom.dev_log_file_path" {
+                state
+                    .custom
+                    .get("dev_log_file_path")
+                    .filter(|s| !s.is_empty())
+                    .map(|p| {
+                        if p.starts_with("当前日志文件") {
+                            p.clone()
+                        } else {
+                            format!("当前日志文件: {p}")
+                        }
+                    })
+            } else if bind_path == "save.footer_hint" && state.is_sks_project {
+                let base = state.resolve_string(bind_path);
+                if base.contains("已显示") {
+                    Some(base)
+                } else {
+                    let total = state.save_slots.len().max(24);
+                    let used = state.save_slots.iter().filter(|s| s.exists).count();
+                    Some(format!(
+                        "{base}  ·  已显示 {total} 个存档位  ·  已使用 {used} 个"
+                    ))
+                }
+            } else if bind_path == "gallery.char_expression" && state.is_sks_project {
+                let expr_name = state.resolve_string(bind_path);
+                if expr_name.is_empty() || expr_name.starts_with("姿势 ") {
+                    if expr_name.is_empty() {
+                        None
+                    } else {
+                        Some(expr_name)
+                    }
+                } else {
+                    Some(format!(
+                        "姿势 {}  ·  {expr_name}",
+                        state.gallery.char_outfit + 1
+                    ))
+                }
+            } else {
+                let s = state.resolve_string(bind_path);
+                if s.is_empty() {
+                    node.static_text
+                        .clone()
+                        .filter(|_| bind_path.starts_with("custom."))
+                } else {
+                    Some(s)
+                }
+            }
+        } else {
+            node.static_text.clone()
+        };
+
+        let Some(txt) = resolved_text else {
+            return;
+        };
+        if txt.is_empty() {
+            return;
+        }
+
+        let mut col = node.style.color;
+        if is_selected {
+            if let Some(ac) = node.style.active_color.or(ctx.inherited_active_color) {
+                col = ac;
+            } else if has_any_class(node, &["gal-track-num", "gal-track-title"]) {
+                col = if state.is_sks_project {
+                    [0.541, 0.392, 0.325, 1.0]
+                } else {
+                    [0.494, 0.604, 1.0, 1.0]
+                };
+            } else if has_class(node, "gal-track-play") {
+                col = [1.0, 1.0, 1.0, 1.0];
+            }
+        }
+        if eff_hover_t > 0.01
+            && !(is_selected
+                && (node.style.active_color.is_some() || ctx.inherited_active_color.is_some()))
+        {
+            if let Some(hc) = node.style.hover_color.or(ctx.inherited_hover_color) {
+                col = lerp_color(col, hc, eff_hover_t);
+            }
+        }
+        if ctx.dark_sks {
+            if args.is_speaker_badge && col[0] > 0.92 && col[1] > 0.92 && col[2] > 0.92 {
+                col = lerp_color(col, [0.0, 0.0, 0.0, col[3]], ctx.dark_sks_t);
+            } else {
+                col = lerp_sks_dark_color(col, true, ctx.dark_sks_t);
+            }
+        }
+        col[3] *= alpha;
+
+        let base_glow = if is_selected {
+            node.style
+                .active_text_glow
+                .or(ctx.inherited_active_text_glow)
+                .or(node.style.text_glow)
+        } else {
+            node.style.text_glow
+        };
+        let hover_glow_src = node.style.hover_text_glow.or(ctx.inherited_hover_text_glow);
+        let glow = if eff_hover_t > 0.02 {
+            if let Some(hg) = hover_glow_src {
+                let base = base_glow.unwrap_or([hg[0], hg[1], hg[2], 0.0]);
+                Some(lerp_color(base, hg, eff_hover_t))
+            } else {
+                base_glow
+            }
+        } else {
+            base_glow
+        };
+
+        let is_tw = node
+            .binding
+            .anim
+            .as_deref()
+            .is_some_and(|a| a.contains("char-blur"))
+            || args.eff_widget_str == Some("typewriter");
+        let char_blur = if is_tw
+            && state.settings.typewriter_blur
+            && !state.dialogue.typewriter_done
+            && !state.dialogue.skip_mode
+        {
+            Some((state.dialogue.visible_chars, self.clock))
+        } else {
+            None
+        };
+
+        let scaled_font_size = node.style.font_size * eff_scale[1];
+        let scaled_line_height = if node.style.line_height > 4.0 {
+            node.style.line_height * eff_scale[1]
+        } else {
+            node.style.line_height
+        };
+        let scaled_padding = [
+            node.style.padding[0] * eff_scale[1],
+            node.style.padding[1] * eff_scale[0],
+            node.style.padding[2] * eff_scale[1],
+            node.style.padding[3] * eff_scale[0],
+        ];
+        let eff_line_h = if scaled_line_height > 4.0 {
+            scaled_line_height
+        } else {
+            scaled_font_size * scaled_line_height.max(1.2)
+        };
+        let inner_h = (rect[3] - scaled_padding[0] - scaled_padding[2]).max(0.0);
+        let is_rev_text = has_class(node, "rev-text");
+        let is_rev_head_part = has_any_class(node, &["rev-idx", "rev-speaker"]);
+        let vcenter = if is_tw_preview_bind || is_rev_text {
+            false
+        } else if self.manifest.baked_with_chrome {
+            args.is_dynamic_speaker_badge || node.style.v_center
+        } else {
+            args.is_dynamic_speaker_badge
+                || node.style.v_center
+                || (args.eff_widget_str != Some("typewriter")
+                    && inner_h <= eff_line_h * 1.6
+                    && matches!(
+                        node.tag.as_str(),
+                        "button"
+                            | "span"
+                            | "a"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "label"
+                            | "strong"
+                            | "small"
+                            | "output"
+                    )
+                    && node.children.is_empty())
+        };
+        let mut text_pad = if args.is_dynamic_speaker_badge {
+            [
+                0.0,
+                scaled_padding[1].max(6.0),
+                0.0,
+                scaled_padding[3].max(6.0),
+            ]
+        } else {
+            scaled_padding
+        };
+        if is_rev_text
+            && state.is_sks_project
+            && args.item_ctx.is_some_and(|it| {
+                it.fields.get("has_speaker").map(String::as_str) != Some("true")
+            })
+        {
+            text_pad[3] += 10.67 * eff_scale[0];
+        }
+        let text_align = if args.is_dynamic_speaker_badge || ctx.pill_width_override.is_some() {
+            "center"
+        } else {
+            node.style.text_align.as_str()
+        };
+        let no_wrap = if is_tw_preview_bind || is_rev_text {
+            false
+        } else if is_rev_head_part {
+            true
+        } else {
+            args.is_dynamic_speaker_badge
+                || ctx.pill_width_override.is_some()
+                || node.style.no_wrap
+        };
+        let eff_font_weight = if is_selected && has_class(node, "gal-track-title") {
+            node.style.font_weight.max(700)
+        } else {
+            node.style.font_weight
+        };
+        let font_family = if state.settings.dialogue_font == "chill_jinshu"
+            && matches!(
+                node.binding.bind.as_deref(),
+                Some("dialogue.text" | "custom.typewriter_preview")
+            ) {
+            "ChillJinshuSongPro_Soft"
+        } else {
+            node.style.font_family.as_str()
+        };
+        let (glyphs, caret_pos) = self.text.layout_text_with_caret(
+            &txt,
+            rect,
+            text_pad,
+            font_family,
+            scaled_font_size,
+            eff_font_weight,
+            scaled_line_height,
+            node.style.letter_spacing * eff_scale[0],
+            text_align,
+            col,
+            glow,
+            char_blur,
+            vcenter,
+            no_wrap,
+            ctx.pixel_scale,
+        );
+        if !glyphs.is_empty() {
+            cmds.push(UiDrawCommand::GlyphRun { glyphs });
+        }
+        if let Some([cx, cy, ch]) = caret_pos {
+            if is_tw_preview_bind {
+                let typing = self.is_tw_preview_typing(state);
+                let blink_on = ((self.clock * 2.2) as i32 % 2) == 0;
+                if typing && blink_on {
+                    let cur_h = (scaled_font_size * 1.15).min(ch).max(10.0);
+                    let cur_y = cy + (ch - cur_h) * 0.5;
+                    let mut cur_col = lerp_color(
+                        [0.541, 0.392, 0.325, 0.92 * alpha],
+                        [0.561, 0.663, 0.706, 0.92 * alpha],
+                        ctx.dark_sks_t,
+                    );
+                    cur_col[3] *= alpha;
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [(cx + 1.5).min(rect[0] + rect[2] - 4.0), cur_y, 1.5, cur_h],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: cur_col,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                }
+            } else if is_dialogue_text_bind
+                && state.is_sks_project
+                && state.dialogue.typewriter_done
+                && !state.dialogue.hidden
+            {
+                let arrow_col = lerp_color(
+                    [0.541, 0.392, 0.325, 0.70 * alpha],
+                    [1.0, 1.0, 1.0, 0.80 * alpha],
+                    ctx.dark_sks_t,
+                );
+                let anchor_x = (cx + 2.0 * eff_scale[0]).min(rect[0] + rect[2] - 40.0);
+                let center_y = cy + ch * 0.5;
+                self.emit_sks_dialogue_next_arrow(
+                    anchor_x,
+                    center_y,
+                    scaled_font_size,
+                    arrow_col,
+                    state.dialogue.use_default_arrow,
+                    false,
+                    ctx.pixel_scale,
+                    renderer,
+                    cmds,
+                );
+            }
+        }
+    }
+}

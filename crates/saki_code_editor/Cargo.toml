@@ -1,0 +1,14 @@
+[package]
+name = "saki_code_editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ropey.workspace = true
+saki_app = { path = "../saki_app" }
+saki_renderer = { path = "../saki_renderer" }
+saki_script = { path = "../saki_script" }
+saki_ui_native = { path = "../saki_ui_native" }

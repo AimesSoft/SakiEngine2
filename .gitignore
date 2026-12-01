@@ -1,0 +1,11 @@
+/target/
+/.cross_deps/
+/dist/
+/SakiEngine2.app/
+/runtime_templates/
+/Examples/*/dist/
+/native_steam/target/
+/native_steam/prebuilt/
+/.saki_run/
+.DS_Store
+**/.DS_Store

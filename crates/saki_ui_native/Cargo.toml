@@ -1,0 +1,29 @@
+[package]
+name = "saki_ui_native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fontique.workspace = true
+icu_provider = { version = "2", features = ["logging"] }
+parley.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+swash.workspace = true
+taffy.workspace = true
+saki_assets = { path = "../saki_assets" }
+saki_renderer = { path = "../saki_renderer" }
+saki_script = { path = "../saki_script" }
+saki_ui_compiler = { path = "../saki_ui_compiler" }
+saki_vm = { path = "../saki_vm" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fontique = { workspace = true, features = ["system"] }
+parley = { workspace = true, features = ["system"] }
+
+[dev-dependencies]
+image.workspace = true
+wgpu.workspace = true

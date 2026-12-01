@@ -1,0 +1,1161 @@
+//! 脚本剧情流程图全量静态分析、可见性传播与 BFS 最短深度坐标布局。
+//! 对齐原版 Flutter `story_flowchart_analyzer.dart` 与 `story_flowchart_layout.dart`。
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use saki_script::{Stmt, clean_rich_text, resolve_localized_text};
+
+use crate::ui_contract::{
+    FlowchartChapterOption, FlowchartEdgeView, FlowchartNodeKind, FlowchartNodeView,
+};
+use crate::{FlatOp, strip_renpy_text_tags};
+
+const LARGE_NODE_W: f32 = 280.0;
+const LARGE_NODE_H: f32 = 76.0;
+const SMALL_NODE_W: f32 = 200.0;
+const SMALL_NODE_H: f32 = 38.0;
+const LAYER_X_STEP: f32 = 400.0;
+const SIBLING_Y_STEP: f32 = 200.0;
+
+#[derive(Debug, Clone)]
+pub(crate) struct FlowNode {
+    pub id: String,
+    pub kind: FlowchartNodeKind,
+    pub display_name: String,
+    pub type_label: String,
+    pub chapter_id: String,
+    #[allow(dead_code)]
+    pub chapter_label: String,
+    pub target_label: String,
+    pub script_index: usize,
+    pub parent_ids: Vec<String>,
+    pub child_ids: Vec<String>,
+    pub clickable: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FlowchartGraph {
+    pub nodes: HashMap<String, FlowNode>,
+    pub node_order: Vec<String>,
+    pub chapter_order: Vec<(String, String)>,
+    pub pc_to_node_id: HashMap<usize, String>,
+    pub label_to_chapter: HashMap<String, String>,
+}
+
+impl FlowchartGraph {
+    pub fn find_node(&self, id: &str) -> Option<&FlowNode> {
+        self.nodes.get(id)
+    }
+
+    pub fn find_node_by_target_label(&self, label: &str) -> Option<&FlowNode> {
+        // 优先返回可跳转的主节点（Chapter / Branch / Ending），避免被 Option/Merge 掩盖
+        let mut fallback = None;
+        for id in &self.node_order {
+            if let Some(node) = self.nodes.get(id) {
+                if node.target_label == label {
+                    if !inherits_unlock(node.kind) {
+                        return Some(node);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(node);
+                    }
+                }
+            }
+        }
+        fallback
+    }
+
+    pub fn node_for_pc(&self, pc: usize) -> Option<&str> {
+        self.pc_to_node_id.get(&pc).map(String::as_str)
+    }
+
+    pub fn chapter_for_label(&self, label: &str) -> Option<&str> {
+        self.label_to_chapter.get(label).map(String::as_str)
+    }
+
+    pub fn chapter_end_node_id(&self, chapter_id: &str) -> Option<String> {
+        let candidate = format!("chapter_end_{chapter_id}");
+        if self.nodes.contains_key(&candidate) {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    fn insert_node(&mut self, node: FlowNode) {
+        let id = node.id.clone();
+        if !self.nodes.contains_key(&id) {
+            self.node_order.push(id.clone());
+        }
+        self.nodes.insert(id, node);
+    }
+
+    fn link_edge(&mut self, parent_id: &str, child_id: &str) {
+        if let Some(parent) = self.nodes.get_mut(parent_id) {
+            if !parent.child_ids.iter().any(|c| c == child_id) {
+                parent.child_ids.push(child_id.to_string());
+            }
+        }
+        if let Some(child) = self.nodes.get_mut(child_id) {
+            if !child.parent_ids.iter().any(|p| p == parent_id) {
+                child.parent_ids.push(parent_id.to_string());
+            }
+        }
+    }
+}
+
+pub(crate) fn inherits_unlock(kind: FlowchartNodeKind) -> bool {
+    matches!(kind, FlowchartNodeKind::Option | FlowchartNodeKind::Merge)
+}
+
+/// 从背景/图层名中识别规范章节 `(chapter_id, chapter_label)`。
+pub(crate) fn detect_chapter_identity(raw: &str) -> Option<(String, String)> {
+    let lower = raw.to_ascii_lowercase();
+
+    // 1. `chapter[_\s-]?(\d+)`
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("chapter") {
+        let after = search_from + rel + "chapter".len();
+        let rest = &lower[after..];
+        let after_sep = rest
+            .strip_prefix(|c: char| c == '_' || c == '-' || c.is_ascii_whitespace())
+            .unwrap_or(rest);
+        let digits: String = after_sep
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            if let Ok(num) = digits.parse::<usize>() {
+                return Some(canonical_chapter(num));
+            }
+        }
+        search_from = after;
+    }
+
+    // 2. `\bch(\d+)\b`（允许非字母数字前缀如 `_` / `-` / `[`）
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'c' && bytes[i + 1] == b'h' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let next_ok = j >= bytes.len() || !bytes[j].is_ascii_alphanumeric();
+                if j > i + 2 && next_ok {
+                    if let Ok(num) = lower[i + 2..j].parse::<usize>() {
+                        return Some(canonical_chapter(num));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 3. `prologue` / `epilogue`
+    if lower.contains("prologue") {
+        return Some(("prologue".into(), "第0章".into()));
+    }
+    if lower.contains("epilogue") {
+        return Some(("epilogue".into(), "终章".into()));
+    }
+
+    None
+}
+
+fn canonical_chapter(num: usize) -> (String, String) {
+    match num {
+        0 => ("prologue".into(), "第0章".into()),
+        1 => ("chapter1".into(), "第一章".into()),
+        n => (format!("chapter{n}"), format!("第{n}章")),
+    }
+}
+
+fn detect_chapter_in_stmt(stmt: &Stmt) -> Option<(String, String)> {
+    match stmt {
+        Stmt::SksScene {
+            background, layers, ..
+        } => {
+            if let Some(found) = detect_chapter_identity(background) {
+                return Some(found);
+            }
+            for layer in layers {
+                let name = layer.split(':').next().unwrap_or(layer).trim();
+                if !name.is_empty() {
+                    if let Some(found) = detect_chapter_identity(name) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        Stmt::Scene {
+            imspec: Some(spec), ..
+        } => {
+            let joined = spec.name.join("_");
+            detect_chapter_identity(&joined)
+        }
+        _ => None,
+    }
+}
+
+fn extract_first_jump_in_nodes(nodes: &[saki_script::Node]) -> Option<String> {
+    for node in nodes {
+        match &node.stmt {
+            Stmt::Jump {
+                target,
+                expression: false,
+            } => return Some(target.clone()),
+            Stmt::If { branches } => {
+                for (_, body) in branches {
+                    if let Some(t) = extract_first_jump_in_nodes(body) {
+                        return Some(t);
+                    }
+                }
+            }
+            Stmt::While { body, .. } => {
+                if let Some(t) = extract_first_jump_in_nodes(body) {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn collect_all_jumps_in_nodes(nodes: &[saki_script::Node], out: &mut Vec<String>) {
+    for node in nodes {
+        match &node.stmt {
+            Stmt::Jump {
+                target,
+                expression: false,
+            } => out.push(target.clone()),
+            Stmt::If { branches } => {
+                for (_, body) in branches {
+                    collect_all_jumps_in_nodes(body, out);
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_all_jumps_in_nodes(body, out);
+            }
+            Stmt::Menu { items, .. } => {
+                for item in items {
+                    collect_all_jumps_in_nodes(&item.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_rock_paper_scissors_menu(
+    current_label: &str,
+    items: &[saki_script::MenuItem],
+    script_language: &str,
+    default_script_language: &str,
+) -> bool {
+    if !current_label.starts_with("cp1_002") {
+        return false;
+    }
+    for item in items {
+        let localized = resolve_localized_text(
+            &item.caption,
+            script_language,
+            default_script_language,
+        );
+        for candidate in [item.caption.as_str(), localized.as_str()] {
+            if candidate.contains("剪刀")
+                || candidate.contains("石头")
+                || candidate.contains("布")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct OrderedOp<'a> {
+    order_idx: usize,
+    op_pc: usize,
+    enclosing_label: String,
+    stmt: &'a Stmt,
+    reset_chapter: bool,
+}
+
+fn build_ordered_ops<'a>(
+    ops: &'a [FlatOp],
+    labels: &HashMap<String, usize>,
+    label_locations: &'a BTreeMap<String, (String, usize, usize)>,
+    pc_labels: &[(usize, String)],
+    start_label: Option<&str>,
+) -> Vec<OrderedOp<'a>> {
+    // 按源码文件分组，同时记录每个文件的出现顺序
+    let mut file_order: Vec<&'a str> = Vec::new();
+    let mut file_ops: HashMap<&'a str, Vec<(usize, &'a Stmt)>> = HashMap::new();
+    for (pc, op) in ops.iter().enumerate() {
+        if let FlatOp::Node { file, stmt, .. } = op {
+            let f = file.as_str();
+            if !file_ops.contains_key(f) {
+                file_order.push(f);
+            }
+            file_ops.entry(f).or_default().push((pc, stmt));
+        }
+    }
+
+    if file_order.is_empty() {
+        return Vec::new();
+    }
+
+    let mut label_to_file: HashMap<&str, &str> = HashMap::new();
+    for (lbl, (file, _, _)) in label_locations {
+        label_to_file.insert(lbl.as_str(), file.as_str());
+    }
+    for (lbl, &pc) in labels {
+        if !label_to_file.contains_key(lbl.as_str()) {
+            if let Some(FlatOp::Node { file, .. }) = ops.get(pc) {
+                label_to_file.insert(lbl.as_str(), file.as_str());
+            }
+        }
+    }
+
+    let resolve_label_for_pc = |pc: usize, file: &str| -> String {
+        let upper = pc_labels.partition_point(|(lpc, _)| *lpc <= pc);
+        for idx in (0..upper).rev() {
+            let name = &pc_labels[idx].1;
+            if label_locations
+                .get(name)
+                .is_some_and(|(f, _, _)| f == file)
+            {
+                return name.clone();
+            }
+        }
+        if upper > 0 {
+            pc_labels[upper - 1].1.clone()
+        } else {
+            String::new()
+        }
+    };
+
+    // 确定入口文件（优先 start_label -> "start" -> 首个 label -> 首个文件）
+    let entry_file: &str = start_label
+        .and_then(|l| label_to_file.get(l).copied())
+        .or_else(|| label_to_file.get("start").copied())
+        .or_else(|| {
+            pc_labels
+                .first()
+                .and_then(|(_, l)| label_to_file.get(l.as_str()).copied())
+        })
+        .unwrap_or(file_order[0]);
+
+    let mut visited_files: HashSet<&'a str> = HashSet::new();
+    let mut ordered_files: Vec<(&'a str, bool)> = Vec::new();
+
+    fn visit_file<'a>(
+        file: &'a str,
+        reset_chapter: bool,
+        file_ops: &HashMap<&'a str, Vec<(usize, &'a Stmt)>>,
+        label_to_file: &HashMap<&str, &'a str>,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<(&'a str, bool)>,
+    ) {
+        if !visited.insert(file) {
+            return;
+        }
+        let Some(entries) = file_ops.get(file) else {
+            return;
+        };
+        out.push((file, reset_chapter));
+
+        let mut next_files: Vec<&'a str> = Vec::new();
+        for (_, stmt) in entries {
+            match stmt {
+                Stmt::Jump {
+                    target,
+                    expression: false,
+                }
+                | Stmt::Call {
+                    target,
+                    expression: false,
+                } => {
+                    if let Some(&tf) = label_to_file.get(target.as_str()) {
+                        if tf != file && !next_files.contains(&tf) {
+                            next_files.push(tf);
+                        }
+                    }
+                }
+                Stmt::Menu { items, .. } => {
+                    let mut jumps = Vec::new();
+                    for item in items {
+                        collect_all_jumps_in_nodes(&item.body, &mut jumps);
+                    }
+                    for target in jumps {
+                        if let Some(&tf) = label_to_file.get(target.as_str()) {
+                            if tf != file && !next_files.contains(&tf) {
+                                next_files.push(tf);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for tf in next_files {
+            visit_file(tf, false, file_ops, label_to_file, visited, out);
+        }
+    }
+
+    visit_file(
+        entry_file,
+        false,
+        &file_ops,
+        &label_to_file,
+        &mut visited_files,
+        &mut ordered_files,
+    );
+
+    // 不可达的独立脚本文件在断章边界后继续扫描，若其显式声明章节背景仍可被识别，
+    // 但不会继承上一章的章节上下文（避免未接入的草稿脚本污染上一章流程图）。
+    for file in file_order {
+        if !visited_files.contains(file) {
+            visit_file(
+                file,
+                true,
+                &file_ops,
+                &label_to_file,
+                &mut visited_files,
+                &mut ordered_files,
+            );
+        }
+    }
+
+    let mut result = Vec::new();
+    for (file, reset_chapter) in ordered_files {
+        if let Some(entries) = file_ops.get(file) {
+            let mut is_first_in_file = reset_chapter;
+            for &(op_pc, stmt) in entries {
+                let order_idx = result.len();
+                let enclosing_label = resolve_label_for_pc(op_pc, file);
+                result.push(OrderedOp {
+                    order_idx,
+                    op_pc,
+                    enclosing_label,
+                    stmt,
+                    reset_chapter: is_first_in_file,
+                });
+                is_first_in_file = false;
+            }
+        }
+    }
+    result
+}
+
+#[derive(Debug, Clone)]
+struct PendingOption {
+    id: String,
+    chapter_id: String,
+    chapter_label: String,
+    target_label: String,
+    display_name: String,
+    script_index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBranch {
+    id: String,
+    enclosing_label: String,
+    chapter_id: String,
+    chapter_label: String,
+    script_index: usize,
+    op_pc: usize,
+    options: Vec<PendingOption>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingReturn {
+    id: String,
+    enclosing_label: String,
+    chapter_id: String,
+    chapter_label: String,
+    script_index: usize,
+    op_pc: usize,
+}
+
+pub(crate) fn analyze_flowchart(
+    ops: &[FlatOp],
+    labels: &HashMap<String, usize>,
+    label_locations: &BTreeMap<String, (String, usize, usize)>,
+    pc_labels: &[(usize, String)],
+    start_label: Option<&str>,
+    script_language: &str,
+    default_script_language: &str,
+) -> FlowchartGraph {
+    let mut graph = FlowchartGraph::default();
+    let ordered = build_ordered_ops(ops, labels, label_locations, pc_labels, start_label);
+    if ordered.is_empty() {
+        return graph;
+    }
+
+    // 第 1 遍：统计全量 Jump 次数（顶层 + MenuItem.body），筛选候选汇合点
+    let mut jump_counts: HashMap<String, usize> = HashMap::new();
+    for item in &ordered {
+        match item.stmt {
+            Stmt::Jump {
+                target,
+                expression: false,
+            } => {
+                if labels.contains_key(target) {
+                    *jump_counts.entry(target.clone()).or_default() += 1;
+                }
+            }
+            Stmt::Menu { items, .. } => {
+                let mut inner_jumps = Vec::new();
+                for choice in items {
+                    collect_all_jumps_in_nodes(&choice.body, &mut inner_jumps);
+                }
+                for target in inner_jumps {
+                    if labels.contains_key(&target) {
+                        *jump_counts.entry(target).or_default() += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let candidate_merges: HashSet<String> = jump_counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .map(|(lbl, _)| lbl)
+        .collect();
+
+    // 第 2 遍：收集章节、分支、选项、Return 与每个 label 的所属章节/首个线性跳转
+    let mut current_chapter: Option<(String, String)> = None;
+    let mut label_chapter: HashMap<String, String> = HashMap::new();
+    let mut label_order_idx: HashMap<String, usize> = HashMap::new();
+    let mut label_first_jump: HashMap<String, String> = HashMap::new();
+    let mut label_blocked_linear_jump: HashSet<String> = HashSet::new();
+    let mut last_valid_label_per_chapter: HashMap<String, String> = HashMap::new();
+
+    let mut branches: Vec<PendingBranch> = Vec::new();
+    let mut returns: Vec<PendingReturn> = Vec::new();
+
+    for item in &ordered {
+        if item.reset_chapter {
+            current_chapter = None;
+        }
+
+        if let Some((ch_id, ch_label)) = detect_chapter_in_stmt(item.stmt) {
+            current_chapter = Some((ch_id.clone(), ch_label.clone()));
+            if !graph.nodes.contains_key(&ch_id) {
+                let target_label = if item.enclosing_label.is_empty() {
+                    ch_id.clone()
+                } else {
+                    item.enclosing_label.clone()
+                };
+                graph.chapter_order.push((ch_id.clone(), ch_label.clone()));
+                graph.pc_to_node_id.insert(item.op_pc, ch_id.clone());
+                graph.insert_node(FlowNode {
+                    id: ch_id.clone(),
+                    kind: FlowchartNodeKind::Chapter,
+                    display_name: ch_label.clone(),
+                    type_label: "章节".into(),
+                    chapter_id: ch_id.clone(),
+                    chapter_label: ch_label.clone(),
+                    target_label,
+                    script_index: item.order_idx,
+                    parent_ids: Vec::new(),
+                    child_ids: Vec::new(),
+                    clickable: true,
+                });
+            }
+        }
+
+        if !item.enclosing_label.is_empty() {
+            label_order_idx
+                .entry(item.enclosing_label.clone())
+                .or_insert(item.order_idx);
+            if let Some((ref ch_id, _)) = current_chapter {
+                label_chapter
+                    .entry(item.enclosing_label.clone())
+                    .or_insert_with(|| ch_id.clone());
+                graph
+                    .label_to_chapter
+                    .entry(item.enclosing_label.clone())
+                    .or_insert_with(|| ch_id.clone());
+                last_valid_label_per_chapter.insert(ch_id.clone(), item.enclosing_label.clone());
+            }
+        }
+
+        match item.stmt {
+            Stmt::Jump {
+                target,
+                expression: false,
+            } => {
+                if !item.enclosing_label.is_empty()
+                    && !label_blocked_linear_jump.contains(&item.enclosing_label)
+                    && !label_first_jump.contains_key(&item.enclosing_label)
+                    && labels.contains_key(target)
+                {
+                    label_first_jump.insert(item.enclosing_label.clone(), target.clone());
+                }
+            }
+            Stmt::Return { .. } => {
+                if !item.enclosing_label.is_empty() {
+                    label_blocked_linear_jump.insert(item.enclosing_label.clone());
+                }
+                if let Some((ref ch_id, ref ch_label)) = current_chapter {
+                    returns.push(PendingReturn {
+                        id: format!("ending_{}", item.order_idx),
+                        enclosing_label: item.enclosing_label.clone(),
+                        chapter_id: ch_id.clone(),
+                        chapter_label: ch_label.clone(),
+                        script_index: item.order_idx,
+                        op_pc: item.op_pc,
+                    });
+                }
+            }
+            Stmt::Menu { items, .. } => {
+                if !item.enclosing_label.is_empty() {
+                    label_blocked_linear_jump.insert(item.enclosing_label.clone());
+                }
+                let Some((ref ch_id, ref ch_label)) = current_chapter else {
+                    continue;
+                };
+                if is_rock_paper_scissors_menu(
+                    &item.enclosing_label,
+                    items,
+                    script_language,
+                    default_script_language,
+                ) {
+                    continue;
+                }
+                let branch_id = format!("branch_{}", item.order_idx);
+                let mut opts = Vec::with_capacity(items.len());
+                for (opt_idx, menu_item) in items.iter().enumerate() {
+                    let target_label = extract_first_jump_in_nodes(&menu_item.body)
+                        .filter(|t| labels.contains_key(t))
+                        .unwrap_or_else(|| item.enclosing_label.clone());
+                    let localized = resolve_localized_text(
+                        &menu_item.caption,
+                        script_language,
+                        default_script_language,
+                    );
+                    let clean_caption =
+                        strip_renpy_text_tags(&clean_rich_text(&localized)).trim().to_string();
+                    let option_id = format!("option_{branch_id}_{opt_idx}_{target_label}");
+                    let opt_script_index = label_order_idx
+                        .get(&target_label)
+                        .copied()
+                        .unwrap_or(item.order_idx);
+                    opts.push(PendingOption {
+                        id: option_id,
+                        chapter_id: ch_id.clone(),
+                        chapter_label: ch_label.clone(),
+                        target_label,
+                        display_name: clean_caption,
+                        script_index: opt_script_index,
+                    });
+                }
+                branches.push(PendingBranch {
+                    id: branch_id,
+                    enclosing_label: item.enclosing_label.clone(),
+                    chapter_id: ch_id.clone(),
+                    chapter_label: ch_label.clone(),
+                    script_index: item.order_idx,
+                    op_pc: item.op_pc,
+                    options: opts,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // 更新选项的 script_index（确保目标 label 在后方时也能取到准确索引）
+    for br in &mut branches {
+        for opt in &mut br.options {
+            if let Some(&idx) = label_order_idx.get(&opt.target_label) {
+                opt.script_index = idx;
+            }
+        }
+    }
+
+    // 第 3 遍：追踪每个选项（及有效汇合点）沿线性流到达的同章节候选汇合点
+    // 仅当同一章节内确有 >= 2 个不同上游来源到达该候选汇合点时才真正生成 Merge 节点
+    let mut option_direct_merge: HashMap<String, String> = HashMap::new();
+    let mut merge_sources: HashMap<(String, String), Vec<String>> = HashMap::new();
+
+    let trace_next_merge = |start_label: &str, ch_id: &str, skip_start: bool| -> Option<String> {
+        let mut cur = if skip_start {
+            label_first_jump.get(start_label)?.clone()
+        } else {
+            start_label.to_string()
+        };
+        let mut visited = HashSet::new();
+        for _ in 0..16 {
+            if !visited.insert(cur.clone()) {
+                break;
+            }
+            if label_chapter.get(&cur).map(String::as_str) != Some(ch_id) {
+                break;
+            }
+            if candidate_merges.contains(&cur) {
+                return Some(cur);
+            }
+            let Some(next) = label_first_jump.get(&cur) else {
+                break;
+            };
+            cur = next.clone();
+        }
+        None
+    };
+
+    // 标记哪些选项内部包含子 Branch（若选项直接带子分支，则跳过直连 Merge，由子分支出口汇合）
+    let mut option_target_has_branch: HashSet<(String, String)> = HashSet::new();
+    for br in &branches {
+        option_target_has_branch.insert((br.chapter_id.clone(), br.enclosing_label.clone()));
+    }
+
+    for br in &branches {
+        for opt in &br.options {
+            if opt.target_label != br.enclosing_label
+                && option_target_has_branch.contains(&(opt.chapter_id.clone(), opt.target_label.clone()))
+            {
+                continue;
+            }
+            if let Some(merge_lbl) = trace_next_merge(&opt.target_label, &opt.chapter_id, false) {
+                option_direct_merge.insert(opt.id.clone(), merge_lbl.clone());
+                let entry = merge_sources
+                    .entry((opt.chapter_id.clone(), merge_lbl))
+                    .or_default();
+                if !entry.contains(&opt.id) {
+                    entry.push(opt.id.clone());
+                }
+            }
+        }
+    }
+
+    // 迭代传播嵌套汇合点（Merge -> 下一个 Merge），确保多级汇合也有完整来源计数
+    let mut valid_merges: HashMap<(String, String), Vec<String>> = HashMap::new();
+    loop {
+        let mut changed = false;
+        let current_valid: HashSet<(String, String)> = merge_sources
+            .iter()
+            .filter(|(_, srcs)| srcs.len() >= 2)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        for (ch_id, merge_lbl) in &current_valid {
+            let merge_id = format!("merge_{merge_lbl}");
+            if let Some(next_merge_lbl) = trace_next_merge(merge_lbl, ch_id, true) {
+                let key = (ch_id.clone(), next_merge_lbl);
+                let entry = merge_sources.entry(key).or_default();
+                if !entry.contains(&merge_id) {
+                    entry.push(merge_id);
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            for (k, srcs) in &merge_sources {
+                if srcs.len() >= 2 {
+                    valid_merges.insert(k.clone(), srcs.clone());
+                }
+            }
+            break;
+        }
+    }
+
+    // 生成所有分支、选项与已验证的汇合点，并按 script_index 组织章节内连接
+    let mut option_by_target: HashMap<(String, String), String> = HashMap::new();
+    for br in &branches {
+        for opt in &br.options {
+            option_by_target
+                .entry((opt.chapter_id.clone(), opt.target_label.clone()))
+                .or_insert_with(|| opt.id.clone());
+        }
+    }
+
+    // 先插入所有 Merge 节点（暂不连父子边，随后按统一顺序建边）
+    let mut valid_merge_ids_by_chapter_label: HashMap<(String, String), String> = HashMap::new();
+    let mut sorted_merges: Vec<((String, String), usize)> = valid_merges
+        .keys()
+        .map(|(ch_id, lbl)| {
+            let sidx = label_order_idx.get(lbl).copied().unwrap_or(usize::MAX);
+            ((ch_id.clone(), lbl.clone()), sidx)
+        })
+        .collect();
+    sorted_merges.sort_by_key(|((_, lbl), sidx)| (*sidx, lbl.clone()));
+
+    let chapter_label_map: HashMap<String, String> = graph
+        .chapter_order
+        .iter()
+        .map(|(id, lbl)| (id.clone(), lbl.clone()))
+        .collect();
+
+    for ((ch_id, merge_lbl), sidx) in &sorted_merges {
+        let merge_id = format!("merge_{merge_lbl}");
+        let ch_label = chapter_label_map.get(ch_id).cloned().unwrap_or_default();
+        valid_merge_ids_by_chapter_label.insert((ch_id.clone(), merge_lbl.clone()), merge_id.clone());
+        graph.insert_node(FlowNode {
+            id: merge_id,
+            kind: FlowchartNodeKind::Merge,
+            display_name: "汇合".into(),
+            type_label: "汇合".into(),
+            chapter_id: ch_id.clone(),
+            chapter_label: ch_label,
+            target_label: merge_lbl.clone(),
+            script_index: *sidx,
+            parent_ids: Vec::new(),
+            child_ids: Vec::new(),
+            clickable: false,
+        });
+    }
+
+    // 为每章按顺序建立 Branch 与 Option，并连接线性父节点
+    let mut last_linear_by_chapter: HashMap<String, String> = HashMap::new();
+    for br in &branches {
+        let parent_id = if let Some(merge_id) =
+            valid_merge_ids_by_chapter_label.get(&(br.chapter_id.clone(), br.enclosing_label.clone()))
+        {
+            merge_id.clone()
+        } else if let Some(opt_id) =
+            option_by_target.get(&(br.chapter_id.clone(), br.enclosing_label.clone()))
+        {
+            opt_id.clone()
+        } else {
+            // 若在此分支前已有更早的汇合点尚未接后续节点，优先接入该汇合点
+            let earlier_merge = sorted_merges
+                .iter()
+                .filter(|((c, _), sidx)| c == &br.chapter_id && *sidx < br.script_index)
+                .map(|((c, l), _)| valid_merge_ids_by_chapter_label[&(c.clone(), l.clone())].clone())
+                .last();
+            earlier_merge
+                .or_else(|| last_linear_by_chapter.get(&br.chapter_id).cloned())
+                .unwrap_or_else(|| br.chapter_id.clone())
+        };
+
+        graph.pc_to_node_id.insert(br.op_pc, br.id.clone());
+        graph.insert_node(FlowNode {
+            id: br.id.clone(),
+            kind: FlowchartNodeKind::Branch,
+            display_name: "剧情分支".into(),
+            type_label: "分支".into(),
+            chapter_id: br.chapter_id.clone(),
+            chapter_label: br.chapter_label.clone(),
+            target_label: br.enclosing_label.clone(),
+            script_index: br.script_index,
+            parent_ids: Vec::new(),
+            child_ids: Vec::new(),
+            clickable: true,
+        });
+        graph.link_edge(&parent_id, &br.id);
+
+        for opt in &br.options {
+            graph.insert_node(FlowNode {
+                id: opt.id.clone(),
+                kind: FlowchartNodeKind::Option,
+                display_name: opt.display_name.clone(),
+                type_label: "选项".into(),
+                chapter_id: opt.chapter_id.clone(),
+                chapter_label: opt.chapter_label.clone(),
+                target_label: opt.target_label.clone(),
+                script_index: opt.script_index,
+                parent_ids: Vec::new(),
+                child_ids: Vec::new(),
+                clickable: false,
+            });
+            graph.link_edge(&br.id, &opt.id);
+        }
+        last_linear_by_chapter.insert(br.chapter_id.clone(), br.id.clone());
+    }
+
+    // 连接上游来源 -> 已验证的 Merge 节点
+    for ((ch_id, merge_lbl), srcs) in &valid_merges {
+        let merge_id = format!("merge_{merge_lbl}");
+        for src_id in srcs {
+            graph.link_edge(src_id, &merge_id);
+        }
+        let _ = ch_id;
+    }
+
+    // 第 4 遍：处理分支链上的 Stmt::Return 结局节点
+    for ret in &returns {
+        let parent_id = if let Some(merge_id) = valid_merge_ids_by_chapter_label
+            .get(&(ret.chapter_id.clone(), ret.enclosing_label.clone()))
+        {
+            Some(merge_id.clone())
+        } else if let Some(opt_id) =
+            option_by_target.get(&(ret.chapter_id.clone(), ret.enclosing_label.clone()))
+        {
+            if !option_direct_merge.contains_key(opt_id) {
+                Some(opt_id.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(pid) = parent_id {
+            graph.pc_to_node_id.insert(ret.op_pc, ret.id.clone());
+            graph.insert_node(FlowNode {
+                id: ret.id.clone(),
+                kind: FlowchartNodeKind::Ending,
+                display_name: format!("结局: {}", ret.enclosing_label),
+                type_label: "结局".into(),
+                chapter_id: ret.chapter_id.clone(),
+                chapter_label: ret.chapter_label.clone(),
+                target_label: ret.enclosing_label.clone(),
+                script_index: ret.script_index,
+                parent_ids: Vec::new(),
+                child_ids: Vec::new(),
+                clickable: true,
+            });
+            graph.link_edge(&pid, &ret.id);
+        }
+    }
+
+    // 第 5 遍：为每个拥有子节点且末端节点无子节点的章节追加 `chapter_end_{chapter_id}`
+    let chapters_snapshot = graph.chapter_order.clone();
+    for (ch_id, ch_label) in chapters_snapshot {
+        let mut chapter_children: Vec<(usize, usize, String, bool, FlowchartNodeKind)> = graph
+            .node_order
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, nid)| {
+                let n = graph.nodes.get(nid)?;
+                if n.chapter_id == ch_id && n.id != ch_id {
+                    Some((
+                        n.script_index,
+                        pos,
+                        n.id.clone(),
+                        n.child_ids.is_empty(),
+                        n.kind,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if chapter_children.is_empty() {
+            continue;
+        }
+        chapter_children.sort_by_key(|(sidx, pos, _, _, _)| (*sidx, *pos));
+        if let Some((last_sidx, _, last_id, no_children, last_kind)) = chapter_children.pop() {
+            if no_children && last_kind != FlowchartNodeKind::Ending {
+                let end_id = format!("chapter_end_{ch_id}");
+                let target_label = last_valid_label_per_chapter
+                    .get(&ch_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("end_{ch_id}"));
+                graph.insert_node(FlowNode {
+                    id: end_id.clone(),
+                    kind: FlowchartNodeKind::Ending,
+                    display_name: format!("{ch_label}末尾"),
+                    type_label: "结局".into(),
+                    chapter_id: ch_id.clone(),
+                    chapter_label: ch_label.clone(),
+                    target_label,
+                    script_index: last_sidx + 1,
+                    parent_ids: Vec::new(),
+                    child_ids: Vec::new(),
+                    clickable: true,
+                });
+                graph.link_edge(&last_id, &end_id);
+            }
+        }
+    }
+
+    graph
+}
+
+pub(crate) struct FlowchartViewOutput {
+    pub chapters: Vec<FlowchartChapterOption>,
+    pub nodes: Vec<FlowchartNodeView>,
+    pub edges: Vec<FlowchartEdgeView>,
+}
+
+/// 根据已解锁节点集合与当前选中章节，执行可见性传播与 BFS 最短深度布局。
+pub(crate) fn build_flowchart_view(
+    graph: &FlowchartGraph,
+    selected_chapter: &str,
+    unlocked_nodes: &[String],
+    current_node_id: Option<&str>,
+) -> FlowchartViewOutput {
+    let unlocked_set: HashSet<&str> = unlocked_nodes.iter().map(String::as_str).collect();
+
+    // 构建 inherits_unlock (Option | Merge) 的父 -> 子依赖表
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut visible_ids: HashSet<&str> = HashSet::new();
+    let mut pending: VecDeque<&str> = VecDeque::new();
+
+    for id in &graph.node_order {
+        let Some(node) = graph.nodes.get(id) else {
+            continue;
+        };
+        if !inherits_unlock(node.kind) {
+            if unlocked_set.contains(node.id.as_str()) && visible_ids.insert(node.id.as_str()) {
+                pending.push_back(node.id.as_str());
+            }
+        } else {
+            for pid in &node.parent_ids {
+                dependents
+                    .entry(pid.as_str())
+                    .or_default()
+                    .push(node.id.as_str());
+            }
+        }
+    }
+
+    // 仅从已解锁的 Chapter / Branch / Ending 出发向 Option / Merge 传播可见性，环状结构不会自解锁
+    while let Some(id) = pending.pop_front() {
+        if let Some(children) = dependents.get(id) {
+            for &cid in children {
+                if visible_ids.insert(cid) {
+                    pending.push_back(cid);
+                }
+            }
+        }
+    }
+
+    // 组装至少包含 1 个已解锁（或默认 prologue）的章节下拉项，保持脚本顺序
+    let mut chapters: Vec<FlowchartChapterOption> = Vec::new();
+    for (ch_id, ch_label) in &graph.chapter_order {
+        let has_unlocked = graph.node_order.iter().any(|nid| {
+            graph
+                .nodes
+                .get(nid)
+                .is_some_and(|n| n.chapter_id == *ch_id && visible_ids.contains(n.id.as_str()))
+        });
+        if has_unlocked || ch_id == "prologue" {
+            chapters.push(FlowchartChapterOption {
+                id: ch_id.clone(),
+                label: ch_label.clone(),
+            });
+        }
+    }
+    if chapters.is_empty() {
+        chapters.push(FlowchartChapterOption {
+            id: "prologue".into(),
+            label: "第0章".into(),
+        });
+    }
+
+    // 过滤当前选中章节下的可见节点
+    let chapter_visible: HashMap<&str, &FlowNode> = graph
+        .node_order
+        .iter()
+        .filter_map(|id| {
+            let n = graph.nodes.get(id)?;
+            if n.chapter_id == selected_chapter && visible_ids.contains(n.id.as_str()) {
+                Some((n.id.as_str(), n))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if chapter_visible.is_empty() {
+        return FlowchartViewOutput {
+            chapters,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+    }
+
+    // BFS 最短深度遍历
+    let mut depth_buckets: BTreeMap<usize, Vec<&FlowNode>> = BTreeMap::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut bfs: VecDeque<(&FlowNode, usize)> = VecDeque::new();
+
+    for id in &graph.node_order {
+        if let Some(&node) = chapter_visible.get(id.as_str()) {
+            let is_root = node.kind == FlowchartNodeKind::Chapter
+                || !node
+                    .parent_ids
+                    .iter()
+                    .any(|p| chapter_visible.contains_key(p.as_str()));
+            if is_root && visited.insert(node.id.as_str()) {
+                bfs.push_back((node, 0));
+            }
+        }
+    }
+
+    while let Some((node, depth)) = bfs.pop_front() {
+        depth_buckets.entry(depth).or_default().push(node);
+        for cid in &node.child_ids {
+            if let Some(&child) = chapter_visible.get(cid.as_str()) {
+                if visited.insert(child.id.as_str()) {
+                    bfs.push_back((child, depth + 1));
+                }
+            }
+        }
+    }
+
+    let mut nodes: Vec<FlowchartNodeView> = Vec::with_capacity(visited.len());
+    let mut laid_out_ids: HashSet<String> = HashSet::with_capacity(visited.len());
+
+    for (depth, bucket) in depth_buckets {
+        let count = bucket.len();
+        let start_y = -((count.saturating_sub(1)) as f32) * (SIBLING_Y_STEP * 0.5);
+        for (i, node) in bucket.into_iter().enumerate() {
+            let small = inherits_unlock(node.kind);
+            let (w, h) = if small {
+                (SMALL_NODE_W, SMALL_NODE_H)
+            } else {
+                (LARGE_NODE_W, LARGE_NODE_H)
+            };
+            let x = depth as f32 * LAYER_X_STEP;
+            let y = start_y
+                + i as f32 * SIBLING_Y_STEP
+                + if small {
+                    (LARGE_NODE_H - SMALL_NODE_H) * 0.5
+                } else {
+                    0.0
+                };
+            laid_out_ids.insert(node.id.clone());
+            nodes.push(FlowchartNodeView {
+                id: node.id.clone(),
+                kind: node.kind,
+                display_name: node.display_name.clone(),
+                type_label: node.type_label.clone(),
+                chapter_id: node.chapter_id.clone(),
+                target_label: node.target_label.clone(),
+                x,
+                y,
+                w,
+                h,
+                unlocked: true,
+                is_current: current_node_id == Some(node.id.as_str()),
+                clickable: node.clickable,
+            });
+        }
+    }
+
+    let mut edges: Vec<FlowchartEdgeView> = Vec::new();
+    let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+    for node_view in &nodes {
+        if let Some(node) = graph.nodes.get(&node_view.id) {
+            for cid in &node.child_ids {
+                if laid_out_ids.contains(cid) && seen_edges.insert((node.id.clone(), cid.clone())) {
+                    edges.push(FlowchartEdgeView {
+                        from_id: node.id.clone(),
+                        to_id: cid.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    FlowchartViewOutput {
+        chapters,
+        nodes,
+        edges,
+    }
+}

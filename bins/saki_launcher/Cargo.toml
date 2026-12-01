@@ -1,0 +1,24 @@
+[package]
+name = "saki_launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+saki_app = { path = "../../crates/saki_app" }
+saki_assets = { path = "../../crates/saki_assets" }
+saki_code_editor = { path = "../../crates/saki_code_editor" }
+saki_devtools = { path = "../../crates/saki_devtools" }
+saki_renderer = { path = "../../crates/saki_renderer" }
+saki_script = { path = "../../crates/saki_script" }
+saki_scene = { path = "../../crates/saki_scene" }
+saki_steam = { path = "../../crates/saki_steam" }
+saki_ui_compiler = { path = "../../crates/saki_ui_compiler" }
+saki_ui_native = { path = "../../crates/saki_ui_native" }
+saki_video = { path = "../../crates/saki_video" }
+saki_vm = { path = "../../crates/saki_vm" }

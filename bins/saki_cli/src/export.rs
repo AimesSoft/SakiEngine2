@@ -1,0 +1,1698 @@
+//! 零 Rust 工具链独立游戏发布导出器（`saki_cli export`）。
+//!
+//! 特点：
+//! - 严禁调用 `cargo` / `rustc`，合作伙伴无需安装任何开发环境即可一键产出独立可分发游戏包；
+//! - 完整执行 `.rpy` 静态 lint -> 增量复用/烘焙 `ui_baked/` -> 展平 `extra_asset_roots` ->
+//!   封包 `game.sakipak`（大视频保留到 `media/` 供 `liberika` 直接流式播放）-> 装配目标平台运行时。
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+
+use anyhow::{Context, Result, anyhow};
+use saki_assets::{
+    ProjectJson, ProjectMeta, SakipakOptions, SakipakStats, SakipakWriter, normalize_asset_path,
+};
+use saki_script::{BytecodeOptions, COMPILED_SCRIPTS_ASSET_PATH, ScriptFile, encode_script_bundle};
+use saki_ui_compiler::{
+    BakeOptions, UI_MANIFEST_COMPACT_FILE, bake_ui, find_chrome_binary, find_manifest_path_in_dir,
+    load_manifest_from_dir, ui_check,
+};
+use saki_web_packer::{
+    WebAssetSource, WebPackOptions, format_web_pack_summary, pack_web_assets,
+};
+
+use crate::icon_embed;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportTarget {
+    MacosArm64,
+    MacosX64,
+    WindowsX64,
+    LinuxX64,
+    Web,
+}
+
+impl ExportTarget {
+    pub fn host_default() -> Self {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Self::MacosArm64
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            Self::MacosX64
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::WindowsX64
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::LinuxX64
+        }
+    }
+
+    pub fn from_str_arg(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "macos-arm64" | "darwin-arm64" | "macos" => Ok(Self::MacosArm64),
+            "macos-x64" | "darwin-x64" => Ok(Self::MacosX64),
+            "windows-x64" | "win64" | "windows" => Ok(Self::WindowsX64),
+            "linux-x64" | "linux" => Ok(Self::LinuxX64),
+            "web" | "wasm" | "web-wasm" | "html5" => Ok(Self::Web),
+            other => Err(anyhow!(
+                "不支持的目标平台 `{other}`，可选值：macos-arm64 | macos-x64 | windows-x64 | linux-x64 | web"
+            )),
+        }
+    }
+
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            Self::MacosArm64 => "macos-arm64",
+            Self::MacosX64 => "macos-x64",
+            Self::WindowsX64 => "windows-x64",
+            Self::LinuxX64 => "linux-x64",
+            Self::Web => "web",
+        }
+    }
+
+    pub fn runtime_binary_name(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "saki_runtime.exe",
+            Self::Web => "pkg/saki_web_runtime_bg.wasm",
+            _ => "saki_runtime",
+        }
+    }
+
+    pub fn is_macos(self) -> bool {
+        matches!(self, Self::MacosArm64 | Self::MacosX64)
+    }
+
+    pub fn is_web(self) -> bool {
+        matches!(self, Self::Web)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportOptions {
+    pub project_dir: PathBuf,
+    pub target: ExportTarget,
+    pub out_dir: PathBuf,
+    pub pack_sakipak: bool,
+    pub no_bake: bool,
+    /// 可选：显式指定预编译运行时二进制路径（主要供自动化测试或自定义模板使用）。
+    pub runtime_override: Option<PathBuf>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ExportReport {
+    pub artifact_path: PathBuf,
+    pub resources_dir: PathBuf,
+    pub script_count: usize,
+    pub packed_files: usize,
+    pub video_files: usize,
+    pub pak_stats: Option<SakipakStats>,
+}
+
+pub fn export_project(opts: &ExportOptions) -> Result<ExportReport> {
+    let project_dir = opts
+        .project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| opts.project_dir.clone());
+    let meta = ProjectMeta::load(&project_dir).ok_or_else(|| {
+        anyhow!(
+            "无效的项目目录（未找到 game/ 或 GameScript/ 子目录）: {}",
+            project_dir.display()
+        )
+    })?;
+
+    println!(
+        "[export] 开始导出「{}」-> 目标平台: {} ({})",
+        meta.display_name,
+        opts.target.dir_name(),
+        if opts.target.is_web() {
+            "Web/WASM 转码分块包"
+        } else if opts.pack_sakipak {
+            "sakipak 封包"
+        } else {
+            "散文件目录"
+        }
+    );
+
+    // 1. 静态校验并预编译全部 .rpy / .sks 剧本为二进制 `scripts.sakibc`（剔除原始明文源码）
+    println!("[export] 1/5 静态校验并预编译 .rpy/.sks -> {COMPILED_SCRIPTS_ASSET_PATH}...");
+    let mut parsed_scripts: Vec<ScriptFile> = Vec::new();
+    compile_script_dir(&meta.game_dir, &meta.game_dir, &mut parsed_scripts)?;
+    let script_count = parsed_scripts.len();
+    if script_count == 0 {
+        return Err(anyhow!(
+            "项目中未找到任何 .rpy 或 .sks 剧本文件: {}",
+            meta.game_dir.display()
+        ));
+    }
+    let (bytecode_bytes, bc_stats) =
+        encode_script_bundle(&parsed_scripts, &BytecodeOptions::default())
+            .context("预编译二进制剧本失败")?;
+    println!(
+        "[export]     通过！已预编译 {script_count} 个剧本 -> {COMPILED_SCRIPTS_ASSET_PATH} ({:.1} KB，字符串池 {} 项，原始源码已剥离)。",
+        bc_stats.encoded_bytes as f64 / 1024.0,
+        bc_stats.string_pool_count,
+    );
+
+    // 2. 按需增量检查/复用 ui_baked/（无 Chrome 时若已有 ui_baked/ 直接复用，不阻塞导出）
+    println!("[export] 2/5 检查纯数据 UI 清单与 2x 烘焙皮肤...");
+    ensure_ui_baked_for_export(&project_dir, &meta, opts.no_bake)?;
+
+    // 3. 查找预编译运行时模板（零 cargo/rustc 调用）
+    println!("[export] 3/5 定位预编译运行时模板 ({})...", opts.target.dir_name());
+    let runtime_bin = match &opts.runtime_override {
+        Some(p) if p.is_file() => p.clone(),
+        Some(p) if opts.target.is_web() && p.is_dir() => {
+            let wasm = p.join(opts.target.runtime_binary_name());
+            if wasm.is_file() {
+                wasm
+            } else {
+                p.clone()
+            }
+        }
+        Some(p) => {
+            return Err(anyhow!("指定的运行时模板不存在: {}", p.display()));
+        }
+        None => locate_runtime_template(&project_dir, opts.target)?,
+    };
+    let template_dir = if opts.target.is_web() {
+        if runtime_bin.is_dir() {
+            Some(runtime_bin.clone())
+        } else {
+            // runtime_templates/web/pkg/saki_web_runtime_bg.wasm -> runtime_templates/web
+            runtime_bin
+                .parent()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+        }
+    } else {
+        runtime_bin.parent().map(Path::to_path_buf)
+    };
+    println!("[export]     命中运行时模板: {}", runtime_bin.display());
+
+    // 4. 创建输出结构并打包/拷贝全部资产
+    fs::create_dir_all(&opts.out_dir)?;
+    let safe_display = sanitize_filename(&meta.display_name);
+    let (artifact_path, resources_dir) = if opts.target.is_macos() {
+        let app_dir = opts.out_dir.join(format!("{safe_display}.app"));
+        if app_dir.exists() {
+            fs::remove_dir_all(&app_dir)?;
+        }
+        let macos_dir = app_dir.join("Contents/MacOS");
+        let res_dir = app_dir.join("Contents/Resources");
+        fs::create_dir_all(&macos_dir)?;
+        fs::create_dir_all(&res_dir)?;
+        (app_dir, res_dir)
+    } else {
+        let dist_dir = opts
+            .out_dir
+            .join(format!("{safe_display}-{}", opts.target.dir_name()));
+        if dist_dir.exists() {
+            fs::remove_dir_all(&dist_dir)?;
+        }
+        fs::create_dir_all(&dist_dir)?;
+        (dist_dir.clone(), dist_dir)
+    };
+
+    let (packed_files, video_files, pak_stats) = if opts.target.is_web() {
+        println!("[export] 4/5 转码美术（WebP）与音频（Ogg Vorbis）并分块封装 Web 资产...");
+        assemble_web_payload(&project_dir, &meta, &resources_dir, &bytecode_bytes)?
+    } else {
+        println!(
+            "[export] 4/5 展平资产并{}...",
+            if opts.pack_sakipak { "封包 game.sakipak" } else { "装配 game/ 目录" }
+        );
+        let res = assemble_game_payload(
+            &project_dir,
+            &meta,
+            &resources_dir,
+            opts.pack_sakipak,
+            &bytecode_bytes,
+        )?;
+        println!(
+            "[export]     已完成：打包条目 {} 个，流式视频 {} 个{}",
+            res.0,
+            res.1,
+            res.2
+                .as_ref()
+                .map(|s| format!("，game.sakipak 大小 {:.2} MB", s.pak_size as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_default()
+        );
+        res
+    };
+
+    // 5. 装配目标平台二进制、依赖库、元数据与签名
+    println!("[export] 5/5 装配平台可执行产物...");
+    match opts.target {
+        ExportTarget::MacosArm64 | ExportTarget::MacosX64 => {
+            finalize_macos_bundle(
+                &project_dir,
+                &meta,
+                &artifact_path,
+                &runtime_bin,
+                template_dir.as_deref(),
+            )?;
+        }
+        ExportTarget::WindowsX64 | ExportTarget::LinuxX64 => {
+            finalize_folder_dist(
+                &project_dir,
+                &meta,
+                opts.target,
+                &artifact_path,
+                &runtime_bin,
+                template_dir.as_deref(),
+            )?;
+        }
+        ExportTarget::Web => {
+            let tpl_dir = template_dir
+                .as_deref()
+                .ok_or_else(|| anyhow!("无法定位 Web 运行时模板目录"))?;
+            finalize_web_dist(&project_dir, &meta, &artifact_path, tpl_dir)?;
+            println!(
+                "[export]     本地预览提示: cd \"{}\" && python3 -m http.server 8080",
+                artifact_path.display()
+            );
+        }
+    }
+
+    println!("[export] 导出成功！产物路径: {}", artifact_path.display());
+    Ok(ExportReport {
+        artifact_path,
+        resources_dir,
+        script_count,
+        packed_files,
+        video_files,
+        pak_stats,
+    })
+}
+
+fn compile_script_dir(base: &Path, dir: &Path, out: &mut Vec<ScriptFile>) -> Result<()> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            if matches!(
+                name,
+                "saves"
+                    | "ui_src"
+                    | "ui_generated"
+                    | "build"
+                    | "cache"
+                    | "python-packages"
+                    | "windows"
+                    | "macos"
+                    | "linux"
+                    | "web"
+                    | "android"
+                    | "ios"
+                    | "test"
+                    | "tools"
+            ) {
+                continue;
+            }
+            compile_script_dir(base, &p, out)?;
+        } else {
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if saki_script::is_script_path(&rel) {
+                let src = fs::read_to_string(&p)
+                    .with_context(|| format!("读取剧本失败: {}", p.display()))?;
+                let sf = saki_script::parse_script_file(&rel, &src)
+                    .with_context(|| format!("剧本语法错误 ({rel})"))?;
+                out.push(sf);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_ui_baked_for_export(project_dir: &Path, meta: &ProjectMeta, no_bake: bool) -> Result<()> {
+    let existing_manifest_path = find_manifest_path_in_dir(&meta.ui_baked_dir);
+    if no_bake || !meta.ui_src_dir.is_dir() {
+        if let Some(manifest_path) = existing_manifest_path {
+            println!("[export]     直接复用已有 {}", manifest_path.display());
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "缺少已烘焙的 UI 清单 ({})，且跳过或不存在 ui_src/",
+            meta.ui_baked_dir.join(UI_MANIFEST_COMPACT_FILE).display()
+        ));
+    }
+
+    let report = ui_check(&meta.ui_src_dir)?;
+    if !report.ok {
+        let errs: Vec<String> = report
+            .diagnostics
+            .iter()
+            .map(|d| format!("{}:{}:{} [{}] {}", d.file, d.line, d.col, d.code, d.message))
+            .collect();
+        return Err(anyhow!("导出前 UI 静态校验未通过:\n{}", errs.join("\n")));
+    }
+
+    // 增量复用判断（优先读取 ui_manifest.sakiui，向下兼容旧 ui_manifest.json）
+    if let Ok((existing, _)) = load_manifest_from_dir(&meta.ui_baked_dir) {
+        if existing.source_hash == report.source_hash {
+            println!(
+                "[export]     ui_baked/ 已是最新 (hash={})，增量复用。",
+                existing.source_hash
+            );
+            return Ok(());
+        }
+    }
+
+    if find_chrome_binary().is_none() {
+        if existing_manifest_path.is_some() {
+            println!(
+                "[export]     未检测到 Chrome/Edge，但已有 ui_baked/，直接复用现有烘焙结果继续导出。"
+            );
+            return Ok(());
+        }
+        println!("[export]     未检测到 Chrome/Edge，将使用纯 Rust 静态布局兜底烘焙 UI...");
+    } else {
+        println!("[export]     检测到 ui_src/ 变更，正在 2x 烘焙纯数据皮肤...");
+    }
+
+    let mut extra_roots = vec![meta.game_dir.clone(), project_dir.to_path_buf()];
+    extra_roots.extend(meta.extra_asset_roots.clone());
+    bake_ui(&BakeOptions {
+        ui_src_dir: meta.ui_src_dir.clone(),
+        out_baked_dir: meta.ui_baked_dir.clone(),
+        out_rs_path: None,
+        extra_asset_roots: extra_roots,
+        use_chrome: find_chrome_binary().is_some(),
+    })?;
+    Ok(())
+}
+
+pub fn locate_runtime_template(project_dir: &Path, target: ExportTarget) -> Result<PathBuf> {
+    let bin_name = target.runtime_binary_name();
+    let tgt_dir = target.dir_name();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // 1. 打包在 SakiEngine2.app/Contents/Resources/runtime_templates/<target>/
+            candidates.push(
+                exe_dir
+                    .join("../Resources/runtime_templates")
+                    .join(tgt_dir)
+                    .join(bin_name),
+            );
+            candidates.push(exe_dir.join("runtime_templates").join(tgt_dir).join(bin_name));
+            // 向上查找开发工作区 runtime_templates/
+            for ancestor in exe_dir.ancestors().take(4) {
+                candidates.push(ancestor.join("runtime_templates").join(tgt_dir).join(bin_name));
+            }
+        }
+    }
+
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("runtime_templates").join(tgt_dir).join(bin_name));
+    }
+    for ancestor in project_dir.ancestors().take(4) {
+        candidates.push(ancestor.join("runtime_templates").join(tgt_dir).join(bin_name));
+    }
+
+    // 同平台回退：优先复用同级 saki_runtime 或 target/release/saki_runtime
+    if target == ExportTarget::host_default() {
+        if let Ok(exe) = env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                candidates.push(exe_dir.join(bin_name));
+            }
+        }
+        if let Ok(cwd) = env::current_dir() {
+            candidates.push(cwd.join("target/release").join(bin_name));
+            candidates.push(cwd.join("target/debug").join(bin_name));
+        }
+        for ancestor in project_dir.ancestors().take(4) {
+            candidates.push(ancestor.join("target/release").join(bin_name));
+            candidates.push(ancestor.join("target/debug").join(bin_name));
+        }
+    }
+
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand.canonicalize().unwrap_or(cand));
+        }
+    }
+
+    Err(anyhow!(
+        "未找到目标平台 `{tgt_dir}` 的预编译运行时模板 `{bin_name}`。\n\
+         请先将预编译好的 `{bin_name}` 放入 `runtime_templates/{tgt_dir}/` 目录（或由核心开发者在启动器「依赖与发布」面板点击更新模板）。"
+    ))
+}
+
+fn is_video_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "webm" | "mp4" | "mkv" | "mov" | "avi" | "m4v")
+}
+
+fn should_skip_game_dir_entry(rel: &str, path: &Path, is_extra_root: bool) -> bool {
+    let first_seg = rel.split('/').next().unwrap_or("");
+    if matches!(
+        first_seg,
+        "saves"
+            | "ui_src"
+            | "ui_generated"
+            | "build"
+            | "cache"
+            | "python-packages"
+            | "steamworks"
+            | ".git"
+            | "dist"
+            | "windows"
+            | "macos"
+            | "linux"
+            | "web"
+            | "android"
+            | "ios"
+            | "lib"
+            | "test"
+            | "tools"
+    ) {
+        return true;
+    }
+    if is_extra_root && matches!(first_seg, "codes" | "ui_baked") {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "rpy" | "sks" | "sakibc" | "save" | "rpyc" | "pyc" | "pyo" | "bak" | "tmp" | "sakipak" | "rpa"
+    ) {
+        return true;
+    }
+    if is_extra_root && matches!(ext.as_str(), "js" | "html" | "css") {
+        return true;
+    }
+    false
+}
+
+fn walk_collect_export_files(
+    root: &Path,
+    dir: &Path,
+    is_extra_root: bool,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(rel_p) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel_p.to_string_lossy().replace('\\', "/");
+        if path.is_dir() {
+            if should_skip_game_dir_entry(&rel, &path, is_extra_root) {
+                continue;
+            }
+            walk_collect_export_files(root, &path, is_extra_root, out);
+        } else if path.is_file() {
+            if should_skip_game_dir_entry(&rel, &path, is_extra_root) {
+                continue;
+            }
+            out.push((rel, path));
+        }
+    }
+}
+
+fn assemble_game_payload(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+    resources_dir: &Path,
+    pack_sakipak: bool,
+    bytecode_bytes: &[u8],
+) -> Result<(usize, usize, Option<SakipakStats>)> {
+    let standalone_pj = ProjectJson {
+        name: Some(meta.name.clone()),
+        display_name: Some(meta.display_name.clone()),
+        extra_asset_roots: Vec::new(),
+        engine: Some("saki_engine2".into()),
+        start_label: meta.start_label.clone(),
+        legacy_saki1_names: meta.legacy_saki1_names.clone(),
+        legacy_app_ids: meta.legacy_app_ids.clone(),
+    };
+    let pj_bytes = serde_json::to_vec_pretty(&standalone_pj)?;
+
+    // 按优先级收集全部源文件（项目自身 game/ 优先于 extra_asset_roots）
+    let mut ordered_files: Vec<(String, PathBuf)> = Vec::new();
+    walk_collect_export_files(&meta.game_dir, &meta.game_dir, false, &mut ordered_files);
+    for extra in &meta.extra_asset_roots {
+        if extra.is_dir() {
+            walk_collect_export_files(extra, extra, true, &mut ordered_files);
+        }
+    }
+
+    // 确保打包产物内包含项目窗口图标 `icon.png`（即使图标位于项目根目录或共享资产父目录）
+    let has_icon_png = ordered_files
+        .iter()
+        .any(|(rel, _)| rel.eq_ignore_ascii_case("icon.png"));
+    let fallback_icon_png = if !has_icon_png {
+        icon_embed::load_project_icon_png(project_dir, meta, Some(256)).ok().flatten()
+    } else {
+        None
+    };
+
+    let media_dir = resources_dir.join("media");
+    let mut seen_media = HashSet::<String>::new();
+    let mut video_count = 0usize;
+
+    if pack_sakipak {
+        let pak_path = resources_dir.join("game.sakipak");
+        let mut writer = SakipakWriter::create(&pak_path, SakipakOptions::default())?;
+        writer.add_bytes("project.json", &pj_bytes)?;
+        writer.add_bytes(COMPILED_SCRIPTS_ASSET_PATH, bytecode_bytes)?;
+        if let Some(icon_bytes) = &fallback_icon_png {
+            writer.add_bytes("icon.png", icon_bytes)?;
+        }
+
+        for (rel, full) in ordered_files {
+            let norm = normalize_asset_path(&rel)?;
+            if norm.is_empty() || norm == "project.json" || norm == COMPILED_SCRIPTS_ASSET_PATH {
+                continue;
+            }
+            if is_video_extension(&full) {
+                if seen_media.insert(norm.clone()) {
+                    let dst = media_dir.join(&norm);
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&full, &dst)?;
+                    video_count += 1;
+                }
+            } else {
+                writer.add_file(&norm, &full)?;
+            }
+        }
+        let stats = writer.finish()?;
+        Ok((stats.file_count, video_count, Some(stats)))
+    } else {
+        let game_out = resources_dir.join("game");
+        fs::create_dir_all(&game_out)?;
+        fs::write(game_out.join("project.json"), &pj_bytes)?;
+        fs::write(game_out.join(COMPILED_SCRIPTS_ASSET_PATH), bytecode_bytes)?;
+        let mut seen_loose = HashSet::<String>::new();
+        seen_loose.insert("project.json".into());
+        seen_loose.insert(COMPILED_SCRIPTS_ASSET_PATH.into());
+        let mut copied = 2usize;
+        if let Some(icon_bytes) = &fallback_icon_png {
+            fs::write(game_out.join("icon.png"), icon_bytes)?;
+            seen_loose.insert("icon.png".into());
+            copied += 1;
+        }
+
+        for (rel, full) in ordered_files {
+            let norm = normalize_asset_path(&rel)?;
+            if norm.is_empty() {
+                continue;
+            }
+            if is_video_extension(&full) {
+                if seen_media.insert(norm.clone()) {
+                    let dst = media_dir.join(&norm);
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&full, &dst)?;
+                    video_count += 1;
+                }
+            } else if seen_loose.insert(norm.clone()) {
+                let dst = game_out.join(&norm);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&full, &dst)?;
+                copied += 1;
+            }
+        }
+        Ok((copied, video_count, None))
+    }
+}
+
+fn assemble_web_payload(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+    out_web_dir: &Path,
+    bytecode_bytes: &[u8],
+) -> Result<(usize, usize, Option<SakipakStats>)> {
+    let standalone_pj = ProjectJson {
+        name: Some(meta.name.clone()),
+        display_name: Some(meta.display_name.clone()),
+        extra_asset_roots: Vec::new(),
+        engine: Some("saki_engine2".into()),
+        start_label: meta.start_label.clone(),
+        legacy_saki1_names: meta.legacy_saki1_names.clone(),
+        legacy_app_ids: meta.legacy_app_ids.clone(),
+    };
+    let pj_bytes = serde_json::to_vec_pretty(&standalone_pj)?;
+
+    let mut ordered_files: Vec<(String, PathBuf)> = Vec::new();
+    walk_collect_export_files(&meta.game_dir, &meta.game_dir, false, &mut ordered_files);
+    for extra in &meta.extra_asset_roots {
+        if extra.is_dir() {
+            walk_collect_export_files(extra, extra, true, &mut ordered_files);
+        }
+    }
+
+    let mut sources: Vec<WebAssetSource> = Vec::with_capacity(ordered_files.len() + 2);
+    sources.push(WebAssetSource::InMemory {
+        logical_path: "project.json".into(),
+        bytes: pj_bytes,
+    });
+    sources.push(WebAssetSource::InMemory {
+        logical_path: COMPILED_SCRIPTS_ASSET_PATH.into(),
+        bytes: bytecode_bytes.to_vec(),
+    });
+    for (rel, full) in ordered_files {
+        let norm = normalize_asset_path(&rel)?;
+        if norm.is_empty() || norm == "project.json" || norm == COMPILED_SCRIPTS_ASSET_PATH {
+            continue;
+        }
+        sources.push(WebAssetSource::DiskFile {
+            logical_path: norm,
+            disk_path: full,
+        });
+    }
+
+    let opts = WebPackOptions {
+        game_name: meta.name.clone(),
+        display_name: meta.display_name.clone(),
+        cache_dir: Some(project_dir.join(".saki_cache/web_transcode")),
+        ..Default::default()
+    };
+    let manifest = pack_web_assets(sources, out_web_dir, &opts)?;
+    println!("[export]     {}", format_web_pack_summary(&manifest));
+
+    let stats = SakipakStats {
+        file_count: manifest.stats.file_count,
+        raw_bytes: manifest.stats.raw_bytes,
+        stored_bytes: manifest.total_chunk_bytes,
+        pak_size: manifest.total_chunk_bytes,
+    };
+    Ok((manifest.stats.file_count, manifest.videos.len(), Some(stats)))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for ent in fs::read_dir(src)? {
+        let ent = ent?;
+        let name = ent.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let sp = ent.path();
+        let dp = dst.join(&name);
+        if sp.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
+fn finalize_web_dist(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+    dist_dir: &Path,
+    template_dir: &Path,
+) -> Result<()> {
+    if !template_dir.is_dir() {
+        return Err(anyhow!(
+            "Web 运行时模板目录不存在: {}",
+            template_dir.display()
+        ));
+    }
+    copy_dir_recursive(template_dir, dist_dir)?;
+
+    let has_favicon = match icon_embed::load_project_icon_png(project_dir, meta, Some(256)) {
+        Ok(Some(png_bytes)) => {
+            fs::write(dist_dir.join("favicon.png"), png_bytes)?;
+            println!("[export]     已写入 Web 项目图标: favicon.png");
+            true
+        }
+        _ => false,
+    };
+
+    let index_path = dist_dir.join("index.html");
+    if index_path.is_file() {
+        if let Ok(html) = fs::read_to_string(&index_path) {
+            let escaped = xml_escape(&meta.display_name);
+            let mut patched =
+                html.replace("<title>SakiEngine2 Web</title>", &format!("<title>{escaped}</title>"));
+            if has_favicon && !patched.contains("rel=\"icon\"") {
+                let tag = format!(
+                    "<title>{escaped}</title>\n  <link rel=\"icon\" type=\"image/png\" href=\"./favicon.png\" />"
+                );
+                patched = patched.replacen(&format!("<title>{escaped}</title>"), &tag, 1);
+            }
+            let _ = fs::write(&index_path, patched);
+        }
+    }
+    Ok(())
+}
+
+fn export_executable_id(meta: &ProjectMeta) -> String {
+    sanitize_filename(&meta.name)
+}
+
+fn finalize_macos_bundle(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+    app_dir: &Path,
+    runtime_bin: &Path,
+    template_dir: Option<&Path>,
+) -> Result<()> {
+    let macos_dir = app_dir.join("Contents/MacOS");
+    let res_dir = app_dir.join("Contents/Resources");
+    let frameworks_dir = app_dir.join("Contents/Frameworks");
+    let exec_name = export_executable_id(meta);
+    let dst_bin = macos_dir.join(&exec_name);
+    fs::copy(runtime_bin, &dst_bin)?;
+    set_executable(&dst_bin)?;
+
+    // 若模板目录附带额外 dylib，一并拷入 Contents/Frameworks
+    if let Some(tdir) = template_dir {
+        if let Ok(rd) = fs::read_dir(tdir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("dylib") {
+                    fs::create_dir_all(&frameworks_dir)?;
+                    if let Some(fname) = p.file_name() {
+                        let _ = fs::copy(&p, frameworks_dir.join(fname));
+                    }
+                }
+            }
+        }
+    }
+
+    // macOS 宿主上执行 otool -L 非系统动态库收集与 @loader_path 改写校验
+    #[cfg(target_os = "macos")]
+    {
+        collect_and_fix_macos_dylibs(&dst_bin, &frameworks_dir)?;
+    }
+
+    // 图标准备（优先项目 .icns，次选把项目 icon-macos.png/icon.png 转为 .icns，兜底引擎默认图标）
+    let icon_dst = res_dir.join("icon.icns");
+    let has_icon = prepare_macos_icon(project_dir, meta, &icon_dst);
+
+    let bundle_id_prefix = option_env!("SAKI_BRAND_BUNDLE_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("com.aimessoft.sakiengine2");
+    let bundle_id = format!(
+        "{bundle_id_prefix}.game.{}",
+        sanitize_bundle_id_component(&meta.name)
+    );
+    let icon_entry = if has_icon {
+        "  <key>CFBundleIconFile</key>\n  <string>icon.icns</string>\n"
+    } else {
+        ""
+    };
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>{display}</string>
+  <key>CFBundleExecutable</key>
+  <string>{exec_name}</string>
+{icon_entry}  <key>CFBundleIdentifier</key>
+  <string>{bundle_id}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>{display}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+"#,
+        display = xml_escape(&meta.display_name),
+        exec_name = xml_escape(&exec_name),
+        icon_entry = icon_entry,
+        bundle_id = bundle_id,
+    );
+    fs::write(app_dir.join("Contents/Info.plist"), plist)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(app_dir)
+            .status();
+        match status {
+            Ok(st) if st.success() => {
+                println!("[export]     已完成 macOS ad-hoc codesign 签名。");
+            }
+            Ok(st) => {
+                eprintln!("[export]     警告: codesign 返回状态 {st}（可能为非 Mach-O 测试占位二进制）");
+            }
+            Err(e) => {
+                eprintln!("[export]     警告: 无法调用 codesign: {e}");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn collect_and_fix_macos_dylibs(binary_path: &Path, frameworks_dir: &Path) -> Result<()> {
+    let mut visited = HashSet::<PathBuf>::new();
+    let mut queue = vec![binary_path.to_path_buf()];
+
+    while let Some(target_bin) = queue.pop() {
+        let out = match Command::new("otool").args(["-L"]).arg(&target_bin).output() {
+            Ok(o) if o.status.success() => o,
+            _ => continue,
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines().skip(1) {
+            let trimmed = line.trim();
+            let dep = trimmed.split(" (").next().unwrap_or("").trim();
+            if dep.is_empty()
+                || dep.starts_with("/System/")
+                || dep.starts_with("/usr/lib/")
+                || dep.starts_with("@loader_path")
+                || dep.starts_with("@executable_path")
+                || dep.starts_with("@rpath")
+            {
+                continue;
+            }
+            let dep_path = PathBuf::from(dep);
+            if !dep_path.is_file() {
+                continue;
+            }
+            let Some(fname) = dep_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            fs::create_dir_all(frameworks_dir)?;
+            let bundled = frameworks_dir.join(fname);
+            if !bundled.exists() {
+                fs::copy(&dep_path, &bundled)?;
+                let _ = Command::new("chmod").args(["u+w"]).arg(&bundled).status();
+                let _ = Command::new("install_name_tool")
+                    .args(["-id", &format!("@loader_path/{fname}")])
+                    .arg(&bundled)
+                    .status();
+            }
+            let new_ref = if target_bin == binary_path {
+                format!("@loader_path/../Frameworks/{fname}")
+            } else {
+                format!("@loader_path/{fname}")
+            };
+            let _ = Command::new("install_name_tool")
+                .args(["-change", dep, &new_ref])
+                .arg(&target_bin)
+                .status();
+            if visited.insert(bundled.clone()) {
+                queue.push(bundled);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_macos_icon(project_dir: &Path, meta: &ProjectMeta, dst_icns: &Path) -> bool {
+    // 1. 优先复用项目已有的 icon.icns（包含项目根、game/、extra_asset_roots 及其父目录）
+    if let Some(icns) = icon_embed::find_project_icns(project_dir, meta) {
+        if fs::copy(&icns, dst_icns).is_ok() {
+            println!("[export]     已应用项目 macOS 图标: {}", icns.display());
+            return true;
+        }
+    }
+
+    // 2. 次选由项目 icon-macos.png / icon.png 合成 .icns（macOS 用 sips+iconutil，其余平台及回退用纯 Rust ICNS 编码）
+    if let Some(src_img) = icon_embed::find_macos_icon_image(project_dir, meta) {
+        #[cfg(target_os = "macos")]
+        {
+            let iconset = std::env::temp_dir().join(format!(
+                "saki_export_icon_{}.iconset",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&iconset);
+            if fs::create_dir_all(&iconset).is_ok() {
+                let mut ok = true;
+                for (sz, name) in [
+                    (16, "icon_16x16.png"),
+                    (32, "icon_16x16@2x.png"),
+                    (32, "icon_32x32.png"),
+                    (64, "icon_32x32@2x.png"),
+                    (128, "icon_128x128.png"),
+                    (256, "icon_128x128@2x.png"),
+                    (256, "icon_256x256.png"),
+                    (512, "icon_256x256@2x.png"),
+                    (512, "icon_512x512.png"),
+                ] {
+                    let st = Command::new("sips")
+                        .args([
+                            "-z",
+                            &sz.to_string(),
+                            &sz.to_string(),
+                            &src_img.to_string_lossy(),
+                            "--out",
+                            &iconset.join(name).to_string_lossy(),
+                        ])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    if !matches!(st, Ok(s) if s.success()) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let st = Command::new("iconutil")
+                        .args([
+                            "-c",
+                            "icns",
+                            &iconset.to_string_lossy(),
+                            "-o",
+                            &dst_icns.to_string_lossy(),
+                        ])
+                        .status();
+                    let _ = fs::remove_dir_all(&iconset);
+                    if matches!(st, Ok(s) if s.success()) && dst_icns.is_file() {
+                        println!("[export]     已由项目图标合成 macOS icon.icns: {}", src_img.display());
+                        return true;
+                    }
+                }
+                let _ = fs::remove_dir_all(&iconset);
+            }
+        }
+        if let Ok(icns_bytes) = icon_embed::encode_image_to_icns(&src_img) {
+            if fs::write(dst_icns, icns_bytes).is_ok() {
+                println!("[export]     已通过纯 Rust 合成 macOS icon.icns: {}", src_img.display());
+                return true;
+            }
+        }
+    }
+
+    // 3. 兜底使用引擎自带图标
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let bundle_icon = exe_dir.join("../Resources/icon.icns");
+            if bundle_icon.is_file() && fs::copy(&bundle_icon, dst_icns).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn finalize_folder_dist(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+    target: ExportTarget,
+    dist_dir: &Path,
+    runtime_bin: &Path,
+    template_dir: Option<&Path>,
+) -> Result<()> {
+    let exec_id = export_executable_id(meta);
+    let bin_filename = match target {
+        ExportTarget::WindowsX64 => format!("{exec_id}.exe"),
+        _ => exec_id.clone(),
+    };
+    let dst_bin = dist_dir.join(&bin_filename);
+    fs::copy(runtime_bin, &dst_bin)?;
+    set_executable(&dst_bin)?;
+
+    match target {
+        ExportTarget::WindowsX64 => {
+            match icon_embed::embed_project_icon_into_exe(project_dir, meta, &dst_bin) {
+                Ok(true) => {
+                    println!("[export]     已向 {bin_filename} 嵌入项目 Windows PE 图标 (.rsrc)。");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("[export]     警告: 嵌入 Windows PE 图标失败（不影响运行）: {e}");
+                }
+            }
+        }
+        ExportTarget::LinuxX64 => {
+            let has_icon = match icon_embed::load_project_icon_png(project_dir, meta, Some(512)) {
+                Ok(Some(png_bytes)) => {
+                    fs::write(dist_dir.join("icon.png"), png_bytes)?;
+                    println!("[export]     已写入 Linux 项目图标: icon.png");
+                    true
+                }
+                _ => false,
+            };
+            let icon_line = if has_icon { "Icon=icon.png\n" } else { "" };
+            let desktop = format!(
+                "[Desktop Entry]\nType=Application\nName={display}\nExec=./{bin}\n{icon_line}Terminal=false\nCategories=Game;\nStartupWMClass={wm_class}\n",
+                display = meta.display_name,
+                bin = bin_filename,
+                icon_line = icon_line,
+                wm_class = exec_id,
+            );
+            let desktop_path = dist_dir.join(format!("{exec_id}.desktop"));
+            fs::write(&desktop_path, desktop)?;
+            set_executable(&desktop_path)?;
+        }
+        _ => {}
+    }
+
+    // 同步拷贝模板目录里的配套运行库（如 Windows .dll / Linux .so*）
+    if let Some(tdir) = template_dir {
+        if let Ok(rd) = fs::read_dir(tdir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() || p == runtime_bin {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let copy_dep = match target {
+                    ExportTarget::WindowsX64 => name.to_ascii_lowercase().ends_with(".dll"),
+                    ExportTarget::LinuxX64 => name.contains(".so"),
+                    _ => false,
+                };
+                if copy_dep {
+                    let _ = fs::copy(&p, dist_dir.join(name));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(perms.mode() | 0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = s.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "SakiGame".into()
+    } else {
+        trimmed.into()
+    }
+}
+
+fn sanitize_bundle_id_component(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() {
+        "app".into()
+    } else {
+        trimmed.into()
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use saki_assets::{AssetStore, LocalSaveStorage};
+    use saki_renderer::SakiRenderer;
+    use saki_ui_compiler::{
+        BakedSkinSpec, CompiledNode, CompiledScreen, NodeBinding, NodeVisualStyle, UiManifest,
+        write_manifest_to_dir,
+    };
+    use saki_ui_native::{CustomUiData, NativeUiRuntime};
+    use saki_vm::{GameVm, GraphicsBackendChoice};
+
+    #[test]
+    fn cli_export_e2e_packs_sakipak_and_boots_standalone_without_ui_src() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_export_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("DemoProj");
+        let extra = base.join("SharedAssets");
+        let out = base.join("Dist");
+        fs::create_dir_all(proj.join("game/codes")).unwrap();
+        fs::create_dir_all(proj.join("game/saves")).unwrap();
+        fs::create_dir_all(proj.join("game/ui_baked/skins")).unwrap();
+        fs::create_dir_all(proj.join("ui_src")).unwrap();
+        fs::create_dir_all(extra.join("assets/images/bg")).unwrap();
+        fs::create_dir_all(extra.join("assets/videos")).unwrap();
+
+        // 项目元数据引用 extra_asset_roots
+        fs::write(
+            proj.join("project.json"),
+            r#"{
+  "name": "DemoNovel",
+  "display_name": "测试作品",
+  "engine": "saki_engine2",
+  "start_label": "start",
+  "extra_asset_roots": ["../SharedAssets"]
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("game/codes/main.rpy"),
+            "label start:\n    scene bg room\n    \"独立包第一句对白\"\n    return\n",
+        )
+        .unwrap();
+        // 开发期私密存档（导出时必须过滤掉）
+        fs::write(proj.join("game/saves/dev_secret.save"), b"DEV_SAVE").unwrap();
+        fs::write(proj.join("ui_src/screens.saki.html"), "<section data-saki-screen=\"main_menu\"></section>").unwrap();
+
+        // 写一张 8x8 PNG 背景与一张 UI 皮肤
+        let mut bg_png = Vec::new();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 60, 120, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bg_png), image::ImageFormat::Png)
+            .unwrap();
+        fs::write(extra.join("assets/images/bg/room.png"), &bg_png).unwrap();
+        fs::write(extra.join("assets/videos/op.webm"), b"FAKE_WEBM_STREAM").unwrap();
+        fs::write(proj.join("game/ui_baked/skins/panel.png"), &bg_png).unwrap();
+
+        let manifest = UiManifest {
+            version: 1,
+            canvas: [1280, 720],
+            source_hash: "export_test_hash".into(),
+            baked_with_chrome: true,
+            fonts: vec![],
+            screens: vec![
+                CompiledScreen {
+                    id: "main_menu".into(),
+                    source_file: "screens.saki.html".into(),
+                    nodes: vec![CompiledNode {
+                        id: "p1".into(),
+                        tag: "div".into(),
+                        classes: vec![],
+                        rect: [40.0, 40.0, 200.0, 60.0],
+                        style: NodeVisualStyle::default(),
+                        static_text: Some("测试作品".into()),
+                        image_src: None,
+                        baked_skin: Some(BakedSkinSpec {
+                            normal_png: "skins/panel.png".into(),
+                            ..Default::default()
+                        }),
+                        binding: NodeBinding::default(),
+                        children: vec![],
+                    }],
+                },
+                CompiledScreen {
+                    id: "dialogue".into(),
+                    source_file: "screens.saki.html".into(),
+                    nodes: vec![CompiledNode {
+                        id: "dlg".into(),
+                        tag: "div".into(),
+                        classes: vec![],
+                        rect: [100.0, 520.0, 1080.0, 160.0],
+                        style: NodeVisualStyle::default(),
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            bind: Some("dialogue.text".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    }],
+                },
+            ],
+        };
+        write_manifest_to_dir(&proj.join("game/ui_baked"), &manifest).unwrap();
+
+        let dummy_rt = base.join("dummy_runtime");
+        fs::write(&dummy_rt, b"#!/bin/sh\necho ok\n").unwrap();
+
+        let rep = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::MacosArm64,
+            out_dir: out.clone(),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(dummy_rt),
+        })
+        .unwrap();
+
+        assert_eq!(rep.script_count, 1);
+        assert!(rep.packed_files >= 4);
+        assert_eq!(rep.video_files, 1);
+        assert!(rep.pak_stats.is_some());
+        assert!(rep.artifact_path.join("Contents/Info.plist").is_file());
+        let plist_text = fs::read_to_string(rep.artifact_path.join("Contents/Info.plist")).unwrap();
+        assert!(plist_text.contains("<string>DemoProj</string>"));
+        assert!(rep.artifact_path.join("Contents/MacOS/DemoProj").is_file());
+        assert!(!rep.artifact_path.join("Contents/MacOS/saki_runtime").exists());
+        assert!(rep.resources_dir.join("game.sakipak").is_file());
+        assert!(
+            rep.resources_dir
+                .join("media/assets/videos/op.webm")
+                .is_file()
+        );
+
+        // 彻底删除源工程与共享目录，验证独立产物 100% 脱离原工作区仍可运行！
+        fs::remove_dir_all(&proj).unwrap();
+        fs::remove_dir_all(&extra).unwrap();
+
+        let saves = base.join("UserSaves");
+        let storage = Box::new(LocalSaveStorage::new(saves).unwrap());
+        let mut vm = GameVm::load_standalone(rep.resources_dir.clone(), storage).unwrap();
+        assert_eq!(vm.project_meta.display_name, "测试作品");
+        assert!(vm.assets.exists(COMPILED_SCRIPTS_ASSET_PATH));
+        assert!(vm.assets.exists(&format!("ui_baked/{UI_MANIFEST_COMPACT_FILE}")));
+        assert!(!vm.assets.exists("codes/main.rpy"));
+        assert!(
+            !vm.assets.list_files().iter().any(|f| f.ends_with(".rpy")),
+            "发布包中不应包含任何明文 .rpy 剧本文件"
+        );
+        assert!(!vm.assets.exists("saves/dev_secret.save"));
+        assert!(!vm.assets.exists("ui_src/screens.saki.html"));
+        assert!(
+            vm.assets
+                .resolve_disk_path("assets/videos/op.webm")
+                .is_some(),
+            "大视频应可直接从 media/ 磁盘路径流式解析"
+        );
+
+        let mut ui = NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked").unwrap();
+        ui.attach_asset_store(Arc::clone(&vm.assets) as Arc<dyn saki_assets::AssetStore>);
+
+        vm.start_new_game();
+        for _ in 0..20 {
+            vm.tick(0.1);
+        }
+        assert_eq!(vm.ui.dialogue.text, "独立包第一句对白");
+
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .unwrap();
+        let frame = ui.build_frame(0.016, (1280, 720), &vm.ui, &CustomUiData::default(), &mut renderer);
+        let png = renderer
+            .render_offscreen_png(
+                320,
+                180,
+                Some(&vm.scene),
+                Some(vm.assets.as_ref()),
+                &frame.draw_commands,
+            )
+            .unwrap();
+        assert!(png.len() > 200);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_export_web_e2e_transcodes_and_boots_from_memory_store() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_export_web_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("WebDemo");
+        let out = base.join("Dist");
+        let fake_tpl = base.join("fake_web_tpl");
+        fs::create_dir_all(proj.join("game/codes")).unwrap();
+        fs::create_dir_all(proj.join("game/ui_baked/skins")).unwrap();
+        fs::create_dir_all(proj.join("game/assets/images/bg")).unwrap();
+        fs::create_dir_all(proj.join("game/assets/videos")).unwrap();
+        fs::create_dir_all(fake_tpl.join("pkg")).unwrap();
+        fs::create_dir_all(fake_tpl.join("liberika")).unwrap();
+
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"WebDemo","display_name":"网页演示","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("game/codes/main.rpy"),
+            "label start:\n    scene bg sky\n    \"Web 分块包首句对白\"\n    return\n",
+        )
+        .unwrap();
+
+        let mut img = image::RgbaImage::new(64, 64);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([(x * 4) as u8, (y * 4) as u8, 180, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        fs::write(proj.join("game/assets/images/bg/sky.png"), &png_bytes).unwrap();
+        fs::write(proj.join("game/assets/videos/op.webm"), b"WEBM_BYTES").unwrap();
+
+        let manifest = UiManifest {
+            version: 1,
+            canvas: [1280, 720],
+            source_hash: "web_test_hash".into(),
+            baked_with_chrome: true,
+            fonts: vec![],
+            screens: vec![
+                CompiledScreen {
+                    id: "main_menu".into(),
+                    source_file: "screens.saki.html".into(),
+                    nodes: vec![],
+                },
+                CompiledScreen {
+                    id: "dialogue".into(),
+                    source_file: "screens.saki.html".into(),
+                    nodes: vec![],
+                },
+            ],
+        };
+        write_manifest_to_dir(&proj.join("game/ui_baked"), &manifest).unwrap();
+
+        fs::write(fake_tpl.join("index.html"), "<title>SakiEngine2 Web</title>").unwrap();
+        fs::write(fake_tpl.join("saki_web.js"), "// web shell").unwrap();
+        fs::write(fake_tpl.join("pkg/saki_web_runtime_bg.wasm"), b"\0asm").unwrap();
+        fs::write(fake_tpl.join("liberika/index.js"), "// liberika").unwrap();
+
+        let rep = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::Web,
+            out_dir: out.clone(),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_tpl.clone()),
+        })
+        .unwrap();
+
+        assert!(rep.artifact_path.join("index.html").is_file());
+        assert!(
+            fs::read_to_string(rep.artifact_path.join("index.html"))
+                .unwrap()
+                .contains("<title>网页演示</title>")
+        );
+        assert!(rep.artifact_path.join("pkg/saki_web_runtime_bg.wasm").is_file());
+        assert!(rep.artifact_path.join("liberika/index.js").is_file());
+        assert!(rep.artifact_path.join("web_manifest.json").is_file());
+        assert!(rep.artifact_path.join("media/assets/videos/op.webm").is_file());
+
+        // 用 MemoryAssetStore + GameVm::load_from_store 验证分块包 100% 可直接启动运行
+        let wm: saki_web_packer::WebManifest = serde_json::from_slice(
+            &fs::read(rep.artifact_path.join("web_manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let mut mem_store = saki_assets::MemoryAssetStore::new();
+        for ch in &wm.chunks {
+            mem_store
+                .add_sakipak_chunk(fs::read(rep.artifact_path.join(&ch.file)).unwrap())
+                .unwrap();
+        }
+        for v in &wm.videos {
+            mem_store
+                .register_media_uri(&v.logical_path, v.url.clone())
+                .unwrap();
+        }
+        assert!(
+            mem_store.exists(&format!("ui_baked/{UI_MANIFEST_COMPACT_FILE}")),
+            "Web 分块包必须包含紧凑二进制 UI 清单 ui_baked/ui_manifest.sakiui"
+        );
+        let mut vm = GameVm::load_from_store(
+            Arc::new(mem_store),
+            Box::new(saki_assets::MemorySaveStorage::default()),
+            saki_audio::AudioEngine::new_software(48_000),
+        )
+        .unwrap();
+        assert_eq!(vm.project_meta.display_name, "网页演示");
+        assert!(vm.assets.resolve_disk_path("assets/videos/op.webm").is_some());
+        vm.start_new_game();
+        for _ in 0..20 {
+            vm.tick(0.1);
+        }
+        assert_eq!(vm.ui.dialogue.text, "Web 分块包首句对白");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_export_uses_project_id_and_icon_for_windows_linux_and_web() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_export_id_icon_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("StarShip01");
+        let out = base.join("Dist");
+        let fake_web_tpl = base.join("fake_web_tpl");
+        fs::create_dir_all(proj.join("game/codes")).unwrap();
+        fs::create_dir_all(proj.join("game/ui_baked")).unwrap();
+        fs::create_dir_all(fake_web_tpl.join("pkg")).unwrap();
+
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"StarShip01","display_name":"星舰一号","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("game/codes/main.rpy"),
+            "label start:\n    \"hi\"\n    return\n",
+        )
+        .unwrap();
+        let manifest = UiManifest {
+            version: 1,
+            canvas: [1280, 720],
+            source_hash: "id_icon_hash".into(),
+            baked_with_chrome: true,
+            fonts: vec![],
+            screens: vec![],
+        };
+        write_manifest_to_dir(&proj.join("game/ui_baked"), &manifest).unwrap();
+
+        // 放置项目根图标 icon.png（验证根目录图标也能同步打入 game.sakipak 及各平台产物）
+        let mut icon = image::RgbaImage::new(64, 64);
+        for (x, y, px) in icon.enumerate_pixels_mut() {
+            *px = image::Rgba([(x * 4) as u8, (y * 4) as u8, 200, 255]);
+        }
+        icon.save(proj.join("icon.png")).unwrap();
+
+        // 构造最小合法 PE64 假模板用于测试 Windows 图标嵌入
+        let fake_win = base.join("fake_win.exe");
+        let mut pe = vec![0u8; 0x600];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sec0 = opt + 240;
+        pe[sec0..sec0 + 8].copy_from_slice(b".text\0\0\0");
+        pe[sec0 + 8..sec0 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec0 + 16..sec0 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec0 + 20..sec0 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec0 + 36..sec0 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        fs::write(&fake_win, &pe).unwrap();
+
+        let rep_win = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::WindowsX64,
+            out_dir: out.clone(),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_win),
+        })
+        .unwrap();
+        let win_exe = rep_win.artifact_path.join("StarShip01.exe");
+        assert!(win_exe.is_file());
+        assert!(!rep_win.artifact_path.join("saki_runtime.exe").exists());
+        let patched_pe = fs::read(&win_exe).unwrap();
+        assert!(patched_pe.len() > pe.len(), "Windows exe 应已嵌入 .rsrc 图标节");
+        assert_eq!(u16::from_le_bytes([patched_pe[0x86], patched_pe[0x87]]), 2);
+
+        // Linux 导出：可执行文件名为项目 ID + icon.png + StarShip01.desktop
+        let fake_linux = base.join("fake_linux");
+        fs::write(&fake_linux, b"\x7fELF").unwrap();
+        let rep_linux = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::LinuxX64,
+            out_dir: out.clone(),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_linux),
+        })
+        .unwrap();
+        assert!(rep_linux.artifact_path.join("StarShip01").is_file());
+        assert!(!rep_linux.artifact_path.join("saki_runtime").exists());
+        assert!(rep_linux.artifact_path.join("icon.png").is_file());
+        let desktop = fs::read_to_string(rep_linux.artifact_path.join("StarShip01.desktop")).unwrap();
+        assert!(desktop.contains("Exec=./StarShip01"));
+        assert!(desktop.contains("Icon=icon.png"));
+        assert!(desktop.contains("StartupWMClass=StarShip01"));
+
+        // Web 导出：favicon.png + index.html <link rel="icon">
+        fs::write(fake_web_tpl.join("index.html"), "<head><title>SakiEngine2 Web</title></head>").unwrap();
+        fs::write(fake_web_tpl.join("pkg/saki_web_runtime_bg.wasm"), b"\0asm").unwrap();
+        let rep_web = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::Web,
+            out_dir: out.clone(),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_web_tpl),
+        })
+        .unwrap();
+        assert!(rep_web.artifact_path.join("favicon.png").is_file());
+        let html = fs::read_to_string(rep_web.artifact_path.join("index.html")).unwrap();
+        assert!(html.contains("rel=\"icon\""));
+        assert!(html.contains("./favicon.png"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_export_sks_project_strips_raw_sks_and_boots_standalone() {
+        let base = std::env::temp_dir().join(format!("saki_cli_sks_export_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("SksDemo");
+        let out = base.join("out");
+        let fake_rt = base.join("fake_runtime");
+        fs::create_dir_all(proj.join("GameScript/configs")).unwrap();
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("ui_baked")).unwrap();
+        fs::create_dir_all(proj.join("Assets/images/backgrounds")).unwrap();
+        fs::write(&fake_rt, b"FAKE_RUNTIME").unwrap();
+
+        fs::write(
+            proj.join("GameScript/configs/characters.sks"),
+            "yk : \"/zhs 有纪/ /en Yuki/\" : yuki at center\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/configs/poses.sks"),
+            "center: scale=0.8 xcenter=0.5 ycenter=1.0 anchor=bottomCenter\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            "label start\nscene #112233\nyk \"/zhs 欢迎来到 SakiEngine2！/ /en Welcome to SakiEngine2!/\"\nreturn\n",
+        )
+        .unwrap();
+        write_manifest_to_dir(
+            &proj.join("ui_baked"),
+            &UiManifest {
+                version: 1,
+                canvas: [1280, 720],
+                source_hash: "test".into(),
+                baked_with_chrome: false,
+                fonts: vec![],
+                screens: vec![],
+            },
+        )
+        .unwrap();
+
+        let rep = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::host_default(),
+            out_dir: out.clone(),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_rt),
+        })
+        .expect("export SKS project");
+        assert_eq!(rep.script_count, 3, "应预编译全部 3 个 .sks 文件");
+
+        let saves = base.join("saves");
+        let mut vm = saki_vm::GameVm::load_standalone(
+            rep.resources_dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("boot standalone SKS sakipak");
+        assert!(vm.assets.exists(COMPILED_SCRIPTS_ASSET_PATH));
+        assert!(vm.assets.exists(&format!("ui_baked/{UI_MANIFEST_COMPACT_FILE}")));
+        assert!(
+            !vm.assets
+                .list_files()
+                .iter()
+                .any(|f| f.to_ascii_lowercase().ends_with(".sks")),
+            "发布包中不应残留任何明文 .sks 脚本源码"
+        );
+        vm.start_new_game();
+        assert_eq!(vm.ui.dialogue.speaker, "有纪");
+        assert_eq!(vm.ui.dialogue.full_text, "欢迎来到 SakiEngine2！");
+        vm.dispatch(saki_vm::UiCommand::SetScriptLanguage("en".into()), None);
+        assert_eq!(vm.ui.dialogue.speaker, "Yuki");
+        assert_eq!(vm.ui.dialogue.full_text, "Welcome to SakiEngine2!");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

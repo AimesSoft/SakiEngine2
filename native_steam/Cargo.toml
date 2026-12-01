@@ -1,0 +1,12 @@
+[package]
+name = "saki_native_steam"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+steamworks = { version = "0.13.1", features = ["raw-bindings"] }

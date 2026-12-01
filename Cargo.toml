@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+exclude = ["native_steam"]
+members = [
+    "crates/saki_assets",
+    "crates/saki_script",
+    "crates/saki_legacy_save",
+    "crates/saki_scene",
+    "crates/saki_audio",
+    "crates/saki_video",
+    "crates/saki_steam",
+    "crates/saki_vm",
+    "crates/saki_renderer",
+    "crates/saki_ui_compiler",
+    "crates/saki_ui_native",
+    "crates/saki_devtools",
+    "crates/saki_code_editor",
+    "crates/saki_app",
+    "crates/saki_web_packer",
+    "crates/saki_web_runtime",
+    "bins/saki_cli",
+    "bins/saki_runtime",
+    "bins/saki_launcher",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+repository = "https://github.com/AimesSoft/SakiEngine2"
+homepage = "https://sakiengine.aimes-soft.com/"
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+thiserror = "2.0.18"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sha2 = "0.10.9"
+hex = "0.4.3"
+base64 = "0.22.1"
+flate2 = "1.1.11"
+zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+bytemuck = { version = "1.25.0", features = ["derive"] }
+pollster = "0.4.0"
+wgpu = "=29.0.3"
+winit = "0.30.13"
+taffy = "0.9.2"
+parley = { version = "0.9.0", default-features = false, features = ["std"] }
+fontique = { version = "0.9.0", default-features = false, features = ["std"] }
+swash = "0.2.10"
+symphonia = { version = "0.5.5", default-features = false, features = ["ogg", "vorbis", "mp3", "pcm", "wav", "flac", "isomp4", "aac"] }
+cpal = "0.15.3"
+scraper = "0.24.0"
+cssparser = "0.37.0"
+tiny_http = "0.12.0"
+tungstenite = "0.24.0"
+notify = "8.2.1"
+arboard = "=3.6.1"
+rfd = "0.15.4"
+chrono = "0.4.44"
+rand = "0.9.2"
+ropey = "1.6.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package.symphonia-core]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 2
+strip = "symbols"

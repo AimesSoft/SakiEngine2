@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>SakiEngine2 Web</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #06070a;
+      color: #e8e6f0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    #stage-root {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+    }
+    #stage-frame {
+      position: relative;
+      width: min(100vw, calc(100vh * 16 / 9));
+      height: min(100vh, calc(100vw * 9 / 16));
+      background: #000;
+      overflow: hidden;
+    }
+    #liberika-video-canvas,
+    #liberika-cinematic-canvas,
+    #game-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #liberika-video-canvas {
+      z-index: 1;
+      opacity: 0;
+      pointer-events: none;
+      background: #000;
+    }
+    #liberika-cinematic-canvas {
+      z-index: 3;
+      opacity: 0;
+      pointer-events: none;
+      mix-blend-mode: screen;
+    }
+    #game-canvas {
+      z-index: 2;
+      background: transparent;
+      outline: none;
+    }
+
+    /* 首次启动资源加载界面（类似 Ren'Py Web 预下载页，简洁无多余装饰） */
+    #loader-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(ellipse at center, #141722 0%, #07080d 72%, #030407 100%);
+      transition: opacity 0.35s ease;
+    }
+    #loader-overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .loader-card {
+      width: min(460px, 86vw);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+      text-align: center;
+    }
+    .loader-title {
+      font-size: 28px;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      color: #f4f2fa;
+    }
+    .loader-bar-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.10);
+      overflow: hidden;
+    }
+    .loader-bar-fill {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #7c9aff 0%, #c6b8ff 100%);
+      transition: width 0.12s linear;
+    }
+    .loader-meta {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      font-size: 13px;
+      color: rgba(232, 230, 240, 0.72);
+      font-variant-numeric: tabular-nums;
+    }
+    .loader-enter-btn {
+      margin-top: 6px;
+      padding: 11px 36px;
+      border: 1px solid rgba(212, 200, 255, 0.45);
+      border-radius: 999px;
+      background: rgba(132, 148, 255, 0.18);
+      color: #f6f4ff;
+      font-size: 15px;
+      letter-spacing: 0.14em;
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
+      display: none;
+    }
+    .loader-enter-btn.visible {
+      display: inline-block;
+    }
+    .loader-enter-btn:hover {
+      background: rgba(148, 164, 255, 0.32);
+      border-color: rgba(230, 222, 255, 0.78);
+    }
+    .loader-enter-btn:active {
+      transform: scale(0.98);
+    }
+    .loader-error {
+      display: none;
+      max-width: 100%;
+      padding: 12px 16px;
+      border-radius: 8px;
+      background: rgba(180, 42, 54, 0.24);
+      border: 1px solid rgba(255, 118, 130, 0.45);
+      color: #ffd7dc;
+      font-size: 13px;
+      line-height: 1.5;
+      word-break: break-word;
+    }
+    .loader-error.visible {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage-root">
+    <div id="stage-frame">
+      <canvas id="liberika-video-canvas"></canvas>
+      <canvas id="game-canvas" tabindex="0"></canvas>
+      <canvas id="liberika-cinematic-canvas"></canvas>
+    </div>
+  </div>
+
+  <div id="loader-overlay">
+    <div class="loader-card">
+      <h1 id="loader-title" class="loader-title">正在加载</h1>
+      <div class="loader-bar-track">
+        <div id="loader-bar-fill" class="loader-bar-fill"></div>
+      </div>
+      <div class="loader-meta">
+        <span id="loader-status">正在读取资源清单...</span>
+        <span id="loader-bytes">0%</span>
+      </div>
+      <button id="loader-enter-btn" class="loader-enter-btn" type="button">点击进入游戏</button>
+      <div id="loader-error" class="loader-error"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./saki_web.js"></script>
+</body>
+</html>
