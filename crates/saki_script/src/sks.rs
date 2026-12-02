@@ -859,7 +859,8 @@ fn parse_story_sks(src: &str, id_gen: &mut NodeIdGen) -> Result<Vec<Node>, Parse
                     if mline.starts_with("endmenu") {
                         break;
                     }
-                    if let Some((caption, target_label)) = parse_menu_choice_line(mline) {
+                    if let Some((caption, target_label, condition)) = parse_menu_choice_line(mline)
+                    {
                         let jump_node = id_gen.make(
                             mline_no,
                             Stmt::Jump {
@@ -869,7 +870,7 @@ fn parse_story_sks(src: &str, id_gen: &mut NodeIdGen) -> Result<Vec<Node>, Parse
                         );
                         items.push(MenuItem {
                             caption,
-                            condition: None,
+                            condition,
                             body: vec![jump_node],
                         });
                     }
@@ -1246,7 +1247,43 @@ fn parse_story_sks(src: &str, id_gen: &mut NodeIdGen) -> Result<Vec<Node>, Parse
     Ok(top_nodes)
 }
 
-fn parse_menu_choice_line(line: &str) -> Option<(String, String)> {
+fn parse_optional_sks_condition(tokens: &[&str]) -> Option<Expr> {
+    if tokens.first().copied() != Some("if") {
+        return None;
+    }
+    if tokens.len() >= 3 && is_word_ident(tokens[1]) {
+        if tokens[2].eq_ignore_ascii_case("true") {
+            return Some(Expr::Ident(tokens[1].to_string()));
+        }
+        if tokens[2].eq_ignore_ascii_case("false") {
+            return Some(Expr::Unary {
+                op: crate::ast::UnaryOp::Not,
+                operand: Box::new(Expr::Ident(tokens[1].to_string())),
+            });
+        }
+    }
+    if tokens.len() >= 3 && tokens[1].eq_ignore_ascii_case("not") && is_word_ident(tokens[2]) {
+        return Some(Expr::Unary {
+            op: crate::ast::UnaryOp::Not,
+            operand: Box::new(Expr::Ident(tokens[2].to_string())),
+        });
+    }
+    if tokens.len() >= 2 {
+        if let Some(var) = tokens[1].strip_prefix('!') {
+            if is_word_ident(var) {
+                return Some(Expr::Unary {
+                    op: crate::ast::UnaryOp::Not,
+                    operand: Box::new(Expr::Ident(var.to_string())),
+                });
+            }
+        } else if is_word_ident(tokens[1]) {
+            return Some(Expr::Ident(tokens[1].to_string()));
+        }
+    }
+    None
+}
+
+fn parse_menu_choice_line(line: &str) -> Option<(String, String, Option<Expr>)> {
     let start_q = line.find('"')?;
     let rest = &line[start_q + 1..];
     let mut end_q = None;
@@ -1259,11 +1296,13 @@ fn parse_menu_choice_line(line: &str) -> Option<(String, String)> {
     let eq = end_q?;
     let caption = unescape_quoted(&rest[..eq]);
     let after = rest[eq + 1..].trim();
-    let target = after.split_whitespace().next()?;
+    let tokens: Vec<&str> = after.split_whitespace().collect();
+    let target = *tokens.first()?;
     if target.is_empty() {
         return None;
     }
-    Some((caption, target.to_string()))
+    let condition = parse_optional_sks_condition(&tokens[1..]);
+    Some((caption, target.to_string(), condition))
 }
 
 fn parse_scene_or_movie_params(
@@ -1509,31 +1548,45 @@ fn parse_sks_cg(args: &[&str]) -> Stmt {
 
     let attr_parts = &rest[..first_mod];
     let mut pose = None;
-    let mut expression = None;
-    let mut has_pose_prefix = false;
+    let mut expr_tokens: Vec<&str> = Vec::new();
+    let mut plain_tokens: Vec<&str> = Vec::new();
+    let mut has_explicit_prefix = false;
     for &a in attr_parts {
         if let Some(p) = a.strip_prefix("pose:") {
-            pose = Some(p.to_string());
-            has_pose_prefix = true;
+            if !p.is_empty() {
+                pose = Some(p.to_string());
+            }
+            has_explicit_prefix = true;
         } else if let Some(e) = a.strip_prefix("expression:") {
-            expression = Some(e.to_string());
-        }
-    }
-    if !has_pose_prefix && !attr_parts.is_empty() {
-        if has_pos && attr_parts.len() >= 2 {
-            pose = Some(attr_parts[0].to_string());
-            let encoded = CharacterExpressionLayers::from_tokens(&attr_parts[1..], 2)
-                .encode_script_form();
-            if !encoded.is_empty() {
-                expression = Some(encoded);
+            if !e.is_empty() {
+                expr_tokens.push(e);
             }
+            has_explicit_prefix = true;
         } else {
-            let encoded = CharacterExpressionLayers::from_tokens(attr_parts, 2).encode_script_form();
-            if !encoded.is_empty() {
-                expression = Some(encoded);
-            }
+            plain_tokens.push(a);
         }
     }
+    if !plain_tokens.is_empty() {
+        if !has_explicit_prefix && has_pos && plain_tokens.len() >= 2 {
+            pose = Some(plain_tokens[0].to_string());
+            expr_tokens.extend_from_slice(&plain_tokens[1..]);
+        } else if pose.is_none() && is_pose_token(plain_tokens[0]) {
+            pose = Some(plain_tokens[0].to_string());
+            expr_tokens.extend_from_slice(&plain_tokens[1..]);
+        } else {
+            expr_tokens.extend_from_slice(&plain_tokens);
+        }
+    }
+    let expression = if expr_tokens.is_empty() {
+        None
+    } else {
+        let encoded = CharacterExpressionLayers::from_tokens(&expr_tokens, 2).encode_script_form();
+        if encoded.is_empty() {
+            None
+        } else {
+            Some(encoded)
+        }
+    };
 
     Stmt::SksCg {
         character,
@@ -1659,11 +1712,57 @@ fn parse_prefix_attr_tokens(attrs: &[&str]) -> ParsedAttrs {
 #[derive(Default)]
 struct TailMeta {
     dialogue_tag: Option<String>,
+    dialogue_tags: Vec<String>,
     tail_character: Option<String>,
     tail_pose: Option<String>,
     tail_expression: Option<String>,
     tail_animation: Option<String>,
     tail_repeat_count: Option<i32>,
+}
+
+/// 判定是否为对白播控/提示类专用行尾标签（绝不会作为角色名或角色立绘表情出现）。
+fn is_dialogue_mode_tag(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cinematic_auto"
+            | "cinematic_manual"
+            | "dense_fast"
+            | "dense_fast_happy"
+            | "dense_fast_flustered"
+            | "knowledge_notice"
+            | "shake"
+    ) || lower.starts_with("cinematic_")
+        || lower.starts_with("dense_fast")
+        || lower.starts_with("shake_")
+        || lower.ends_with("_notice")
+        || lower.contains("_then_")
+}
+
+/// 判定是否为已知对白行尾标签（包含播控标签与常见通用情绪头像标签）。
+fn is_known_dialogue_tag(token: &str) -> bool {
+    if is_dialogue_mode_tag(token) {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "anxious"
+            | "sad"
+            | "shocked"
+            | "flustered"
+            | "angry"
+            | "happy"
+            | "shy"
+            | "avert"
+            | "ehe"
+            | "base"
+    )
+}
+
+fn is_tail_pose_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("pose")
 }
 
 fn parse_tail_control(tokens: &[&str]) -> TailMeta {
@@ -1708,6 +1807,7 @@ fn parse_tail_control(tokens: &[&str]) -> TailMeta {
     };
     TailMeta {
         dialogue_tag: None,
+        dialogue_tags: Vec::new(),
         tail_character,
         tail_pose,
         tail_expression,
@@ -1726,19 +1826,97 @@ fn parse_dialogue_tail(raw_tail: &str) -> TailMeta {
         return TailMeta::default();
     }
     if tokens.len() == 1 {
+        let tag = tokens[0].to_string();
         return TailMeta {
-            dialogue_tag: Some(tokens[0].to_string()),
+            dialogue_tag: Some(tag.clone()),
+            dialogue_tags: vec![tag],
             ..Default::default()
         };
     }
+
+    // 1. 若存在 `pose*` 标记（位于 idx >= 1），则 `tokens[idx - 1]` 必为尾随角色名，`tokens[..idx - 1]` 全部为行尾标签。
+    //    例：`res_a1 pose1 happysmile an bounce` -> tags=[], control=[res_a1, pose1, ...]
+    //    例：`happy char_b pose1 happy an bounce` -> tags=[happy], control=[char_b, pose1, ...]
+    //    例：`happy cinematic_auto char_b pose1 smile` -> tags=[happy, cinematic_auto], control=[char_b, pose1, ...]
+    if let Some(pose_idx) = tokens.iter().enumerate().skip(1).find_map(|(idx, &tok)| {
+        is_tail_pose_token(tok).then_some(idx)
+    }) {
+        let ctrl_start = pose_idx - 1;
+        let tags: Vec<String> = tokens[..ctrl_start].iter().map(|s| (*s).to_string()).collect();
+        let mut meta = parse_tail_control(&tokens[ctrl_start..]);
+        meta.dialogue_tag = tags.first().cloned();
+        meta.dialogue_tags = tags;
+        return meta;
+    }
+
+    // 2. 若不含 `pose*`，但存在 `an <anim>`（或 `repeat <n>`）角色控制关键字，分离前导对白标签与尾随角色控制。
+    if let Some(an_idx) = tokens
+        .iter()
+        .enumerate()
+        .find_map(|(idx, &tok)| (tok == "an" && idx + 1 < tokens.len()).then_some(idx))
+    {
+        if an_idx == 0 {
+            return parse_tail_control(&tokens);
+        }
+        // `an` 之前至少保留 1 个 token 作为 `tail_character`；
+        // 若前导序列包含播控/变脸模式标签（如 `<custom_mood> cinematic_auto`），则其及之前项一并归入 `dialogue_tags`。
+        let last_mode_end = tokens[..an_idx]
+            .iter()
+            .rposition(|t| is_dialogue_mode_tag(t))
+            .map(|idx| idx + 1)
+            .unwrap_or(0)
+            .min(an_idx - 1);
+        let mut tag_end = last_mode_end;
+        while tag_end + 1 < an_idx && is_known_dialogue_tag(tokens[tag_end]) {
+            tag_end += 1;
+        }
+        let tags: Vec<String> = tokens[..tag_end].iter().map(|s| (*s).to_string()).collect();
+        let mut meta = parse_tail_control(&tokens[tag_end..]);
+        meta.dialogue_tag = tags.first().cloned();
+        meta.dialogue_tags = tags;
+        return meta;
+    }
+
+    // 3. 无 `pose*` 也无 `an`：区分“纯多行尾标签”（如 `anxious cinematic_auto`、`sad knowledge_notice`、
+    //    `neutral neutral_then_away`）与传统 2-token 尾随立绘控制（如 `heroine smile`）。
+    let all_known_tags = tokens.iter().all(|t| is_known_dialogue_tag(t));
+    let has_mode_tag = tokens.iter().any(|t| is_dialogue_mode_tag(t));
+    if all_known_tags || has_mode_tag {
+        // 最后一个播控/变脸模式标签（含 `*_then_*`）及其之前的任意简单标识符均属于对白标签（无需硬编码作品专属表情名），
+        // 随后继续吸收连续已知标签；若剩余恰含 2+ 非模式项（如 `cinematic_auto heroine smile`），则解析为尾随立绘控制。
+        let last_mode_end = tokens
+            .iter()
+            .rposition(|t| is_dialogue_mode_tag(t))
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let mut tag_end = last_mode_end;
+        while tag_end < tokens.len() && is_known_dialogue_tag(tokens[tag_end]) {
+            tag_end += 1;
+        }
+        let remaining = &tokens[tag_end..];
+        if remaining.len() >= 2 && remaining.iter().all(|t| !is_dialogue_mode_tag(t)) {
+            let tags: Vec<String> = tokens[..tag_end].iter().map(|s| (*s).to_string()).collect();
+            let mut meta = parse_tail_control(remaining);
+            meta.dialogue_tag = tags.first().cloned();
+            meta.dialogue_tags = tags;
+            return meta;
+        }
+        let tags: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
+        return TailMeta {
+            dialogue_tag: tags.first().cloned(),
+            dialogue_tags: tags,
+            ..Default::default()
+        };
+    }
+
+    // 4. 传统 2-token 尾随立绘控制（如 `"旁白" heroine smile`）或前导未知 tag + 尾随控制
     if tokens.len() == 2 {
         return parse_tail_control(&tokens);
     }
-    if tokens[1].to_ascii_lowercase().starts_with("pose") {
-        return parse_tail_control(&tokens);
-    }
     let mut meta = parse_tail_control(&tokens[1..]);
-    meta.dialogue_tag = Some(tokens[0].to_string());
+    let first = tokens[0].to_string();
+    meta.dialogue_tag = Some(first.clone());
+    meta.dialogue_tags = vec![first];
     meta
 }
 
@@ -1794,6 +1972,7 @@ fn parse_sks_say(line: &str) -> Option<SksSayStmt> {
             character: None,
             dialogue,
             dialogue_tag: tail_meta.dialogue_tag,
+            dialogue_tags: tail_meta.dialogue_tags,
             tail_character: tail_meta.tail_character,
             tail_pose: tail_meta.tail_pose,
             tail_expression: tail_meta.tail_expression,
@@ -1834,6 +2013,7 @@ fn parse_sks_say(line: &str) -> Option<SksSayStmt> {
                                 segs[2].to_string(),
                             )),
                             dialogue_tag: tail_meta.dialogue_tag,
+                            dialogue_tags: tail_meta.dialogue_tags,
                             tail_character: tail_meta.tail_character,
                             tail_pose: tail_meta.tail_pose,
                             tail_expression: tail_meta.tail_expression,
@@ -1865,6 +2045,7 @@ fn parse_sks_say(line: &str) -> Option<SksSayStmt> {
         timed_expression: None,
         inline_api_token: attrs.inline_api_token,
         dialogue_tag: tail_meta.dialogue_tag,
+        dialogue_tags: tail_meta.dialogue_tags,
         tail_character: tail_meta.tail_character,
         tail_pose: tail_meta.tail_pose,
         tail_expression: tail_meta.tail_expression,
@@ -1919,6 +2100,281 @@ scene forest fx dreamy intensity:0.6 timer 2.5 with wipe
                 assert_eq!(transition.as_deref(), Some("wipe"));
             }
             other => panic!("expected SksScene, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sks_dialogue_tags_and_tail_controls_are_distinguished_accurately() {
+        let src = r#"
+label start
+me "单标签测试/jp 単一タグ/" anxious
+me "双标签播控测试/jp 二重タグ/" anxious cinematic_auto
+me "双标签提示测试/jp /" sad knowledge_notice
+me "双标签表情过渡/jp /" neutral neutral_then_away
+me "双标签高速打字/jp /" dense_fast_happy cinematic_manual
+"然后同时笑出了声。/jp /" happy char_b pose1 happy an bounce_a
+"双标签加尾随控制。/jp /" happy cinematic_auto char_b pose1 smile an turn_leave
+"旅伴点了点头。/jp 仲間が頷く。/" res_a1 pose1 happysmile an bounce_b
+"她笑了笑，转身离开。/jp /" char_b pose1 smile an turn_leave
+"传统二元旁白尾控。/jp /" heroine smile
+me "自定义表情配播控/jp /" custom_mood cinematic_auto
+"#;
+        let sf = crate::parse_script_file("GameScript/labels/test_tags.sks", src).unwrap();
+        let Stmt::Label { body, .. } = &sf.statements[0].stmt else {
+            panic!("expected label");
+        };
+        assert_eq!(body.len(), 11);
+
+        let as_say = |idx: usize| match &body[idx].stmt {
+            Stmt::SksSay(s) => s,
+            other => panic!("expected SksSay at {idx}, got {other:?}"),
+        };
+
+        // 1. 单标签 + /jp .../ 保留原文并可被 locale 解析
+        let s0 = as_say(0);
+        assert_eq!(s0.dialogue_tag.as_deref(), Some("anxious"));
+        assert_eq!(s0.dialogue_tags, vec!["anxious"]);
+        assert!(s0.tail_character.is_none());
+        assert_eq!(
+            crate::resolve_localized_text(&s0.dialogue, "zhs", "zhs"),
+            "单标签测试"
+        );
+        assert_eq!(
+            crate::resolve_localized_text(&s0.dialogue, "jp", "zhs"),
+            "単一タグ"
+        );
+
+        // 2-5. 双标签不被误判为 tail_character/tail_expression
+        let s1 = as_say(1);
+        assert_eq!(s1.dialogue_tag.as_deref(), Some("anxious"));
+        assert_eq!(s1.dialogue_tags, vec!["anxious", "cinematic_auto"]);
+        assert!(s1.tail_character.is_none());
+        assert!(s1.tail_expression.is_none());
+
+        let s2 = as_say(2);
+        assert_eq!(s2.dialogue_tag.as_deref(), Some("sad"));
+        assert_eq!(s2.dialogue_tags, vec!["sad", "knowledge_notice"]);
+        assert!(s2.tail_character.is_none());
+
+        let s3 = as_say(3);
+        assert_eq!(s3.dialogue_tag.as_deref(), Some("neutral"));
+        assert_eq!(s3.dialogue_tags, vec!["neutral", "neutral_then_away"]);
+        assert!(s3.tail_character.is_none());
+
+        let s4 = as_say(4);
+        assert_eq!(s4.dialogue_tag.as_deref(), Some("dense_fast_happy"));
+        assert_eq!(s4.dialogue_tags, vec!["dense_fast_happy", "cinematic_manual"]);
+        assert!(s4.tail_character.is_none());
+
+        // 6. 单标签 + 尾随角色控制
+        let s5 = as_say(5);
+        assert_eq!(s5.dialogue_tag.as_deref(), Some("happy"));
+        assert_eq!(s5.dialogue_tags, vec!["happy"]);
+        assert_eq!(s5.tail_character.as_deref(), Some("char_b"));
+        assert_eq!(s5.tail_pose.as_deref(), Some("pose1"));
+        assert_eq!(s5.tail_expression.as_deref(), Some("happy"));
+        assert_eq!(s5.tail_animation.as_deref(), Some("bounce_a"));
+
+        // 7. 双标签 + 尾随角色控制
+        let s6 = as_say(6);
+        assert_eq!(s6.dialogue_tag.as_deref(), Some("happy"));
+        assert_eq!(s6.dialogue_tags, vec!["happy", "cinematic_auto"]);
+        assert_eq!(s6.tail_character.as_deref(), Some("char_b"));
+        assert_eq!(s6.tail_pose.as_deref(), Some("pose1"));
+        assert_eq!(s6.tail_expression.as_deref(), Some("smile"));
+        assert_eq!(s6.tail_animation.as_deref(), Some("turn_leave"));
+
+        // 8-9. 纯旁白尾随角色控制（无 dialogue_tag）
+        let s7 = as_say(7);
+        assert!(s7.dialogue_tag.is_none());
+        assert!(s7.dialogue_tags.is_empty());
+        assert_eq!(s7.tail_character.as_deref(), Some("res_a1"));
+        assert_eq!(s7.tail_pose.as_deref(), Some("pose1"));
+        assert_eq!(s7.tail_expression.as_deref(), Some("happysmile"));
+        assert_eq!(s7.tail_animation.as_deref(), Some("bounce_b"));
+
+        let s8 = as_say(8);
+        assert!(s8.dialogue_tag.is_none());
+        assert_eq!(s8.tail_character.as_deref(), Some("char_b"));
+        assert_eq!(s8.tail_pose.as_deref(), Some("pose1"));
+        assert_eq!(s8.tail_expression.as_deref(), Some("smile"));
+        assert_eq!(s8.tail_animation.as_deref(), Some("turn_leave"));
+
+        // 10. 传统二元尾控保持向后兼容
+        let s9 = as_say(9);
+        assert!(s9.dialogue_tag.is_none());
+        assert_eq!(s9.tail_character.as_deref(), Some("heroine"));
+        assert_eq!(s9.tail_expression.as_deref(), Some("smile"));
+
+        // 11. 任意未列举的自定义情绪标签 + 播控模式标签通用识别
+        let s10 = as_say(10);
+        assert_eq!(s10.dialogue_tag.as_deref(), Some("custom_mood"));
+        assert_eq!(s10.dialogue_tags, vec!["custom_mood", "cinematic_auto"]);
+        assert!(s10.tail_character.is_none());
+
+        // 12. 字节码编解码完整保留多行尾标签
+        let (encoded, _) =
+            crate::encode_script_bundle(&[sf.clone()], &crate::BytecodeOptions::default()).unwrap();
+        let decoded = crate::decode_script_bundle(&encoded).unwrap();
+        assert_eq!(decoded, vec![sf]);
+    }
+
+    #[test]
+    fn sks_cg_hide_canvas_api_and_conditional_menu_parsing() {
+        let src = r#"
+label start
+cg cg001 pose:pose1 expression:1
+cg cg001 pose:pose1 2 --blush with diss
+cg cg001 pose:pose1 expression:3 --tears an cg_zoom_closer
+cg cg001 expression:4
+canvas memory_veil
+hide memory_veil
+api stage.mask target=slot:char_b color=#FF66CC
+api stage.fullscreen_text text="测试/jp テスト/" bg=#120040 fontScale=0.8 wait=true
+api stat.evaluate id=char_a mode=rounds rounds=3
+menu
+    "普通选项/jp 通常/" target_normal
+    "条件真选项" target_true if flag_a true
+    "条件假选项" target_false if flag_b false
+    "否定简写选项" target_not if !flag_c
+endmenu
+"#;
+        let sf = crate::parse_script_file("GameScript/labels/test_vn.sks", src).unwrap();
+        let Stmt::Label { body, .. } = &sf.statements[0].stmt else {
+            panic!("expected label");
+        };
+        assert_eq!(body.len(), 10);
+
+        match &body[0].stmt {
+            Stmt::SksCg {
+                character,
+                pose,
+                expression,
+                ..
+            } => {
+                assert_eq!(character, "cg001");
+                assert_eq!(pose.as_deref(), Some("pose1"));
+                assert_eq!(expression.as_deref(), Some("1"));
+            }
+            other => panic!("expected SksCg[0], got {other:?}"),
+        }
+
+        match &body[1].stmt {
+            Stmt::SksCg {
+                character,
+                pose,
+                expression,
+                transition,
+                ..
+            } => {
+                assert_eq!(character, "cg001");
+                assert_eq!(pose.as_deref(), Some("pose1"));
+                assert_eq!(expression.as_deref(), Some("2 --blush"));
+                assert_eq!(transition.as_deref(), Some("diss"));
+            }
+            other => panic!("expected SksCg[1], got {other:?}"),
+        }
+
+        match &body[2].stmt {
+            Stmt::SksCg {
+                character,
+                pose,
+                expression,
+                animation,
+                ..
+            } => {
+                assert_eq!(character, "cg001");
+                assert_eq!(pose.as_deref(), Some("pose1"));
+                assert_eq!(expression.as_deref(), Some("3 --tears"));
+                assert_eq!(animation.as_deref(), Some("cg_zoom_closer"));
+            }
+            other => panic!("expected SksCg[2], got {other:?}"),
+        }
+
+        match &body[3].stmt {
+            Stmt::SksCg {
+                character,
+                pose,
+                expression,
+                ..
+            } => {
+                assert_eq!(character, "cg001");
+                assert_eq!(pose.as_deref(), None);
+                assert_eq!(expression.as_deref(), Some("4"));
+            }
+            other => panic!("expected SksCg[3], got {other:?}"),
+        }
+
+        assert_eq!(
+            body[4].stmt,
+            Stmt::SksCanvas {
+                id: Some("memory_veil".into())
+            }
+        );
+        assert_eq!(
+            body[5].stmt,
+            Stmt::SksHide {
+                character: "memory_veil".into(),
+                immediate: false
+            }
+        );
+
+        match &body[6].stmt {
+            Stmt::SksApiCall { name, params } => {
+                assert_eq!(name, "stage.mask");
+                assert_eq!(
+                    params,
+                    &vec![
+                        ("target".into(), "slot:char_b".into()),
+                        ("color".into(), "#FF66CC".into()),
+                    ]
+                );
+            }
+            other => panic!("expected SksApiCall[6], got {other:?}"),
+        }
+
+        match &body[7].stmt {
+            Stmt::SksApiCall { name, params } => {
+                assert_eq!(name, "stage.fullscreen_text");
+                assert!(params.iter().any(|(k, v)| k == "text" && v == "测试/jp テスト/"));
+                assert!(params.iter().any(|(k, v)| k == "fontScale" && v == "0.8"));
+            }
+            other => panic!("expected SksApiCall[7], got {other:?}"),
+        }
+
+        match &body[8].stmt {
+            Stmt::SksApiCall { name, params } => {
+                assert_eq!(name, "stat.evaluate");
+                assert_eq!(params.len(), 3);
+            }
+            other => panic!("expected SksApiCall[8], got {other:?}"),
+        }
+
+        match &body[9].stmt {
+            Stmt::Menu { items, .. } => {
+                assert_eq!(items.len(), 4);
+                assert_eq!(items[0].caption, "普通选项/jp 通常/");
+                assert_eq!(items[0].condition, None);
+                assert_eq!(
+                    items[1].condition,
+                    Some(crate::Expr::Ident("flag_a".into()))
+                );
+                assert_eq!(
+                    items[2].condition,
+                    Some(crate::Expr::Unary {
+                        op: crate::UnaryOp::Not,
+                        operand: Box::new(crate::Expr::Ident("flag_b".into())),
+                    })
+                );
+                assert_eq!(
+                    items[3].condition,
+                    Some(crate::Expr::Unary {
+                        op: crate::UnaryOp::Not,
+                        operand: Box::new(crate::Expr::Ident("flag_c".into())),
+                    })
+                );
+            }
+            other => panic!("expected Menu, got {other:?}"),
         }
     }
 }

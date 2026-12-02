@@ -640,7 +640,10 @@ impl Encoder {
                 buf.push(32);
             }
             Stmt::SksSay(s) => {
-                buf.push(33);
+                let needs_multi_tags = s.dialogue_tags.len() > 1
+                    || (!s.dialogue_tags.is_empty()
+                        && s.dialogue_tag.as_deref() != Some(s.dialogue_tags[0].as_str()));
+                buf.push(if needs_multi_tags { 49 } else { 33 });
                 self.write_opt_str(buf, s.character.as_deref());
                 self.write_str(buf, &s.dialogue);
                 self.write_opt_str(buf, s.pose.as_deref());
@@ -671,6 +674,9 @@ impl Encoder {
                         buf.push(u8::from(*val));
                     }
                     None => buf.push(0),
+                }
+                if needs_multi_tags {
+                    self.write_str_vec(buf, &s.dialogue_tags);
                 }
             }
             Stmt::SksScene {
@@ -1561,7 +1567,8 @@ impl<'a> Decoder<'a> {
                 name: self.read_str()?,
             }),
             32 => Ok(Stmt::Pass),
-            33 => {
+            op @ (33 | 49) => {
+                let has_multi_tags = op == 49;
                 let character = self.read_opt_str()?;
                 let dialogue = self.read_str()?;
                 let pose = self.read_opt_str()?;
@@ -1603,6 +1610,11 @@ impl<'a> Decoder<'a> {
                         )));
                     }
                 };
+                let dialogue_tags = if has_multi_tags {
+                    self.read_str_vec()?
+                } else {
+                    dialogue_tag.clone().into_iter().collect()
+                };
                 Ok(Stmt::SksSay(SksSayStmt {
                     character,
                     dialogue,
@@ -1614,6 +1626,7 @@ impl<'a> Decoder<'a> {
                     timed_expression,
                     inline_api_token,
                     dialogue_tag,
+                    dialogue_tags,
                     tail_character,
                     tail_pose,
                     tail_expression,

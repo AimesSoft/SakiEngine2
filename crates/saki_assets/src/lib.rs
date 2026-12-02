@@ -1053,6 +1053,57 @@ pub struct ProjectConfig {
     /// 角色特定姿势附加图层规则（key 为角色资源 ID 小写）。
     #[serde(default)]
     pub character_pose_overlays: BTreeMap<String, Vec<PoseOverlayConfig>>,
+    /// 界面预设标识（如 `"pixel_pip"` 表示像素画中画原生界面；`None` 表示引擎默认界面）。
+    #[serde(default)]
+    pub ui_profile: Option<String>,
+    /// 存档时间戳格式（如 `"ymd_hm"` 表示 `YYYY/MM/DD HH:MM`；`None` 表示引擎默认格式）。
+    #[serde(default)]
+    pub save_timestamp_format: Option<String>,
+    /// 虚拟逻辑画布尺寸 `[width, height]`（缺省 `None` 等价 `[1280, 720]`）。
+    #[serde(default)]
+    pub canvas_size: Option<[u32; 2]>,
+    /// 可选画中画舞台视口 `[x, y, w, h]`（虚拟逻辑画布坐标）。
+    #[serde(default)]
+    pub stage_viewport: Option<[f32; 4]>,
+    /// 主画布清屏底色 `[r, g, b, a]`（归一化 `0.0..=1.0`；缺省 `None` 等价纯黑）。
+    #[serde(default)]
+    pub clear_color: Option<[f32; 4]>,
+    /// 全局像素风最近邻采样开关（同时禁用 mipmap）。
+    #[serde(default)]
+    pub nearest_sampling: bool,
+    /// 启用无边框自定义标题栏窗口外观。
+    #[serde(default)]
+    pub borderless_chrome: bool,
+    /// 启用项目自定义鼠标指针。
+    #[serde(default)]
+    pub custom_cursor: bool,
+    /// 强制锁定浅色主题模式。
+    #[serde(default)]
+    pub lock_light_mode: bool,
+    /// 项目默认场景转场类型（如 `"pixel"` / `"fade"` / `"diss"`）。
+    #[serde(default)]
+    pub default_scene_transition: Option<String>,
+    /// 项目首次启动默认 BGM 音量（`0.0..=1.0`，例如 `0.5`）。
+    #[serde(default)]
+    pub default_bgm_volume: Option<f32>,
+    /// 存档缩略图截图是否包含游戏 UI 层。
+    #[serde(default)]
+    pub save_thumbnail_include_ui: bool,
+    /// 项目全局字体回退链（支持逻辑资源路径或字体家族名）。
+    #[serde(default)]
+    pub font_fallbacks: Vec<String>,
+    /// 像素画中画界面外观、字体、主菜单、加载页、CRT 与关于页配置。
+    #[serde(default)]
+    pub pixel_ui: PixelUiConfig,
+    /// 场景 HUD（剩余天数、进度模板、地名与时段表）配置。
+    #[serde(default)]
+    pub hud: HudConfig,
+    /// 对话扩展配置（主角表情、行中切表情、角色动态头像、名牌与预览文案）。
+    #[serde(default)]
+    pub dialogue_ext: DialogueExtConfig,
+    /// 脚本扩展配置（API 命名空间别名、统计变量前缀、弹窗拦截、已选话题过滤与自定义画布）。
+    #[serde(default)]
+    pub script_extensions: ScriptExtensionsConfig,
     #[serde(default)]
     pub custom: serde_json::Map<String, serde_json::Value>,
     #[serde(flatten)]
@@ -1082,6 +1133,23 @@ impl Default for ProjectConfig {
             copyright: None,
             dialogue_speaker_styles: BTreeMap::new(),
             character_pose_overlays: BTreeMap::new(),
+            ui_profile: None,
+            save_timestamp_format: None,
+            canvas_size: None,
+            stage_viewport: None,
+            clear_color: None,
+            nearest_sampling: false,
+            borderless_chrome: false,
+            custom_cursor: false,
+            lock_light_mode: false,
+            default_scene_transition: None,
+            default_bgm_volume: None,
+            save_thumbnail_include_ui: false,
+            font_fallbacks: Vec::new(),
+            pixel_ui: PixelUiConfig::default(),
+            hud: HudConfig::default(),
+            dialogue_ext: DialogueExtConfig::default(),
+            script_extensions: ScriptExtensionsConfig::default(),
             custom: serde_json::Map::new(),
             extra: serde_json::Map::new(),
         }
@@ -1214,12 +1282,386 @@ pub struct GalleryUnlockConfig {
 }
 
 /// 旧存档兼容迁移配置。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LegacySaveConfig {
     #[serde(default)]
     pub legacy_cg_tags: Vec<String>,
     #[serde(default)]
     pub var_aliases: BTreeMap<String, String>,
+    /// 通用持久化键到历史旧键列表的别名映射（按列表顺序回退读取）。
+    #[serde(default)]
+    pub persistent_key_aliases: BTreeMap<String, Vec<String>>,
+    /// 读档瞬间在内存中执行的旧场景槽位迁移规则（不改写磁盘存档）。
+    #[serde(default)]
+    pub scene_slot_migrations: Vec<SceneSlotMigrationConfig>,
+}
+
+/// 读档内存场景槽位兼容迁移规则。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SceneSlotMigrationConfig {
+    /// 可选背景色匹配条件（如 `"#210A4F"`；`None` 表示不限背景）。
+    #[serde(default)]
+    pub match_bg_color: Option<String>,
+    /// 待合并清理的旧槽位名列表。
+    #[serde(default)]
+    pub from_slots: Vec<String>,
+    /// 迁移目标槽位名。
+    #[serde(default)]
+    pub to_slot: String,
+    /// 迁移后是否清除角色剪影染色。
+    #[serde(default)]
+    pub clear_silhouette: bool,
+}
+
+/// 像素画中画界面外观、字体、主菜单、加载页、CRT 与关于页配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PixelUiConfig {
+    /// 多语种窗口标题（按 `zh_cn` / `zh_tw` / `ja` / `en` / `default` 配置）。
+    #[serde(default)]
+    pub window_title: BTreeMap<String, String>,
+    /// 项目自定义字体文件及别名/回退注册表。
+    #[serde(default)]
+    pub fonts: Vec<FontAssetConfig>,
+    /// 按用途分类的字体回退栈（如 `dialogue` / `ui` / `hud` / `heading` / `monospace`）。
+    #[serde(default)]
+    pub font_stacks: BTreeMap<String, Vec<String>>,
+    /// 可选主题调色板 Hex 覆写表（key 为语义色名，value 为 `#RRGGBB` 或 `#AARRGGBB`）。
+    #[serde(default)]
+    pub palette: BTreeMap<String, String>,
+    /// 画中画舞台外围铺底图路径。
+    #[serde(default)]
+    pub stage_backdrop: Option<String>,
+    /// 像素主菜单视频、淡入时间窗与版权图配置。
+    #[serde(default)]
+    pub main_menu: MainMenuPixelConfig,
+    /// 像素分段加载页配置。
+    #[serde(default)]
+    pub loading: LoadingPixelConfig,
+    /// CRT 扫描线静态纹理与动态叠层视频配置。
+    #[serde(default)]
+    pub crt: CrtOverlayConfig,
+    /// 故障视频转场候选路径列表。
+    #[serde(default)]
+    pub glitch_videos: Vec<String>,
+    /// 关于页制作人员、彩蛋与素材鸣谢配置。
+    #[serde(default)]
+    pub about: AboutConfig,
+}
+
+/// 单条自定义字体资产注册配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FontAssetConfig {
+    /// 字体逻辑资产路径。
+    #[serde(default)]
+    pub path: String,
+    /// 注册的字体家族别名列表。
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// 当目标主字体缺失或需要字符回退时所服务的字体家族名列表。
+    #[serde(default)]
+    pub fallback_for: Vec<String>,
+}
+
+/// 像素主菜单背景视频、开场淡入时间窗与版权角标配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MainMenuPixelConfig {
+    #[serde(default)]
+    pub bg_video: Option<String>,
+    #[serde(default)]
+    pub first_frame_image: Option<String>,
+    #[serde(default)]
+    pub loop_start_secs: f32,
+    #[serde(default)]
+    pub loop_end_secs: f32,
+    #[serde(default)]
+    pub buttons_fade_start_secs: f32,
+    #[serde(default)]
+    pub buttons_fade_end_secs: f32,
+    #[serde(default)]
+    pub quit_fade_delay_secs: f32,
+    #[serde(default)]
+    pub copyright_image: Option<String>,
+    #[serde(default)]
+    pub copyright_size: [f32; 2],
+}
+
+/// 像素分段加载页配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoadingPixelConfig {
+    #[serde(default)]
+    pub segment_count: usize,
+    #[serde(default)]
+    pub logo_image: Option<String>,
+    #[serde(default)]
+    pub logo_size: [f32; 2],
+    #[serde(default)]
+    pub startup_secs: f32,
+    #[serde(default)]
+    pub new_game_secs: f32,
+    #[serde(default)]
+    pub quit_secs: f32,
+}
+
+/// CRT 扫描线静态与动态覆层配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CrtOverlayConfig {
+    #[serde(default)]
+    pub static_texture: Option<String>,
+    #[serde(default)]
+    pub dynamic_video: Option<String>,
+}
+
+/// 关于页制作人员、项目信息、彩蛋与素材鸣谢配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AboutConfig {
+    #[serde(default)]
+    pub project_title: Option<String>,
+    #[serde(default)]
+    pub project_subtitle: Option<String>,
+    #[serde(default)]
+    pub engine_label: Option<String>,
+    #[serde(default)]
+    pub copyright: Option<String>,
+    #[serde(default)]
+    pub footer: Option<String>,
+    #[serde(default)]
+    pub staff: Vec<AboutStaffEntry>,
+    #[serde(default)]
+    pub credit_groups: Vec<AboutCreditGroup>,
+}
+
+/// 关于页单个制作人员条目。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AboutStaffEntry {
+    #[serde(default)]
+    pub role: String,
+    /// 可选多语种职位名称覆写（按 `zh_cn` / `zh_tw` / `ja` / `en` 配置）。
+    #[serde(default)]
+    pub role_i18n: BTreeMap<String, String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub easter_egg: Option<ClickEasterEggConfig>,
+}
+
+/// 连点彩蛋配置（在指定时间窗内连续点击指定次数切换展示别名）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClickEasterEggConfig {
+    #[serde(default)]
+    pub clicks: usize,
+    #[serde(default)]
+    pub window_ms: u64,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+/// 关于页素材鸣谢分组。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AboutCreditGroup {
+    #[serde(default)]
+    pub title: String,
+    /// 可选多语种分组标题覆写（按 `zh_cn` / `zh_tw` / `ja` / `en` 配置）。
+    #[serde(default)]
+    pub title_i18n: BTreeMap<String, String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// 场景 HUD（状态文本模板、倒计时模板、地点与时段本地化表）配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HudConfig {
+    #[serde(default)]
+    pub default_remaining_days: Option<i32>,
+    #[serde(default)]
+    pub default_progress_percent: Option<i32>,
+    /// 多语种状态 HUD 模板（支持 `{days}` 与 `{progress}` 占位符）。
+    #[serde(default)]
+    pub status_templates: BTreeMap<String, String>,
+    /// 多语种倒计时弹窗模板（支持 `{days}` 与 `{progress}` 占位符）。
+    #[serde(default)]
+    pub countdown_templates: BTreeMap<String, String>,
+    /// 地名键到多语种显示名映射（`location_key -> { zh_cn, zh_tw, ja, en }`）。
+    #[serde(default)]
+    pub locations: BTreeMap<String, BTreeMap<String, String>>,
+    /// 时段后缀到多语种显示名映射（`time_key -> { zh_cn, zh_tw, ja, en }`）。
+    #[serde(default)]
+    pub time_of_day: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// 对话扩展配置（主角表情、行中切表情、角色动态头像、名牌与打字机预览）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DialogueExtConfig {
+    #[serde(default)]
+    pub protagonist_speaker_id: Option<String>,
+    /// 日志页高亮识别主角用的显示名列表。
+    #[serde(default)]
+    pub protagonist_display_names: Vec<String>,
+    #[serde(default)]
+    pub protagonist_default_expression: Option<String>,
+    /// 主角表情头像路径模板（使用 `{expr}` 占位符）。
+    #[serde(default)]
+    pub protagonist_avatar_template: Option<String>,
+    #[serde(default)]
+    pub narrator_avatar: Option<String>,
+    /// 主角表情列表（供可视化调试编辑器与表情校验使用）。
+    #[serde(default)]
+    pub protagonist_expressions: Vec<ProtagonistExpressionConfig>,
+    /// 打字机行中自动切换表情规则。
+    #[serde(default)]
+    pub midline_expression_switches: Vec<MidlineSwitchConfig>,
+    /// 角色动态头像/肖像映射与可选裁剪框。
+    #[serde(default)]
+    pub portraits: Vec<SpeakerPortraitConfig>,
+    /// 角色专属姓名框贴图与文字色映射。
+    #[serde(default)]
+    pub nameboxes: Vec<SpeakerNameboxConfig>,
+    #[serde(default)]
+    pub default_namebox: Option<String>,
+    /// 多语种设置页打字机实时预览例句列表。
+    #[serde(default)]
+    pub typewriter_preview_lines: BTreeMap<String, Vec<String>>,
+}
+
+/// 单个主角表情项配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProtagonistExpressionConfig {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub label: String,
+    /// 可选左右拼合预览表达式对 `[left_expr, right_expr]`。
+    #[serde(default)]
+    pub split_preview: Option<[String; 2]>,
+}
+
+/// 打字机行中跨字符自动切换表情规则。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MidlineSwitchConfig {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub from_expr: String,
+    #[serde(default)]
+    pub to_expr: String,
+    /// 触发切换表情的边界字符列表。
+    #[serde(default)]
+    pub trigger_chars: Vec<String>,
+}
+
+/// 角色头像资产与裁剪框配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerPortraitConfig {
+    #[serde(default)]
+    pub speakers: Vec<String>,
+    #[serde(default)]
+    pub asset: String,
+    /// 源图空间裁剪框 `[left, top, right, bottom]`。
+    #[serde(default)]
+    pub crop_ltrb: Option<[f32; 4]>,
+}
+
+/// 角色姓名框贴图与文字颜色配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerNameboxConfig {
+    #[serde(default)]
+    pub speakers: Vec<String>,
+    #[serde(default)]
+    pub asset: String,
+    #[serde(default)]
+    pub text_color: Option<String>,
+}
+
+/// 脚本扩展配置（API 命名空间别名、统计变量前缀、弹窗拦截、已访问选项过滤与自定义画布）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScriptExtensionsConfig {
+    /// 脚本 API 命名空间别名映射（`旧命名空间 -> 引擎通用命名空间`，如 `"custom" -> "stage"`）。
+    #[serde(default)]
+    pub api_namespace_aliases: BTreeMap<String, String>,
+    /// 数值统计变量前缀（缺省 `"saki"`，可配置为旧项目前缀以保持脚本变量名兼容）。
+    #[serde(default)]
+    pub stat_var_prefix: Option<String>,
+    /// 特殊菜单弹窗拦截规则列表。
+    #[serde(default)]
+    pub popup_interceptors: Vec<PopupInterceptorConfig>,
+    /// 已访问分支话题自动隐藏过滤规则列表。
+    #[serde(default)]
+    pub visited_choice_filters: Vec<VisitedChoiceFilterConfig>,
+    /// 脚本自定义画布预设表（key 为画布 ID）。
+    #[serde(default)]
+    pub canvases: BTreeMap<String, CanvasPresetConfig>,
+}
+
+/// 特殊菜单弹窗拦截规则配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PopupInterceptorConfig {
+    /// 弹窗类型：`"countdown"` 或 `"dead_end"`。
+    #[serde(default)]
+    pub kind: String,
+    /// 匹配目标段落标签前缀。
+    #[serde(default)]
+    pub label_prefix: String,
+    /// 可选开场级联回声专用目标段落标签。
+    #[serde(default)]
+    pub opening_label: Option<String>,
+    /// 可选触发音效资产路径。
+    #[serde(default)]
+    pub sfx: Option<String>,
+    /// 开场级联回声弹窗偏移表。
+    #[serde(default)]
+    pub opening_echoes: Vec<OpeningEchoConfig>,
+}
+
+/// 开场级联回声弹窗单个节点配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OpeningEchoConfig {
+    #[serde(default)]
+    pub days: i32,
+    #[serde(default)]
+    pub dx: f32,
+    #[serde(default)]
+    pub dy: f32,
+}
+
+/// 已访问分支选项过滤规则配置（自动隐藏已标记完成的分支话题）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VisitedChoiceFilterConfig {
+    #[serde(default)]
+    pub label_prefix: String,
+    #[serde(default)]
+    pub var_prefix: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub min_index: u32,
+    #[serde(default)]
+    pub max_index: u32,
+}
+
+/// 脚本自定义画布预设配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CanvasPresetConfig {
+    /// 画布渲染器类型：`"pixel_rain"` | `"vignette_veil"` | `"character_pan"`。
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub looping: bool,
+    #[serde(default)]
+    pub blocking: bool,
+    #[serde(default)]
+    pub duration_secs: f32,
+    /// 叠加渲染的贴图图层资产路径列表。
+    #[serde(default)]
+    pub layers: Vec<String>,
+    #[serde(default)]
+    pub aspect_ratio: Option<f32>,
+    #[serde(default)]
+    pub height_factor: Option<f32>,
+    #[serde(default)]
+    pub start_center_y: Option<f32>,
+    #[serde(default)]
+    pub end_center_y: Option<f32>,
 }
 
 /// 项目级音频配置。
@@ -1348,7 +1790,79 @@ impl ProjectConfig {
         Ok(())
     }
 
+    /// 判断项目是否启用像素画中画界面预设（`ui_profile == Some("pixel_pip")`）。
+    pub fn uses_pixel_ui(&self) -> bool {
+        self.ui_profile.as_deref() == Some("pixel_pip")
+    }
+
+    /// 返回生效的虚拟画布尺寸 `(width, height)`；未配置或非法时回退默认 `(1280.0, 720.0)`。
+    pub fn virtual_canvas_size(&self) -> (f32, f32) {
+        match self.canvas_size {
+            Some([w, h]) if w > 0 && h > 0 => (w as f32, h as f32),
+            _ => (1280.0, 720.0),
+        }
+    }
+
+    /// 返回生效的主画布清屏底色（未配置时默认纯黑 `[0.0, 0.0, 0.0, 1.0]`）。
+    pub fn effective_clear_color(&self) -> [f32; 4] {
+        self.clear_color.unwrap_or([0.0, 0.0, 0.0, 1.0])
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let Some([w, h]) = self.canvas_size {
+            if w == 0 || h == 0 {
+                return Err(AssetError::InvalidConfig(format!(
+                    "canvas_size 宽高必须大于 0: [{w}, {h}]"
+                )));
+            }
+        }
+        if let Some([x, y, w, h]) = self.stage_viewport {
+            if !x.is_finite()
+                || !y.is_finite()
+                || !w.is_finite()
+                || !h.is_finite()
+                || w <= 0.0
+                || h <= 0.0
+            {
+                return Err(AssetError::InvalidConfig(format!(
+                    "stage_viewport 非法（宽高须为正有限值）: [{x}, {y}, {w}, {h}]"
+                )));
+            }
+        }
+        if let Some(vol) = self.default_bgm_volume {
+            if !vol.is_finite() || !(0.0..=1.0).contains(&vol) {
+                return Err(AssetError::InvalidConfig(format!(
+                    "default_bgm_volume 必须在 0.0..=1.0 之间: {vol}"
+                )));
+            }
+        }
+        for (name, v) in [
+            ("pixel_ui.loading.startup_secs", self.pixel_ui.loading.startup_secs),
+            ("pixel_ui.loading.new_game_secs", self.pixel_ui.loading.new_game_secs),
+            ("pixel_ui.loading.quit_secs", self.pixel_ui.loading.quit_secs),
+        ] {
+            if !v.is_finite() || v < 0.0 {
+                return Err(AssetError::InvalidConfig(format!(
+                    "{name} 必须为非负有限值: {v}"
+                )));
+            }
+        }
+        for filter in &self.script_extensions.visited_choice_filters {
+            if filter.min_index > filter.max_index {
+                return Err(AssetError::InvalidConfig(format!(
+                    "visited_choice_filters 索引范围非法: min={} > max={}",
+                    filter.min_index, filter.max_index
+                )));
+            }
+        }
+        for (id, canvas) in &self.script_extensions.canvases {
+            if !canvas.duration_secs.is_finite() || canvas.duration_secs < 0.0 {
+                return Err(AssetError::InvalidConfig(format!(
+                    "script_extensions.canvases[{id}].duration_secs 必须为非负有限值: {}",
+                    canvas.duration_secs
+                )));
+            }
+        }
         for (k, v) in &self.gallery.music {
             if v.title.contains('\n') || v.title.contains('\r') || v.title.chars().count() > 160 {
                 return Err(AssetError::InvalidConfig(format!(
@@ -2249,5 +2763,322 @@ mod tests {
         let mut meta3 = meta2.clone();
         meta3.name = "RootDirName".into();
         assert_eq!(meta3.saki1_candidate_names(), vec!["RootDirName"]);
+    }
+
+    #[test]
+    fn project_config_data_driven_schema_defaults_and_roundtrip() {
+        // 1. 旧版最小 JSON 100% 向后兼容
+        let legacy: ProjectConfig = serde_json::from_str(r#"{"version": 1}"#).unwrap();
+        legacy.validate().unwrap();
+        assert_eq!(legacy.virtual_canvas_size(), (1280.0, 720.0));
+        assert_eq!(legacy.effective_clear_color(), [0.0, 0.0, 0.0, 1.0]);
+        assert!(legacy.ui_profile.is_none());
+        assert!(!legacy.uses_pixel_ui());
+        assert!(legacy.save_timestamp_format.is_none());
+        assert!(legacy.stage_viewport.is_none());
+        assert!(!legacy.nearest_sampling);
+        assert!(!legacy.borderless_chrome);
+        assert!(!legacy.custom_cursor);
+        assert!(!legacy.lock_light_mode);
+        assert!(legacy.default_scene_transition.is_none());
+        assert!(legacy.default_bgm_volume.is_none());
+        assert!(!legacy.save_thumbnail_include_ui);
+        assert!(legacy.font_fallbacks.is_empty());
+        assert!(legacy.pixel_ui.fonts.is_empty());
+        assert!(legacy.hud.locations.is_empty());
+        assert!(legacy.dialogue_ext.portraits.is_empty());
+        assert!(legacy.script_extensions.canvases.is_empty());
+        assert!(legacy.legacy_save.persistent_key_aliases.is_empty());
+        assert!(legacy.legacy_save.scene_slot_migrations.is_empty());
+
+        // 2. 完整数据驱动配置节序列化往返与校验
+        let mut cfg = ProjectConfig::default();
+        cfg.ui_profile = Some("pixel_pip".into());
+        cfg.save_timestamp_format = Some("ymd_hm".into());
+        cfg.canvas_size = Some([1920, 1080]);
+        cfg.stage_viewport = Some([80.0, 90.0, 1760.0, 620.0]);
+        cfg.clear_color = Some([0.05, 0.02, 0.2, 1.0]);
+        cfg.nearest_sampling = true;
+        cfg.borderless_chrome = true;
+        cfg.custom_cursor = true;
+        cfg.lock_light_mode = true;
+        cfg.default_scene_transition = Some("pixel".into());
+        cfg.default_bgm_volume = Some(0.5);
+        cfg.save_thumbnail_include_ui = true;
+        cfg.font_fallbacks = vec!["Assets/fonts/pixel_body.ttf".into()];
+
+        // pixel_ui
+        cfg.pixel_ui
+            .window_title
+            .insert("zh_cn".into(), "示例视觉小说".into());
+        cfg.pixel_ui
+            .window_title
+            .insert("default".into(), "Example Visual Novel".into());
+        cfg.pixel_ui.fonts.push(FontAssetConfig {
+            path: "Assets/fonts/pixel_body.ttf".into(),
+            aliases: vec!["PixelBody".into(), "PixelBodyAlt".into()],
+            fallback_for: vec!["PixelHeading".into()],
+        });
+        cfg.pixel_ui
+            .font_stacks
+            .insert("dialogue".into(), vec!["PixelBody".into()]);
+        cfg.pixel_ui
+            .palette
+            .insert("accent".into(), "#FFFF00AA".into());
+        cfg.pixel_ui.stage_backdrop = Some("Assets/gui/backdrop.png".into());
+        cfg.pixel_ui.main_menu = MainMenuPixelConfig {
+            bg_video: Some("Assets/gui/title_bg.mp4".into()),
+            first_frame_image: Some("Assets/gui/title_first_frame.png".into()),
+            loop_start_secs: 8.5,
+            loop_end_secs: 24.0,
+            buttons_fade_start_secs: 3.0,
+            buttons_fade_end_secs: 5.0,
+            quit_fade_delay_secs: 0.4,
+            copyright_image: Some("Assets/gui/copyright.png".into()),
+            copyright_size: [400.0, 28.0],
+        };
+        cfg.pixel_ui.loading = LoadingPixelConfig {
+            segment_count: 32,
+            logo_image: Some("Assets/gui/logo.gif".into()),
+            logo_size: [300.0, 150.0],
+            startup_secs: 2.0,
+            new_game_secs: 3.5,
+            quit_secs: 1.5,
+        };
+        cfg.pixel_ui.crt = CrtOverlayConfig {
+            static_texture: Some("Assets/gui/scanline_static.png".into()),
+            dynamic_video: Some("Assets/movies/scanline_dynamic.mp4".into()),
+        };
+        cfg.pixel_ui.glitch_videos = vec![
+            "Assets/gui/glitch_a.webm".into(),
+            "Assets/gui/glitch_b.webm".into(),
+        ];
+        cfg.pixel_ui.about = AboutConfig {
+            project_title: Some("ExampleProject".into()),
+            project_subtitle: Some("Example Subtitle".into()),
+            engine_label: Some("SakiEngine / 2.0".into()),
+            copyright: Some("© 2026 Example Studio".into()),
+            footer: Some("THANK YOU FOR PLAYING.".into()),
+            staff: vec![AboutStaffEntry {
+                role: "Program".into(),
+                role_i18n: BTreeMap::from([
+                    ("zh_cn".into(), "程序开发".into()),
+                    ("en".into(), "Programming".into()),
+                ]),
+                name: "Dev One".into(),
+                easter_egg: Some(ClickEasterEggConfig {
+                    clicks: 5,
+                    window_ms: 1500,
+                    aliases: vec!["Dev One".into(), "Alias A".into(), "Alias B".into()],
+                }),
+            }],
+            credit_groups: vec![AboutCreditGroup {
+                title: "Music".into(),
+                title_i18n: BTreeMap::from([("zh_cn".into(), "音乐素材".into())]),
+                subtitle: Some("Library".into()),
+                items: vec!["Composer A".into(), "Composer B".into()],
+            }],
+        };
+
+        // hud
+        cfg.hud.default_remaining_days = Some(30);
+        cfg.hud.default_progress_percent = Some(0);
+        cfg.hud
+            .status_templates
+            .insert("zh_cn".into(), "剩余{days}天 进度：{progress}%".into());
+        cfg.hud
+            .countdown_templates
+            .insert("en".into(), "Days: {days}\nProgress: {progress}%".into());
+        cfg.hud.locations.insert(
+            "plaza".into(),
+            BTreeMap::from([
+                ("zh_cn".into(), "中央广场".into()),
+                ("en".into(), "Central Plaza".into()),
+            ]),
+        );
+        cfg.hud.time_of_day.insert(
+            "night".into(),
+            BTreeMap::from([
+                ("zh_cn".into(), "夜晚".into()),
+                ("en".into(), "Night".into()),
+            ]),
+        );
+
+        // dialogue_ext
+        cfg.dialogue_ext.protagonist_speaker_id = Some("hero".into());
+        cfg.dialogue_ext.protagonist_display_names = vec!["我".into(), "I".into()];
+        cfg.dialogue_ext.protagonist_default_expression = Some("normal".into());
+        cfg.dialogue_ext.protagonist_avatar_template =
+            Some("Assets/gui/player/{expr}.png".into());
+        cfg.dialogue_ext.narrator_avatar = Some("Assets/gui/player/narrator.png".into());
+        cfg.dialogue_ext.protagonist_expressions = vec![
+            ProtagonistExpressionConfig {
+                tag: "normal".into(),
+                label: "平常".into(),
+                split_preview: None,
+            },
+            ProtagonistExpressionConfig {
+                tag: "normal_then_shy".into(),
+                label: "平常→害羞".into(),
+                split_preview: Some(["normal".into(), "shy".into()]),
+            },
+        ];
+        cfg.dialogue_ext.midline_expression_switches = vec![MidlineSwitchConfig {
+            tag: "normal_then_shy".into(),
+            from_expr: "normal".into(),
+            to_expr: "shy".into(),
+            trigger_chars: vec!["啊".into(), "あ".into()],
+        }];
+        cfg.dialogue_ext.portraits = vec![SpeakerPortraitConfig {
+            speakers: vec!["char_a".into(), "char_a_alt".into()],
+            asset: "Assets/gui/player/portrait_a.gif".into(),
+            crop_ltrb: Some([10.0, 20.0, 990.0, 980.0]),
+        }];
+        cfg.dialogue_ext.nameboxes = vec![SpeakerNameboxConfig {
+            speakers: vec!["char_a".into()],
+            asset: "Assets/gui/say/namebox_a.png".into(),
+            text_color: Some("#FFFFFFFF".into()),
+        }];
+        cfg.dialogue_ext.default_namebox = Some("Assets/gui/say/namebox.png".into());
+        cfg.dialogue_ext.typewriter_preview_lines.insert(
+            "zh_cn".into(),
+            vec!["第一句预览文本。".into(), "第二句预览文本。".into()],
+        );
+
+        // script_extensions
+        cfg.script_extensions
+            .api_namespace_aliases
+            .insert("legacy_ns".into(), "stage".into());
+        cfg.script_extensions.stat_var_prefix = Some("game_stat".into());
+        cfg.script_extensions.popup_interceptors = vec![PopupInterceptorConfig {
+            kind: "countdown".into(),
+            label_prefix: "status_popup_".into(),
+            opening_label: Some("status_popup_opening_1".into()),
+            sfx: Some("Assets/sound/alert.wav".into()),
+            opening_echoes: vec![OpeningEchoConfig {
+                days: 100,
+                dx: -0.2,
+                dy: 0.15,
+            }],
+        }];
+        cfg.script_extensions.visited_choice_filters = vec![VisitedChoiceFilterConfig {
+            label_prefix: "route_".into(),
+            var_prefix: "visited_".into(),
+            groups: vec!["alpha".into(), "beta".into()],
+            min_index: 1,
+            max_index: 6,
+        }];
+        cfg.script_extensions.canvases.insert(
+            "rain_fx".into(),
+            CanvasPresetConfig {
+                kind: "pixel_rain".into(),
+                looping: true,
+                blocking: false,
+                duration_secs: 4.0,
+                layers: Vec::new(),
+                aspect_ratio: None,
+                height_factor: None,
+                start_center_y: None,
+                end_center_y: None,
+            },
+        );
+        cfg.script_extensions.canvases.insert(
+            "intro_pan".into(),
+            CanvasPresetConfig {
+                kind: "character_pan".into(),
+                looping: false,
+                blocking: true,
+                duration_secs: 4.5,
+                layers: vec!["Assets/images/pose.png".into(), "Assets/images/face.png".into()],
+                aspect_ratio: Some(0.4),
+                height_factor: Some(2.5),
+                start_center_y: Some(0.2),
+                end_center_y: Some(1.4),
+            },
+        );
+
+        // legacy_save additions
+        cfg.legacy_save.persistent_key_aliases.insert(
+            "saki.transition.speed".into(),
+            vec!["legacy.transition.speed".into()],
+        );
+        cfg.legacy_save
+            .scene_slot_migrations
+            .push(SceneSlotMigrationConfig {
+                match_bg_color: Some("#210A4F".into()),
+                from_slots: vec!["shadow_1".into(), "shadow_2".into()],
+                to_slot: "actor_main".into(),
+                clear_silhouette: false,
+            });
+
+        cfg.validate().unwrap();
+        assert!(cfg.uses_pixel_ui());
+        assert_eq!(cfg.virtual_canvas_size(), (1920.0, 1080.0));
+
+        let roundtrip: ProjectConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        roundtrip.validate().unwrap();
+        assert!(roundtrip.uses_pixel_ui());
+        assert_eq!(roundtrip.ui_profile.as_deref(), Some("pixel_pip"));
+        assert_eq!(roundtrip.save_timestamp_format.as_deref(), Some("ymd_hm"));
+        assert_eq!(roundtrip.canvas_size, Some([1920, 1080]));
+        assert_eq!(roundtrip.stage_viewport, Some([80.0, 90.0, 1760.0, 620.0]));
+        assert_eq!(roundtrip.pixel_ui, cfg.pixel_ui);
+        assert_eq!(roundtrip.hud, cfg.hud);
+        assert_eq!(roundtrip.dialogue_ext, cfg.dialogue_ext);
+        assert_eq!(roundtrip.script_extensions, cfg.script_extensions);
+        assert_eq!(roundtrip.legacy_save, cfg.legacy_save);
+
+        // 3. 校验拦截非法值
+        let mut bad = ProjectConfig::default();
+        bad.canvas_size = Some([0, 720]);
+        assert!(bad.validate().is_err());
+
+        let mut bad_vol = ProjectConfig::default();
+        bad_vol.default_bgm_volume = Some(1.5);
+        assert!(bad_vol.validate().is_err());
+
+        let mut bad_filter = ProjectConfig::default();
+        bad_filter
+            .script_extensions
+            .visited_choice_filters
+            .push(VisitedChoiceFilterConfig {
+                label_prefix: "p_".into(),
+                var_prefix: "v_".into(),
+                groups: vec!["g".into()],
+                min_index: 6,
+                max_index: 1,
+            });
+        assert!(bad_filter.validate().is_err());
+
+        let mut bad_canvas = ProjectConfig::default();
+        bad_canvas.script_extensions.canvases.insert(
+            "bad".into(),
+            CanvasPresetConfig {
+                duration_secs: -1.0,
+                ..Default::default()
+            },
+        );
+        assert!(bad_canvas.validate().is_err());
+    }
+
+    #[test]
+    fn workspace_example_project_configs_deserialize_and_validate() {
+        let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Examples");
+        if !examples_dir.is_dir() {
+            return;
+        }
+        let mut checked = 0usize;
+        for entry in fs::read_dir(&examples_dir).unwrap().flatten() {
+            let cfg_path = entry.path().join("saki.config.json");
+            if cfg_path.is_file() {
+                let cfg = ProjectConfig::load_from_file(&cfg_path)
+                    .unwrap_or_else(|e| panic!("failed to load {}: {e}", cfg_path.display()));
+                cfg.validate()
+                    .unwrap_or_else(|e| panic!("failed to validate {}: {e}", cfg_path.display()));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "expected at least one example saki.config.json");
     }
 }

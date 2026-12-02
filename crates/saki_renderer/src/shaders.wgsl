@@ -13,12 +13,16 @@ struct QuadUniform {
     rect: vec4<f32>,         // x, y, w, h (虚拟像素)
     uv_rect: vec4<f32>,      // u0, v0, u1, v1
     color: vec4<f32>,        // tint rgba
-    border_color: vec4<f32>, // 边框颜色
-    // params.x = corner_radius, params.y = border_width, params.z = mode (0=solid/tex, 1=glyph_alpha, 2=blur_backdrop, 3=state_blend)
-    // params.w = extra (char_blur 或 state_blend_t)
+    border_color: vec4<f32>, // 边框颜色（mode=11 剪影色 / mode=9 像素化尺寸与maxBlockSize）
+    // params.x = corner_radius, params.y = border_width, params.z = mode
+    // (0=solid/tex, 1=glyph_alpha, 2=blur_backdrop, 3=state_blend/dissolve, 4=radial_glow,
+    //  5=vertical_gradient, 6=vignette, 7=texture_blur, 8=wipe/web_clear, 9=pixelate, 10=snow_mosaic_quad, 11=silhouette)
+    // params.w = extra (char_blur / state_blend_t / legacy rotation / progress)
     params: vec4<f32>,
     // color_adj: x=brightness, y=contrast, z=saturation, w=has_texture (0/1)
     color_adj: vec4<f32>,
+    // aux: x=anchor_u, y=anchor_v, z=rotation_rad, w=mask_reveal (mode=9 时存舞台 UV 范围 [u0,v0,u1,v1])
+    aux: vec4<f32>,
 };
 
 @group(1) @binding(0)
@@ -37,8 +41,20 @@ struct QuadOut {
     @location(2) screen_uv: vec2<f32>,
 };
 
-fn quad_vertex_px(rect: vec4<f32>, params: vec4<f32>, local: vec2<f32>) -> vec2<f32> {
-    if (i32(params.z + 0.5) == 0 && abs(params.w) > 0.0001) {
+fn quad_vertex_px(rect: vec4<f32>, params: vec4<f32>, aux: vec4<f32>, local: vec2<f32>) -> vec2<f32> {
+    let mode = i32(params.z + 0.5);
+    // 优先使用 aux.z 通用锚点旋转（兼容普通/溶解/剪影全模式，绕 rect.xy + rect.zw * aux.xy 顺时针旋转）
+    if (mode != 9 && abs(aux.z) > 0.0001) {
+        let pivot = rect.zw * aux.xy;
+        let angle = aux.z;
+        let rel = local - pivot;
+        let cs = cos(angle);
+        let sn = sin(angle);
+        let rotated = pivot + vec2<f32>(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs);
+        return rect.xy + rotated;
+    }
+    // 兼容旧 RotatedQuad（mode == 0 且角度写入 params.w，绕中心旋转）
+    if (mode == 0 && abs(params.w) > 0.0001) {
         let half = rect.zw * 0.5;
         let angle = params.w;
         let rel = local - half;
@@ -62,7 +78,7 @@ fn vs_quad(@builtin(vertex_index) vid: u32) -> QuadOut {
     );
     let c = corners[vid];
     let local = c * u_quad.rect.zw;
-    let px = quad_vertex_px(u_quad.rect, u_quad.params, local);
+    let px = quad_vertex_px(u_quad.rect, u_quad.params, u_quad.aux, local);
     let uv_x = px.x * u_screen.transform.x + u_screen.transform.z;
     let uv_y = px.y * u_screen.transform.y + u_screen.transform.w;
     let ndc_x = uv_x * 2.0 - 1.0;
@@ -88,6 +104,115 @@ fn apply_color_matrix(rgb_in: vec3<f32>, adj: vec4<f32>) -> vec3<f32> {
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgb = mix(vec3<f32>(luma), rgb, adj.z);
     return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn clamp_half_texel(uv: vec2<f32>, dims: vec2<u32>) -> vec2<f32> {
+    let fdims = max(vec2<f32>(dims), vec2<f32>(1.0));
+    let half_texel = vec2<f32>(0.5) / fdims;
+    return clamp(uv, half_texel, vec2<f32>(1.0) - half_texel);
+}
+
+fn apply_premul_silhouette(orig_pm: vec4<f32>, sil: vec4<f32>, mask_reveal: f32) -> vec4<f32> {
+    let reveal = clamp(mask_reveal, 0.0, 1.0);
+    let strength = 1.0 - reveal;
+    // 对非透明像素保留原图 Alpha（若 sil.a < 1 则按矩阵公式缩放 Alpha），并在预乘空间平滑插值回原图
+    let out_a = orig_pm.a * (reveal + sil.a * strength);
+    let sil_pm = vec4<f32>(sil.rgb * out_a, out_a);
+    return mix(sil_pm, orig_pm, reveal);
+}
+
+fn nv12_to_rgb(y_raw: f32, uv_raw: vec2<f32>) -> vec3<f32> {
+    let y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
+    let cb = (uv_raw.x - 0.5) * (255.0 / 224.0);
+    let cr = (uv_raw.y - 0.5) * (255.0 / 224.0);
+    return vec3<f32>(
+        clamp(y + 1.5748 * cr, 0.0, 1.0),
+        clamp(y - 0.187324 * cb - 0.468124 * cr, 0.0, 1.0),
+        clamp(y + 1.8556 * cb, 0.0, 1.0),
+    );
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_ch(rgb.r),
+        linear_to_srgb_ch(rgb.g),
+        linear_to_srgb_ch(rgb.b),
+    );
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_ch(rgb.r),
+        srgb_to_linear_ch(rgb.g),
+        srgb_to_linear_ch(rgb.b),
+    );
+}
+
+fn overlay_channel(dst: f32, src: f32) -> f32 {
+    if (dst < 0.5) {
+        return 2.0 * dst * src;
+    }
+    return 1.0 - 2.0 * (1.0 - dst) * (1.0 - src);
+}
+
+fn blend_overlay_rgb(dst: vec3<f32>, src: vec3<f32>, src_a: f32) -> vec3<f32> {
+    let blended = vec3<f32>(
+        overlay_channel(dst.r, src.r),
+        overlay_channel(dst.g, src.g),
+        overlay_channel(dst.b, src.b),
+    );
+    return mix(dst, blended, clamp(src_a, 0.0, 1.0));
+}
+
+// 对齐原版 Flutter Windows DirectComposition (D2D1_BLEND_MODE_OVERLAY) 的动态扫描线叠层语义：
+// 以视频扫描线源亮度为基准判定压暗/提亮（src < 0.5 -> 2*dst*src，否则 1 - 2*(1-dst)*(1-src)），
+// 既保证中灰白光提亮与标准 Overlay 完全一致，也准确还原原版高光区约 9% 的复古 CRT 压暗与对比度层次。
+fn crt_video_overlay_channel(dst: f32, src: f32) -> f32 {
+    if (src < 0.5) {
+        return 2.0 * dst * src;
+    }
+    return 1.0 - 2.0 * (1.0 - dst) * (1.0 - src);
+}
+
+fn blend_crt_video_overlay_rgb(dst: vec3<f32>, src: vec3<f32>, src_a: f32) -> vec3<f32> {
+    let blended = vec3<f32>(
+        crt_video_overlay_channel(dst.r, src.r),
+        crt_video_overlay_channel(dst.g, src.g),
+        crt_video_overlay_channel(dst.b, src.b),
+    );
+    return mix(dst, blended, clamp(src_a, 0.0, 1.0));
+}
+
+fn sample_glyph_alpha_clamped(
+    tex: texture_2d<f32>,
+    smp: sampler,
+    uv: vec2<f32>,
+    uv_dx: vec2<f32>,
+    uv_dy: vec2<f32>,
+    uv_bounds: vec4<f32>,
+) -> f32 {
+    let has_bounds = uv_bounds.z > uv_bounds.x && uv_bounds.w > uv_bounds.y;
+    let clamped = select(uv, clamp(uv, uv_bounds.xy, uv_bounds.zw), has_bounds);
+    let inside = !has_bounds
+        || (uv.x >= uv_bounds.x && uv.x <= uv_bounds.z && uv.y >= uv_bounds.y && uv.y <= uv_bounds.w);
+    let a = textureSampleGrad(tex, smp, clamped, uv_dx, uv_dy).a;
+    return select(0.0, a, inside);
 }
 
 @fragment
@@ -123,16 +248,22 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
             out_col = vec4<f32>(col.rgb * col.a, col.a);
         }
     } else if (mode == 1) {
-        // 字形图集（1:1 物理像素对齐采样 + char-blur 模糊显现 + sRGB 笔画对比度补偿）
+        // 字形图集（1:1 物理像素对齐采样 + 9-tap 各向同性高斯柔光/模糊显现 + 防图集邻字渗色 + sRGB 笔画对比度补偿）
         var cov = textureSampleGrad(t_primary, s_linear, in.uv, uv_dx, uv_dy).a;
         if (extra > 0.01) {
             let off = vec2<f32>(extra * 0.0014, extra * 0.0014);
+            let diag = off * 0.70710678;
+            let bounds = u_quad.border_color;
             cov = (
-                cov * 0.4 +
-                textureSampleGrad(t_primary, s_linear, in.uv + vec2<f32>(off.x, 0.0), uv_dx, uv_dy).a * 0.15 +
-                textureSampleGrad(t_primary, s_linear, in.uv - vec2<f32>(off.x, 0.0), uv_dx, uv_dy).a * 0.15 +
-                textureSampleGrad(t_primary, s_linear, in.uv + vec2<f32>(0.0, off.y), uv_dx, uv_dy).a * 0.15 +
-                textureSampleGrad(t_primary, s_linear, in.uv - vec2<f32>(0.0, off.y), uv_dx, uv_dy).a * 0.15
+                cov * 0.24 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds) * 0.12 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv - vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds) * 0.12 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds) * 0.12 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv - vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds) * 0.12 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(diag.x, diag.y), uv_dx, uv_dy, bounds) * 0.07 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(-diag.x, diag.y), uv_dx, uv_dy, bounds) * 0.07 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(-diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07
             );
         } else {
             // 非 sRGB Surface 上白字黑底做 CoreText 级伽马提亮，避免细笔画发虚发灰
@@ -153,10 +284,22 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
         let mixed_rgb = mix(bg.rgb, col.rgb, col.a);
         out_col = vec4<f32>(mixed_rgb * mask_a, mask_a);
     } else if (mode == 3) {
-        // StateBlend：预乘纹理间线性混合天然保持预乘 Alpha，交叉淡入淡出无暗边
-        let a = textureSampleGrad(t_primary, s_linear, in.uv, uv_dx, uv_dy);
-        let b = textureSampleGrad(t_secondary, s_linear, in.uv, uv_dx, uv_dy);
-        let m = mix(a, b, clamp(extra, 0.0, 1.0));
+        // StateBlend / Dissolve：半像素内缩防渗色 + 预乘纹理间线性混合 + 可选色彩矩阵与剪影蒙版
+        let uv_a = clamp_half_texel(in.uv, textureDimensions(t_primary));
+        let uv_b = clamp_half_texel(in.uv, textureDimensions(t_secondary));
+        let a = textureSampleGrad(t_primary, s_linear, uv_a, uv_dx, uv_dy);
+        let b = textureSampleGrad(t_secondary, s_linear, uv_b, uv_dx, uv_dy);
+        var m = mix(a, b, clamp(extra, 0.0, 1.0));
+        let has_cm = abs(u_quad.color_adj.x) > 0.0001
+            || abs(u_quad.color_adj.y - 1.0) > 0.0001
+            || abs(u_quad.color_adj.z - 1.0) > 0.0001;
+        if (has_cm && m.a > 0.0001) {
+            let straight = clamp(m.rgb / m.a, vec3<f32>(0.0), vec3<f32>(1.0));
+            m = vec4<f32>(apply_color_matrix(straight, u_quad.color_adj) * m.a, m.a);
+        }
+        if (u_quad.border_color.a > 0.001 && u_quad.aux.w < 0.9999) {
+            m = apply_premul_silhouette(m, u_quad.border_color, u_quad.aux.w);
+        }
         out_col = vec4<f32>(m.rgb * col.rgb * col.a, m.a * col.a);
     } else if (mode == 4) {
         // RadialGlow：平滑径向光斑（用于鼠标追随柔光 .settings-hover-light、按钮外发光、星形滑块光晕）
@@ -234,19 +377,48 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
         let a = col.a * clamp(mask, 0.0, 1.0);
         out_col = vec4<f32>(col.rgb * a, a);
     } else if (mode == 9) {
-        // Pixel：SKS 像素化马赛克过渡（t_primary = 旧场景, t_secondary = 新场景, extra = progress 0..1）
+        // Pixel：两阶段截帧像素化转场 (pixelate.frag)
+        // border_color.xy = 逻辑区域尺寸 (uSize)，border_color.z = maxBlockSize (默认 clamp(shortestSide*0.12, 32, 96))
+        // aux = 舞台 UV 范围 (u0, v0, u1, v1)，若无效则退化为全图 (0, 0, 1, 1)
         let p = clamp(extra, 0.0, 1.0);
-        let tri = 1.0 - abs(p * 2.0 - 1.0);
-        let blocks = mix(160.0, 18.0, tri * tri);
-        let grid = vec2<f32>(blocks, max(blocks * 0.5625, 10.0));
-        let q_uv = (floor(in.uv * grid) + vec2<f32>(0.5, 0.5)) / grid;
-        let tex_a = textureSampleGrad(t_primary, s_linear, clamp(q_uv, vec2<f32>(0.0), vec2<f32>(1.0)), uv_dx, uv_dy);
-        let tex_b = textureSampleGrad(t_secondary, s_linear, clamp(q_uv, vec2<f32>(0.0), vec2<f32>(1.0)), uv_dx, uv_dy);
-        let mix_t = smoothstep(0.42, 0.58, p);
-        let m = mix(tex_a, tex_b, mix_t);
+        let u_size = select(u_quad.rect.zw, u_quad.border_color.xy, u_quad.border_color.x > 1.0 && u_quad.border_color.y > 1.0);
+        let default_max_bs = clamp(min(u_size.x, u_size.y) * 0.12, 32.0, 96.0);
+        let max_bs = select(default_max_bs, u_quad.border_color.z, u_quad.border_color.z > 1.0);
+
+        let uv_min = select(vec2<f32>(0.0, 0.0), u_quad.aux.xy, u_quad.aux.z > u_quad.aux.x && u_quad.aux.w > u_quad.aux.y);
+        let uv_max = select(vec2<f32>(1.0, 1.0), u_quad.aux.zw, u_quad.aux.z > u_quad.aux.x && u_quad.aux.w > u_quad.aux.y);
+        let uv_span = max(uv_max - uv_min, vec2<f32>(0.0001, 0.0001));
+
+        var block_size = 1.0;
+        if (p <= 0.5) {
+            // 阶段 1：旧画面按 easeInCubic 从 1.0 马赛克化至 max_bs
+            let t = p * 2.0;
+            let eased = t * t * t;
+            block_size = mix(1.0, max_bs, eased);
+        } else {
+            // 阶段 2：中点切换新画面，按 easeOutCubic 从 max_bs 去马赛克化至 1.0
+            let t = (p - 0.5) * 2.0;
+            let inv = 1.0 - t;
+            let eased = 1.0 - inv * inv * inv;
+            block_size = mix(max_bs, 1.0, eased);
+        }
+        let bs = max(block_size, 1.0);
+        let local_uv = clamp((in.uv - uv_min) / uv_span, vec2<f32>(0.0), vec2<f32>(1.0));
+        let local_coord = local_uv * u_size;
+        let block_center = (floor(local_coord / bs) + vec2<f32>(0.5, 0.5)) * bs;
+        let raw_q_uv = uv_min + (block_center / max(u_size, vec2<f32>(1.0))) * uv_span;
+
+        let dims_a = max(vec2<f32>(textureDimensions(t_primary)), vec2<f32>(1.0));
+        let half_a = vec2<f32>(0.5) / dims_a;
+        let q_uv = clamp(raw_q_uv, uv_min + half_a, uv_max - half_a);
+
+        // 零导数采样避免大块边界 Mipmap 渗色
+        let tex_a = textureSampleGrad(t_primary, s_linear, q_uv, vec2<f32>(0.0), vec2<f32>(0.0));
+        let tex_b = textureSampleGrad(t_secondary, s_linear, q_uv, vec2<f32>(0.0), vec2<f32>(0.0));
+        let m = select(tex_b, tex_a, p <= 0.5);
         out_col = vec4<f32>(m.rgb * col.rgb * col.a, m.a * col.a);
     } else if (mode == 10) {
-        // SnowMosaic：SKS CRT 无信号雪花马赛克 + 扫描线滤镜（extra = intensity, border_color.x = time_phase）
+        // SnowMosaic（旧 Quad 兼容路径，保留供单 Quad 调用）
         let intensity = clamp(extra, 0.0, 1.0);
         let phase = floor(u_quad.border_color.x * 24.0);
         let cell = floor(in.uv * vec2<f32>(160.0, 90.0));
@@ -258,10 +430,28 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
         let rgb = mix(col.rgb, vec3<f32>(0.94, 0.97, 1.0), clamp(snow + scan * 0.12 * intensity, 0.0, 1.0));
         let a = clamp(col.a * (0.28 + intensity * 0.55), 0.0, 0.92);
         out_col = vec4<f32>(rgb * a, a);
+    } else if (mode == 11) {
+        // Silhouette：纯色剪影与去蒙版（border_color = 剪影色 RGBA，aux.w = mask_reveal 0..1）
+        if (u_quad.color_adj.w > 0.5) {
+            let tex = textureSampleGrad(t_primary, s_linear, in.uv, uv_dx, uv_dy);
+            let has_cm = abs(u_quad.color_adj.x) > 0.0001
+                || abs(u_quad.color_adj.y - 1.0) > 0.0001
+                || abs(u_quad.color_adj.z - 1.0) > 0.0001;
+            var orig_pm = tex;
+            if (has_cm && tex.a > 0.0001) {
+                let straight = clamp(tex.rgb / tex.a, vec3<f32>(0.0), vec3<f32>(1.0));
+                orig_pm = vec4<f32>(apply_color_matrix(straight, u_quad.color_adj) * tex.a, tex.a);
+            }
+            let masked = apply_premul_silhouette(orig_pm, u_quad.border_color, u_quad.aux.w);
+            out_col = vec4<f32>(masked.rgb * col.rgb * col.a, masked.a * col.a);
+        } else {
+            let base_pm = vec4<f32>(col.rgb * col.a, col.a);
+            out_col = apply_premul_silhouette(base_pm, u_quad.border_color, u_quad.aux.w);
+        }
     }
 
     // 圆角与边框 SDF（预乘 Porter-Duff OVER 合成）
-    if (mode != 1 && mode != 4 && mode != 5 && mode != 6 && mode != 8 && mode != 9 && mode != 10 && (radius > 0.01 || border_w > 0.01)) {
+    if (mode != 1 && mode != 3 && mode != 4 && mode != 5 && mode != 6 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && (radius > 0.01 || border_w > 0.01)) {
         let half_size = u_quad.rect.zw * 0.5;
         let d = sd_rounded_box(in.local_px - half_size, half_size, radius);
         let aa = 1.0;
@@ -381,6 +571,8 @@ struct CinematicUniform {
     params2: vec4<f32>,
     // params3: x=uv_scale_x, y=uv_scale_y, z=uv_off_x, w=uv_off_y
     params3: vec4<f32>,
+    // params4: x=virtual_w, y=virtual_h, z=0, w=0
+    params4: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -448,10 +640,10 @@ fn fs_cinematic_nv12(in: FullscreenOut) -> @location(0) vec4<f32> {
     }
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // style.09-cinematic.css 扫描线 (::before) 与暗角 (::after) 轻度叠加
+    // style.09-cinematic.css 扫描线 (::before) 与暗角 (::after) 轻度叠加（动态虚拟画布高度）
     let scan_op = u_cin.params2.y;
     let vig_op = u_cin.params2.z;
-    let y_px = in.uv.y * 720.0;
+    let y_px = in.uv.y * max(u_cin.params4.y, 1.0);
     let scan_line = step(2.0, y_px - floor(y_px / 3.0) * 3.0);
     let scan_a = scan_line * 0.09 * scan_op * clamp(opacity * 2.5, 0.0, 1.0);
     let dist = length((in.uv - vec2<f32>(0.5, 0.5)) * 2.0);
@@ -473,6 +665,7 @@ fn fs_cinematic_nv12(in: FullscreenOut) -> @location(0) vec4<f32> {
 
 struct VideoRectUniform {
     rect: vec4<f32>,    // x, y, w, h (虚拟像素)
+    uv_rect: vec4<f32>, // u0, v0, u1, v1
     alpha: vec4<f32>,   // (alpha, 0, 0, 0)
 };
 
@@ -503,7 +696,7 @@ fn vs_nv12_rect(@builtin(vertex_index) vid: u32) -> FullscreenOut {
     let ndc_y = 1.0 - uv_y * 2.0;
     var out: FullscreenOut;
     out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.uv = c;
+    out.uv = mix(u_vrect.uv_rect.xy, u_vrect.uv_rect.zw, c);
     return out;
 }
 
@@ -549,6 +742,7 @@ struct QuadInstanceIn {
     @location(3) border_color: vec4<f32>,
     @location(4) params: vec4<f32>,
     @location(5) color_adj: vec4<f32>,
+    @location(6) aux: vec4<f32>,
 };
 
 struct QuadInstOut {
@@ -561,6 +755,7 @@ struct QuadInstOut {
     @location(5) @interpolate(flat) border_color: vec4<f32>,
     @location(6) @interpolate(flat) params: vec4<f32>,
     @location(7) @interpolate(flat) color_adj: vec4<f32>,
+    @location(8) @interpolate(flat) aux: vec4<f32>,
 };
 
 @vertex
@@ -575,7 +770,7 @@ fn vs_quad_inst(@builtin(vertex_index) vid: u32, inst: QuadInstanceIn) -> QuadIn
     );
     let c = corners[vid];
     let local = c * inst.rect.zw;
-    let px = quad_vertex_px(inst.rect, inst.params, local);
+    let px = quad_vertex_px(inst.rect, inst.params, inst.aux, local);
     let uv_x = px.x * u_screen.transform.x + u_screen.transform.z;
     let uv_y = px.y * u_screen.transform.y + u_screen.transform.w;
     let ndc_x = uv_x * 2.0 - 1.0;
@@ -591,6 +786,7 @@ fn vs_quad_inst(@builtin(vertex_index) vid: u32, inst: QuadInstanceIn) -> QuadIn
     out.border_color = inst.border_color;
     out.params = inst.params;
     out.color_adj = inst.color_adj;
+    out.aux = inst.aux;
     return out;
 }
 
@@ -635,12 +831,18 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
         var cov = textureSampleGrad(t_inst_primary, s_inst, in.uv, uv_dx, uv_dy).a;
         if (extra > 0.01) {
             let off = vec2<f32>(extra * 0.0014, extra * 0.0014);
+            let diag = off * 0.70710678;
+            let bounds = in.border_color;
             cov = (
-                cov * 0.4 +
-                textureSampleGrad(t_inst_primary, s_inst, in.uv + vec2<f32>(off.x, 0.0), uv_dx, uv_dy).a * 0.15 +
-                textureSampleGrad(t_inst_primary, s_inst, in.uv - vec2<f32>(off.x, 0.0), uv_dx, uv_dy).a * 0.15 +
-                textureSampleGrad(t_inst_primary, s_inst, in.uv + vec2<f32>(0.0, off.y), uv_dx, uv_dy).a * 0.15 +
-                textureSampleGrad(t_inst_primary, s_inst, in.uv - vec2<f32>(0.0, off.y), uv_dx, uv_dy).a * 0.15
+                cov * 0.24 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds) * 0.12 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv - vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds) * 0.12 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds) * 0.12 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv - vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds) * 0.12 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(diag.x, diag.y), uv_dx, uv_dy, bounds) * 0.07 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(-diag.x, diag.y), uv_dx, uv_dy, bounds) * 0.07 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(-diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07
             );
         } else {
             let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -659,9 +861,14 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
         let mixed_rgb = mix(bg.rgb, col.rgb, col.a);
         out_col = vec4<f32>(mixed_rgb * mask_a, mask_a);
     } else if (mode == 3) {
-        let a = textureSampleGrad(t_inst_primary, s_inst, in.uv, uv_dx, uv_dy);
-        let b = textureSampleGrad(t_inst_secondary, s_inst, in.uv, uv_dx, uv_dy);
-        let m = mix(a, b, clamp(extra, 0.0, 1.0));
+        let uv_a = clamp_half_texel(in.uv, textureDimensions(t_inst_primary));
+        let uv_b = clamp_half_texel(in.uv, textureDimensions(t_inst_secondary));
+        let a = textureSampleGrad(t_inst_primary, s_inst, uv_a, uv_dx, uv_dy);
+        let b = textureSampleGrad(t_inst_secondary, s_inst, uv_b, uv_dx, uv_dy);
+        var m = mix(a, b, clamp(extra, 0.0, 1.0));
+        if (in.border_color.a > 0.001 && in.aux.w < 0.9999) {
+            m = apply_premul_silhouette(m, in.border_color, in.aux.w);
+        }
         out_col = vec4<f32>(m.rgb * col.rgb * col.a, m.a * col.a);
     } else if (mode == 4) {
         let d = length((in.uv - vec2<f32>(0.5, 0.5)) * 2.0);
@@ -715,9 +922,27 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
             tex_pm_rgb = apply_color_matrix(straight, in.color_adj) * acc.a;
         }
         out_col = vec4<f32>(tex_pm_rgb * col.rgb * col.a, acc.a * col.a);
+    } else if (mode == 11) {
+        // Silhouette（实例化 UI / 立绘剪影与去蒙版）
+        if (in.color_adj.w > 0.5) {
+            let tex = textureSampleGrad(t_inst_primary, s_inst, in.uv, uv_dx, uv_dy);
+            let has_cm = abs(in.color_adj.x) > 0.0001
+                || abs(in.color_adj.y - 1.0) > 0.0001
+                || abs(in.color_adj.z - 1.0) > 0.0001;
+            var orig_pm = tex;
+            if (has_cm && tex.a > 0.0001) {
+                let straight = clamp(tex.rgb / tex.a, vec3<f32>(0.0), vec3<f32>(1.0));
+                orig_pm = vec4<f32>(apply_color_matrix(straight, in.color_adj) * tex.a, tex.a);
+            }
+            let masked = apply_premul_silhouette(orig_pm, in.border_color, in.aux.w);
+            out_col = vec4<f32>(masked.rgb * col.rgb * col.a, masked.a * col.a);
+        } else {
+            let base_pm = vec4<f32>(col.rgb * col.a, col.a);
+            out_col = apply_premul_silhouette(base_pm, in.border_color, in.aux.w);
+        }
     }
 
-    if (mode != 1 && mode != 4 && mode != 5 && mode != 6 && (radius > 0.01 || border_w > 0.01)) {
+    if (mode != 1 && mode != 3 && mode != 4 && mode != 5 && mode != 6 && mode != 11 && (radius > 0.01 || border_w > 0.01)) {
         let half_size = in.rect_size * 0.5;
         let d = sd_rounded_box(in.local_px - half_size, half_size, radius);
         let aa = 1.0;
@@ -738,4 +963,425 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
         discard;
     }
     return out_col;
+}
+
+// ==================== 8. 双图异尺寸精确溶解着色器（对齐 Assets/shaders/dissolve.frag） ====================
+
+struct DissolveUniform {
+    union_rect: vec4<f32>,    // x, y, w, h (虚拟像素联合包围盒)
+    from_rect: vec4<f32>,     // 旧图目标矩形 (x, y, w, h)
+    to_rect: vec4<f32>,       // 新图目标矩形 (x, y, w, h)
+    from_uv: vec4<f32>,       // 旧图有效 UV (u0, v0, u1, v1)，支持裁切与自底揭示
+    to_uv: vec4<f32>,         // 新图有效 UV (u0, v0, u1, v1)
+    color: vec4<f32>,         // tint + overallAlpha
+    color_adj: vec4<f32>,     // x=brightness, y=contrast, z=saturation, w=progress (0..1)
+    silhouette: vec4<f32>,    // 剪影 RGBA（alpha<=0 表示不启用）
+    aux: vec4<f32>,           // x=anchor_u, y=anchor_v, z=rotation_rad, w=mask_reveal
+};
+
+@group(1) @binding(0)
+var<uniform> u_dissolve: DissolveUniform;
+@group(1) @binding(1)
+var t_dissolve_from: texture_2d<f32>;
+@group(1) @binding(2)
+var t_dissolve_to: texture_2d<f32>;
+@group(1) @binding(3)
+var s_dissolve: sampler;
+
+struct DissolveOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) virtual_px: vec2<f32>,
+};
+
+@vertex
+fn vs_dissolve(@builtin(vertex_index) vid: u32) -> DissolveOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0)
+    );
+    let c = corners[vid];
+    let local = c * u_dissolve.union_rect.zw;
+    let unrotated_px = u_dissolve.union_rect.xy + local;
+    var px = unrotated_px;
+    if (abs(u_dissolve.aux.z) > 0.0001) {
+        let pivot = u_dissolve.union_rect.zw * u_dissolve.aux.xy;
+        let angle = u_dissolve.aux.z;
+        let rel = local - pivot;
+        let cs = cos(angle);
+        let sn = sin(angle);
+        px = u_dissolve.union_rect.xy + pivot + vec2<f32>(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs);
+    }
+    let uv_x = px.x * u_screen.transform.x + u_screen.transform.z;
+    let uv_y = px.y * u_screen.transform.y + u_screen.transform.w;
+    var out: DissolveOut;
+    out.pos = vec4<f32>(uv_x * 2.0 - 1.0, 1.0 - uv_y * 2.0, 0.0, 1.0);
+    // 在未旋转的局部逻辑坐标上做 from/to 矩形采样，旋转自然带动作用于两张图
+    out.virtual_px = unrotated_px;
+    return out;
+}
+
+@fragment
+fn fs_dissolve(in: DissolveOut) -> @location(0) vec4<f32> {
+    let from_norm = (in.virtual_px - u_dissolve.from_rect.xy) / max(u_dissolve.from_rect.zw, vec2<f32>(0.0001));
+    let to_norm = (in.virtual_px - u_dissolve.to_rect.xy) / max(u_dissolve.to_rect.zw, vec2<f32>(0.0001));
+
+    let from_uv_raw = mix(u_dissolve.from_uv.xy, u_dissolve.from_uv.zw, from_norm);
+    let to_uv_raw = mix(u_dissolve.to_uv.xy, u_dissolve.to_uv.zw, to_norm);
+
+    let from_dx = dpdx(from_uv_raw);
+    let from_dy = dpdy(from_uv_raw);
+    let to_dx = dpdx(to_uv_raw);
+    let to_dy = dpdy(to_uv_raw);
+
+    let inside_from = from_norm.x >= 0.0 && from_norm.x <= 1.0 && from_norm.y >= 0.0 && from_norm.y <= 1.0;
+    let inside_to = to_norm.x >= 0.0 && to_norm.x <= 1.0 && to_norm.y >= 0.0 && to_norm.y <= 1.0;
+
+    let from_uv = clamp_half_texel(from_uv_raw, textureDimensions(t_dissolve_from));
+    let to_uv = clamp_half_texel(to_uv_raw, textureDimensions(t_dissolve_to));
+
+    var from_col = vec4<f32>(0.0);
+    if (inside_from) {
+        from_col = textureSampleGrad(t_dissolve_from, s_dissolve, from_uv, from_dx, from_dy);
+    }
+    var to_col = vec4<f32>(0.0);
+    if (inside_to) {
+        to_col = textureSampleGrad(t_dissolve_to, s_dissolve, to_uv, to_dx, to_dy);
+    }
+
+    let progress = clamp(u_dissolve.color_adj.w, 0.0, 1.0);
+    var m = mix(from_col, to_col, progress);
+
+    let has_cm = abs(u_dissolve.color_adj.x) > 0.0001
+        || abs(u_dissolve.color_adj.y - 1.0) > 0.0001
+        || abs(u_dissolve.color_adj.z - 1.0) > 0.0001;
+    if (has_cm && m.a > 0.0001) {
+        let straight = clamp(m.rgb / m.a, vec3<f32>(0.0), vec3<f32>(1.0));
+        m = vec4<f32>(apply_color_matrix(straight, u_dissolve.color_adj) * m.a, m.a);
+    }
+    if (u_dissolve.silhouette.a > 0.001 && u_dissolve.aux.w < 0.9999) {
+        m = apply_premul_silhouette(m, u_dissolve.silhouette, u_dissolve.aux.w);
+    }
+    let out_col = vec4<f32>(
+        m.rgb * u_dissolve.color.rgb * u_dissolve.color.a,
+        m.a * u_dissolve.color.a
+    );
+    if (out_col.a <= 0.001) {
+        discard;
+    }
+    return out_col;
+}
+
+// ==================== 9. 全屏场景后处理滤镜（dreamy / nostalgic / blur / snowmosaic） ====================
+
+struct SceneFilterUniform {
+    // params0: x=kind(0=dreamy,1=nostalgic,2=blur,3=snowmosaic), y=intensity, z=phase, w=has_custom_color
+    params0: vec4<f32>,
+    // params1: x=area_w (逻辑像素宽), y=area_h (逻辑像素高), z=uv_min_x, w=uv_min_y
+    params1: vec4<f32>,
+    // params2: x=uv_max_x, y=uv_max_y, z=0, w=0
+    params2: vec4<f32>,
+    custom_color: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_sflt: SceneFilterUniform;
+@group(0) @binding(1)
+var t_sflt_scene: texture_2d<f32>;
+@group(0) @binding(2)
+var t_sflt_blur: texture_2d<f32>;
+@group(0) @binding(3)
+var s_sflt: sampler;
+
+fn sflt_hash_unit(ix: u32, iy: u32, t: u32) -> f32 {
+    var h = (ix * 73856093u) ^ (iy * 19349663u) ^ (t * 83492791u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00ffffffu) / 16777215.0;
+}
+
+fn alpha_over_rgb(dst: vec3<f32>, src: vec3<f32>, alpha: f32) -> vec3<f32> {
+    let a = clamp(alpha, 0.0, 1.0);
+    return src * a + dst * (1.0 - a);
+}
+
+@fragment
+fn fs_scene_filter(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let scene_pm = textureSample(t_sflt_scene, s_sflt, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let blur_pm = textureSample(t_sflt_blur, s_sflt, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+
+    let kind = i32(u_sflt.params0.x + 0.5);
+    let intensity = clamp(u_sflt.params0.y, 0.0, 1.0);
+    let phase = u_sflt.params0.z;
+    let has_custom = u_sflt.params0.w > 0.5;
+
+    let uv_min = u_sflt.params1.zw;
+    let uv_max = u_sflt.params2.xy;
+    let uv_span = max(uv_max - uv_min, vec2<f32>(0.0001));
+    let local_uv = clamp((in.uv - uv_min) / uv_span, vec2<f32>(0.0), vec2<f32>(1.0));
+    let area = max(u_sflt.params1.xy, vec2<f32>(1.0));
+    let shortest = min(area.x, area.y);
+
+    let scene_a = max(scene_pm.a, 0.0001);
+    var rgb = clamp(scene_pm.rgb / scene_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    var out_a = scene_pm.a;
+
+    if (kind == 0) {
+        // Dreamy（梦幻柔光）：径向渐变 [white(0.15*I), purple(0.08*I), blue(0.12*I), transparent] + 全屏泛白 0.10*I
+        let rad = max(shortest * (1.0 + 0.4 * intensity), 1.0);
+        let d = clamp(length((local_uv - vec2<f32>(0.5)) * area) / rad, 0.0, 1.0);
+        let c0 = vec4<f32>(1.0, 1.0, 1.0, 0.15 * intensity);
+        let c1 = vec4<f32>(0.6118, 0.1529, 0.6902, 0.08 * intensity);
+        let c2 = vec4<f32>(0.1294, 0.5882, 0.9529, 0.12 * intensity);
+        let c3 = vec4<f32>(0.1294, 0.5882, 0.9529, 0.0);
+        var grad = c3;
+        if (d < 0.3333) {
+            grad = mix(c0, c1, d / 0.3333);
+        } else if (d < 0.6667) {
+            grad = mix(c1, c2, (d - 0.3333) / 0.3334);
+        } else {
+            grad = mix(c2, c3, (d - 0.6667) / 0.3333);
+        }
+        rgb = alpha_over_rgb(rgb, grad.rgb, grad.a);
+        rgb = alpha_over_rgb(rgb, vec3<f32>(1.0, 1.0, 1.0), 0.10 * intensity);
+    } else if (kind == 1) {
+        // Nostalgic（怀旧暖光晕）：径向渐变 [amber(0.25*I), orange(0.20*I), brown(0.15*I), transparent] + 全屏琥珀洗色 0.10*I
+        let rad = max(shortest * (1.0 + 0.3 * intensity), 1.0);
+        let d = clamp(length((local_uv - vec2<f32>(0.5)) * area) / rad, 0.0, 1.0);
+        let c0 = vec4<f32>(1.0, 0.7569, 0.0275, 0.25 * intensity);
+        let c1 = vec4<f32>(1.0, 0.5961, 0.0, 0.20 * intensity);
+        let c2 = vec4<f32>(0.4745, 0.3333, 0.2824, 0.15 * intensity);
+        let c3 = vec4<f32>(0.4745, 0.3333, 0.2824, 0.0);
+        var grad = c3;
+        if (d < 0.3333) {
+            grad = mix(c0, c1, d / 0.3333);
+        } else if (d < 0.6667) {
+            grad = mix(c1, c2, (d - 0.3333) / 0.3334);
+        } else {
+            grad = mix(c2, c3, (d - 0.6667) / 0.3333);
+        }
+        rgb = alpha_over_rgb(rgb, grad.rgb, grad.a);
+        rgb = alpha_over_rgb(rgb, vec3<f32>(1.0, 0.7569, 0.0275), 0.10 * intensity);
+    } else if (kind == 2) {
+        // Blur（全屏高斯模糊，sigma = 5.0 * I）
+        let blur_a = max(blur_pm.a, 0.0001);
+        let blur_rgb = clamp(blur_pm.rgb / blur_a, vec3<f32>(0.0), vec3<f32>(1.0));
+        let mix_w = clamp(intensity * 2.0, 0.0, 1.0);
+        rgb = mix(rgb, blur_rgb, mix_w);
+        out_a = mix(scene_pm.a, blur_pm.a, mix_w);
+    } else if (kind == 3) {
+        // SnowMosaic（电视无信号雪花马赛克，严格对齐 spec_effects_window.md §8.2.1 4 层结构）
+        let blur_a = max(blur_pm.a, 0.0001);
+        let blur_rgb = clamp(blur_pm.rgb / blur_a, vec3<f32>(0.0), vec3<f32>(1.0));
+
+        // 层 1 + 层 2：冷灰蓝底色 + 高斯模糊融合
+        let base_gray = (142.0 + intensity * 38.0) / 255.0;
+        let base_blue = (154.0 + intensity * 46.0) / 255.0;
+        let default_base = vec3<f32>(base_gray, base_gray + 6.0 / 255.0, base_blue);
+        let base_rgb = select(default_base, u_sflt.custom_color.rgb, has_custom);
+        let base_mix = select(clamp(0.45 + intensity * 0.55, 0.0, 1.0), clamp(u_sflt.custom_color.a, 0.0, 1.0), has_custom);
+        rgb = mix(blur_rgb, base_rgb, base_mix);
+        out_a = 1.0;
+
+        // 层 3：程序化噪点（整数哈希 ix*73856093 ^ iy*19349663 ^ t*83492791）
+        let px = local_uv * area;
+        let t_seed = u32(max(floor(phase * 1000.0), 0.0));
+
+        // 3a. 粗色块
+        let coarse_step = max(4.0, 14.0 - intensity * 9.0);
+        let c_idx = vec2<u32>(floor(px / coarse_step));
+        let n1 = sflt_hash_unit(c_idx.x, c_idx.y, t_seed);
+        let n2 = sflt_hash_unit(c_idx.x + 17u, c_idx.y + 31u, t_seed + 7u);
+        let coarse_density = 0.16 + intensity * 0.64;
+        if (n1 < coarse_density) {
+            let block_rgb = vec3<f32>((245.0 + 10.0 * n2) / 255.0, 248.0 / 255.0, 1.0);
+            let block_a = (0.12 + intensity * 0.42) * (0.5 + n2 * 0.8);
+            rgb = alpha_over_rgb(rgb, block_rgb, block_a);
+        }
+
+        // 3b. 雪花圆点
+        let flake_step = max(3.0, 8.0 - intensity * 4.8);
+        let f_cell = floor(px / flake_step);
+        let f_local = px - (f_cell + vec2<f32>(0.5)) * flake_step;
+        let f_idx = vec2<u32>(f_cell);
+        let fn1 = sflt_hash_unit(f_idx.x + 53u, f_idx.y + 97u, t_seed + 13u);
+        let fn2 = sflt_hash_unit(f_idx.x + 113u, f_idx.y + 131u, t_seed + 29u);
+        let flake_density = 0.08 + intensity * 0.36;
+        let flake_r = 0.5 + fn2 * (1.1 + intensity * 2.2);
+        if (fn1 < flake_density && length(f_local) <= flake_r) {
+            let flake_a = (0.20 + intensity * 0.48) * (0.45 + 0.7 * fn2);
+            rgb = alpha_over_rgb(rgb, vec3<f32>(1.0, 1.0, 1.0), flake_a);
+        }
+
+        // 3c. 横向扫描干扰线
+        let line_gap = max(2.0, 8.0 - intensity * 5.0);
+        let scroll = fract(phase * 10.0) * line_gap;
+        let y_mod = fract((px.y + scroll) / line_gap) * line_gap;
+        if (y_mod < 1.0) {
+            let line_id = u32(max(floor((px.y + scroll) / line_gap), 0.0));
+            let ln = sflt_hash_unit(line_id, 19u, t_seed + 41u);
+            let line_a = min(0.45, clamp(0.03 + intensity * 0.16, 0.0, 0.35) * (0.6 + ln * 0.9));
+            rgb = alpha_over_rgb(rgb, vec3<f32>(230.0 / 255.0, 238.0 / 255.0, 1.0), line_a);
+        }
+
+        // 层 4：闪烁冷白光罩 #EAF2FF
+        let overlay_a = 0.10 + intensity * 0.30;
+        let flicker = 0.65 + 0.35 * (0.5 + 0.5 * sin(81.68140899 * phase));
+        let final_a = clamp(overlay_a * flicker, 0.0, 0.9);
+        rgb = alpha_over_rgb(rgb, vec3<f32>(234.0 / 255.0, 242.0 / 255.0, 1.0), final_a);
+    }
+
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * out_a, out_a);
+}
+
+// ==================== 10. 故障转场黑底抠像视频着色器（黑底亮度抠像滤镜） ====================
+
+struct GlitchVideoUniform {
+    // uv_xform: (uv_scale_x, uv_scale_y, uv_off_x, uv_off_y)
+    uv_xform: vec4<f32>,
+    // params: (opacity, is_rgba_mode, 0, 0)
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_glitch: GlitchVideoUniform;
+@group(0) @binding(1)
+var t_glitch_y: texture_2d<f32>;
+@group(0) @binding(2)
+var t_glitch_uv: texture_2d<f32>;
+@group(0) @binding(3)
+var s_glitch: sampler;
+
+@fragment
+fn fs_glitch_video(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let uv = clamp(in.uv * u_glitch.uv_xform.xy + u_glitch.uv_xform.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let tex0 = textureSample(t_glitch_y, s_glitch, uv);
+    let tex1 = textureSample(t_glitch_uv, s_glitch, uv);
+    let is_rgba = u_glitch.params.y > 0.5;
+    var rgb = vec3<f32>(0.0);
+    if (is_rgba) {
+        rgb = select(vec3<f32>(0.0), clamp(tex0.rgb / max(tex0.a, 0.0001), vec3<f32>(0.0), vec3<f32>(1.0)), tex0.a > 0.0001);
+    } else {
+        rgb = nv12_to_rgb(tex0.r, tex1.rg);
+    }
+    // 黑底抠像精确公式：A' = clamp(R + G + B - 24/255, 0, 1)
+    let a = clamp(rgb.r + rgb.g + rgb.b - (24.0 / 255.0), 0.0, 1.0) * clamp(u_glitch.params.x, 0.0, 1.0);
+    if (a <= 0.001) {
+        discard;
+    }
+    return vec4<f32>(rgb * a, a);
+}
+
+// ==================== 11. 全局最顶层 CRT 扫描线双层合成着色器（Packed-Alpha-Right + Overlay） ====================
+
+struct CrtOverlayUniform {
+    // params0: (dynamic_opacity, static_opacity, dyn_is_rgba, top_inset_uv)
+    params0: vec4<f32>,
+    // dyn_uv_xform: (scale_x, scale_y, off_x, off_y) 适配逻辑半宽 (W/2 x H) 的 BoxFit.cover
+    dyn_uv_xform: vec4<f32>,
+    // stat_uv_xform: (scale_x, scale_y, off_x, off_y) 适配 crt1.png 的 BoxFit.cover
+    stat_uv_xform: vec4<f32>,
+    // params1: (is_srgb_rt, stat_use_nearest, 0, 0)
+    params1: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_crt: CrtOverlayUniform;
+@group(0) @binding(1)
+var t_crt_base: texture_2d<f32>;
+@group(0) @binding(2)
+var t_crt_dyn_y: texture_2d<f32>;
+@group(0) @binding(3)
+var t_crt_dyn_uv: texture_2d<f32>;
+@group(0) @binding(4)
+var t_crt_static: texture_2d<f32>;
+@group(0) @binding(5)
+var s_crt_linear: sampler;
+@group(0) @binding(6)
+var s_crt_nearest: sampler;
+
+@fragment
+fn fs_crt_overlay(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let base_uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let base_pm = textureSample(t_crt_base, s_crt_nearest, base_uv);
+
+    // 顶栏下方内容区域归一化坐标（匹配 Flutter Positioned.fill(top: topInset)）
+    let top_inset_uv = clamp(u_crt.params0.w, 0.0, 0.999);
+    let content_uv = vec2<f32>(
+        base_uv.x,
+        clamp((base_uv.y - top_inset_uv) / max(1.0 - top_inset_uv, 0.0001), 0.0, 1.0)
+    );
+
+    // 预计算 Packed-Alpha-Right 左右半区 UV（带半像素内缩避免中线左右串色）
+    let dyn_dims = max(vec2<f32>(textureDimensions(t_crt_dyn_y)), vec2<f32>(2.0, 1.0));
+    let dyn_half = vec2<f32>(0.5) / dyn_dims;
+    let dyn_cover_uv = clamp(content_uv * u_crt.dyn_uv_xform.xy + u_crt.dyn_uv_xform.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv_rgb = vec2<f32>(
+        clamp(dyn_cover_uv.x * 0.5, dyn_half.x, 0.5 - dyn_half.x),
+        clamp(dyn_cover_uv.y, dyn_half.y, 1.0 - dyn_half.y)
+    );
+    let uv_alpha = vec2<f32>(
+        clamp(0.5 + dyn_cover_uv.x * 0.5, 0.5 + dyn_half.x, 1.0 - dyn_half.x),
+        clamp(dyn_cover_uv.y, dyn_half.y, 1.0 - dyn_half.y)
+    );
+
+    let dyn_y_rgb = textureSample(t_crt_dyn_y, s_crt_linear, uv_rgb);
+    let dyn_uv_rgb = textureSample(t_crt_dyn_uv, s_crt_linear, uv_rgb);
+    let dyn_y_a = textureSample(t_crt_dyn_y, s_crt_linear, uv_alpha);
+    let dyn_uv_a = textureSample(t_crt_dyn_uv, s_crt_linear, uv_alpha);
+
+    let stat_uv = clamp(content_uv * u_crt.stat_uv_xform.xy + u_crt.stat_uv_xform.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let stat_pm_lin = textureSample(t_crt_static, s_crt_linear, stat_uv);
+    let stat_pm_near = textureSample(t_crt_static, s_crt_nearest, stat_uv);
+    let stat_pm = select(stat_pm_lin, stat_pm_near, u_crt.params1.y > 0.5);
+
+    // 顶栏保护区域不叠加 CRT 扫描线
+    if (base_uv.y < top_inset_uv) {
+        return base_pm;
+    }
+
+    let is_srgb_rt = u_crt.params1.x > 0.5;
+    let base_a = max(base_pm.a, 0.0001);
+    var dst_rgb = clamp(base_pm.rgb / base_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    // 若渲染目标为 sRGB 格式，采样结果已自动线性化；先转回 sRGB 空间执行与 Skia/Direct2D 一致的混合，避免对比度缩水
+    if (is_srgb_rt) {
+        dst_rgb = linear_to_srgb(dst_rgb);
+    }
+
+    // 第 1 层：静态扫描线纹理 crt1.png（与原版 Flutter RepaintBoundary + _CrtBlendLayer 的 sRGB srcOver + 最近邻采样一致）
+    let stat_op = clamp(u_crt.params0.y, 0.0, 1.0);
+    if (stat_op > 0.001 && stat_pm.a > 0.0001) {
+        let stat_rgb = clamp(stat_pm.rgb / stat_pm.a, vec3<f32>(0.0), vec3<f32>(1.0));
+        let eff_stat_a = clamp(stat_pm.a * stat_op, 0.0, 1.0);
+        dst_rgb = mix(dst_rgb, stat_rgb, eff_stat_a);
+    }
+
+    // 第 2 层：动态扫描线视频 crt2_alpha.mp4（Packed-Alpha-Right + DirectComposition Overlay，严格在 sRGB 空间混合）
+    let dyn_op = clamp(u_crt.params0.x, 0.0, 1.0);
+    if (dyn_op > 0.001) {
+        let dyn_is_rgba = u_crt.params0.z > 0.5;
+        var dyn_rgb = vec3<f32>(0.0);
+        var dyn_mask_a = 0.0;
+        if (dyn_is_rgba) {
+            let a_left = max(dyn_y_rgb.a, 0.0001);
+            let a_right = max(dyn_y_a.a, 0.0001);
+            dyn_rgb = clamp(dyn_y_rgb.rgb / a_left, vec3<f32>(0.0), vec3<f32>(1.0));
+            let right_rgb = clamp(dyn_y_a.rgb / a_right, vec3<f32>(0.0), vec3<f32>(1.0));
+            dyn_mask_a = dot(right_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        } else {
+            dyn_rgb = nv12_to_rgb(dyn_y_rgb.r, dyn_uv_rgb.rg);
+            let right_rgb = nv12_to_rgb(dyn_y_a.r, dyn_uv_a.rg);
+            dyn_mask_a = dot(right_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        }
+        let eff_dyn_a = clamp(dyn_mask_a, 0.0, 1.0) * dyn_op;
+        dst_rgb = blend_crt_video_overlay_rgb(dst_rgb, dyn_rgb, eff_dyn_a);
+    }
+
+    if (is_srgb_rt) {
+        dst_rgb = srgb_to_linear(dst_rgb);
+    }
+    return vec4<f32>(clamp(dst_rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * base_pm.a, base_pm.a);
 }

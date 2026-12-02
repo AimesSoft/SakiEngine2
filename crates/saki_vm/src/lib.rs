@@ -1,13 +1,14 @@
 //! 路线 A 视觉小说虚拟机：零 Python 运行时、兼容 Ren'Py `.rpy` 演出脚本、内容寻址存档、
 //! 三通道音频、liberika 视频桥接、NVL/NVL2/NVL6 模式、回滚与历史跳转。
 
+pub mod extended;
 pub(crate) mod flowchart;
 pub mod gallery;
 pub mod saki1_migration;
 pub mod save;
 pub mod ui_contract;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ use saki_scene::{
 };
 use saki_steam::{LocalPlatformServices, PlatformServices};
 
+pub use extended::*;
 pub use gallery::*;
 pub use saki1_migration::{Saki1MigrationReport, convert_saki1_save_to_snapshot};
 pub use save::{LoadedSave, PersistentStore, SaveSnapshot};
@@ -109,6 +111,32 @@ struct RollbackSnapshot {
     history_len: usize,
 }
 
+#[derive(Debug, Clone)]
+struct LabelIncomingEdge {
+    /// 前驱所在 label 块的起始 PC
+    pred_label_start: usize,
+    /// 前驱块内跳出前的结束 PC（重放到该位置之前，不含跳出语句本身）
+    pred_end_pc: usize,
+    /// 若来自 `Stmt::Menu` 选项分支，记录目标 `Jump`/`Call` 之前的内联语句
+    inline_prefix: Vec<Stmt>,
+    /// 边类型优先级：0 = 显式 Jump/Call/Menu 跳转或同文件可达顺延；1 = 跨文件可达顺延兜底
+    kind_priority: u8,
+    /// 相对主线入口的方向等级：0 = 主线前向边；1 = 未接入草稿间边；2 = 回跳/同层边；3 = 孤立块跳入主线
+    flow_rank: u8,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LabelFlowGraph {
+    static_ops_len: usize,
+    incoming: HashMap<usize, Vec<LabelIncomingEdge>>,
+}
+
+#[derive(Debug, Clone)]
+enum ReplayStep {
+    Op(usize),
+    Inline(Stmt),
+}
+
 pub struct GameVm {
     pub project_root: PathBuf,
     pub project_meta: ProjectMeta,
@@ -132,6 +160,7 @@ pub struct GameVm {
     node_id_to_pc: HashMap<String, usize>,
     file_line_to_pc: HashMap<(String, usize), usize>,
     flowchart_graph: flowchart::FlowchartGraph,
+    label_flow_graph: LabelFlowGraph,
 
     pc: usize,
     call_stack: Vec<usize>,
@@ -176,6 +205,7 @@ pub struct GameVm {
     main_menu_bgm_path: Option<String>,
     main_menu_bgm_active: bool,
     gallery_media_started: bool,
+    extended_rt: extended::ExtendedRuntime,
 }
 
 impl GameVm {
@@ -513,6 +543,7 @@ impl GameVm {
             node_id_to_pc: HashMap::new(),
             file_line_to_pc: HashMap::new(),
             flowchart_graph: flowchart::FlowchartGraph::default(),
+            label_flow_graph: LabelFlowGraph::default(),
             pc: 0,
             call_stack: Vec::new(),
             vars: BTreeMap::new(),
@@ -556,9 +587,11 @@ impl GameVm {
             main_menu_bgm_path: None,
             main_menu_bgm_active: false,
             gallery_media_started: false,
+            extended_rt: extended::ExtendedRuntime::default(),
         };
 
         vm.scene.transition_aliases = vm.project_config.transition_aliases.clone();
+        vm.apply_project_config_to_scene();
         vm.ui.speaker_styles = vm.project_config.dialogue_speaker_styles.clone();
         for (k, v) in &vm.project_config.defines {
             vm.vars.entry(k.clone()).or_insert_with(|| save::json_to_value(v));
@@ -566,6 +599,7 @@ impl GameVm {
         vm.ui.game_title = project_meta.display_name.clone();
         vm.compile_scripts(&parsed_files);
         vm.restore_persisted_settings();
+        vm.init_extended_module();
         vm.init_ui_sounds();
         vm.init_main_menu_bgm();
         vm.init_studio_splash();
@@ -583,6 +617,9 @@ impl GameVm {
             hidden_unlocked,
         );
         vm.sync_unlock_and_theme_state();
+        if vm.project_config.lock_light_mode {
+            vm.ui.main_menu_theme_light = true;
+        }
         if vm.ui.is_sks_project {
             vm.ui.gallery.char_expression = vm
                 .ui
@@ -661,6 +698,7 @@ impl GameVm {
     fn reset_scene_with_aliases(&mut self, scene: SceneState) {
         self.scene = scene;
         self.scene.transition_aliases = self.project_config.transition_aliases.clone();
+        self.apply_project_config_to_scene();
     }
 
     fn resolve_command_alias<'a>(&'a self, raw: &'a str) -> (&'a str, Option<&'a str>) {
@@ -1528,7 +1566,226 @@ impl GameVm {
                 })
         });
         self.ui.is_sks_project = has_sks_content || !self.catalog.sks_characters.is_empty();
+        self.rebuild_label_flow_graph();
         self.rebuild_flowchart_graph();
+    }
+
+    fn rebuild_label_flow_graph(&mut self) {
+        let static_ops_len = self.ops.len();
+        if static_ops_len == 0 {
+            self.label_flow_graph = LabelFlowGraph::default();
+            return;
+        }
+
+        let mut block_starts: Vec<usize> = self
+            .pc_labels
+            .iter()
+            .filter_map(|(pc, _)| (*pc < static_ops_len).then_some(*pc))
+            .collect();
+        block_starts.sort_unstable();
+        block_starts.dedup();
+        if block_starts.first().copied() != Some(0) {
+            block_starts.insert(0, 0);
+        }
+
+        let block_start_for = |pc: usize| -> usize {
+            let idx = block_starts.partition_point(|&b| b <= pc);
+            if idx == 0 { 0 } else { block_starts[idx - 1] }
+        };
+
+        let entry_label_start = self
+            .project_meta
+            .start_label
+            .as_deref()
+            .and_then(|l| self.labels.get(l).copied())
+            .or_else(|| self.labels.get("start").copied())
+            .or_else(|| self.pc_labels.first().map(|(pc, _)| *pc))
+            .filter(|&pc| pc < static_ops_len)
+            .map(&block_start_for)
+            .unwrap_or(0);
+
+        let block_file = |start: usize, end: usize, from_front: bool| -> Option<&str> {
+            if from_front {
+                for pc in start..end {
+                    if let Some(FlatOp::Node { file, .. }) = self.ops.get(pc) {
+                        if file != "<menu>" {
+                            return Some(file.as_str());
+                        }
+                    }
+                }
+            } else {
+                for pc in (start..end).rev() {
+                    if let Some(FlatOp::Node { file, .. }) = self.ops.get(pc) {
+                        if file != "<menu>" {
+                            return Some(file.as_str());
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let mut incoming: HashMap<usize, Vec<LabelIncomingEdge>> = HashMap::new();
+        let mut forward_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+
+        for op_pc in 0..static_ops_len {
+            let Some(FlatOp::Node { file, stmt, .. }) = self.ops.get(op_pc) else {
+                continue;
+            };
+            if file == "<menu>" {
+                continue;
+            }
+            let pred_block = block_start_for(op_pc);
+            match stmt {
+                Stmt::Jump {
+                    target,
+                    expression: false,
+                }
+                | Stmt::Call {
+                    target,
+                    expression: false,
+                } => {
+                    if let Some(&target_pc) = self.labels.get(target) {
+                        if target_pc < static_ops_len {
+                            let target_block = block_start_for(target_pc);
+                            if pred_block != target_block {
+                                incoming
+                                    .entry(target_block)
+                                    .or_default()
+                                    .push(LabelIncomingEdge {
+                                        pred_label_start: pred_block,
+                                        pred_end_pc: op_pc,
+                                        inline_prefix: Vec::new(),
+                                        kind_priority: 0,
+                                        flow_rank: 0,
+                                    });
+                                forward_adj.entry(pred_block).or_default().push(target_block);
+                            }
+                        }
+                    }
+                }
+                Stmt::Menu { items, .. } => {
+                    for item in items {
+                        let mut targets = Vec::new();
+                        let mut prefix = Vec::new();
+                        collect_menu_branch_targets(&item.body, &mut prefix, &mut targets);
+                        for (target, inline_prefix) in targets {
+                            if let Some(&target_pc) = self.labels.get(&target) {
+                                if target_pc < static_ops_len {
+                                    let target_block = block_start_for(target_pc);
+                                    if pred_block != target_block {
+                                        incoming.entry(target_block).or_default().push(
+                                            LabelIncomingEdge {
+                                                pred_label_start: pred_block,
+                                                pred_end_pc: op_pc,
+                                                inline_prefix,
+                                                kind_priority: 0,
+                                                flow_rank: 0,
+                                            },
+                                        );
+                                        forward_adj
+                                            .entry(pred_block)
+                                            .or_default()
+                                            .push(target_block);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for i in 0..block_starts.len().saturating_sub(1) {
+            let prev_start = block_starts[i];
+            let next_start = block_starts[i + 1];
+            let next_end = block_starts.get(i + 2).copied().unwrap_or(static_ops_len);
+            if block_can_fall_through(&self.ops[..static_ops_len], prev_start, next_start) {
+                let prev_file = block_file(prev_start, next_start, false);
+                let next_file = block_file(next_start, next_end, true);
+                let same_file = prev_file.is_some() && prev_file == next_file;
+                if same_file {
+                    incoming
+                        .entry(next_start)
+                        .or_default()
+                        .push(LabelIncomingEdge {
+                            pred_label_start: prev_start,
+                            pred_end_pc: next_start,
+                            inline_prefix: Vec::new(),
+                            kind_priority: 0,
+                            flow_rank: 0,
+                        });
+                    forward_adj.entry(prev_start).or_default().push(next_start);
+                } else if next_start != entry_label_start {
+                    incoming
+                        .entry(next_start)
+                        .or_default()
+                        .push(LabelIncomingEdge {
+                            pred_label_start: prev_start,
+                            pred_end_pc: next_start,
+                            inline_prefix: Vec::new(),
+                            kind_priority: 1,
+                            flow_rank: 0,
+                        });
+                }
+            }
+        }
+
+        // 从入口 label 做前向 BFS，区分主线前向边与回跳环边/孤立草稿边
+        let mut label_dist_from_start: HashMap<usize, usize> = HashMap::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        label_dist_from_start.insert(entry_label_start, 0);
+        queue.push_back(entry_label_start);
+        while let Some(u) = queue.pop_front() {
+            let d = label_dist_from_start[&u];
+            if let Some(nexts) = forward_adj.get(&u) {
+                for &v in nexts {
+                    if !label_dist_from_start.contains_key(&v) {
+                        label_dist_from_start.insert(v, d + 1);
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+
+        let calc_flow_rank = |pred_dist: usize, target_dist: usize| -> u8 {
+            if pred_dist < target_dist {
+                0
+            } else if pred_dist == usize::MAX && target_dist == usize::MAX {
+                1
+            } else if pred_dist < usize::MAX {
+                2
+            } else {
+                3
+            }
+        };
+
+        for (&target_block, edges) in &mut incoming {
+            let target_dist = label_dist_from_start
+                .get(&target_block)
+                .copied()
+                .unwrap_or(usize::MAX);
+            for e in edges.iter_mut() {
+                let pred_dist = label_dist_from_start
+                    .get(&e.pred_label_start)
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                e.flow_rank = calc_flow_rank(pred_dist, target_dist);
+            }
+            edges.sort_by_key(|e| {
+                let pred_dist = label_dist_from_start
+                    .get(&e.pred_label_start)
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                (e.kind_priority, e.flow_rank, pred_dist, e.pred_end_pc)
+            });
+        }
+
+        self.label_flow_graph = LabelFlowGraph {
+            static_ops_len,
+            incoming,
+        };
     }
 
     fn rebuild_flowchart_graph(&mut self) {
@@ -1964,6 +2221,7 @@ impl GameVm {
         self.waiting_click = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.reset_extended_in_game_state();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
         self.pending_hide_transition = false;
@@ -2776,6 +3034,7 @@ impl GameVm {
         self.sync_skip_mode();
         self.scene.finish_transition();
         self.scene.clear_in_game_effects();
+        self.reset_extended_in_game_state();
         self.sync_script_canvas_view();
         self.pending_events.push(UiEvent::StopVideo);
         self.pending_events.push(UiEvent::StopCinematicVideo);
@@ -3004,7 +3263,9 @@ impl GameVm {
                 let (Ok(page), Ok(idx)) = (page_str.parse::<usize>(), idx_str.parse::<usize>()) else {
                     return;
                 };
-                let (cols, per_page) = if self.ui.is_sks_project {
+                let (cols, per_page) = if self.project_config.uses_pixel_ui() {
+                    (3usize, extended::EXTENDED_SLOTS_PER_PAGE)
+                } else if self.ui.is_sks_project {
                     (4usize, 24usize)
                 } else {
                     (3usize, 6usize)
@@ -3115,12 +3376,30 @@ impl GameVm {
                 }
             }
             UiCommand::SetSavePage(page) => {
-                self.ui.save_page = page.clamp(1, 10);
+                if self.project_config.uses_pixel_ui() {
+                    let p = page.clamp(1, extended::EXTENDED_MAX_NUMBERED_PAGES);
+                    self.ui.save_page = p;
+                    if let Some(ext) = self.ui.extended.as_mut() {
+                        ext.save_page_tab = p.to_string();
+                    }
+                } else {
+                    self.ui.save_page = page.clamp(1, 10);
+                }
                 self.refresh_save_slots();
             }
             UiCommand::SavePageDelta(delta) => {
-                let next = (self.ui.save_page as i32 + delta).clamp(1, 10) as usize;
-                self.ui.save_page = next;
+                if self.project_config.uses_pixel_ui() {
+                    let next = (self.ui.save_page as i32 + delta)
+                        .clamp(1, extended::EXTENDED_MAX_NUMBERED_PAGES as i32)
+                        as usize;
+                    self.ui.save_page = next;
+                    if let Some(ext) = self.ui.extended.as_mut() {
+                        ext.save_page_tab = next.to_string();
+                    }
+                } else {
+                    let next = (self.ui.save_page as i32 + delta).clamp(1, 10) as usize;
+                    self.ui.save_page = next;
+                }
                 self.refresh_save_slots();
             }
             UiCommand::RequestHistoryJump(idx) => {
@@ -3167,7 +3446,9 @@ impl GameVm {
                 }
             }
             UiCommand::ToggleMainMenuTheme => {
-                if self.ui.main_menu_theme_unlocked {
+                if self.project_config.lock_light_mode {
+                    self.ui.main_menu_theme_light = true;
+                } else if self.ui.main_menu_theme_unlocked {
                     self.ui.main_menu_theme_light = !self.ui.main_menu_theme_light;
                     let theme_str = if self.ui.main_menu_theme_light {
                         "light"
@@ -3362,6 +3643,7 @@ impl GameVm {
                     }
                 }
                 self.refresh_active_sks_say_language();
+                self.sync_extended_ui_state();
                 self.rebuild_flowchart_graph();
                 self.refresh_flowchart_view();
             }
@@ -3373,12 +3655,18 @@ impl GameVm {
                 self.persist_settings();
             }
             UiCommand::SetMenuDisplayMode(mode) => {
-                self.ui.settings.menu_display_mode = if mode.trim() == "windowed" {
-                    "windowed".into()
+                let norm = if mode.trim() == "windowed" {
+                    "windowed"
                 } else {
-                    "fullscreen".into()
+                    "fullscreen"
                 };
-                self.persist_settings();
+                self.ui.settings.menu_display_mode = norm.into();
+                if let Some(ext) = self.ui.extended.as_mut() {
+                    ext.settings.menu_display_mode = norm.into();
+                    self.persist_extended_settings();
+                } else {
+                    self.persist_settings();
+                }
             }
             UiCommand::SetAspectRatio(ratio) => {
                 let norm = match ratio.trim() {
@@ -3416,7 +3704,12 @@ impl GameVm {
             }
             UiCommand::SetShowFps(enabled) => {
                 self.ui.settings.show_fps = enabled;
-                self.persist_settings();
+                if let Some(ext) = self.ui.extended.as_mut() {
+                    ext.settings.show_fps_overlay = enabled;
+                    self.persist_extended_settings();
+                } else {
+                    self.persist_settings();
+                }
             }
             UiCommand::SetFileLogging(enabled) => {
                 let path = self.log_file_path();
@@ -3435,7 +3728,12 @@ impl GameVm {
                     self.show_toast("已关闭文件日志记录");
                 }
                 self.sync_dev_log_file_path();
-                self.persist_settings();
+                if let Some(ext) = self.ui.extended.as_mut() {
+                    ext.settings.windows_file_log = self.ui.settings.file_logging;
+                    self.persist_extended_settings();
+                } else {
+                    self.persist_settings();
+                }
             }
             UiCommand::SetCharVoice { character, value } => {
                 self.ui.settings.set_char_voice_volume(&character, value);
@@ -4159,6 +4457,27 @@ impl GameVm {
                     self.ui.gallery.char_pan = [0.0, 0.0];
                 }
             }
+            UiCommand::PopupConfirm => {
+                self.handle_extended_popup_confirm();
+            }
+            UiCommand::FullscreenTextAdvance => {
+                self.handle_extended_fullscreen_text_advance();
+            }
+            UiCommand::CanvasComplete => {
+                self.handle_extended_canvas_complete();
+            }
+            UiCommand::SetExtendedSetting { key, value } => {
+                self.handle_extended_set_setting(&key, &value);
+            }
+            UiCommand::TriggerPopupSfx => {
+                self.trigger_extended_popup_sfx();
+            }
+            UiCommand::SetSaveTab(tab) => {
+                self.handle_extended_set_save_tab(&tab);
+            }
+            UiCommand::TogglePlaybackLock => {
+                self.handle_extended_toggle_playback_lock();
+            }
             UiCommand::Custom { action, arg } => {
                 let norm_slot = |raw: &str, page: usize| -> String {
                     let s = raw.trim();
@@ -4427,6 +4746,35 @@ impl GameVm {
                     "gal_stickers_save_all" => {
                         self.gallery_save_all_stickers();
                     }
+                    "popup_confirm" => {
+                        self.handle_extended_popup_confirm();
+                    }
+                    "fullscreen_text_advance" => {
+                        self.handle_extended_fullscreen_text_advance();
+                    }
+                    "canvas_complete" => {
+                        self.handle_extended_canvas_complete();
+                    }
+                    "trigger_popup_sfx" => {
+                        self.trigger_extended_popup_sfx();
+                    }
+                    "set_extended_setting" | "extended_set_setting" => {
+                        if let Some(rest) = arg.as_deref() {
+                            if let Some((k, v)) = rest.split_once(':') {
+                                self.handle_extended_set_setting(k, v);
+                            } else if let Some((k, v)) = rest.split_once('=') {
+                                self.handle_extended_set_setting(k, v);
+                            }
+                        }
+                    }
+                    "save_tab" | "set_save_tab" => {
+                        if let Some(tab) = arg.as_deref() {
+                            self.handle_extended_set_save_tab(tab);
+                        }
+                    }
+                    "toggle_playback_lock" => {
+                        self.handle_extended_toggle_playback_lock();
+                    }
                     _ => {}
                 }
             }
@@ -4435,6 +4783,7 @@ impl GameVm {
 
     pub fn tick(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.1);
+        self.extended_rt.clock_secs += dt;
         self.tick_studio_splash(dt);
         self.sync_main_menu_bgm();
         let had_cinematic = self.scene.cinematic_video.is_some();
@@ -4542,6 +4891,11 @@ impl GameVm {
             return;
         }
 
+        // 处理扩展全屏文字演出（`stage.fullscreen_text`）时间轴与阻塞等待
+        if self.tick_extended_fullscreen_text(dt) {
+            return;
+        }
+
         // 处理 pause 计时器（非硬暂停在快进时跳过；按住 Ctrl/Command 快进连硬暂停也可快速越过）
         let skipping = self.is_skipping();
         if let Some((rem, hard)) = self.pause_timer.as_mut() {
@@ -4571,12 +4925,11 @@ impl GameVm {
             }
         }
 
-        // 打字机逐字推进（text_cps == 0 或 >= 200 表示瞬间显示；原生支持 SKS `[w=]` 停顿、`[pass]` 瞬显段与标点停顿）
+        // 打字机逐字推进（text_cps == 0 或 >= 200 表示瞬间显示；原生支持 SKS `[w=]` 停顿、`[pass]` 瞬显段、标点停顿与扩展播控）
         if !self.ui.dialogue.typewriter_done {
-            if self.ui.settings.text_cps <= 0.5
-                || self.ui.settings.text_cps >= 199.5
-                || self.is_skipping()
-            {
+            let (effective_cps, allow_instant, allow_punct_pause) =
+                self.extended_effective_typewriter_params();
+            if allow_instant || self.is_skipping() {
                 self.reveal_all_text();
             } else {
                 let mut effective_dt = dt;
@@ -4592,7 +4945,7 @@ impl GameVm {
                 if self.typewriter_wait_timer <= 0.0 {
                 let full_chars: Vec<char> = self.ui.dialogue.full_text.chars().collect();
                 let total = full_chars.len();
-                self.typewriter_accum += effective_dt * self.ui.settings.text_cps.max(5.0);
+                self.typewriter_accum += effective_dt * effective_cps;
                 let mut budget = self.typewriter_accum.floor() as usize;
                 let mut changed = false;
 
@@ -4640,7 +4993,7 @@ impl GameVm {
                             spent = budget;
                             break;
                         }
-                        if self.ui.settings.punctuation_pause && self.ui.dialogue.visible_chars < total {
+                        if allow_punct_pause && self.ui.dialogue.visible_chars < total {
                             let emitted = full_chars[self.ui.dialogue.visible_chars - 1];
                             let next_ch = full_chars[self.ui.dialogue.visible_chars];
                             let is_punct = matches!(
@@ -4697,16 +5050,24 @@ impl GameVm {
                     if self.ui.dialogue.visible_chars >= total {
                         self.ui.dialogue.typewriter_done = true;
                     }
+                    self.update_extended_mid_line_expression();
+                } else if self.ui.dialogue.visible_chars >= total {
+                    self.ui.dialogue.typewriter_done = true;
                 }
                 }
             }
         }
+
+        // 扩展运行时 `cinematic_auto` 900ms 演出自动推进
+        self.tick_extended_cinematic_auto(dt);
 
         // 自动前进模式
         if self.ui.dialogue.auto_mode
             && self.waiting_click
             && self.ui.dialogue.typewriter_done
             && self.ui.choices.is_empty()
+            && !self.is_extended_popup_active()
+            && !self.extended_blocks_regular_auto()
         {
             self.auto_timer += dt;
             if self.auto_timer >= self.ui.settings.auto_forward_time {
@@ -4717,7 +5078,7 @@ impl GameVm {
 
         // 快进模式：按住 Ctrl/Command 允许跳过未读与已读文本（对齐 CEF web_keyboard_skip_unseen_enabled）；
         // 切换式快进尊重“跳过未读”设置。
-        if self.is_skipping() && self.ui.choices.is_empty() {
+        if self.is_skipping() && self.ui.choices.is_empty() && !self.is_extended_popup_active() {
             let can_skip =
                 self.hold_skip_mode || self.ui.settings.skip_unseen || self.ui.dialogue.is_read;
             if can_skip {
@@ -4785,6 +5146,13 @@ impl GameVm {
             self.step_until_wait();
             return;
         }
+        if self.extended_rt.waiting_fullscreen_text {
+            self.complete_extended_fullscreen_text_wait();
+            return;
+        }
+        if self.is_extended_popup_active() {
+            return;
+        }
         if let Some((_, hard)) = self.pause_timer {
             if !hard {
                 self.pause_timer = None;
@@ -4822,6 +5190,7 @@ impl GameVm {
         if let Some(last) = self.ui.dialogue.nvl_entries.last_mut() {
             last.visible_chars = total;
         }
+        self.update_extended_mid_line_expression();
     }
 
     fn truncate_history_to(&mut self, len: usize) {
@@ -4864,6 +5233,7 @@ impl GameVm {
         self.waiting_click = true;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.restore_extended_state_after_load_or_rollback();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
         self.pending_hide_transition = false;
@@ -4906,16 +5276,7 @@ impl GameVm {
         }) = self.ops.get(menu_pc)
         {
             let mut ctx = self.eval_ctx();
-            let visible_items: Vec<_> = items
-                .iter()
-                .filter(|it| {
-                    it.condition
-                        .as_ref()
-                        .and_then(|c| eval_expr(c, &mut ctx).ok())
-                        .map(|v| v.is_truthy())
-                        .unwrap_or(true)
-                })
-                .collect();
+            let visible_items = self.filter_visible_menu_items(items, &mut ctx);
             visible_items.get(idx).map(|it| it.body.clone())
         } else {
             None
@@ -5323,6 +5684,7 @@ impl GameVm {
                 self.ui.dialogue.typewriter_done = clean_text.is_empty();
                 self.ui.dialogue.is_read = is_read;
                 self.typewriter_accum = 0.0;
+                self.typewriter_wait_timer = 0.0;
                 self.auto_timer = 0.0;
 
                 if let Some(mode) = self.ui.dialogue.nvl_mode.clone() {
@@ -5419,6 +5781,14 @@ impl GameVm {
                 true
             }
             Stmt::Menu { items, caption, .. } => {
+                if self.try_intercept_extended_menu(items) {
+                    if let Some(flow_id) =
+                        self.flowchart_graph.node_for_pc(exec_pc).map(str::to_string)
+                    {
+                        self.unlock_and_autosave_flowchart_node(&flow_id, exec_pc, true);
+                    }
+                    return true;
+                }
                 if let Some((who, text)) = caption {
                     let (speaker, _) = self.resolve_speaker(who.as_deref());
                     let loc = self.localize_text(text);
@@ -5434,23 +5804,18 @@ impl GameVm {
                     self.ui.dialogue.rich_text = clean;
                     self.reveal_all_text();
                 }
-                self.ui.choices = items
-                    .iter()
-                    .filter(|it| {
-                        it.condition
-                            .as_ref()
-                            .and_then(|c| eval_expr(c, &mut ctx).ok())
-                            .map(|v| v.is_truthy())
-                            .unwrap_or(true)
-                    })
-                    .enumerate()
-                    .map(|(i, it)| {
+                let visible_items: Vec<String> = self
+                    .filter_visible_menu_items(items, &mut ctx)
+                    .into_iter()
+                    .map(|it| {
                         let loc = self.localize_text(&it.caption);
-                        ChoiceItem {
-                            index: i,
-                            caption: strip_renpy_text_tags(&clean_rich_text(&loc)),
-                        }
+                        strip_renpy_text_tags(&clean_rich_text(&loc))
                     })
+                    .collect();
+                self.ui.choices = visible_items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, caption)| ChoiceItem { index: i, caption })
                     .collect();
                 if let Some(flow_id) = self.flowchart_graph.node_for_pc(exec_pc).map(str::to_string)
                 {
@@ -5576,6 +5941,7 @@ impl GameVm {
                 if let Some(fx_str) = fx.as_deref() {
                     self.scene.apply_sks_fx(fx_str);
                 }
+                self.sync_extended_ui_state();
                 let mut wait_trans = false;
                 if self.is_skipping() || self.after_rollback {
                     self.scene.clear_pending_transition_snapshot();
@@ -5602,19 +5968,25 @@ impl GameVm {
                     self.scene.clear_pending_transition_snapshot();
                 } else {
                     let default_kind = if prev_is_cg && new_is_cg {
-                        TransitionKind::Dissolve { duration: 0.8 }
+                        Some(TransitionKind::Dissolve { duration: 0.8 })
+                    } else if self.scene.default_transition.is_some() {
+                        self.scene.resolve_default_scene_transition()
                     } else {
-                        TransitionKind::Fade {
+                        Some(TransitionKind::Fade {
                             out_time: 0.4,
                             hold_time: 0.0,
                             in_time: 0.4,
                             color: [0.0, 0.0, 0.0, 1.0],
-                        }
+                        })
                     };
-                    if self.scene.trigger_transition(default_kind) {
-                        self.ui.dialogue.visible = false;
-                        self.waiting_transition = true;
-                        wait_trans = true;
+                    if let Some(kind) = default_kind {
+                        if self.scene.trigger_transition(kind) {
+                            self.ui.dialogue.visible = false;
+                            self.waiting_transition = true;
+                            wait_trans = true;
+                        } else {
+                            self.scene.clear_pending_transition_snapshot();
+                        }
                     } else {
                         self.scene.clear_pending_transition_snapshot();
                     }
@@ -5726,8 +6098,21 @@ impl GameVm {
                 character,
                 immediate,
             } => {
+                let canvas_matched = self
+                    .scene
+                    .active_canvas
+                    .as_ref()
+                    .is_some_and(|c| c.id.eq_ignore_ascii_case(character.trim()));
                 self.scene
                     .apply_sks_hide(character, *immediate, &self.catalog);
+                if canvas_matched {
+                    self.scene.clear_script_canvas();
+                    self.waiting_canvas = false;
+                    self.sync_script_canvas_view();
+                } else if self.scene.active_canvas.is_none() && self.ui.script_canvas.is_some() {
+                    self.waiting_canvas = false;
+                    self.sync_script_canvas_view();
+                }
                 self.scene.clear_pending_transition_snapshot();
                 false
             }
@@ -5809,115 +6194,13 @@ impl GameVm {
                 false
             }
             Stmt::SksApiCall { name, params } => {
-                let lower = name.to_ascii_lowercase();
-                if lower == "canvas.play" || lower.ends_with(".canvas.play") {
-                    let parse_bool = |v: &str| {
-                        matches!(
-                            v.trim().to_ascii_lowercase().as_str(),
-                            "true" | "1" | "yes" | "on"
-                        )
-                    };
-                    let id = params
-                        .iter()
-                        .find(|(k, _)| {
-                            matches!(
-                                k.to_ascii_lowercase().as_str(),
-                                "id" | "canvas" | "name"
-                            )
-                        })
-                        .map(|(_, v)| v.clone())
-                        .or_else(|| {
-                            params
-                                .iter()
-                                .find(|(k, v)| {
-                                    v == "true"
-                                        && !matches!(
-                                            k.to_ascii_lowercase().as_str(),
-                                            "wait"
-                                                | "blocking"
-                                                | "clear"
-                                                | "clear_on_end"
-                                                | "auto_clear"
-                                                | "keep"
-                                        )
-                                })
-                                .map(|(k, _)| k.clone())
-                        })
-                        .unwrap_or_default();
-                    let duration = params
-                        .iter()
-                        .find(|(k, _)| {
-                            matches!(
-                                k.to_ascii_lowercase().as_str(),
-                                "duration" | "time" | "seconds"
-                            )
-                        })
-                        .and_then(|(_, v)| v.trim().parse::<f32>().ok())
-                        .unwrap_or(0.0)
-                        .max(0.0);
-                    let wait = params
-                        .iter()
-                        .find(|(k, _)| {
-                            matches!(k.to_ascii_lowercase().as_str(), "wait" | "blocking")
-                        })
-                        .map(|(_, v)| parse_bool(v))
-                        .unwrap_or(false);
-                    let clear_on_end = params
-                        .iter()
-                        .find(|(k, _)| {
-                            matches!(
-                                k.to_ascii_lowercase().as_str(),
-                                "clear" | "clear_on_end" | "auto_clear"
-                            )
-                        })
-                        .map(|(_, v)| parse_bool(v))
-                        .or_else(|| {
-                            params
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("keep"))
-                                .map(|(_, v)| !parse_bool(v))
-                        })
-                        .unwrap_or(duration > 0.0);
-
-                    if !id.trim().is_empty() {
-                        if self.is_skipping() && wait {
-                            if clear_on_end {
-                                self.scene.clear_script_canvas();
-                            } else {
-                                self.scene.start_script_canvas(&id, duration, false, false);
-                                self.scene.finish_script_canvas();
-                            }
-                            self.waiting_canvas = false;
-                            self.sync_script_canvas_view();
-                            return false;
-                        }
-                        let should_wait = wait && duration > 0.0;
-                        self.scene.start_script_canvas(
-                            &id,
-                            duration,
-                            should_wait,
-                            clear_on_end,
-                        );
-                        self.sync_script_canvas_view();
-                        if should_wait {
-                            self.ui.dialogue.visible = false;
-                            self.waiting_canvas = true;
-                            return true;
-                        }
-                    }
-                    return false;
+                if let Some(should_wait) = self.try_exec_extended_api_call(name, params) {
+                    return should_wait;
                 }
-                if lower == "canvas.clear"
-                    || lower == "canvas.stop"
-                    || lower == "canvas.hide"
-                    || lower.ends_with(".canvas.clear")
-                    || lower.ends_with(".canvas.stop")
-                {
-                    self.scene.clear_script_canvas();
-                    self.waiting_canvas = false;
-                    self.sync_script_canvas_view();
-                    return false;
-                }
+                let lower = extended::resolve_script_api_name(
+                    &self.project_config.script_extensions,
+                    name,
+                );
                 if lower.contains("achievement") {
                     let ach_id = params
                         .iter()
@@ -6019,7 +6302,7 @@ impl GameVm {
                         }
                     }
                 }
-                // 旁白尾随角色控制：`"..." aru normal [an ...]`
+                // 旁白尾随角色控制：`"..." heroine normal [an ...]`
                 if let Some(ref tc) = s.tail_character {
                     self.scene.apply_sks_show(
                         tc,
@@ -6062,6 +6345,24 @@ impl GameVm {
                     &self.ui.dialogue.speaker,
                     &self.ui.speaker_styles,
                 );
+                let dialogue_tags = if !s.dialogue_tags.is_empty() {
+                    s.dialogue_tags.clone()
+                } else if let Some(t) = s.dialogue_tag.as_ref().filter(|x| !x.trim().is_empty()) {
+                    vec![t.clone()]
+                } else {
+                    Vec::new()
+                };
+                let (playback_mode, protagonist_expr, protagonist_secondary_expr) =
+                    extended::resolve_dialogue_playback_and_expression(
+                        &self.project_config.dialogue_ext,
+                        &self.ui.dialogue.speaker_id,
+                        &dialogue_tags,
+                    );
+                self.ui.dialogue.dialogue_tags = dialogue_tags;
+                self.ui.dialogue.playback_mode = playback_mode;
+                self.ui.dialogue.protagonist_expression = protagonist_expr;
+                self.ui.dialogue.protagonist_secondary_expression = protagonist_secondary_expr;
+                self.extended_rt.cinematic_auto_timer = 0.0;
                 self.ui.dialogue.speaker_color = speaker_color.clone();
                 self.ui.dialogue.full_text = clean_text.clone();
                 self.ui.dialogue.rich_text = rich_text.clone();
@@ -6070,10 +6371,12 @@ impl GameVm {
                 self.ui.dialogue.typewriter_done = clean_text.is_empty();
                 self.ui.dialogue.is_read = is_read;
                 self.typewriter_accum = 0.0;
+                self.typewriter_wait_timer = 0.0;
                 self.typewriter_waits = waits;
                 self.typewriter_instant_ranges = instant_ranges;
                 self.active_sks_say = Some(s.clone());
                 self.auto_timer = 0.0;
+                self.sync_extended_ui_state();
 
                 if let Some(mode) = self.ui.dialogue.nvl_mode.clone() {
                     let is_single = matches!(mode.as_str(), "nvl3" | "nvl4" | "nvl5");
@@ -6538,7 +6841,11 @@ impl GameVm {
                 &self.ui.dialogue.speaker,
                 &self.ui.dialogue.full_text,
             ),
-            timestamp: save::now_timestamp_string(),
+            timestamp: if self.project_config.save_timestamp_format.as_deref() == Some("ymd_hm") {
+                save::now_ymd_hm_timestamp_string()
+            } else {
+                save::now_timestamp_string()
+            },
             vars: self.vars.clone(),
             scene: self.scene.clone(),
             current_music: self.current_music_spec.clone(),
@@ -6588,7 +6895,18 @@ impl GameVm {
             LoadedSave::Legacy(legacy) => Err(legacy),
         };
         match native_or_legacy {
-            Ok(snap) => {
+            Ok(mut snap) => {
+                if !self
+                    .project_config
+                    .legacy_save
+                    .scene_slot_migrations
+                    .is_empty()
+                {
+                    extended::prepare_snapshot_for_load(
+                        &mut snap,
+                        &self.project_config.legacy_save.scene_slot_migrations,
+                    );
+                }
                 let target_pc = self
                     .node_id_to_pc
                     .get(&snap.node_id)
@@ -6690,6 +7008,7 @@ impl GameVm {
                     self.audio.stop(AudioChannel::Music, 0.2);
                     self.current_music_spec = None;
                 }
+                self.restore_extended_state_after_load_or_rollback();
                 self.sync_script_canvas_view();
                 self.step_until_wait();
                 Ok(())
@@ -6729,6 +7048,10 @@ impl GameVm {
     }
 
     pub fn refresh_save_slots(&mut self) {
+        if self.project_config.uses_pixel_ui() {
+            self.refresh_extended_save_slots();
+            return;
+        }
         let slots_per_page = if self.ui.is_sks_project { 24 } else { 6 };
         let mut slots = save::list_page_slots_cached(
             self.save_storage.as_ref(),
@@ -6804,6 +7127,7 @@ impl GameVm {
                 progress,
             }
         });
+        self.sync_extended_ui_state();
     }
 
     fn character_voice_scale(&self, speaker_id: Option<&str>, speaker_name: &str) -> f32 {
@@ -7630,27 +7954,35 @@ impl GameVm {
     }
 
     /// 直接跳转到指定 `label` 并推进到首句等待点（供调试器与工作台导航使用）。
+    /// 跳转前同样沿控制流前驱静默重建舞台与上下文，避免无前导 `scene` 的标签黑屏或残留无关旧场。
     pub fn jump_to_label(&mut self, label: &str) -> bool {
         let Some(&target_pc) = self.labels.get(label) else {
             return false;
         };
         self.ensure_in_game_stage();
+        self.ui.splash = None;
+        self.main_menu_bgm_active = false;
+        self.gallery_media_started = false;
         self.call_stack.clear();
         self.waiting_click = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.reset_extended_in_game_state();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
         self.pending_hide_transition = false;
         self.pending_post_transition_pause = None;
         self.clear_sks_line_timers();
         self.pause_timer = None;
+        self.toggle_skip_mode = false;
+        self.ui.dialogue.auto_mode = false;
+        self.sync_skip_mode();
         self.ui.choices.clear();
         self.ui.dialogue.visible = false;
-        self.ui.dialogue.nvl_entries.clear();
-        self.ui.dialogue.nvl_mode = None;
-        self.ui.dialogue.nvl_expected_lines.clear();
-        self.ui.dialogue.nvl_expected_line_count = 0;
+        self.audio.stop(AudioChannel::Voice, 0.0);
+
+        self.rebuild_story_state_up_to(target_pc, true, true);
+
         self.pc = target_pc;
         self.after_rollback = true;
         self.step_until_wait();
@@ -7687,6 +8019,7 @@ impl GameVm {
         self.waiting_click = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.reset_extended_in_game_state();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
         self.pending_hide_transition = false;
@@ -7874,6 +8207,7 @@ impl GameVm {
         self.waiting_click = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.restore_extended_state_after_load_or_rollback();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
         self.pending_hide_transition = false;
@@ -8070,7 +8404,11 @@ impl GameVm {
                                         if *after_else > target_pc
                                 )
                             });
-                        if target_in_else {
+                        // 若 if 分支必然以 Jump/Return 退出（无法落到分支之后），则能够到达 t 之后的执行路径必然跳过了该 if 分支
+                        let if_branch_always_exits = t > idx + 1
+                            && matches!(self.ops.get(t - 1), Some(FlatOp::JumpUncond { .. }))
+                            && !block_can_fall_through(&self.ops, idx + 1, t - 1);
+                        if target_in_else || if_branch_always_exits {
                             idx = t;
                         } else {
                             let mut ctx = self.eval_ctx();
@@ -8093,7 +8431,171 @@ impl GameVm {
         out
     }
 
-    /// 从当前 `label` 开头完整静默重放剧情状态至 `target_pc` 之前：
+    fn replay_step_is_master_scene(&self, step: &ReplayStep) -> bool {
+        match step {
+            ReplayStep::Op(pc) => matches!(
+                self.ops.get(*pc),
+                Some(FlatOp::Node { stmt, .. }) if is_master_scene_stmt(stmt)
+            ),
+            ReplayStep::Inline(stmt) => is_master_scene_stmt(stmt),
+        }
+    }
+
+    fn edge_segment_has_master_scene(&self, edge: &LabelIncomingEdge) -> bool {
+        if edge.inline_prefix.iter().any(is_master_scene_stmt) {
+            return true;
+        }
+        self.resolve_replay_path(edge.pred_label_start, edge.pred_end_pc)
+            .into_iter()
+            .any(|pc| {
+                matches!(
+                    self.ops.get(pc),
+                    Some(FlatOp::Node { stmt, .. }) if is_master_scene_stmt(stmt)
+                )
+            })
+    }
+
+    /// 沿预计算的跨脚本/跨 `label` 前驱图做广度优先回溯，寻找包含主图层 `scene` 的最短、最高优先级前驱链。
+    /// 返回 `(找到 scene 的前驱链, 若无任何上游 scene 时的首个可达前驱链兜底)`。
+    fn resolve_upstream_chain_for_scene(
+        &self,
+        target_label_start: usize,
+        max_kind_priority: u8,
+        max_flow_rank: u8,
+    ) -> (Option<Vec<LabelIncomingEdge>>, Option<Vec<LabelIncomingEdge>>) {
+        const MAX_HOPS: usize = 32;
+        const MAX_EXPANDED: usize = 256;
+
+        let mut expanded: HashSet<usize> = HashSet::new();
+        expanded.insert(target_label_start);
+        let mut queue: VecDeque<(usize, Vec<LabelIncomingEdge>)> = VecDeque::new();
+        queue.push_back((target_label_start, Vec::new()));
+        let mut fallback_chain: Option<Vec<LabelIncomingEdge>> = None;
+
+        while let Some((curr_label, chain)) = queue.pop_front() {
+            let Some(edges) = self.label_flow_graph.incoming.get(&curr_label) else {
+                continue;
+            };
+            for edge in edges {
+                if edge.kind_priority > max_kind_priority || edge.flow_rank > max_flow_rank {
+                    continue;
+                }
+                if edge.pred_label_start == target_label_start
+                    || chain
+                        .iter()
+                        .any(|e| e.pred_label_start == edge.pred_label_start)
+                {
+                    continue;
+                }
+                let mut next_chain = chain.clone();
+                next_chain.push(edge.clone());
+
+                if self.edge_segment_has_master_scene(edge) {
+                    return (Some(next_chain), fallback_chain);
+                }
+
+                if fallback_chain.is_none() {
+                    fallback_chain = Some(next_chain.clone());
+                }
+
+                if next_chain.len() < MAX_HOPS
+                    && expanded.len() < MAX_EXPANDED
+                    && expanded.insert(edge.pred_label_start)
+                {
+                    queue.push_back((edge.pred_label_start, next_chain));
+                }
+            }
+        }
+
+        (None, fallback_chain)
+    }
+
+    /// 构建到达 `target_pc` 之前的完整按时间顺序排列的重放步骤序列：
+    /// 若当前 `label` 内在所需锚点之前缺少主图层 `scene`，自动沿跨脚本/跨 `label` 前驱边回溯拼接上游路径。
+    fn resolve_full_replay_path(
+        &self,
+        target_pc: usize,
+        rebuild_rollback_history: bool,
+    ) -> Vec<ReplayStep> {
+        let label_start = self.label_start_pc_for(target_pc);
+        let local_steps: Vec<ReplayStep> = self
+            .resolve_replay_path(label_start, target_pc)
+            .into_iter()
+            .map(ReplayStep::Op)
+            .collect();
+
+        let local_say_steps: Vec<usize> = local_steps
+            .iter()
+            .enumerate()
+            .filter_map(|(step_idx, step)| match step {
+                ReplayStep::Op(pc)
+                    if matches!(
+                        self.ops.get(*pc),
+                        Some(FlatOp::Node {
+                            stmt: Stmt::Say { .. } | Stmt::SksSay(_),
+                            ..
+                        })
+                    ) =>
+                {
+                    Some(step_idx)
+                }
+                _ => None,
+            })
+            .collect();
+
+        let has_local_scene_for_anchor = if rebuild_rollback_history && !local_say_steps.is_empty()
+        {
+            let keep = local_say_steps.len().saturating_sub(16);
+            let needed_anchor = local_say_steps[keep];
+            local_steps[..=needed_anchor]
+                .iter()
+                .any(|s| self.replay_step_is_master_scene(s))
+        } else {
+            local_steps
+                .iter()
+                .any(|s| self.replay_step_is_master_scene(s))
+        };
+
+        if has_local_scene_for_anchor || self.label_flow_graph.static_ops_len == 0 {
+            return local_steps;
+        }
+
+        let (scene_fwd, fallback_fwd) = self.resolve_upstream_chain_for_scene(label_start, 0, 1);
+        let chosen_chain = if let Some(chain) = scene_fwd {
+            Some(chain)
+        } else {
+            let (scene_any_p0, fallback_p0) =
+                self.resolve_upstream_chain_for_scene(label_start, 0, 3);
+            if let Some(chain) = scene_any_p0 {
+                Some(chain)
+            } else {
+                let (scene_p1, fallback_p1) =
+                    self.resolve_upstream_chain_for_scene(label_start, 1, 3);
+                scene_p1
+                    .or(fallback_fwd)
+                    .or(fallback_p0)
+                    .or(fallback_p1)
+            }
+        };
+
+        let Some(chain) = chosen_chain else {
+            return local_steps;
+        };
+
+        let mut full_path = Vec::new();
+        for edge in chain.iter().rev() {
+            for pc in self.resolve_replay_path(edge.pred_label_start, edge.pred_end_pc) {
+                full_path.push(ReplayStep::Op(pc));
+            }
+            for stmt in &edge.inline_prefix {
+                full_path.push(ReplayStep::Inline(stmt.clone()));
+            }
+        }
+        full_path.extend(local_steps);
+        full_path
+    }
+
+    /// 沿当前 `label`（并在缺少前置 `scene` 时自动跨脚本/跨 `label` 回溯上游前驱）完整静默重放剧情状态至 `target_pc` 之前：
     /// 包含舞台（`scene`/`show`/`hide`/`show layer`）、NVL 模式及前序条目与预扫描行表、
     /// `squint` / 服饰特写 / 后期影片、变量赋值、当前 BGM（曲目一致时不中断重播）、
     /// 紧邻前置 `voice`，并在 `rebuild_rollback_history` 为真时重建最近 16 句连贯回滚栈。
@@ -8119,70 +8621,74 @@ impl GameVm {
         self.scene.outfit_panel = None;
         self.scene.cinematic_video = None;
 
-        let label_start = self.label_start_pc_for(target_pc);
-        let path = self.resolve_replay_path(label_start, target_pc);
+        let path = self.resolve_full_replay_path(target_pc, rebuild_rollback_history);
 
-        // 统计路径内最近 16 条 Say/SksSay 的起始 PC（用于构建连贯回滚栈）以及对应的最近 `scene` 锚点
-        let say_pcs: Vec<usize> = path
+        // 统计路径内最近 16 条 Say/SksSay 在 `path` 中的步骤序号（注意跨脚本时 PC 不单调，必须按步骤序号比较）
+        let say_steps: Vec<usize> = path
             .iter()
-            .copied()
-            .filter(|&idx| {
-                matches!(
-                    self.ops.get(idx),
-                    Some(FlatOp::Node {
-                        stmt: Stmt::Say { .. } | Stmt::SksSay(_),
-                        ..
-                    })
-                )
+            .enumerate()
+            .filter_map(|(step_idx, step)| match step {
+                ReplayStep::Op(pc)
+                    if matches!(
+                        self.ops.get(*pc),
+                        Some(FlatOp::Node {
+                            stmt: Stmt::Say { .. } | Stmt::SksSay(_),
+                            ..
+                        })
+                    ) =>
+                {
+                    Some(step_idx)
+                }
+                _ => None,
             })
             .collect();
-        let rb_first_say = if rebuild_rollback_history && !say_pcs.is_empty() {
-            let keep = say_pcs.len().saturating_sub(16);
-            say_pcs[keep]
+        let rb_first_say_step = if rebuild_rollback_history && !say_steps.is_empty() {
+            let keep = say_steps.len().saturating_sub(16);
+            say_steps[keep]
         } else {
-            target_pc
+            path.len()
         };
 
-        let mut last_scene_pc: Option<usize> = None;
-        let mut stage_anchor: Option<usize> = None;
-        for &idx in &path {
-            if matches!(
-                self.ops.get(idx),
-                Some(FlatOp::Node {
-                    stmt: Stmt::Scene { .. } | Stmt::SksScene { .. },
-                    ..
-                })
-            ) {
-                last_scene_pc = Some(idx);
-                if idx <= rb_first_say {
-                    stage_anchor = Some(idx);
+        let mut last_scene_step: Option<usize> = None;
+        let mut stage_anchor_step: Option<usize> = None;
+        for (step_idx, step) in path.iter().enumerate() {
+            if self.replay_step_is_master_scene(step) {
+                last_scene_step = Some(step_idx);
+                if step_idx <= rb_first_say_step {
+                    stage_anchor_step = Some(step_idx);
                 }
             }
         }
-        let stage_replay_from = if let Some(anchor) = stage_anchor.or(last_scene_pc) {
+        if clear_if_no_scene {
+            self.reset_scene_with_aliases(SceneState::default());
+            self.scene.mouse_parallax_enabled = self.ui.settings.mouse_parallax;
+        }
+        let stage_replay_from_step = if let Some(anchor) = stage_anchor_step.or(last_scene_step) {
             anchor
         } else {
-            if clear_if_no_scene {
-                self.reset_scene_with_aliases(SceneState::default());
-                self.scene.mouse_parallax_enabled = self.ui.settings.mouse_parallax;
-            }
-            label_start.max(target_pc.saturating_sub(64))
+            path.len().saturating_sub(64)
         };
 
         let mut desired_music: Option<(String, bool)> = None;
         let mut desired_queue_music: Option<(String, bool)> = None;
         let mut rebuilt_rollbacks: Vec<RollbackSnapshot> = Vec::new();
 
-        for idx in path {
-            let Some(FlatOp::Node { stmt, .. }) = self.ops.get(idx).cloned() else {
-                continue;
+        for (step_idx, step) in path.into_iter().enumerate() {
+            let (step_pc, stmt) = match step {
+                ReplayStep::Op(pc) => {
+                    let Some(FlatOp::Node { stmt, .. }) = self.ops.get(pc).cloned() else {
+                        continue;
+                    };
+                    (Some(pc), stmt)
+                }
+                ReplayStep::Inline(stmt) => (None, stmt),
             };
             match stmt {
                 Stmt::Scene {
                     imspec, layer, atl, ..
                 } => {
                     self.scene.squint_overlay = None;
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         let mut ctx = self.eval_ctx();
                         self.scene.apply_scene(
                             imspec.as_ref(),
@@ -8195,7 +8701,7 @@ impl GameVm {
                     }
                 }
                 Stmt::Show { imspec, atl, .. } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         let mut ctx = self.eval_ctx();
                         self.scene
                             .apply_show(&imspec, &atl, &self.catalog, &mut ctx);
@@ -8203,14 +8709,14 @@ impl GameVm {
                     }
                 }
                 Stmt::ShowLayer { layer, at, atl } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         let mut ctx = self.eval_ctx();
                         self.scene
                             .apply_show_layer(&layer, &at, &atl, &self.catalog, &mut ctx);
                     }
                 }
                 Stmt::Hide { name, layer, .. } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         self.scene.apply_hide(&name, layer.as_deref());
                         self.scene.clear_pending_transition_snapshot();
                     }
@@ -8281,7 +8787,9 @@ impl GameVm {
                     } else {
                         self.ui.dialogue.nvl_mode = Some(mode.clone());
                         self.ui.dialogue.nvl_entries.clear();
-                        let expected = self.scan_nvl_block_expected_lines(idx + 1, &mode);
+                        let expected = step_pc
+                            .map(|pc| self.scan_nvl_block_expected_lines(pc + 1, &mode))
+                            .unwrap_or_default();
                         self.ui.dialogue.nvl_expected_line_count = expected.len();
                         self.ui.dialogue.nvl_expected_lines = expected;
                     }
@@ -8560,7 +9068,10 @@ impl GameVm {
                         });
                     }
 
-                    if rebuild_rollback_history && idx >= rb_first_say {
+                    if rebuild_rollback_history
+                        && step_idx >= rb_first_say_step
+                        && let Some(pc) = step_pc
+                    {
                         let mut rb_dialogue = self.ui.dialogue.clone();
                         let total_chars = display_full.chars().count();
                         rb_dialogue.visible = true;
@@ -8578,7 +9089,7 @@ impl GameVm {
                             last.visible_chars = last.text.chars().count();
                         }
                         rebuilt_rollbacks.push(RollbackSnapshot {
-                            pc: idx + 1,
+                            pc: pc + 1,
                             call_stack: self.call_stack.clone(),
                             vars: self.vars.clone(),
                             scene: self.settled_scene_for_snapshot(),
@@ -8597,7 +9108,7 @@ impl GameVm {
                     ..
                 } => {
                     self.scene.squint_overlay = None;
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         let mut ctx = self.eval_ctx();
                         self.scene.apply_sks_scene(
                             &background,
@@ -8621,7 +9132,7 @@ impl GameVm {
                     animation,
                     repeat_count,
                 } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         let mut ctx = self.eval_ctx();
                         self.scene.apply_sks_show(
                             &character,
@@ -8645,7 +9156,7 @@ impl GameVm {
                     repeat_count,
                     ..
                 } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         let mut ctx = self.eval_ctx();
                         self.scene.apply_sks_cg(
                             &character,
@@ -8664,15 +9175,29 @@ impl GameVm {
                     character,
                     immediate,
                 } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         self.scene
                             .apply_sks_hide(&character, immediate, &self.catalog);
+                        self.sync_script_canvas_view();
                         self.scene.clear_pending_transition_snapshot();
                     }
                 }
                 Stmt::SksFx { filter } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         self.scene.apply_sks_fx(&filter);
+                    }
+                }
+                Stmt::SksApiCall { name, params } => {
+                    let canonical = extended::resolve_script_api_name(
+                        &self.project_config.script_extensions,
+                        &name,
+                    );
+                    if extended::is_replayable_state_api(&canonical) {
+                        let _ = self.try_exec_extended_api_call(&name, &params);
+                    } else if step_idx >= stage_replay_from_step
+                        && extended::is_replayable_stage_api(&canonical)
+                    {
+                        let _ = self.try_exec_extended_api_call(&name, &params);
                     }
                 }
                 Stmt::SksAnime {
@@ -8682,18 +9207,18 @@ impl GameVm {
                     timer,
                     ..
                 } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         self.scene
                             .apply_sks_anime(&name, looping, keep, timer, &self.catalog);
                     }
                 }
                 Stmt::SksStopAnime => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         self.scene.stop_sks_anime();
                     }
                 }
                 Stmt::SksCanvas { id } => {
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         self.scene.apply_sks_canvas(id.as_deref());
                         self.sync_script_canvas_view();
                     }
@@ -8712,7 +9237,7 @@ impl GameVm {
                     }
                     self.pending_voice = None;
                     self.voice_sustain = false;
-                    if idx >= stage_replay_from {
+                    if step_idx >= stage_replay_from_step {
                         let mut ctx = self.eval_ctx();
                         if let Some(ref ch) = s.character {
                             let has_update = s.pose.is_some()
@@ -8776,7 +9301,10 @@ impl GameVm {
                             is_current: false,
                         });
                     }
-                    if rebuild_rollback_history && idx >= rb_first_say {
+                    if rebuild_rollback_history
+                        && step_idx >= rb_first_say_step
+                        && let Some(pc) = step_pc
+                    {
                         let mut rb_dialogue = self.ui.dialogue.clone();
                         let total_chars = clean_text.chars().count();
                         rb_dialogue.visible = true;
@@ -8794,7 +9322,7 @@ impl GameVm {
                             last.visible_chars = last.text.chars().count();
                         }
                         rebuilt_rollbacks.push(RollbackSnapshot {
-                            pc: idx + 1,
+                            pc: pc + 1,
                             call_stack: self.call_stack.clone(),
                             vars: self.vars.clone(),
                             scene: self.settled_scene_for_snapshot(),
@@ -9743,6 +10271,153 @@ fn format_history_time_label(recorded_secs: u64, now_secs: u64) -> String {
         Some(dt) => dt.format("%-m/%-d %-H:%M").to_string(),
         None => "刚刚".to_string(),
     }
+}
+
+fn is_master_scene_stmt(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::SksScene { .. } => true,
+        Stmt::Scene { imspec, layer, .. } => {
+            let eff_layer = layer
+                .as_deref()
+                .or_else(|| imspec.as_ref().and_then(|s| s.onlayer.as_deref()))
+                .unwrap_or("master");
+            eff_layer == "master"
+        }
+        _ => false,
+    }
+}
+
+fn collect_menu_branch_targets(
+    nodes: &[Node],
+    prefix: &mut Vec<Stmt>,
+    out: &mut Vec<(String, Vec<Stmt>)>,
+) {
+    let base_len = prefix.len();
+    for node in nodes {
+        match &node.stmt {
+            Stmt::Jump {
+                target,
+                expression: false,
+            } => {
+                out.push((target.clone(), prefix.clone()));
+                break;
+            }
+            Stmt::Call {
+                target,
+                expression: false,
+            } => {
+                out.push((target.clone(), prefix.clone()));
+            }
+            Stmt::Return { .. } => {
+                break;
+            }
+            Stmt::If { branches } => {
+                for (_, body) in branches {
+                    collect_menu_branch_targets(body, prefix, out);
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_menu_branch_targets(body, prefix, out);
+            }
+            Stmt::Menu { items, .. } => {
+                for sub in items {
+                    collect_menu_branch_targets(&sub.body, prefix, out);
+                }
+            }
+            other => {
+                prefix.push(other.clone());
+            }
+        }
+    }
+    prefix.truncate(base_len);
+}
+
+fn menu_branch_always_terminates(nodes: &[Node]) -> bool {
+    for node in nodes {
+        match &node.stmt {
+            Stmt::Jump { .. } | Stmt::Return { .. } => return true,
+            Stmt::If { branches } => {
+                let has_else = branches.iter().any(|(cond, _)| cond.is_none());
+                if has_else
+                    && branches
+                        .iter()
+                        .all(|(_, body)| menu_branch_always_terminates(body))
+                {
+                    return true;
+                }
+            }
+            Stmt::Menu { items, .. } => {
+                if !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|it| menu_branch_always_terminates(&it.body))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_can_fall_through(ops: &[FlatOp], block_start: usize, block_end: usize) -> bool {
+    if block_start >= block_end || block_end > ops.len() {
+        return false;
+    }
+    let len = block_end - block_start;
+    let mut visited = vec![false; len];
+    let mut stack = vec![block_start];
+    while let Some(pc) = stack.pop() {
+        if pc == block_end {
+            return true;
+        }
+        if pc < block_start || pc > block_end {
+            continue;
+        }
+        let rel = pc - block_start;
+        if visited[rel] {
+            continue;
+        }
+        visited[rel] = true;
+        match &ops[pc] {
+            FlatOp::JumpUncond { target } => {
+                if *target == block_end {
+                    return true;
+                }
+                if *target >= block_start && *target < block_end {
+                    stack.push(*target);
+                }
+            }
+            FlatOp::JumpIfFalse { target, .. } => {
+                if *target == block_end || pc + 1 == block_end {
+                    return true;
+                }
+                if *target >= block_start && *target < block_end {
+                    stack.push(*target);
+                }
+                if pc + 1 < block_end {
+                    stack.push(pc + 1);
+                }
+            }
+            FlatOp::Node { stmt, .. } => match stmt {
+                Stmt::Jump { .. } | Stmt::Return { .. } => {}
+                Stmt::Menu { items, .. } => {
+                    let all_terminate = !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|it| menu_branch_always_terminates(&it.body));
+                    if !all_terminate {
+                        stack.push(pc + 1);
+                    }
+                }
+                _ => {
+                    stack.push(pc + 1);
+                }
+            },
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -12028,6 +12703,267 @@ return
                 .expect("应存在基础 CG 对象");
             assert_eq!(cg.layers.len(), 1);
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cross_script_editor_jump_inherits_predecessor_scene_rpy() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_cross_script_scene_rpy_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("game/codes")).unwrap();
+        std::fs::create_dir_all(base.join("game/images")).unwrap();
+        std::fs::write(
+            base.join("project.json"),
+            r#"{"name":"CrossScriptRpy","display_name":"跨脚本背景继承测试","start_label":"start"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("game/codes/01_prev.rpy"),
+            r##"image bg morning = "#88ccff"
+image bg sunset = "#ff8844"
+image bg night = "#111133"
+image alice happy = "#ffeecc"
+
+label start:
+    scene bg morning
+    "清晨的街道。"
+    scene bg sunset
+    show alice happy
+    "前一个脚本后段切到了黄昏。"
+    jump ch2
+"##,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("game/codes/02_next.rpy"),
+            r#"label ch2:
+    "新脚本第一句，前面没有写 scene。"
+    "新脚本第二句，同样没有 scene。"
+    scene bg night
+    "新脚本后段才切到夜晚。"
+    return
+"#,
+        )
+        .unwrap();
+
+        let saves = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("load cross-script rpy project");
+
+        let current_bg_attrs = |vm: &GameVm| -> Option<Vec<String>> {
+            vm.scene
+                .layers
+                .get("master")
+                .and_then(|objs| objs.iter().find(|o| o.is_scene_bg && !o.is_cg))
+                .map(|o| o.attributes.clone())
+        };
+        let has_alice = |vm: &GameVm| -> bool {
+            vm.scene
+                .layers
+                .get("master")
+                .is_some_and(|objs| objs.iter().any(|o| !o.is_scene_bg && o.tag == "alice"))
+        };
+
+        // 1. 直接跳到新脚本第 2 行（无前导 scene）：应继承前一个脚本后段的 bg sunset 与立绘 alice
+        assert!(vm.jump_to_file_line("codes/02_next.rpy", 2));
+        assert!(vm.ui.dialogue.full_text.contains("新脚本第一句"));
+        assert_eq!(current_bg_attrs(&vm), Some(vec!["sunset".to_string()]));
+        assert!(has_alice(&vm), "应继承前一个脚本的立绘 alice");
+
+        // 2. 点击左侧脚本树（jump_to_first_dialogue_in_file）同样应继承 bg sunset
+        assert!(vm.jump_to_first_dialogue_in_file("codes/02_next.rpy"));
+        assert_eq!(current_bg_attrs(&vm), Some(vec!["sunset".to_string()]));
+        assert!(has_alice(&vm));
+
+        // 3. 点击左侧标签树 / DevTools（jump_to_label）同样应继承 bg sunset
+        vm.scene = SceneState::default();
+        assert!(vm.jump_to_label("ch2"));
+        assert!(vm.ui.dialogue.full_text.contains("新脚本第一句"));
+        assert_eq!(current_bg_attrs(&vm), Some(vec!["sunset".to_string()]));
+        assert!(has_alice(&vm));
+
+        // 4. 跳到新脚本后段（scene bg night 之后），再回退到新脚本前段，背景应平滑切回 bg sunset
+        assert!(vm.jump_to_file_line("codes/02_next.rpy", 5));
+        assert!(vm.ui.dialogue.full_text.contains("新脚本后段"));
+        assert_eq!(current_bg_attrs(&vm), Some(vec!["night".to_string()]));
+        vm.dispatch(UiCommand::Rollback, None);
+        assert!(vm.ui.dialogue.full_text.contains("新脚本第二句"));
+        assert_eq!(current_bg_attrs(&vm), Some(vec!["sunset".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cross_script_editor_jump_sks_reverse_alpha_multihop_menu_and_backedge() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_cross_script_scene_sks_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("game/GameScript/labels")).unwrap();
+        std::fs::create_dir_all(base.join("game/Assets/images/backgrounds")).unwrap();
+        std::fs::write(
+            base.join("project.json"),
+            r#"{"name":"CrossScriptSks","display_name":"SKS 逆字母序多跳回溯测试","start_label":"start"}"#,
+        )
+        .unwrap();
+
+        // z_start.sks 字母序靠后（PC 最大），但剧情上是源头；通过 menu 跳到 a_ch2.sks（PC 最小）
+        std::fs::write(
+            base.join("game/GameScript/labels/z_start.sks"),
+            r#"label start
+scene #336699
+"先进入蓝色天空。"
+scene #ff9955
+"后段切到暖色夕阳。"
+menu
+    "进入第二章" ch2
+endmenu
+"#,
+        )
+        .unwrap();
+        // a_ch2.sks 全程没有 scene，仅过渡一句后跳到 b_ch3
+        std::fs::write(
+            base.join("game/GameScript/labels/a_ch2.sks"),
+            r#"label ch2
+"第二章过渡句（没有 scene）。"
+jump ch3
+"#,
+        )
+        .unwrap();
+        // b_ch3.sks 前面没有 scene，末尾还有一个会回跳到 ch3 的重试环分支
+        std::fs::write(
+            base.join("game/GameScript/labels/b_ch3.sks"),
+            r#"label ch3
+"第三章开头（没有 scene）。"
+jump ch3_retry if retry_flag true
+return
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("game/GameScript/labels/c_retry.sks"),
+            r#"label ch3_retry
+scene #220000
+"失败重试画面。"
+jump ch3
+"#,
+        )
+        .unwrap();
+
+        let saves = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("load cross-script sks project");
+
+        let current_bg_solid = |vm: &GameVm| -> Option<[f32; 4]> {
+            vm.scene
+                .layers
+                .get("master")
+                .and_then(|objs| objs.iter().find(|o| o.is_scene_bg && !o.is_cg))
+                .and_then(|o| o.layers.first())
+                .and_then(|l| match l.source {
+                    LayerSource::Solid(rgba) => Some(rgba),
+                    _ => None,
+                })
+        };
+
+        // 1. 跳到 a_ch2.sks 第 2 行（逆字母序 + menu 跳转）：必须命中 #ff9955（不能黑屏）
+        assert!(vm.jump_to_file_line("GameScript/labels/a_ch2.sks", 2));
+        assert!(vm.ui.dialogue.full_text.contains("第二章过渡句"));
+        let bg2 = current_bg_solid(&vm).expect("a_ch2 应继承前驱夕阳背景而非黑屏");
+        assert!((bg2[0] - 1.0).abs() < 0.02 && (bg2[1] - 0.6).abs() < 0.02);
+
+        // 2. 跳到 b_ch3.sks 第 2 行（2 跳跨脚本 + 存在回跳环边 ch3_retry -> ch3）：
+        //    必须沿主线前向边回溯到 z_start 的 #ff9955，而不是回跳环边 c_retry 的 #220000
+        assert!(vm.jump_to_file_line("GameScript/labels/b_ch3.sks", 2));
+        assert!(vm.ui.dialogue.full_text.contains("第三章开头"));
+        let bg3 = current_bg_solid(&vm).expect("b_ch3 应跨两跳继承夕阳背景而非黑屏");
+        assert!(
+            (bg3[0] - 1.0).abs() < 0.02 && (bg3[1] - 0.6).abs() < 0.02,
+            "应优先沿前向主线边继承 #ff9955，而非回跳环边 #220000，实际: {bg3:?}"
+        );
+
+        // 3. jump_to_label("ch3") 同样保持一致
+        vm.scene = SceneState::default();
+        assert!(vm.jump_to_label("ch3"));
+        let bg3_lbl = current_bg_solid(&vm).expect("jump_to_label(ch3) 也应继承夕阳背景");
+        assert!((bg3_lbl[0] - 1.0).abs() < 0.02 && (bg3_lbl[1] - 0.6).abs() < 0.02);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_same_file_fallthrough_and_terminated_label_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_fallthrough_isolation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("game/codes")).unwrap();
+        std::fs::write(
+            base.join("project.json"),
+            r#"{"name":"FallthroughTest","display_name":"顺延与隔离测试","start_label":"start"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("game/codes/story.rpy"),
+            r##"image bg sunset = "#ff8844"
+
+label start:
+    scene bg sunset
+    "第一段有背景，末尾自然顺延。"
+
+label part2:
+    "第二段无 scene，由第一段顺延进入。"
+    jump finish
+
+label orphan_after_jump:
+    "紧跟在 jump finish 后面的孤立段落，不应被误顺延继承背景。"
+    return
+
+label finish:
+    "终点段落由 part2 显式跳转进入。"
+    return
+"##,
+        )
+        .unwrap();
+
+        let saves = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("load fallthrough test project");
+
+        let current_bg_attrs = |vm: &GameVm| -> Option<Vec<String>> {
+            vm.scene
+                .layers
+                .get("master")
+                .and_then(|objs| objs.iter().find(|o| o.is_scene_bg && !o.is_cg))
+                .map(|o| o.attributes.clone())
+        };
+
+        // 同文件自然顺延：part2 继承 start 的 bg sunset
+        assert!(vm.jump_to_file_line("codes/story.rpy", 8));
+        assert_eq!(current_bg_attrs(&vm), Some(vec!["sunset".to_string()]));
+
+        // 多跳（finish <- part2 <- start）：finish 同样继承 bg sunset
+        assert!(vm.jump_to_file_line("codes/story.rpy", 16));
+        assert_eq!(current_bg_attrs(&vm), Some(vec!["sunset".to_string()]));
+
+        // 前一段以无条件 jump 结束：orphan_after_jump 不应错误顺延继承 bg sunset
+        assert!(vm.jump_to_file_line("codes/story.rpy", 12));
+        assert_eq!(current_bg_attrs(&vm), None);
 
         let _ = std::fs::remove_dir_all(&base);
     }

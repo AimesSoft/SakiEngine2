@@ -259,6 +259,9 @@ pub struct SksSayStmt {
     pub timed_expression: Option<(String, f64, String)>,
     pub inline_api_token: Option<String>,
     pub dialogue_tag: Option<String>,
+    /// 行尾完整非角色控制标签列表（顺序保留；`dialogue_tag` 为首项以保持向后兼容）。
+    #[serde(default)]
+    pub dialogue_tags: Vec<String>,
     pub tail_character: Option<String>,
     pub tail_pose: Option<String>,
     pub tail_expression: Option<String>,

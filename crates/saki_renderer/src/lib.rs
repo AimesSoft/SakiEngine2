@@ -83,6 +83,48 @@ pub struct UiCompositeLayer {
     pub y_offset: f32,
 }
 
+/// 允许 `set_clear_color` 同时接受 `wgpu::Color`（向后兼容）与 `[f32; 4]`（RGBA 0..1）。
+pub trait IntoClearColor {
+    fn into_wgpu_color(self) -> wgpu::Color;
+}
+
+impl IntoClearColor for wgpu::Color {
+    fn into_wgpu_color(self) -> wgpu::Color {
+        self
+    }
+}
+
+impl IntoClearColor for [f32; 4] {
+    fn into_wgpu_color(self) -> wgpu::Color {
+        wgpu::Color {
+            r: self[0] as f64,
+            g: self[1] as f64,
+            b: self[2] as f64,
+            a: self[3] as f64,
+        }
+    }
+}
+
+/// 全局最顶层 CRT 扫描线后处理配置（动态 Packed-Alpha-Right 视频层 + 静态扫描线纹理层）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrtOverlayParams {
+    pub enabled: bool,
+    pub dynamic_opacity: f32,
+    pub static_opacity: f32,
+    pub static_texture: Option<TextureKey>,
+}
+
+impl Default for CrtOverlayParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dynamic_opacity: 0.0,
+            static_opacity: 0.0,
+            static_texture: None,
+        }
+    }
+}
+
 /// `UiDrawCommand::BlurredTexture` 使用的模糊风格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiBlurStyle {
@@ -185,6 +227,33 @@ pub enum UiDrawCommand {
         rect: [f32; 4],
         alpha: f32,
     },
+    /// 扩展矩形/纹理绘制原语：支持显式覆盖线性/最近邻采样、单次定时 GIF 帧钳位与绕中心旋转。
+    StyledQuad {
+        rect: [f32; 4],
+        uv: [f32; 4],
+        color: [f32; 4],
+        border_color: [f32; 4],
+        border_width: f32,
+        radius: f32,
+        texture: Option<TextureKey>,
+        /// `Some(true)` 强制双线性采样，`Some(false)` 强制最近邻采样，`None` 跟随全局 `nearest_sampling`。
+        use_linear: Option<bool>,
+        /// `Some(secs)` 按指定经过秒数取 GIF 对应帧并钳位至末帧（不循环）；`None` 沿用全局循环时间。
+        anim_elapsed_secs: Option<f32>,
+        /// 绕矩形中心顺时针旋转角（弧度），`0.0` 表示不旋转。
+        rotation_rad: f32,
+    },
+    /// 在指定矩形内绘制背景视频槽（`bg_video`，用于主菜单动态背景；`cover = true` 时按 top-left cover 裁切）。
+    BgVideo {
+        rect: [f32; 4],
+        alpha: f32,
+        cover: bool,
+    },
+    /// 在当前层级绘制故障黑底抠像视频槽（`glitch_video`，执行 `A' = clamp(R+G+B - 24/255, 0, 1)`）。
+    GlitchVideo {
+        rect: [f32; 4],
+        opacity: f32,
+    },
     PushClip([f32; 4]),
     PopClip,
 }
@@ -227,13 +296,60 @@ pub struct ViewportTransform {
 
 impl ViewportTransform {
     pub fn compute(target_w: f32, target_h: f32, fit: ViewportFit) -> Self {
+        Self::compute_with_canvas(target_w, target_h, VIRTUAL_WIDTH, VIRTUAL_HEIGHT, fit)
+    }
+
+    pub fn compute_with_canvas(
+        target_w: f32,
+        target_h: f32,
+        virtual_w: f32,
+        virtual_h: f32,
+        fit: ViewportFit,
+    ) -> Self {
+        Self::compute_with_canvas_in_rect(
+            target_w,
+            target_h,
+            0.0,
+            0.0,
+            target_w,
+            target_h,
+            virtual_w,
+            virtual_h,
+            fit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_canvas_in_rect(
+        target_w: f32,
+        target_h: f32,
+        rect_x: f32,
+        rect_y: f32,
+        rect_w: f32,
+        rect_h: f32,
+        virtual_w: f32,
+        virtual_h: f32,
+        fit: ViewportFit,
+    ) -> Self {
         let tw = target_w.max(1.0);
         let th = target_h.max(1.0);
+        let rw = rect_w.max(1.0);
+        let rh = rect_h.max(1.0);
+        let vw = if virtual_w.is_finite() && virtual_w > 0.0 {
+            virtual_w
+        } else {
+            VIRTUAL_WIDTH
+        };
+        let vh = if virtual_h.is_finite() && virtual_h > 0.0 {
+            virtual_h
+        } else {
+            VIRTUAL_HEIGHT
+        };
         match fit {
             ViewportFit::Cover => {
-                let s = (tw / VIRTUAL_WIDTH).max(th / VIRTUAL_HEIGHT);
-                let off_x = (tw - VIRTUAL_WIDTH * s) * 0.5;
-                let off_y = (th - VIRTUAL_HEIGHT * s) * 0.5;
+                let s = (rw / vw).max(rh / vh);
+                let off_x = rect_x + (rw - vw * s) * 0.5;
+                let off_y = rect_y + (rh - vh * s) * 0.5;
                 Self {
                     scale_x: s,
                     scale_y: s,
@@ -244,9 +360,9 @@ impl ViewportTransform {
                 }
             }
             ViewportFit::Contain => {
-                let s = (tw / VIRTUAL_WIDTH).min(th / VIRTUAL_HEIGHT);
-                let off_x = (tw - VIRTUAL_WIDTH * s) * 0.5;
-                let off_y = (th - VIRTUAL_HEIGHT * s) * 0.5;
+                let s = (rw / vw).min(rh / vh);
+                let off_x = rect_x + (rw - vw * s) * 0.5;
+                let off_y = rect_y + (rh - vh * s) * 0.5;
                 Self {
                     scale_x: s,
                     scale_y: s,
@@ -257,10 +373,10 @@ impl ViewportTransform {
                 }
             }
             ViewportFit::Stretch => Self {
-                scale_x: tw / VIRTUAL_WIDTH,
-                scale_y: th / VIRTUAL_HEIGHT,
-                off_x: 0.0,
-                off_y: 0.0,
+                scale_x: rw / vw,
+                scale_y: rh / vh,
+                off_x: rect_x,
+                off_y: rect_y,
                 target_w: tw,
                 target_h: th,
             },
@@ -330,6 +446,7 @@ struct QuadUniform {
     border_color: [f32; 4],
     params: [f32; 4],
     color_adj: [f32; 4],
+    aux: [f32; 4],
 }
 
 #[repr(C)]
@@ -345,13 +462,116 @@ struct CinematicUniform {
     params1: [f32; 4],
     params2: [f32; 4],
     params3: [f32; 4],
+    params4: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct VideoRectUniform {
     rect: [f32; 4],
+    uv_rect: [f32; 4],
     alpha: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DissolveUniform {
+    union_rect: [f32; 4],
+    from_rect: [f32; 4],
+    to_rect: [f32; 4],
+    from_uv: [f32; 4],
+    to_uv: [f32; 4],
+    color: [f32; 4],
+    color_adj: [f32; 4],
+    silhouette: [f32; 4],
+    aux: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SceneFilterUniform {
+    params0: [f32; 4],
+    params1: [f32; 4],
+    params2: [f32; 4],
+    custom_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlitchVideoUniform {
+    uv_xform: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CrtOverlayUniform {
+    params0: [f32; 4],
+    dyn_uv_xform: [f32; 4],
+    stat_uv_xform: [f32; 4],
+    params1: [f32; 4],
+}
+
+fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
+    let y1 = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
+    if x0 < x1 && y0 < y1 {
+        Some([x0, y0, x1 - x0, y1 - y0])
+    } else {
+        None
+    }
+}
+
+enum VideoSlotGpu {
+    Nv12(VideoGpuBuffers),
+    Rgba(GpuTexture),
+}
+
+impl VideoSlotGpu {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Nv12(v) => (v.width, v.height),
+            Self::Rgba(t) => (t.width, t.height),
+        }
+    }
+
+    fn is_rgba(&self) -> bool {
+        matches!(self, Self::Rgba(_))
+    }
+}
+
+enum SceneDrawOp {
+    Quad {
+        bg: wgpu::BindGroup,
+        is_mult: bool,
+    },
+    Dissolve(wgpu::BindGroup),
+}
+
+/// 计算 `BoxFit.cover` 的 UV 变换 `[scale_x, scale_y, off_x, off_y]`。
+/// `top_left = true` 时对应 `Alignment.topLeft`（偏移归零），`false` 时居中裁切。
+fn compute_cover_uv_xform(
+    src_w: f32,
+    src_h: f32,
+    dst_w: f32,
+    dst_h: f32,
+    top_left: bool,
+) -> [f32; 4] {
+    let target_aspect = dst_w.max(1.0) / dst_h.max(1.0);
+    let src_aspect = src_w.max(1.0) / src_h.max(1.0);
+    let (sx, sy) = if src_aspect > target_aspect {
+        (target_aspect / src_aspect, 1.0)
+    } else {
+        (1.0, src_aspect / target_aspect)
+    };
+    let (ox, oy) = if top_left {
+        (0.0, 0.0)
+    } else {
+        ((1.0 - sx) * 0.5, (1.0 - sy) * 0.5)
+    };
+    [sx, sy, ox, oy]
 }
 
 struct GpuTexture {
@@ -525,6 +745,19 @@ impl AnimatedTexture {
             .unwrap_or(self.frames.len() - 1);
         &self.frames[idx].0.view
     }
+
+    /// 非循环定时取帧：按经过毫秒选帧，超过总时长后钳位停留在最后一帧（用于 `mouse_click.gif` 等单次特效）。
+    fn frame_view_clamped_ms(&self, elapsed_ms: u64) -> &wgpu::TextureView {
+        if elapsed_ms >= self.total_duration_ms {
+            return &self.frames[self.frames.len() - 1].0.view;
+        }
+        let idx = self
+            .frames
+            .iter()
+            .position(|(_, end_ms)| elapsed_ms < *end_ms)
+            .unwrap_or(self.frames.len() - 1);
+        &self.frames[idx].0.view
+    }
 }
 
 const MAX_COMPOSITE_CACHE_ENTRIES: usize = 6;
@@ -592,18 +825,37 @@ pub struct SakiRenderer {
     cinematic_bgl: wgpu::BindGroupLayout,
     nv12_rect_bgl: wgpu::BindGroupLayout,
     mip_bgl: wgpu::BindGroupLayout,
+    dissolve_bgl: wgpu::BindGroupLayout,
+    scene_filter_bgl: wgpu::BindGroupLayout,
+    glitch_video_bgl: wgpu::BindGroupLayout,
+    crt_overlay_bgl: wgpu::BindGroupLayout,
 
     quad_pipeline_alpha: wgpu::RenderPipeline,
     quad_pipeline_multiply: wgpu::RenderPipeline,
     quad_inst_pipeline_alpha: wgpu::RenderPipeline,
     quad_inst_pipeline_multiply: wgpu::RenderPipeline,
     quad_inst_pipeline_clear: wgpu::RenderPipeline,
+    dissolve_pipeline: wgpu::RenderPipeline,
+    scene_filter_pipeline: wgpu::RenderPipeline,
+    glitch_video_pipeline: wgpu::RenderPipeline,
+    crt_overlay_pipeline: wgpu::RenderPipeline,
     ui_screen_buf: wgpu::Buffer,
     ui_screen_bg: wgpu::BindGroup,
     ui_instance_buf: wgpu::Buffer,
     ui_instance_cap: usize,
     viewport_fit: ViewportFit,
     clear_color: wgpu::Color,
+    nearest_sampling: bool,
+    virtual_canvas_size: [f32; 2],
+    stage_viewport: Option<[f32; 4]>,
+    stage_backdrop_texture: Option<TextureKey>,
+    stage_border_color: Option<[f32; 4]>,
+    stage_border_width: f32,
+    content_top_inset_px: f32,
+    top_bar_commands: Vec<UiDrawCommand>,
+    top_bar_virtual_size: [f32; 2],
+    crt_overlay: CrtOverlayParams,
+    crt_top_inset: f32,
     last_ui_draw_calls: usize,
     last_ui_instances: usize,
     blur_pipeline: wgpu::RenderPipeline,
@@ -624,6 +876,7 @@ pub struct SakiRenderer {
     scene_rt: GpuTexture,
     scene_old_rt: Option<GpuTexture>,
     scene_new_rt: Option<GpuTexture>,
+    scene_filter_rt: Option<GpuTexture>,
     blur_rt_a: GpuTexture,
     blur_rt_b: GpuTexture,
     gaussian_blur_rt_a: GpuTexture,
@@ -649,6 +902,11 @@ pub struct SakiRenderer {
     thumb_pool: Option<ThumbWorkerPool>,
     video_gpu: Option<VideoGpuBuffers>,
     cinematic_video_gpu: Option<VideoGpuBuffers>,
+    bg_video_gpu: Option<VideoSlotGpu>,
+    bg_video_visible: bool,
+    glitch_video_gpu: Option<VideoSlotGpu>,
+    glitch_video_opacity: f32,
+    crt_video_gpu: Option<VideoSlotGpu>,
     /// Web/WASM 外部 `liberika` (`erika_web`) 视频底层画布模式：播放视频或 `VideoRect` 时输出透明镂空供下层视频层透出。
     pub external_video_underlay: bool,
     /// 本帧最近一次 `UiDrawCommand::VideoRect` 的虚拟坐标 `[x, y, w, h]`（供 Web 宿主同步定位 `liberika` 画布）。
@@ -1029,6 +1287,11 @@ impl SakiRenderer {
                 offset: 80,
                 shader_location: 5,
             },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 96,
+                shader_location: 6,
+            },
         ];
         let inst_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<QuadUniform>() as u64,
@@ -1367,6 +1630,326 @@ impl SakiRenderer {
         let mip_pipeline_rgba = make_mip_pipeline(wgpu::TextureFormat::Rgba8Unorm, "mip_rgba");
         let mip_pipeline_surface = make_mip_pipeline(surface_format, "mip_surface");
 
+        // 双图异尺寸精确溶解管线（dissolve.frag）
+        let dissolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dissolve_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let dissolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("dissolve_pl"),
+            bind_group_layouts: &[Some(&screen_bgl), Some(&dissolve_bgl)],
+            immediate_size: 0,
+        });
+        let dissolve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dissolve_pipeline"),
+            layout: Some(&dissolve_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_dissolve"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_dissolve"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 全屏场景后处理滤镜管线（dreamy / nostalgic / blur / snowmosaic）
+        let scene_filter_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene_filter_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let scene_filter_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scene_filter_pl"),
+            bind_group_layouts: &[Some(&scene_filter_bgl)],
+            immediate_size: 0,
+        });
+        let scene_filter_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scene_filter_pipeline"),
+                layout: Some(&scene_filter_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_scene_filter"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        // 故障转场黑底抠像视频管线
+        let glitch_video_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glitch_video_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let glitch_video_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("glitch_video_pl"),
+            bind_group_layouts: &[Some(&glitch_video_bgl)],
+            immediate_size: 0,
+        });
+        let glitch_video_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("glitch_video_pipeline"),
+                layout: Some(&glitch_video_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_glitch_video"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        // 全局最顶层 CRT 扫描线双层合成管线（Packed-Alpha-Right + BlendMode.overlay）
+        let crt_overlay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("crt_overlay_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let crt_overlay_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("crt_overlay_pl"),
+            bind_group_layouts: &[Some(&crt_overlay_bgl)],
+            immediate_size: 0,
+        });
+        let crt_overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("crt_overlay_pipeline"),
+            layout: Some(&crt_overlay_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_crt_overlay"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1412,17 +1995,36 @@ impl SakiRenderer {
             cinematic_bgl,
             nv12_rect_bgl,
             mip_bgl,
+            dissolve_bgl,
+            scene_filter_bgl,
+            glitch_video_bgl,
+            crt_overlay_bgl,
             quad_pipeline_alpha,
             quad_pipeline_multiply,
             quad_inst_pipeline_alpha,
             quad_inst_pipeline_multiply,
             quad_inst_pipeline_clear,
+            dissolve_pipeline,
+            scene_filter_pipeline,
+            glitch_video_pipeline,
+            crt_overlay_pipeline,
             ui_screen_buf,
             ui_screen_bg,
             ui_instance_buf,
             ui_instance_cap,
             viewport_fit: ViewportFit::Cover,
             clear_color: wgpu::Color::BLACK,
+            nearest_sampling: false,
+            virtual_canvas_size: [VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+            stage_viewport: None,
+            stage_backdrop_texture: None,
+            stage_border_color: None,
+            stage_border_width: 0.0,
+            content_top_inset_px: 0.0,
+            top_bar_commands: Vec::new(),
+            top_bar_virtual_size: [VIRTUAL_WIDTH, 30.0],
+            crt_overlay: CrtOverlayParams::default(),
+            crt_top_inset: 0.0,
             last_ui_draw_calls: 0,
             last_ui_instances: 0,
             blur_pipeline,
@@ -1441,6 +2043,7 @@ impl SakiRenderer {
             scene_rt,
             scene_old_rt: None,
             scene_new_rt: None,
+            scene_filter_rt: None,
             blur_rt_a,
             blur_rt_b,
             gaussian_blur_rt_a,
@@ -1468,6 +2071,11 @@ impl SakiRenderer {
             thumb_pool: None,
             video_gpu: None,
             cinematic_video_gpu: None,
+            bg_video_gpu: None,
+            bg_video_visible: false,
+            glitch_video_gpu: None,
+            glitch_video_opacity: 1.0,
+            crt_video_gpu: None,
             external_video_underlay: false,
             last_video_rect: None,
         })
@@ -1477,20 +2085,220 @@ impl SakiRenderer {
         self.viewport_fit = fit;
     }
 
-    pub fn set_clear_color(&mut self, color: wgpu::Color) {
-        self.clear_color = color;
+    pub fn set_clear_color(&mut self, color: impl IntoClearColor) {
+        self.clear_color = color.into_wgpu_color();
+    }
+
+    pub fn clear_color(&self) -> wgpu::Color {
+        self.clear_color
+    }
+
+    /// 开启/关闭全局像素风最近邻采样（开启后静态纹理跳过 Mipmap，场景与 UI 默认使用 `nearest_sampler`）。
+    pub fn set_nearest_sampling(&mut self, enabled: bool) {
+        self.nearest_sampling = enabled;
+    }
+
+    pub fn nearest_sampling(&self) -> bool {
+        self.nearest_sampling
+    }
+
+    /// 设置逻辑虚拟画布分辨率（默认 `1280×720`，可按项目配置为 `1920×1080` 等分辨率）。
+    pub fn set_virtual_canvas_size(&mut self, width: f32, height: f32) {
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.virtual_canvas_size = [width, height];
+        }
+    }
+
+    pub fn virtual_canvas_size(&self) -> [f32; 2] {
+        self.virtual_canvas_size
+    }
+
+    /// 设置画中画舞台逻辑视口 `[x, y, w, h]`（虚拟画布坐标系；`None` 表示场景覆盖全画布）。
+    pub fn set_stage_viewport(&mut self, rect: Option<[f32; 4]>) {
+        self.stage_viewport = rect.filter(|r| {
+            r[0].is_finite()
+                && r[1].is_finite()
+                && r[2].is_finite()
+                && r[3].is_finite()
+                && r[2] > 0.0
+                && r[3] > 0.0
+        });
+    }
+
+    pub fn stage_viewport(&self) -> Option<[f32; 4]> {
+        self.stage_viewport
+    }
+
+    /// 设置画中画舞台外围的全画布底图纹理（例如 `Assets/gui/title_background.png`）；
+    /// `stage_viewport` 激活时会在整个游戏画布底层按 cover 铺满，替代纯色 `clear_color`。
+    pub fn set_stage_backdrop_texture(&mut self, tex: Option<TextureKey>) {
+        self.stage_backdrop_texture = tex;
+    }
+
+    pub fn stage_backdrop_texture(&self) -> Option<&TextureKey> {
+        self.stage_backdrop_texture.as_ref()
+    }
+
+    /// 设置画中画舞台边框颜色与虚拟像素线宽（位于背景之上、破框立绘之下；传 `None` 或 `width <= 0` 关闭）。
+    pub fn set_stage_border(&mut self, color: Option<[f32; 4]>, width_virtual: f32) {
+        if let Some(c) = color {
+            if width_virtual.is_finite() && width_virtual > 0.0 && c[3] > 0.001 {
+                self.stage_border_color = Some(c);
+                self.stage_border_width = width_virtual;
+                return;
+            }
+        }
+        self.stage_border_color = None;
+        self.stage_border_width = 0.0;
+    }
+
+    pub fn stage_border(&self) -> (Option<[f32; 4]>, f32) {
+        (self.stage_border_color, self.stage_border_width)
+    }
+
+    /// 预留顶部物理像素区域（供无边框自绘标题栏独占），游戏画布（场景/立绘/CG/UI/故障视频/CRT）
+    /// 将严格映射到 `[0, inset_px, target_w, target_h - inset_px]`，绝不被顶栏压住或裁切。
+    pub fn set_content_top_inset_px(&mut self, inset_px: f32) {
+        self.content_top_inset_px = if inset_px.is_finite() {
+            inset_px.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    pub fn content_top_inset_px(&self) -> f32 {
+        self.content_top_inset_px
+    }
+
+    /// 设置在顶部预留区域 `[0, 0, target_w, inset_px]` 内独立绘制（且不受 CRT 扫描线影响）的顶栏 UI 指令。
+    pub fn set_top_bar_commands(
+        &mut self,
+        commands: Vec<UiDrawCommand>,
+        bar_virtual_size: [f32; 2],
+    ) {
+        self.top_bar_commands = commands;
+        if bar_virtual_size[0].is_finite()
+            && bar_virtual_size[1].is_finite()
+            && bar_virtual_size[0] > 0.0
+            && bar_virtual_size[1] > 0.0
+        {
+            self.top_bar_virtual_size = bar_virtual_size;
+        }
+    }
+
+    pub fn clear_top_bar_commands(&mut self) {
+        self.top_bar_commands.clear();
+    }
+
+    fn effective_content_top_inset_px(&self, target_h: f32) -> f32 {
+        if self.content_top_inset_px > 0.0 {
+            self.content_top_inset_px.clamp(0.0, (target_h - 1.0).max(0.0))
+        } else {
+            0.0
+        }
+    }
+
+    fn content_scissor_rect(&self, target_w: u32, target_h: u32) -> [u32; 4] {
+        let tw = target_w.max(1);
+        let th = target_h.max(1);
+        let inset_y = self
+            .effective_content_top_inset_px(th as f32)
+            .round()
+            .clamp(0.0, (th.saturating_sub(1)) as f32) as u32;
+        [0, inset_y, tw, th.saturating_sub(inset_y).max(1)]
+    }
+
+    /// 返回当前游戏内容区在物理目标缓冲中的矩形 `[x, y, w, h]`（供宿主做鼠标坐标反算）。
+    pub fn content_viewport_rect(&self, target_w: u32, target_h: u32) -> [f32; 4] {
+        let tw = target_w.max(1) as f32;
+        let th = target_h.max(1) as f32;
+        let inset = self.effective_content_top_inset_px(th);
+        [0.0, inset, tw, (th - inset).max(1.0)]
+    }
+
+    /// 将窗口客户区物理像素 `(px, py)` 映射到统一 UI 虚拟坐标系：
+    /// - 独立顶栏区（`inset_px > 0 && py < inset_px`）：按 `top_bar_virtual_size` 映射到 `[0..bw, -bh..0)`；
+    /// - 游戏内容区（`py >= inset_px` 或无顶栏）：按 `ui_viewport_transform` 映射到 `[0..vw, 0..vh]`。
+    pub fn physical_to_ui_virtual(&self, target_w: u32, target_h: u32, px: f32, py: f32) -> (f32, f32) {
+        let tw = target_w.max(1) as f32;
+        let th = target_h.max(1) as f32;
+        let inset = self.effective_content_top_inset_px(th);
+        if inset > 0.0 && py < inset {
+            let [bw, bh] = self.top_bar_virtual_size;
+            let vx = (px / tw) * bw;
+            let vy = (py / inset) * bh - bh;
+            return (vx, vy);
+        }
+        self.ui_viewport_transform(target_w, target_h)
+            .physical_to_virtual(px, py)
+    }
+
+    /// 设置全局最顶层 CRT 扫描线覆层参数。
+    pub fn set_crt_overlay(&mut self, params: CrtOverlayParams) {
+        self.crt_overlay = params;
+    }
+
+    pub fn crt_overlay(&self) -> &CrtOverlayParams {
+        &self.crt_overlay
+    }
+
+    /// 设置 CRT 覆层的顶部保护留白（虚拟画布像素，用于非全屏窗口态避开自定义标题栏）。
+    pub fn set_crt_top_inset(&mut self, top_inset: f32) {
+        self.crt_top_inset = if top_inset.is_finite() {
+            top_inset.max(0.0)
+        } else {
+            0.0
+        };
     }
 
     pub fn viewport_fit(&self) -> ViewportFit {
         self.viewport_fit
     }
 
+    fn default_sampler(&self) -> &wgpu::Sampler {
+        if self.nearest_sampling {
+            &self.nearest_sampler
+        } else {
+            &self.linear_sampler
+        }
+    }
+
     pub fn scene_viewport_transform(&self, w: u32, h: u32) -> ViewportTransform {
-        ViewportTransform::compute(w.max(1) as f32, h.max(1) as f32, self.viewport_fit.scene_fit())
+        let [vw, vh] = self.virtual_canvas_size;
+        let [rx, ry, rw, rh] = self.content_viewport_rect(w, h);
+        // 启用画中画舞台时，场景与 UI 共用同一虚拟画布投影，确保舞台框与 UI 挂件像素级重合
+        let fit = if self.stage_viewport.is_some() {
+            self.viewport_fit.ui_fit()
+        } else {
+            self.viewport_fit.scene_fit()
+        };
+        ViewportTransform::compute_with_canvas_in_rect(
+            w.max(1) as f32,
+            h.max(1) as f32,
+            rx,
+            ry,
+            rw,
+            rh,
+            vw,
+            vh,
+            fit,
+        )
     }
 
     pub fn ui_viewport_transform(&self, w: u32, h: u32) -> ViewportTransform {
-        ViewportTransform::compute(w.max(1) as f32, h.max(1) as f32, self.viewport_fit.ui_fit())
+        let [vw, vh] = self.virtual_canvas_size;
+        let [rx, ry, rw, rh] = self.content_viewport_rect(w, h);
+        ViewportTransform::compute_with_canvas_in_rect(
+            w.max(1) as f32,
+            h.max(1) as f32,
+            rx,
+            ry,
+            rw,
+            rh,
+            vw,
+            vh,
+            self.viewport_fit.ui_fit(),
+        )
     }
 
     pub fn current_viewport_transform(&self, w: u32, h: u32) -> ViewportTransform {
@@ -1652,11 +2460,15 @@ impl SakiRenderer {
             final_h = height;
             premul_rgba
         };
-        let mips = match &key {
-            TextureKey::AssetThumb { .. } | TextureKey::Named(_) => 1,
-            // 烘焙 UI 皮肤仅在 1x~2x 比例显示，最多 2 级 mipmap 即可兼顾锐度与显存
-            TextureKey::FilePath(_) => calc_mip_levels(final_w, final_h).min(2),
-            _ => calc_mip_levels(final_w, final_h),
+        let mips = if self.nearest_sampling {
+            1
+        } else {
+            match &key {
+                TextureKey::AssetThumb { .. } | TextureKey::Named(_) => 1,
+                // 烘焙 UI 皮肤仅在 1x~2x 比例显示，最多 2 级 mipmap 即可兼顾锐度与显存
+                TextureKey::FilePath(_) => calc_mip_levels(final_w, final_h).min(2),
+                _ => calc_mip_levels(final_w, final_h),
+            }
         };
         let mut tex = upload_premultiplied_rgba_texture_with_mips(
             &self.device,
@@ -2482,6 +3294,11 @@ impl SakiRenderer {
             .or_else(|| self.animated_textures.get(key).map(|a| (a.width, a.height)))
     }
 
+    /// 返回动图纹理（如 GIF）的总播放时长（毫秒），非动图返回 `None`。
+    pub fn animated_texture_duration_ms(&self, key: &TextureKey) -> Option<u64> {
+        self.animated_textures.get(key).map(|a| a.total_duration_ms)
+    }
+
     fn upload_nv12_into(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2655,15 +3472,184 @@ impl SakiRenderer {
         self.cinematic_video_gpu = None;
     }
 
+    fn upload_video_slot(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        nv12_bgl: &wgpu::BindGroupLayout,
+        linear_sampler: &wgpu::Sampler,
+        slot: &mut Option<VideoSlotGpu>,
+        frame: &VideoFrameData,
+        label_prefix: &str,
+    ) {
+        match frame {
+            VideoFrameData::Nv12 {
+                width,
+                height,
+                luma,
+                chroma,
+            } => {
+                let mut nv12_opt = match slot.take() {
+                    Some(VideoSlotGpu::Nv12(v)) => Some(v),
+                    _ => None,
+                };
+                Self::upload_nv12_into(
+                    device,
+                    queue,
+                    nv12_bgl,
+                    linear_sampler,
+                    &mut nv12_opt,
+                    *width,
+                    *height,
+                    luma,
+                    chroma,
+                    label_prefix,
+                );
+                *slot = nv12_opt.map(VideoSlotGpu::Nv12);
+            }
+            VideoFrameData::Rgba8 {
+                width,
+                height,
+                rgba,
+            } => {
+                let mut premul = rgba.clone();
+                premultiply_rgba_in_place(&mut premul);
+                let need_recreate = !matches!(
+                    slot.as_ref(),
+                    Some(VideoSlotGpu::Rgba(t)) if t.width == *width && t.height == *height
+                );
+                if need_recreate {
+                    let tex = upload_premultiplied_rgba_texture_with_mips(
+                        device,
+                        queue,
+                        *width,
+                        *height,
+                        1,
+                        &premul,
+                        label_prefix,
+                    );
+                    *slot = Some(VideoSlotGpu::Rgba(tex));
+                } else if let Some(VideoSlotGpu::Rgba(tex)) = slot.as_ref() {
+                    queue.write_texture(
+                        tex.texture.as_image_copy(),
+                        &premul,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(*width * 4),
+                            rows_per_image: Some(*height),
+                        },
+                        wgpu::Extent3d {
+                            width: *width,
+                            height: *height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// 上传背景视频槽帧（`bg_video`，用于主菜单 `mainbackground_combined.mp4`，支持 NV12 / RGBA8）。
+    pub fn upload_bg_video_frame(&mut self, frame: &VideoFrameData) {
+        Self::upload_video_slot(
+            &self.device,
+            &self.queue,
+            &self.nv12_bgl,
+            &self.linear_sampler,
+            &mut self.bg_video_gpu,
+            frame,
+            "bg_video",
+        );
+        self.bg_video_visible = true;
+    }
+
+    pub fn clear_bg_video_frame(&mut self) {
+        self.bg_video_gpu = None;
+        self.bg_video_visible = false;
+    }
+
+    pub fn set_bg_video_visible(&mut self, visible: bool) {
+        self.bg_video_visible = visible;
+    }
+
+    /// 上传故障黑底抠像转场视频槽帧（`glitch_video`，绘制在 UI 之上、CRT 之下，支持 NV12 / RGBA8）。
+    pub fn upload_glitch_video_frame(&mut self, frame: &VideoFrameData) {
+        Self::upload_video_slot(
+            &self.device,
+            &self.queue,
+            &self.nv12_bgl,
+            &self.linear_sampler,
+            &mut self.glitch_video_gpu,
+            frame,
+            "glitch_video",
+        );
+    }
+
+    pub fn clear_glitch_video_frame(&mut self) {
+        self.glitch_video_gpu = None;
+    }
+
+    pub fn set_glitch_video_opacity(&mut self, opacity: f32) {
+        self.glitch_video_opacity = opacity.clamp(0.0, 1.0);
+    }
+
+    /// 上传全局 CRT 动态扫描线视频帧（`crt2_alpha.mp4`，Packed-Alpha-Right，支持 NV12 / RGBA8）。
+    pub fn upload_crt_video_frame(&mut self, frame: &VideoFrameData) {
+        Self::upload_video_slot(
+            &self.device,
+            &self.queue,
+            &self.nv12_bgl,
+            &self.linear_sampler,
+            &mut self.crt_video_gpu,
+            frame,
+            "crt_video",
+        );
+    }
+
+    pub fn clear_crt_video_frame(&mut self) {
+        self.crt_video_gpu = None;
+    }
+
     fn ensure_scene_rt(&mut self, target_size: (u32, u32)) {
         let max_dim = self.device.limits().max_texture_dimension_2d;
         let w = target_size.0.clamp(1, max_dim.min(3840));
         let h = target_size.1.clamp(1, max_dim.min(2160));
         if self.scene_rt.width != w || self.scene_rt.height != h {
             self.scene_rt = create_rt(&self.device, w, h, self.surface_format, "scene_rt");
-            // 尺寸变更时丢弃旧 dissolve RT，按需再建
+            // 尺寸变更时丢弃旧 dissolve / filter RT，按需再建
             self.scene_old_rt = None;
             self.scene_new_rt = None;
+            self.scene_filter_rt = None;
+        }
+    }
+
+    fn ensure_scene_filter_rt(&mut self, need: bool) {
+        if !need {
+            self.scene_filter_rt = None;
+            return;
+        }
+        let (w, h) = (self.scene_rt.width, self.scene_rt.height);
+        let match_cur = self
+            .scene_filter_rt
+            .as_ref()
+            .is_some_and(|t| t.width == w && t.height == h);
+        if !match_cur {
+            self.scene_filter_rt = Some(create_rt(
+                &self.device,
+                w,
+                h,
+                self.surface_format,
+                "scene_filter_rt",
+            ));
+        }
+    }
+
+    fn ensure_blur_rts(&mut self, target_size: (u32, u32)) {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        let w = (target_size.0 / 2).clamp(320, max_dim.min(1920));
+        let h = (target_size.1 / 2).clamp(180, max_dim.min(1080));
+        if self.blur_rt_a.width != w || self.blur_rt_a.height != h {
+            self.blur_rt_a = create_rt(&self.device, w, h, self.surface_format, "blur_rt_a");
+            self.blur_rt_b = create_rt(&self.device, w, h, self.surface_format, "blur_rt_b");
         }
     }
 
@@ -2730,7 +3716,7 @@ impl SakiRenderer {
         self.last_ui_instances
     }
 
-    /// 完整三段式渲染管线：Scene (原生高分 RT) -> Kawase Blur (按需) -> Final Target + Instanced UI Primitives。
+    /// 完整多段式渲染管线：Scene (原生高分 RT / 画中画舞台) -> Scene Post Filter (按需) -> UI + Glitch -> CRT Overlay (按需)。
     pub fn render_frame(
         &mut self,
         target_view: &wgpu::TextureView,
@@ -2745,28 +3731,56 @@ impl SakiRenderer {
         let has_masked_backdrop = ui_commands
             .iter()
             .any(|c| matches!(c, UiDrawCommand::MaskedBackdrop { .. }));
-        let scene_blur_filter = if !video_active {
-            scene
-                .and_then(|sc| sc.scene_filter.as_ref())
-                .and_then(|flt| match flt.kind {
-                    saki_scene::SceneFilterKind::Blur | saki_scene::SceneFilterKind::SnowMosaic => {
-                        let ai = flt.sample_intensity();
-                        (ai > 0.01).then_some((flt.kind, ai))
-                    }
-                    _ => None,
+
+        // 预先确保画中画外围底图与 CRT 静态扫描线纹理已加载
+        if self.stage_viewport.is_some() {
+            if let Some(ref bd_key) = self.stage_backdrop_texture.clone() {
+                self.ensure_key_loaded(bd_key, store);
+            }
+        }
+        if self.crt_overlay.enabled {
+            if let Some(ref st_key) = self.crt_overlay.static_texture.clone() {
+                self.ensure_key_loaded(st_key, store);
+            }
+        }
+        let crt_dyn_op = if self.crt_overlay.enabled && self.crt_video_gpu.is_some() {
+            self.crt_overlay.dynamic_opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let crt_stat_op = if self.crt_overlay.enabled
+            && self
+                .crt_overlay
+                .static_texture
+                .as_ref()
+                .is_some_and(|k| self.has_texture(k))
+        {
+            self.crt_overlay.static_opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let crt_active = self.crt_overlay.enabled && (crt_dyn_op > 0.001 || crt_stat_op > 0.001);
+
+        // 场景全屏后处理滤镜（dreamy / nostalgic / blur / snowmosaic）
+        let active_scene_filter = if has_scene && !video_active {
+            scene.and_then(|sc| {
+                sc.scene_filter.as_ref().and_then(|flt| {
+                    let ai = flt.sample_intensity();
+                    (ai > 0.005).then(|| (flt.clone(), ai))
                 })
+            })
         } else {
             None
         };
-        let scene_blur_alpha = match scene_blur_filter {
-            Some((saki_scene::SceneFilterKind::Blur, ai)) => {
-                // 柔和呼吸叠绘：默认 fx blur (ai≈0.15..0.50) 时既有明显全屏虚化又保留呼吸起伏，intensity=1.0 时完全柔焦
-                (ai * 1.45).clamp(0.0, 1.0)
-            }
-            Some((saki_scene::SceneFilterKind::SnowMosaic, ai)) => (ai * 0.30).clamp(0.0, 0.35),
-            _ => 0.0,
-        };
-        let need_scene_blur = has_scene && scene_blur_filter.is_some();
+        let need_scene_blur = active_scene_filter.as_ref().is_some_and(|(flt, _)| {
+            matches!(
+                flt.kind,
+                saki_scene::SceneFilterKind::Blur | saki_scene::SceneFilterKind::SnowMosaic
+            )
+        });
+        if need_scene_blur || has_masked_backdrop {
+            self.ensure_blur_rts(target_size);
+        }
         if has_scene {
             self.ensure_scene_rt(target_size);
             let need_dissolve = !video_active
@@ -2783,8 +3797,12 @@ impl SakiRenderer {
                         })
                 });
             self.ensure_dissolve_rts(need_dissolve);
+            self.ensure_scene_filter_rt(active_scene_filter.is_some());
+        } else {
+            self.ensure_scene_filter_rt(false);
         }
-        if has_masked_backdrop {
+        let need_compose_rt = has_masked_backdrop || crt_active;
+        if need_compose_rt {
             self.ensure_ui_compose_rt(target_size);
         }
 
@@ -2834,6 +3852,9 @@ impl SakiRenderer {
                 | UiDrawCommand::RotatedQuad {
                     texture: Some(k), ..
                 }
+                | UiDrawCommand::StyledQuad {
+                    texture: Some(k), ..
+                }
                 | UiDrawCommand::Slice9 { texture: k, .. }
                 | UiDrawCommand::BlurredTexture { texture: k, .. }
                 | UiDrawCommand::MaskedBackdrop {
@@ -2863,13 +3884,44 @@ impl SakiRenderer {
             }
         }
 
+        // 预加载顶栏独立指令中引用的纹理
+        if !self.top_bar_commands.is_empty() && self.content_top_inset_px > 0.0 {
+            let mut bar_keys: Vec<TextureKey> = Vec::new();
+            for cmd in &self.top_bar_commands {
+                match cmd {
+                    UiDrawCommand::Quad {
+                        texture: Some(k), ..
+                    }
+                    | UiDrawCommand::RotatedQuad {
+                        texture: Some(k), ..
+                    }
+                    | UiDrawCommand::StyledQuad {
+                        texture: Some(k), ..
+                    }
+                    | UiDrawCommand::Slice9 { texture: k, .. }
+                    | UiDrawCommand::BlurredTexture { texture: k, .. }
+                    | UiDrawCommand::MaskedBackdrop {
+                        mask_tex: Some(k), ..
+                    } => bar_keys.push(k.clone()),
+                    UiDrawCommand::StateBlend { tex_a, tex_b, .. } => {
+                        bar_keys.push(tex_a.clone());
+                        bar_keys.push(tex_b.clone());
+                    }
+                    _ => {}
+                }
+            }
+            for k in &bar_keys {
+                self.ensure_key_loaded(k, store);
+            }
+        }
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("saki_frame_encoder"),
             });
 
-        // -------- Pass 0: 多图层 layeredimage / 鉴赏立绘与 CG 1:1 纹素级离屏预合成（含 Mipmap，彻底消除接缝与缩小时锯齿） --------
+        // -------- Pass 0: 多图层 layeredimage / 鉴赏立绘与 CG 1:1 纹素级离屏预合成 --------
         if !video_active {
             if let Some(sc) = scene {
                 self.prepare_scene_composites(&mut encoder, sc);
@@ -2913,24 +3965,27 @@ impl SakiRenderer {
             }
         }
 
-        // -------- Pass 1: Scene Pass -> scene_rt (仅当有场景/视频时执行，启动器与工作台外壳零重分配) --------
+        // -------- Pass 1: Scene Pass -> scene_rt (仅当有场景/视频时执行，支持 stage_viewport 画中画裁剪) --------
         if has_scene {
             self.encode_scene_pass(&mut encoder, scene, video_active);
         }
 
-        // -------- Pass 2: 场景级 Kawase 模糊（仅当启用 SceneFilterKind::Blur/SnowMosaic 时提前执行；MaskedBackdrop 在 UI 合成阶段按需实时捕获模糊） --------
-        if need_scene_blur {
-            let (r1, r2) = match scene_blur_filter {
-                Some((saki_scene::SceneFilterKind::Blur, ai)) => {
-                    (0.8 + 2.2 * ai, 1.4 + 3.6 * ai)
-                }
-                _ => (1.5, 2.5),
-            };
-            self.encode_kawase_pass(&mut encoder, &self.scene_rt.view, &self.blur_rt_a.view, r1);
-            self.encode_kawase_pass(&mut encoder, &self.blur_rt_a.view, &self.blur_rt_b.view, r2);
+        // -------- Pass 2: 全屏场景后处理滤镜（dreamy / nostalgic / blur / snowmosaic -> scene_filter_rt） --------
+        let mut use_scene_filter_rt = false;
+        if let Some((ref flt, ai)) = active_scene_filter {
+            if need_scene_blur {
+                let sigma = match flt.kind {
+                    saki_scene::SceneFilterKind::Blur => 5.0 * ai,
+                    saki_scene::SceneFilterKind::SnowMosaic => 1.6 + 6.4 * ai,
+                    _ => 2.0,
+                };
+                self.encode_scene_gaussian_blur(&mut encoder, sigma);
+            }
+            self.encode_scene_filter_pass(&mut encoder, flt, ai);
+            use_scene_filter_rt = self.scene_filter_rt.is_some();
         }
 
-        // -------- Pass 3: Main Surface (可选 Scene Blit + 真 GPU 场景模糊叠层 + GPU 实例化批量 UI 原语 + MaskedBackdrop 实时全屏捕捉模糊) --------
+        // -------- Pass 3: UI + BgVideo + GlitchVideo（CRT 关闭时零额外开销直出 target_view；开启时合入 ui_compose_rt） --------
         let transparent_video_cutscene =
             self.external_video_underlay && video_active && self.video_gpu.is_none();
         self.encode_ui_pass(
@@ -2938,15 +3993,22 @@ impl SakiRenderer {
             target_view,
             target_size,
             has_scene && !transparent_video_cutscene,
-            if has_scene && !transparent_video_cutscene {
-                scene_blur_alpha
-            } else {
-                0.0
-            },
+            use_scene_filter_rt,
             transparent_video_cutscene,
             has_masked_backdrop,
+            crt_active,
             ui_commands,
         );
+
+        // -------- Pass 4: 全局最顶层 CRT 扫描线合成 Pass（仅在 crt_active 时执行） --------
+        if crt_active {
+            self.encode_crt_overlay_pass(&mut encoder, target_view, target_size, crt_dyn_op, crt_stat_op);
+        }
+
+        // -------- Pass 5: 独立无边框顶栏 Pass（位于 [0, 0, target_w, inset_px]，完全不受 CRT 扫描线影响） --------
+        if !self.top_bar_commands.is_empty() && self.content_top_inset_px > 0.0 {
+            self.encode_top_bar_pass(&mut encoder, target_view, target_size);
+        }
 
         self.queue.submit(Some(encoder.finish()));
 
@@ -3131,13 +4193,28 @@ impl SakiRenderer {
         key: Option<&TextureKey>,
         elapsed_ms: u64,
     ) -> (&'a wgpu::TextureView, f32) {
+        self.resolve_view_timed(key, elapsed_ms, None)
+    }
+
+    fn resolve_view_timed<'a>(
+        &'a self,
+        key: Option<&TextureKey>,
+        global_elapsed_ms: u64,
+        anim_elapsed_secs: Option<f32>,
+    ) -> (&'a wgpu::TextureView, f32) {
         match key {
             Some(TextureKey::GlyphAtlas) => (&self.active_glyph_atlas().view, 1.0),
             Some(k) => {
                 if let Some(tex) = self.textures.get(k) {
                     (&tex.view, 1.0)
                 } else if let Some(anim) = self.animated_textures.get(k) {
-                    (anim.frame_view_at_ms(elapsed_ms), 1.0)
+                    let view = if let Some(secs) = anim_elapsed_secs {
+                        let ms = (secs.max(0.0) * 1000.0).round() as u64;
+                        anim.frame_view_clamped_ms(ms)
+                    } else {
+                        anim.frame_view_at_ms(global_elapsed_ms)
+                    };
+                    (view, 1.0)
                 } else {
                     (&self.white_tex.view, 0.0)
                 }
@@ -3182,7 +4259,38 @@ impl SakiRenderer {
         primary: &wgpu::TextureView,
         secondary: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        self.create_quad_bg_with_sampler(uniform, primary, secondary, &self.linear_sampler)
+        self.create_quad_bg_with_sampler(uniform, primary, secondary, self.default_sampler())
+    }
+
+    fn create_dissolve_bg(
+        &self,
+        uniform: &DissolveUniform,
+        from_view: &wgpu::TextureView,
+        to_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let buf = create_uniform_buf(&self.device, uniform);
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dissolve_bg"),
+            layout: &self.dissolve_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(from_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(to_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(self.default_sampler()),
+                },
+            ],
+        })
     }
 
     fn create_quad_bg_with_sampler(
@@ -3291,7 +4399,11 @@ impl SakiRenderer {
                 self.composites.remove(&oldest_key);
             }
         }
-        let mips = calc_mip_levels(base_w, base_h);
+        let mips = if self.nearest_sampling {
+            1
+        } else {
+            calc_mip_levels(base_w, base_h)
+        };
         let rt = create_rt_with_mips(
             &self.device,
             base_w,
@@ -3327,9 +4439,10 @@ impl SakiRenderer {
                 border_color: [0.0; 4],
                 params: [0.0; 4],
                 color_adj: [0.0, 1.0, 1.0, has_tex],
+                aux: [0.0; 4],
             };
-            // 1:1 纹素级对齐使用 Nearest 采样，杜绝 diff 透明边缘在合成阶段发生跨像素渗色；异尺寸或带 y_offset 使用 Linear 采样
-            let sampler = if spec.use_nearest {
+            // 1:1 纹素级对齐或全局像素风模式使用 Nearest 采样，杜绝 diff 透明边缘在合成阶段发生跨像素渗色
+            let sampler = if spec.use_nearest || self.nearest_sampling {
                 &self.nearest_sampler
             } else {
                 &self.linear_sampler
@@ -3508,14 +4621,241 @@ impl SakiRenderer {
         objs: &[SceneObject],
         sc: &SceneState,
         fx: TransitionFrameEffects,
-    ) -> Vec<(wgpu::BindGroup, bool)> {
-        let mut draw_items = Vec::new();
+        stage_bg_filter: Option<bool>,
+    ) -> Vec<SceneDrawOp> {
+        let mut draw_items: Vec<SceneDrawOp> = Vec::new();
+        let [canvas_w, canvas_h] = self.virtual_canvas_size;
+        let stage_vp = self.stage_viewport;
         let layer_tf = sc.layer_transforms.get("master").map(|(tf, _)| tf);
         let layer_zoom = layer_tf.map(|tf| tf.zoom).unwrap_or(1.0);
         let layer_xoff = layer_tf.map(|tf| tf.xoffset).unwrap_or(0.0);
         let layer_yoff = layer_tf.map(|tf| tf.yoffset).unwrap_or(0.0);
 
+        // 统一计算单个图层/预合成图在当前虚拟画布或画中画舞台下的矩形、UV 与旋转锚点
+        let compute_layout = |obj: &SceneObject,
+                              src_w: f32,
+                              src_h: f32,
+                              base_uv: [f32; 4],
+                              layer_zoom_val: f32,
+                              fit_to_viewport: bool,
+                              is_solid: bool|
+         -> Option<([f32; 4], [f32; 4], [f32; 2])> {
+            let reveal_bottom = obj.transform.reveal_bottom.clamp(0.0, 1.0);
+            if reveal_bottom <= 0.0001 {
+                return None;
+            }
+            let bleed_zoom = if obj.is_scene_bg && sc.mouse_parallax_enabled {
+                1.008
+            } else {
+                1.0
+            };
+            let parallax_x = if sc.mouse_parallax_enabled {
+                -sc.mouse_norm[0] * 18.0 * obj.parallax_depth
+            } else {
+                0.0
+            };
+            let parallax_y = if sc.mouse_parallax_enabled {
+                -sc.mouse_norm[1] * 10.0 * obj.parallax_depth
+            } else {
+                0.0
+            };
+            let apply_shake = !fx.shake_target_bg_only || obj.is_scene_bg;
+            let shake_x = if apply_shake { fx.shake_offset[0] } else { 0.0 };
+            let shake_y = if apply_shake { fx.shake_offset[1] } else { 0.0 };
+
+            let (rx, mut ry, rw, mut rh, pos_x, pos_y, flip_x, flip_y) =
+                if let (true, Some([sx, sy, sw, sh])) = (obj.is_scene_bg && !obj.is_cg, stage_vp) {
+                    if is_solid {
+                        (
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            sx + sw * 0.5,
+                            sy + sh * 0.5,
+                            false,
+                            false,
+                        )
+                    } else {
+                        // 画中画舞台背景：按 spec_effects_window.md §7.1.2 cover 适配 + 防露边位移钳制
+                        let cover_scale = (sw / src_w.max(1.0)).max(sh / src_h.max(1.0));
+                        let scale_x = cover_scale
+                            * layer_zoom_val
+                            * obj.transform.zoom
+                            * obj.transform.xzoom
+                            * bleed_zoom
+                            * sc.camera_zoom
+                            * layer_zoom;
+                        let scale_y = cover_scale
+                            * layer_zoom_val
+                            * obj.transform.zoom
+                            * obj.transform.yzoom
+                            * bleed_zoom
+                            * sc.camera_zoom
+                            * layer_zoom;
+                        let draw_w = src_w * scale_x.abs();
+                        let draw_h = src_h * scale_y.abs();
+                        let req_dx = (obj.transform.xpos.resolve(sw) - sw * 0.5)
+                            + obj.transform.xoffset
+                            + parallax_x
+                            + shake_x
+                            + sc.camera_pan[0]
+                            + layer_xoff;
+                        let req_dy = (obj.transform.ypos.resolve(sh) - sh * 0.5)
+                            + obj.transform.yoffset
+                            + parallax_y
+                            + shake_y
+                            + sc.camera_pan[1]
+                            + layer_yoff;
+                        let max_tx = ((draw_w - sw) * 0.5).max(0.0);
+                        let max_ty = ((draw_h - sh) * 0.5).max(0.0);
+                        let cx = sx + sw * 0.5 + req_dx.clamp(-max_tx, max_tx);
+                        let cy = sy + sh * 0.5 + req_dy.clamp(-max_ty, max_ty);
+                        (
+                            cx - draw_w * 0.5,
+                            cy - draw_h * 0.5,
+                            draw_w,
+                            draw_h,
+                            cx,
+                            cy,
+                            scale_x < 0.0,
+                            scale_y < 0.0,
+                        )
+                    }
+                } else {
+                    // 常规虚拟画布布局（支持 1280×720 与 1920×1080 等任意虚拟分辨率）
+                    let fit_scale = if let Some(vhs) = obj.transform.viewport_height_scale {
+                        if vhs <= 0.0 {
+                            (canvas_w / src_w.max(1.0)).min(canvas_h / src_h.max(1.0))
+                        } else {
+                            (canvas_h * vhs) / src_h.max(1.0)
+                        }
+                    } else if fit_to_viewport {
+                        (canvas_w / src_w.max(1.0)).max(canvas_h / src_h.max(1.0))
+                    } else {
+                        1.0
+                    };
+                    let scale_x = fit_scale
+                        * layer_zoom_val
+                        * obj.transform.zoom
+                        * obj.transform.xzoom
+                        * bleed_zoom
+                        * sc.camera_zoom
+                        * layer_zoom;
+                    let scale_y = fit_scale
+                        * layer_zoom_val
+                        * obj.transform.zoom
+                        * obj.transform.yzoom
+                        * bleed_zoom
+                        * sc.camera_zoom
+                        * layer_zoom;
+                    let draw_w = src_w * scale_x.abs();
+                    let draw_h = src_h * scale_y.abs();
+                    let anchor_x = obj.transform.xanchor.resolve(draw_w);
+                    let anchor_y = obj.transform.yanchor.resolve(draw_h);
+                    let pos_x = obj.transform.xpos.resolve(canvas_w)
+                        + obj.transform.xoffset
+                        + parallax_x
+                        + shake_x
+                        + sc.camera_pan[0]
+                        + layer_xoff;
+                    let pos_y = obj.transform.ypos.resolve(canvas_h)
+                        + obj.transform.yoffset
+                        + parallax_y
+                        + shake_y
+                        + sc.camera_pan[1]
+                        + layer_yoff;
+                    (
+                        pos_x - anchor_x,
+                        pos_y - anchor_y,
+                        draw_w,
+                        draw_h,
+                        pos_x,
+                        pos_y,
+                        scale_x < 0.0,
+                        scale_y < 0.0,
+                    )
+                };
+
+            let mut uv = base_uv;
+            if flip_x {
+                uv.swap(0, 2);
+            }
+            if flip_y {
+                uv.swap(1, 3);
+            }
+            // 自底向上揭示（reveal_bottom < 1.0）：按底部对齐裁切顶点矩形与 UV
+            if reveal_bottom < 0.9999 {
+                let new_h = rh * reveal_bottom;
+                let cut_top = rh - new_h;
+                ry += cut_top;
+                rh = new_h;
+                uv[1] = uv[1] + (uv[3] - uv[1]) * (1.0 - reveal_bottom);
+            }
+            let anchor_u = (pos_x - rx) / rw.max(0.0001);
+            let anchor_v = (pos_y - ry) / rh.max(0.0001);
+            Some(([rx, ry, rw, rh], uv, [anchor_u, anchor_v]))
+        };
+
+        // 提取单图或预合成层集合的纹理与元信息（供同/异尺寸单 Pass 精确溶解使用）
+        let resolve_layer_set_single_tex = |layers: &[ResolvedLayer]|
+         -> Option<(&wgpu::TextureView, f32, f32, [f32; 4], f32, bool)> {
+            if let Some((key, w, h, zoom, fit)) = self.can_composite_layers(layers) {
+                if let Some(comp) = self.composites.get(&key) {
+                    return Some((&comp.tex.view, w as f32, h as f32, [0.0, 0.0, 1.0, 1.0], zoom, fit));
+                }
+            }
+            if layers.len() == 1 {
+                let layer = &layers[0];
+                if let LayerSource::Image(p) = &layer.source {
+                    if layer.blend == BlendMode::Normal
+                        && layer.matrixcolor == MatrixColor::default()
+                    {
+                        let key = TextureKey::Asset(p.clone());
+                        let (full_w, full_h) = self
+                            .texture_size(&key)
+                            .map(|(w, h)| (w as f32, h as f32))
+                            .unwrap_or((canvas_w, canvas_h));
+                        let (src_w, src_h, uv_rect) = if let Some([cx, cy, cw, ch]) = layer.crop {
+                            let fw = full_w.max(1.0);
+                            let fh = full_h.max(1.0);
+                            let cw = cw.max(1.0).min(fw);
+                            let ch = ch.max(1.0).min(fh);
+                            (
+                                cw,
+                                ch,
+                                [
+                                    (cx / fw).clamp(0.0, 1.0),
+                                    (cy / fh).clamp(0.0, 1.0),
+                                    ((cx + cw) / fw).clamp(0.0, 1.0),
+                                    ((cy + ch) / fh).clamp(0.0, 1.0),
+                                ],
+                            )
+                        } else {
+                            (full_w, full_h, [0.0, 0.0, 1.0, 1.0])
+                        };
+                        let (view, has_tex) = self.resolve_view(Some(&key));
+                        if has_tex > 0.5 {
+                            return Some((view, src_w, src_h, uv_rect, layer.zoom, layer.fit_to_viewport));
+                        }
+                    }
+                }
+            }
+            None
+        };
+
         for obj in objs {
+            if let Some(want_bg) = stage_bg_filter {
+                let is_stage_bg = obj.is_scene_bg && !obj.is_cg;
+                if is_stage_bg != want_bg {
+                    continue;
+                }
+            }
+            let sil_color = obj.transform.silhouette_color;
+            let mask_reveal = obj.transform.mask_reveal.clamp(0.0, 1.0);
+            let sil_active = sil_color.is_some() && mask_reveal < 0.9999;
+            let sil_rgba = sil_color.unwrap_or([0.0; 4]);
+
             let push_single_quad = |view: &wgpu::TextureView,
                                     has_tex: f32,
                                     src_w: f32,
@@ -3527,93 +4867,42 @@ impl SakiRenderer {
                                     layer_mc: &MatrixColor,
                                     alpha_scale: f32,
                                     is_mult: bool,
-                                    out: &mut Vec<(wgpu::BindGroup, bool)>| {
-                let bleed_zoom = if obj.is_scene_bg && sc.mouse_parallax_enabled {
-                    1.008
-                } else {
-                    1.0
-                };
-                // SKS `poses.sks` 视口高度比例缩放优先；否则沿用 Ren'Py `fit_to_viewport` / 原图 `zoom` 语义
-                let fit_scale = if let Some(vhs) = obj.transform.viewport_height_scale {
-                    if vhs <= 0.0 {
-                        (VIRTUAL_WIDTH / src_w.max(1.0)).min(VIRTUAL_HEIGHT / src_h.max(1.0))
-                    } else {
-                        (VIRTUAL_HEIGHT * vhs) / src_h.max(1.0)
-                    }
-                } else if fit_to_viewport {
-                    (VIRTUAL_WIDTH / src_w).max(VIRTUAL_HEIGHT / src_h)
-                } else {
-                    1.0
-                };
-                let scale_x = fit_scale
-                    * layer_zoom_val
-                    * obj.transform.zoom
-                    * obj.transform.xzoom
-                    * bleed_zoom
-                    * sc.camera_zoom
-                    * layer_zoom;
-                let scale_y = fit_scale
-                    * layer_zoom_val
-                    * obj.transform.zoom
-                    * obj.transform.yzoom
-                    * bleed_zoom
-                    * sc.camera_zoom
-                    * layer_zoom;
-
-                let draw_w = src_w * scale_x.abs();
-                let draw_h = src_h * scale_y.abs();
-
-                let parallax_x = if sc.mouse_parallax_enabled {
-                    -sc.mouse_norm[0] * 18.0 * obj.parallax_depth
-                } else {
-                    0.0
-                };
-                let parallax_y = if sc.mouse_parallax_enabled {
-                    -sc.mouse_norm[1] * 10.0 * obj.parallax_depth
-                } else {
-                    0.0
-                };
-
-                let apply_shake = !fx.shake_target_bg_only || obj.is_scene_bg;
-                let shake_x = if apply_shake { fx.shake_offset[0] } else { 0.0 };
-                let shake_y = if apply_shake { fx.shake_offset[1] } else { 0.0 };
-
-                let anchor_x = obj.transform.xanchor.resolve(draw_w);
-                let anchor_y = obj.transform.yanchor.resolve(draw_h);
-                let pos_x = obj.transform.xpos.resolve(VIRTUAL_WIDTH)
-                    + obj.transform.xoffset
-                    + parallax_x
-                    + shake_x
-                    + sc.camera_pan[0]
-                    + layer_xoff;
-                let pos_y = obj.transform.ypos.resolve(VIRTUAL_HEIGHT)
-                    + obj.transform.yoffset
-                    + parallax_y
-                    + shake_y
-                    + sc.camera_pan[1]
-                    + layer_yoff;
-
-                let mc = combine_matrixcolor(&obj.transform.matrixcolor, layer_mc);
-                let u = QuadUniform {
-                    rect: [pos_x - anchor_x, pos_y - anchor_y, draw_w, draw_h],
+                                    is_solid: bool,
+                                    out: &mut Vec<SceneDrawOp>| {
+                let Some((rect, uv, anchor_uv)) = compute_layout(
+                    obj,
+                    src_w,
+                    src_h,
                     uv_rect,
+                    layer_zoom_val,
+                    fit_to_viewport,
+                    is_solid,
+                ) else {
+                    return;
+                };
+                let mc = combine_matrixcolor(&obj.transform.matrixcolor, layer_mc);
+                let mode = if sil_active { 11.0 } else { 0.0 };
+                let u = QuadUniform {
+                    rect,
+                    uv_rect: uv,
                     color: [
                         solid_col[0] * mc.tint[0],
                         solid_col[1] * mc.tint[1],
                         solid_col[2] * mc.tint[2],
                         solid_col[3] * obj.transform.alpha * mc.tint[3] * alpha_scale,
                     ],
-                    border_color: [0.0; 4],
-                    params: [0.0, 0.0, 0.0, 0.0],
+                    border_color: if sil_active { sil_rgba } else { [0.0; 4] },
+                    params: [0.0, 0.0, mode, 0.0],
                     color_adj: [mc.brightness, mc.contrast, mc.saturation, has_tex],
+                    aux: [anchor_uv[0], anchor_uv[1], obj.transform.rotate, mask_reveal],
                 };
                 let bg = self.create_quad_bg(&u, view, &self.white_tex.view);
-                out.push((bg, is_mult));
+                out.push(SceneDrawOp::Quad { bg, is_mult });
             };
 
             let push_layer_set = |layers: &[ResolvedLayer],
                                   alpha_scale: f32,
-                                  out: &mut Vec<(wgpu::BindGroup, bool)>| {
+                                  out: &mut Vec<SceneDrawOp>| {
                 if alpha_scale <= 0.002 {
                     return;
                 }
@@ -3632,17 +4921,18 @@ impl SakiRenderer {
                             &default_mc,
                             alpha_scale,
                             false,
+                            false,
                             out,
                         );
                         return;
                     }
                 }
                 for layer in layers {
-                    let (tex_key, solid_col) = match &layer.source {
+                    let (tex_key, solid_col, is_solid) = match &layer.source {
                         LayerSource::Image(p) => {
-                            (Some(TextureKey::Asset(p.clone())), [1.0, 1.0, 1.0, 1.0])
+                            (Some(TextureKey::Asset(p.clone())), [1.0, 1.0, 1.0, 1.0], false)
                         }
-                        LayerSource::Solid(rgba) => (None, *rgba),
+                        LayerSource::Solid(rgba) => (None, *rgba, true),
                         LayerSource::Video(_) => continue,
                     };
 
@@ -3650,7 +4940,7 @@ impl SakiRenderer {
                         .as_ref()
                         .and_then(|k| self.texture_size(k))
                         .map(|(w, h)| (w as f32, h as f32))
-                        .unwrap_or((VIRTUAL_WIDTH, VIRTUAL_HEIGHT));
+                        .unwrap_or((canvas_w, canvas_h));
                     let (src_w, src_h, uv_rect) = if let Some([cx, cy, cw, ch]) = layer.crop {
                         let fw = full_w.max(1.0);
                         let fh = full_h.max(1.0);
@@ -3669,8 +4959,7 @@ impl SakiRenderer {
                     } else {
                         (full_w, full_h, [0.0, 0.0, 1.0, 1.0])
                     };
-                    let fit =
-                        layer.fit_to_viewport || matches!(layer.source, LayerSource::Solid(_));
+                    let fit = layer.fit_to_viewport || is_solid;
                     let (view, has_tex) = self.resolve_view(tex_key.as_ref());
                     push_single_quad(
                         view,
@@ -3684,6 +4973,7 @@ impl SakiRenderer {
                         &layer.matrixcolor,
                         alpha_scale,
                         layer.blend == BlendMode::Multiply,
+                        is_solid,
                         out,
                     );
                 }
@@ -3696,108 +4986,95 @@ impl SakiRenderer {
                     1.0
                 };
                 let t = ease_in_out_cubic(raw_t);
-                // 当新旧差分均已完成离屏预合成且同尺寸时，使用 StateBlend 线性混合，杜绝换表情瞬间出现半透明透底伪影
-                let blended_via_comp = if let (
-                    Some((k_prev, pw, ph, pzoom, pfit)),
-                    Some((k_cur, cw, ch, czoom, cfit)),
+                // 优先走单 Pass 精确溶解（同尺寸走 mode=3，异尺寸走 dissolve.frag 管线，零透底伪影且支持旋转/揭示/剪影）
+                let blended_single_pass = if let (
+                    Some((v_from, fw, fh, fuv, fzoom, ffit)),
+                    Some((v_to, tw, th, tuv, tzoom, tfit)),
                 ) = (
-                    self.can_composite_layers(prev),
-                    self.can_composite_layers(&obj.layers),
+                    resolve_layer_set_single_tex(prev),
+                    resolve_layer_set_single_tex(&obj.layers),
                 ) {
-                    if pw == cw
-                        && ph == ch
-                        && (pzoom - czoom).abs() <= 1e-4
-                        && pfit == cfit
-                    {
-                        if let (Some(cp), Some(cc)) =
-                            (self.composites.get(&k_prev), self.composites.get(&k_cur))
-                        {
-                            let src_w = cw as f32;
-                            let src_h = ch as f32;
-                            let bleed_zoom = if obj.is_scene_bg && sc.mouse_parallax_enabled {
-                                1.008
-                            } else {
-                                1.0
-                            };
-                            let fit_scale = if let Some(vhs) = obj.transform.viewport_height_scale {
-                                if vhs <= 0.0 {
-                                    (VIRTUAL_WIDTH / src_w.max(1.0))
-                                        .min(VIRTUAL_HEIGHT / src_h.max(1.0))
-                                } else {
-                                    (VIRTUAL_HEIGHT * vhs) / src_h.max(1.0)
-                                }
-                            } else if cfit {
-                                (VIRTUAL_WIDTH / src_w).max(VIRTUAL_HEIGHT / src_h)
-                            } else {
-                                1.0
-                            };
-                            let scale_x = fit_scale
-                                * czoom
-                                * obj.transform.zoom
-                                * obj.transform.xzoom
-                                * bleed_zoom
-                                * sc.camera_zoom
-                                * layer_zoom;
-                            let scale_y = fit_scale
-                                * czoom
-                                * obj.transform.zoom
-                                * obj.transform.yzoom
-                                * bleed_zoom
-                                * sc.camera_zoom
-                                * layer_zoom;
-                            let draw_w = src_w * scale_x.abs();
-                            let draw_h = src_h * scale_y.abs();
-                            let parallax_x = if sc.mouse_parallax_enabled {
-                                -sc.mouse_norm[0] * 18.0 * obj.parallax_depth
-                            } else {
-                                0.0
-                            };
-                            let parallax_y = if sc.mouse_parallax_enabled {
-                                -sc.mouse_norm[1] * 10.0 * obj.parallax_depth
-                            } else {
-                                0.0
-                            };
-                            let anchor_x = obj.transform.xanchor.resolve(draw_w);
-                            let anchor_y = obj.transform.yanchor.resolve(draw_h);
-                            let pos_x = obj.transform.xpos.resolve(VIRTUAL_WIDTH)
-                                + obj.transform.xoffset
-                                + parallax_x
-                                + fx.shake_offset[0]
-                                + sc.camera_pan[0]
-                                + layer_xoff;
-                            let pos_y = obj.transform.ypos.resolve(VIRTUAL_HEIGHT)
-                                + obj.transform.yoffset
-                                + parallax_y
-                                + fx.shake_offset[1]
-                                + sc.camera_pan[1]
-                                + layer_yoff;
-                            let mc = &obj.transform.matrixcolor;
+                    if let (
+                        Some((from_rect, from_uv, from_anchor_uv)),
+                        Some((to_rect, to_uv, to_anchor_uv)),
+                    ) = (
+                        compute_layout(obj, fw, fh, fuv, fzoom, ffit, false),
+                        compute_layout(obj, tw, th, tuv, tzoom, tfit, false),
+                    ) {
+                        let mc = &obj.transform.matrixcolor;
+                        let same_rect = (from_rect[0] - to_rect[0]).abs() < 0.5
+                            && (from_rect[1] - to_rect[1]).abs() < 0.5
+                            && (from_rect[2] - to_rect[2]).abs() < 0.5
+                            && (from_rect[3] - to_rect[3]).abs() < 0.5
+                            && (from_uv[0] - to_uv[0]).abs() < 1e-4
+                            && (from_uv[1] - to_uv[1]).abs() < 1e-4
+                            && (from_uv[2] - to_uv[2]).abs() < 1e-4
+                            && (from_uv[3] - to_uv[3]).abs() < 1e-4;
+                        if same_rect {
                             let u = QuadUniform {
-                                rect: [pos_x - anchor_x, pos_y - anchor_y, draw_w, draw_h],
-                                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                                rect: to_rect,
+                                uv_rect: to_uv,
                                 color: [
                                     mc.tint[0],
                                     mc.tint[1],
                                     mc.tint[2],
                                     obj.transform.alpha * mc.tint[3],
                                 ],
-                                border_color: [0.0; 4],
+                                border_color: if sil_active { sil_rgba } else { [0.0; 4] },
                                 params: [0.0, 0.0, 3.0, t],
                                 color_adj: [mc.brightness, mc.contrast, mc.saturation, 1.0],
+                                aux: [
+                                    to_anchor_uv[0],
+                                    to_anchor_uv[1],
+                                    obj.transform.rotate,
+                                    mask_reveal,
+                                ],
                             };
-                            let bg = self.create_quad_bg(&u, &cp.tex.view, &cc.tex.view);
-                            draw_items.push((bg, false));
-                            true
+                            let bg = self.create_quad_bg(&u, v_from, v_to);
+                            draw_items.push(SceneDrawOp::Quad { bg, is_mult: false });
                         } else {
-                            false
+                            // 异尺寸双图单 Pass 溶解（精准对齐 Assets/shaders/dissolve.frag）
+                            let ux0 = from_rect[0].min(to_rect[0]);
+                            let uy0 = from_rect[1].min(to_rect[1]);
+                            let ux1 = (from_rect[0] + from_rect[2]).max(to_rect[0] + to_rect[2]);
+                            let uy1 = (from_rect[1] + from_rect[3]).max(to_rect[1] + to_rect[3]);
+                            let uw = (ux1 - ux0).max(1.0);
+                            let uh = (uy1 - uy0).max(1.0);
+                            let pivot_x = to_rect[0] + to_rect[2] * to_anchor_uv[0];
+                            let pivot_y = to_rect[1] + to_rect[3] * to_anchor_uv[1];
+                            let _ = from_anchor_uv;
+                            let u = DissolveUniform {
+                                union_rect: [ux0, uy0, uw, uh],
+                                from_rect,
+                                to_rect,
+                                from_uv,
+                                to_uv,
+                                color: [
+                                    mc.tint[0],
+                                    mc.tint[1],
+                                    mc.tint[2],
+                                    obj.transform.alpha * mc.tint[3],
+                                ],
+                                color_adj: [mc.brightness, mc.contrast, mc.saturation, t],
+                                silhouette: if sil_active { sil_rgba } else { [0.0; 4] },
+                                aux: [
+                                    (pivot_x - ux0) / uw,
+                                    (pivot_y - uy0) / uh,
+                                    obj.transform.rotate,
+                                    mask_reveal,
+                                ],
+                            };
+                            let bg = self.create_dissolve_bg(&u, v_from, v_to);
+                            draw_items.push(SceneDrawOp::Dissolve(bg));
                         }
+                        true
                     } else {
-                        false
+                        true
                     }
                 } else {
                     false
                 };
-                if !blended_via_comp {
+                if !blended_single_pass {
                     push_layer_set(prev, 1.0 - t, &mut draw_items);
                     push_layer_set(&obj.layers, t, &mut draw_items);
                 }
@@ -3814,7 +5091,9 @@ impl SakiRenderer {
         target_view: &wgpu::TextureView,
         label: &str,
         screen_bg: &wgpu::BindGroup,
-        draw_items: &[(wgpu::BindGroup, bool)],
+        scissor: Option<[u32; 4]>,
+        clear_col: wgpu::Color,
+        draw_items: &[SceneDrawOp],
     ) {
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
@@ -3822,12 +5101,7 @@ impl SakiRenderer {
                 view: target_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 1.0,
-                    }),
+                    load: wgpu::LoadOp::Clear(clear_col),
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -3837,15 +5111,27 @@ impl SakiRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some([sx, sy, sw, sh]) = scissor {
+            rpass.set_scissor_rect(sx, sy, sw, sh);
+        }
         rpass.set_bind_group(0, screen_bg, &[]);
-        for (bg, is_mult) in draw_items {
-            if *is_mult {
-                rpass.set_pipeline(&self.quad_pipeline_multiply);
-            } else {
-                rpass.set_pipeline(&self.quad_pipeline_alpha);
+        for op in draw_items {
+            match op {
+                SceneDrawOp::Quad { bg, is_mult } => {
+                    if *is_mult {
+                        rpass.set_pipeline(&self.quad_pipeline_multiply);
+                    } else {
+                        rpass.set_pipeline(&self.quad_pipeline_alpha);
+                    }
+                    rpass.set_bind_group(1, bg, &[]);
+                    rpass.draw(0..6, 0..1);
+                }
+                SceneDrawOp::Dissolve(bg) => {
+                    rpass.set_pipeline(&self.dissolve_pipeline);
+                    rpass.set_bind_group(1, bg, &[]);
+                    rpass.draw(0..6, 0..1);
+                }
             }
-            rpass.set_bind_group(1, bg, &[]);
-            rpass.draw(0..6, 0..1);
         }
     }
 
@@ -3855,12 +5141,112 @@ impl SakiRenderer {
         scene: Option<&SceneState>,
         video_active: bool,
     ) {
+        let [canvas_w, canvas_h] = self.virtual_canvas_size;
+        let rt_w = self.scene_rt.width.max(1) as f32;
+        let rt_h = self.scene_rt.height.max(1) as f32;
+        let inset_px = self.effective_content_top_inset_px(rt_h);
+        let content_h = (rt_h - inset_px).max(1.0);
         let scene_vt = self.scene_viewport_transform(self.scene_rt.width, self.scene_rt.height);
         let screen_bg = self.create_screen_bg_for_viewport(scene_vt);
         let full_scene_rect = scene_vt.full_target_virtual_rect();
-        let mut draw_items: Vec<(wgpu::BindGroup, bool)> = Vec::new();
+        let content_virtual_rect = [
+            -scene_vt.off_x / scene_vt.scale_x,
+            (inset_px - scene_vt.off_y) / scene_vt.scale_y,
+            rt_w / scene_vt.scale_x,
+            content_h / scene_vt.scale_y,
+        ];
+        let content_scissor = self.content_scissor_rect(self.scene_rt.width, self.scene_rt.height);
+        let stage_scissor = self
+            .stage_viewport
+            .and_then(|vp| scene_vt.virtual_rect_to_scissor(vp))
+            .and_then(|sc| intersect_scissor(sc, content_scissor));
+        let effect_rect = self.stage_viewport.unwrap_or(content_virtual_rect);
+        let canvas_rect = self
+            .stage_viewport
+            .unwrap_or([0.0, 0.0, canvas_w, canvas_h]);
+        let scene_clear_color = if self.stage_viewport.is_some() {
+            self.clear_color
+        } else {
+            wgpu::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            }
+        };
+
+        // 画中画分层（严格对齐 Flutter 11 层 Z-Order）：
+        // Layer 1: 全游戏画布外围底图 stage_backdrop_texture（无舞台裁剪）
+        // Layer 2: 舞台框裁剪层 bg_draw_items（仅 Background + 背景转场，受 stage_scissor 裁剪）
+        // Layer 3: 舞台框白边 stage_border_ops（关闭 stage_scissor，位于背景之上、破框立绘之下）
+        // Layer 4: 破框立绘与 CG 层 fg_draw_items（全游戏画布 content_scissor，绝不被舞台框裁切）
+        let mut backdrop_op: Option<wgpu::BindGroup> = None;
+        let mut bg_draw_items: Vec<SceneDrawOp> = Vec::new();
+        let mut stage_border_ops: Vec<wgpu::BindGroup> = Vec::new();
+        let mut fg_draw_items: Vec<SceneDrawOp> = Vec::new();
+        let mut fade_op: Option<wgpu::BindGroup> = None;
 
         if !video_active {
+            if let Some([sx, sy, sw, sh]) = self.stage_viewport {
+                // Layer 1: 外围底图（如 Assets/gui/title_background.png）按 cover 铺满整个游戏内容画布
+                if let Some(ref key) = self.stage_backdrop_texture {
+                    let (view, has_tex) = self.resolve_view(Some(key));
+                    if has_tex > 0.5 {
+                        let (tw, th) = self
+                            .texture_size(key)
+                            .map(|(w, h)| (w as f32, h as f32))
+                            .unwrap_or((rt_w, content_h));
+                        let xform = compute_cover_uv_xform(tw, th, rt_w, content_h, false);
+                        let u = QuadUniform {
+                            rect: content_virtual_rect,
+                            uv_rect: [
+                                xform[2],
+                                xform[3],
+                                xform[2] + xform[0],
+                                xform[3] + xform[1],
+                            ],
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            border_color: [0.0; 4],
+                            params: [0.0; 4],
+                            color_adj: [0.0, 1.0, 1.0, 1.0],
+                            aux: [0.0; 4],
+                        };
+                        backdrop_op = Some(self.create_quad_bg(&u, view, &self.white_tex.view));
+                    }
+                }
+                // Layer 3: 舞台边框（4 条不重叠边条，彻底避免半透明边框在四角叠加发亮）
+                if let Some(border_col) = self.stage_border_color {
+                    let bw = self.stage_border_width.min(sw * 0.5).min(sh * 0.5);
+                    if bw > 0.0 && border_col[3] > 0.001 {
+                        let inner_h = (sh - 2.0 * bw).max(0.0);
+                        let strips = [
+                            [sx, sy, sw, bw],
+                            [sx, sy + sh - bw, sw, bw],
+                            [sx, sy + bw, bw, inner_h],
+                            [sx + sw - bw, sy + bw, bw, inner_h],
+                        ];
+                        for rect in strips {
+                            if rect[2] > 0.0 && rect[3] > 0.0 {
+                                let u = QuadUniform {
+                                    rect,
+                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                                    color: border_col,
+                                    border_color: [0.0; 4],
+                                    params: [0.0; 4],
+                                    color_adj: [0.0, 1.0, 1.0, 0.0],
+                                    aux: [0.0; 4],
+                                };
+                                stage_border_ops.push(self.create_quad_bg(
+                                    &u,
+                                    &self.white_tex.view,
+                                    &self.white_tex.view,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some(sc) = scene {
                 let fx = sc.transition_effects();
                 let from_objs = sc
@@ -3874,26 +5260,35 @@ impl SakiRenderer {
                         matches!(t.kind, saki_scene::TransitionKind::Pixel { .. })
                     });
                 let is_dissolve_or_pixel = fx.has_dissolve || is_pixel_transition;
+                let staged = self.stage_viewport.is_some();
+                let bg_filter = if staged { Some(true) } else { None };
+                let rt_scissor = if staged {
+                    stage_scissor
+                } else {
+                    Some(content_scissor)
+                };
 
                 if is_dissolve_or_pixel
                     && self.scene_old_rt.is_some()
                     && self.scene_new_rt.is_some()
                 {
-                    // 像素级精确 Dissolve (mode=3) / SKS Pixel 马赛克过渡 (mode=9)：
-                    // 把旧场景与新场景分别渲染到原生高分按需 RT，再由 GPU 着色器合成
+                    // 像素级精确 Dissolve (mode=3) / 两阶段截帧像素化 Pixel (mode=9)：
+                    // 舞台模式时仅对舞台背景层做裁剪转场，破框立绘保留在 Layer 4 全画布无裁剪渲染
                     let old_rt = self.scene_old_rt.as_ref().unwrap();
                     let new_rt = self.scene_new_rt.as_ref().unwrap();
                     let old_items = from_objs
-                        .map(|o| self.collect_layer_draw_items(o, sc, fx))
+                        .map(|o| self.collect_layer_draw_items(o, sc, fx, bg_filter))
                         .unwrap_or_default();
                     let new_items = cur_objs
-                        .map(|o| self.collect_layer_draw_items(o, sc, fx))
+                        .map(|o| self.collect_layer_draw_items(o, sc, fx, bg_filter))
                         .unwrap_or_default();
                     self.render_draw_items_to_rt(
                         encoder,
                         &old_rt.view,
                         "scene_dissolve_old",
                         &screen_bg,
+                        rt_scissor,
+                        scene_clear_color,
                         &old_items,
                     );
                     self.render_draw_items_to_rt(
@@ -3901,47 +5296,91 @@ impl SakiRenderer {
                         &new_rt.view,
                         "scene_dissolve_new",
                         &screen_bg,
+                        rt_scissor,
+                        scene_clear_color,
                         &new_items,
                     );
-                    let (mode, extra) = if is_pixel_transition {
-                        (9.0, fx.pixel_progress)
+                    let (mode, extra, border_color, aux) = if is_pixel_transition {
+                        // 对齐 spec_effects_window.md §3.2 & §4：maxBlockSize = min(96, max(32, shortestSide * 0.12))
+                        let [ex, ey, ew, eh] = canvas_rect;
+                        let max_bs = (ew.min(eh) * 0.12).clamp(32.0, 96.0);
+                        let stage_uv = if self.stage_viewport.is_some() {
+                            let (px0, py0) = scene_vt.virtual_to_physical(ex, ey);
+                            let (px1, py1) = scene_vt.virtual_to_physical(ex + ew, ey + eh);
+                            [
+                                (px0 / rt_w).clamp(0.0, 1.0),
+                                (py0 / rt_h).clamp(0.0, 1.0),
+                                (px1 / rt_w).clamp(0.0, 1.0),
+                                (py1 / rt_h).clamp(0.0, 1.0),
+                            ]
+                        } else {
+                            [0.0, (inset_px / rt_h).clamp(0.0, 0.999), 1.0, 1.0]
+                        };
+                        (9.0, fx.pixel_progress, [ew, eh, max_bs, 0.0], stage_uv)
                     } else {
-                        (3.0, fx.dissolve_alpha)
+                        (3.0, fx.dissolve_alpha, [0.0; 4], [0.0; 4])
                     };
                     let u = QuadUniform {
                         rect: full_scene_rect,
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
                         color: [1.0, 1.0, 1.0, 1.0],
-                        border_color: [0.0; 4],
+                        border_color,
                         params: [0.0, 0.0, mode, extra],
                         color_adj: [0.0, 1.0, 1.0, 1.0],
+                        aux,
                     };
-                    draw_items.push((
-                        self.create_quad_bg(&u, &old_rt.view, &new_rt.view),
-                        false,
-                    ));
+                    let smp = if is_pixel_transition {
+                        &self.nearest_sampler
+                    } else {
+                        self.default_sampler()
+                    };
+                    bg_draw_items.push(SceneDrawOp::Quad {
+                        bg: self.create_quad_bg_with_sampler(&u, &old_rt.view, &new_rt.view, smp),
+                        is_mult: false,
+                    });
+                    if staged {
+                        let fg_objs = if is_pixel_transition && fx.pixel_progress <= 0.5 {
+                            from_objs
+                        } else {
+                            cur_objs
+                        };
+                        if let Some(objs) = fg_objs {
+                            fg_draw_items
+                                .extend(self.collect_layer_draw_items(objs, sc, fx, Some(false)));
+                        }
+                    }
                 } else if fx.render_old_scene_only {
-                    // Fade / Wipe / Blink(eyeopen) / Pixel 前半段：渲染旧场景（无旧场景则保持纯黑），再叠加上升的黑幕/色幕
                     if let Some(objs) = from_objs {
-                        draw_items.extend(self.collect_layer_draw_items(objs, sc, fx));
+                        bg_draw_items
+                            .extend(self.collect_layer_draw_items(objs, sc, fx, bg_filter));
+                        if staged {
+                            fg_draw_items
+                                .extend(self.collect_layer_draw_items(objs, sc, fx, Some(false)));
+                        }
                     }
                 } else if let Some(objs) = cur_objs {
-                    draw_items.extend(self.collect_layer_draw_items(objs, sc, fx));
+                    bg_draw_items.extend(self.collect_layer_draw_items(objs, sc, fx, bg_filter));
+                    if staged {
+                        fg_draw_items
+                            .extend(self.collect_layer_draw_items(objs, sc, fx, Some(false)));
+                    }
                 }
 
                 // 全局 Fade / Flash 叠加
                 if fx.fade_color[3] > 0.005 {
                     let u = QuadUniform {
-                        rect: full_scene_rect,
+                        rect: effect_rect,
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
                         color: fx.fade_color,
                         border_color: [0.0; 4],
                         params: [0.0; 4],
                         color_adj: [0.0, 1.0, 1.0, 0.0],
+                        aux: [0.0; 4],
                     };
-                    draw_items.push((
-                        self.create_quad_bg(&u, &self.white_tex.view, &self.white_tex.view),
-                        false,
+                    fade_op = Some(self.create_quad_bg(
+                        &u,
+                        &self.white_tex.view,
+                        &self.white_tex.view,
                     ));
                 }
             }
@@ -3957,8 +5396,7 @@ impl SakiRenderer {
                     }
                     let preset = CinematicPresetParams::from_name(&cv.preset);
                     // cover-fit + 1.012 scale
-                    let target_aspect =
-                        (self.scene_rt.width.max(1) as f32) / (self.scene_rt.height.max(1) as f32);
+                    let target_aspect = rt_w / content_h;
                     let vid_aspect = (cv_gpu.width.max(1) as f32) / (cv_gpu.height.max(1) as f32);
                     let (mut sx, mut sy) = if vid_aspect > target_aspect {
                         (target_aspect / vid_aspect, 1.0)
@@ -3973,11 +5411,11 @@ impl SakiRenderer {
                         // 复刻 style.09-cinematic.css 780ms steps(2) 离散水平错位抖动
                         let cycle = (cv.elapsed % 0.78) / 0.78;
                         if (0.76..0.80).contains(&cycle) {
-                            ox += 3.0 / VIRTUAL_WIDTH;
-                            oy -= 1.0 / VIRTUAL_HEIGHT;
+                            ox += 3.0 / canvas_w;
+                            oy -= 1.0 / canvas_h;
                         } else if (0.80..0.84).contains(&cycle) {
-                            ox -= 2.0 / VIRTUAL_WIDTH;
-                            oy += 1.0 / VIRTUAL_HEIGHT;
+                            ox -= 2.0 / canvas_w;
+                            oy += 1.0 / canvas_h;
                         }
                     }
                     let u = CinematicUniform {
@@ -4000,6 +5438,7 @@ impl SakiRenderer {
                             cv.elapsed,
                         ],
                         params3: [sx, sy, ox, oy],
+                        params4: [canvas_w, canvas_h, 0.0, 0.0],
                     };
                     let buf = create_uniform_buf(&self.device, &u);
                     Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4032,34 +5471,37 @@ impl SakiRenderer {
             None
         };
 
-        // 叠在后期视频滤镜之上的游戏内特效（squint 羽化黑条、outfit_panel 服饰特写条、body_jolt 深红暗角闪光）
+        // 叠在后期视频滤镜之上的游戏内特效（squint 羽化黑条、outfit_panel 服饰特写条、body_jolt 深红暗角闪光、anime、wipe、blink）
         enum PostFxOp {
             Draw(wgpu::BindGroup),
             Scissor([u32; 4]),
         }
+        let default_scissor = content_scissor;
         let mut post_fx_ops: Vec<PostFxOp> = Vec::new();
         if !video_active {
             if let Some(sc) = scene {
                 let fx = sc.transition_effects();
                 // 1. `squint` 上下羽化眯眼黑幕（z-index 35）
                 if fx.squint_alpha > 0.005 && fx.squint_progress > 0.005 {
-                    let band = VIRTUAL_HEIGHT / 3.0;
+                    let [cx0, cy0, cw, ch] = canvas_rect;
+                    let band = ch / 3.0;
                     let feather = (band * 0.48)
-                        .min(VIRTUAL_HEIGHT * 0.14)
+                        .min(ch * 0.14)
                         .min(fx.squint_feather_px.max(12.0));
-                    let top_y = -band + band * fx.squint_progress;
-                    let bottom_y = VIRTUAL_HEIGHT - band * fx.squint_progress;
+                    let top_y = cy0 - band + band * fx.squint_progress;
+                    let bottom_y = cy0 + ch - band * fx.squint_progress;
                     let a = fx.squint_alpha.clamp(0.0, 1.0);
 
-                    let top_solid_h = (top_y + band - feather).max(0.0);
+                    let top_solid_h = (top_y + band - feather - cy0).max(0.0);
                     if top_solid_h > 0.5 {
                         let u = QuadUniform {
-                            rect: [0.0, 0.0, VIRTUAL_WIDTH, top_solid_h],
+                            rect: [cx0, cy0, cw, top_solid_h],
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             color: [0.0, 0.0, 0.0, a],
                             border_color: [0.0; 4],
                             params: [0.0; 4],
                             color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
                         };
                         post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                             &u,
@@ -4068,12 +5510,13 @@ impl SakiRenderer {
                         )));
                     }
                     let u_top_grad = QuadUniform {
-                        rect: [0.0, top_y + band - feather, VIRTUAL_WIDTH, feather + 1.0],
+                        rect: [cx0, top_y + band - feather, cw, feather + 1.0],
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
                         color: [0.0, 0.0, 0.0, a],
                         border_color: [0.0, 0.0, 0.0, 0.0],
                         params: [0.0, 0.0, 5.0, 0.0],
                         color_adj: [0.0, 1.0, 1.0, 0.0],
+                        aux: [0.0; 4],
                     };
                     post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                         &u_top_grad,
@@ -4082,12 +5525,13 @@ impl SakiRenderer {
                     )));
 
                     let u_bot_grad = QuadUniform {
-                        rect: [0.0, bottom_y, VIRTUAL_WIDTH, feather + 1.0],
+                        rect: [cx0, bottom_y, cw, feather + 1.0],
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
                         color: [0.0, 0.0, 0.0, 0.0],
                         border_color: [0.0, 0.0, 0.0, a],
                         params: [0.0, 0.0, 5.0, 0.0],
                         color_adj: [0.0, 1.0, 1.0, 0.0],
+                        aux: [0.0; 4],
                     };
                     post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                         &u_bot_grad,
@@ -4095,15 +5539,16 @@ impl SakiRenderer {
                         &self.white_tex.view,
                     )));
                     let bot_solid_y = bottom_y + feather;
-                    let bot_solid_h = (VIRTUAL_HEIGHT - bot_solid_y).max(0.0);
+                    let bot_solid_h = (cy0 + ch - bot_solid_y).max(0.0);
                     if bot_solid_h > 0.5 {
                         let u = QuadUniform {
-                            rect: [0.0, bot_solid_y, VIRTUAL_WIDTH, bot_solid_h],
+                            rect: [cx0, bot_solid_y, cw, bot_solid_h],
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             color: [0.0, 0.0, 0.0, a],
                             border_color: [0.0; 4],
                             params: [0.0; 4],
                             color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
                         };
                         post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                             &u,
@@ -4117,14 +5562,14 @@ impl SakiRenderer {
                 if let Some(op) = &sc.outfit_panel {
                     let a = op.fade_alpha.clamp(0.0, 1.0);
                     if a > 0.005 {
-                        // 全屏压暗遮罩 rgba(0, 0, 0, 0.42)
                         let u_scrim = QuadUniform {
-                            rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                            rect: [0.0, 0.0, canvas_w, canvas_h],
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             color: [0.0, 0.0, 0.0, 0.42 * a],
                             border_color: [0.0; 4],
                             params: [0.0; 4],
                             color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
                         };
                         post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                             &u_scrim,
@@ -4135,37 +5580,37 @@ impl SakiRenderer {
                         let strip_y = op.top + (1.0 - a) * 10.0;
                         let strip_h = op.height;
                         let rt_w = self.scene_rt.width.max(1);
-                        let rt_h = self.scene_rt.height.max(1);
                         let clip = scene_vt
-                            .virtual_rect_to_scissor([0.0, strip_y, VIRTUAL_WIDTH, strip_h])
+                            .virtual_rect_to_scissor([0.0, strip_y, canvas_w, strip_h])
                             .unwrap_or([0, 0, 0, 0]);
                         post_fx_ops.push(PostFxOp::Scissor([0, clip[1], rt_w, clip[3]]));
 
-                        // 模糊背景 (blur ~13px, brightness 0.72, saturate 1.08)
                         let bg_key = TextureKey::Asset(op.background.clone());
                         let (bg_view, bg_has) = self.resolve_view(Some(&bg_key));
                         let u_bg = QuadUniform {
-                            rect: [-48.0, strip_y - 48.0, VIRTUAL_WIDTH + 96.0, strip_h + 96.0],
+                            rect: [-48.0, strip_y - 48.0, canvas_w + 96.0, strip_h + 96.0],
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             color: [1.0, 1.0, 1.0, a],
                             border_color: [0.0; 4],
                             params: [0.0, 0.0, 7.0, 0.012],
                             color_adj: [-0.14, 1.0, 1.08, bg_has],
+                            aux: [0.0; 4],
                         };
-                        post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
+                        post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg_with_sampler(
                             &u_bg,
                             bg_view,
                             &self.white_tex.view,
+                            &self.linear_sampler,
                         )));
 
-                        // 上下渐暗氛围遮罩
                         let u_shade_top = QuadUniform {
-                            rect: [0.0, strip_y, VIRTUAL_WIDTH, strip_h * 0.45],
+                            rect: [0.0, strip_y, canvas_w, strip_h * 0.45],
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             color: [0.0, 0.0, 0.0, 0.72 * a],
                             border_color: [0.0, 0.0, 0.0, 0.18 * a],
                             params: [0.0, 0.0, 5.0, 0.0],
                             color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
                         };
                         post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                             &u_shade_top,
@@ -4173,12 +5618,13 @@ impl SakiRenderer {
                             &self.white_tex.view,
                         )));
                         let u_shade_bot = QuadUniform {
-                            rect: [0.0, strip_y + strip_h * 0.55, VIRTUAL_WIDTH, strip_h * 0.45],
+                            rect: [0.0, strip_y + strip_h * 0.55, canvas_w, strip_h * 0.45],
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             color: [0.0, 0.0, 0.0, 0.20 * a],
                             border_color: [0.0, 0.0, 0.0, 0.76 * a],
                             params: [0.0, 0.0, 5.0, 0.0],
                             color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
                         };
                         post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                             &u_shade_bot,
@@ -4186,7 +5632,6 @@ impl SakiRenderer {
                             &self.white_tex.view,
                         )));
 
-                        // 角色立绘（GPU 预合成消除接缝，按 characterWidth=1480 等比缩放并垂直平移 current_y）
                         let comp_key = CompositeKey {
                             layers: op
                                 .layers
@@ -4195,10 +5640,11 @@ impl SakiRenderer {
                                 .collect(),
                         };
                         let char_w = op.character_width;
-                        let char_x = (VIRTUAL_WIDTH - char_w) * 0.5;
+                        let char_x = (canvas_w - char_w) * 0.5;
                         let char_y = strip_y + op.current_y;
                         if let Some(comp) = self.composites.get(&comp_key) {
-                            let aspect = (comp.tex.height.max(1) as f32) / (comp.tex.width.max(1) as f32);
+                            let aspect =
+                                (comp.tex.height.max(1) as f32) / (comp.tex.width.max(1) as f32);
                             let char_h = char_w * aspect;
                             let u_ch = QuadUniform {
                                 rect: [char_x, char_y, char_w, char_h],
@@ -4207,6 +5653,7 @@ impl SakiRenderer {
                                 border_color: [0.0; 4],
                                 params: [0.0; 4],
                                 color_adj: [0.0, 1.0, 1.0, 1.0],
+                                aux: [0.0; 4],
                             };
                             post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                 &u_ch,
@@ -4229,6 +5676,7 @@ impl SakiRenderer {
                                     border_color: [0.0; 4],
                                     params: [0.0; 4],
                                     color_adj: [0.0, 1.0, 1.0, has_tex],
+                                    aux: [0.0; 4],
                                 };
                                 post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                     &u_ch,
@@ -4238,16 +5686,16 @@ impl SakiRenderer {
                             }
                         }
 
-                        // 恢复全屏裁剪并绘制上下 1px 紫白微光边线
-                        post_fx_ops.push(PostFxOp::Scissor([0, 0, rt_w, rt_h]));
+                        post_fx_ops.push(PostFxOp::Scissor(default_scissor));
                         for rule_y in [strip_y, strip_y + strip_h - 1.0] {
                             let u_rule = QuadUniform {
-                                rect: [0.0, rule_y, VIRTUAL_WIDTH, 1.0],
+                                rect: [0.0, rule_y, canvas_w, 1.0],
                                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                                 color: [238.0 / 255.0, 234.0 / 255.0, 250.0 / 255.0, 0.28 * a],
                                 border_color: [0.0; 4],
                                 params: [0.0; 4],
                                 color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
                             };
                             post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                 &u_rule,
@@ -4261,12 +5709,13 @@ impl SakiRenderer {
                 // 3. `body_jolt` 深红暗角闪光
                 if fx.jolt_flash > 0.005 {
                     let u_jolt = QuadUniform {
-                        rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                        rect: canvas_rect,
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
                         color: [0.36, 0.02, 0.02, fx.jolt_flash.clamp(0.0, 0.8)],
                         border_color: [0.0; 4],
                         params: [0.0, 0.0, 6.0, 0.0],
                         color_adj: [0.0, 1.0, 1.0, 0.0],
+                        aux: [0.0; 4],
                     };
                     post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                         &u_jolt,
@@ -4299,12 +5748,13 @@ impl SakiRenderer {
                             };
                             if let Some(tex) = frame_tex {
                                 let u_anim = QuadUniform {
-                                    rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                                    rect: canvas_rect,
                                     uv_rect: [0.0, 0.0, 1.0, 1.0],
                                     color: [1.0, 1.0, 1.0, 1.0],
                                     border_color: [0.0; 4],
                                     params: [0.0; 4],
                                     color_adj: [0.0, 1.0, 1.0, 1.0],
+                                    aux: [0.0; 4],
                                 };
                                 post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                     &u_anim,
@@ -4316,99 +5766,19 @@ impl SakiRenderer {
                     }
                 }
 
-                // 5. SKS `fx` 场景滤镜（dreamy / blur / nostalgic / snowmosaic）
-                if let Some(flt) = &sc.scene_filter {
-                    let ai = flt.sample_intensity();
-                    if ai > 0.005 {
-                        match flt.kind {
-                            saki_scene::SceneFilterKind::Dreamy => {
-                                let u_glow = QuadUniform {
-                                    rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                    color: [0.92, 0.88, 1.0, 0.24 * ai],
-                                    border_color: [0.0; 4],
-                                    params: [0.0, 0.0, 4.0, 1.4],
-                                    color_adj: [0.0, 1.0, 1.0, 0.0],
-                                };
-                                post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
-                                    &u_glow,
-                                    &self.white_tex.view,
-                                    &self.white_tex.view,
-                                )));
-                                let u_haze = QuadUniform {
-                                    rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                    color: [1.0, 1.0, 1.0, 0.12 * ai],
-                                    border_color: [0.0; 4],
-                                    params: [0.0; 4],
-                                    color_adj: [0.0, 1.0, 1.0, 0.0],
-                                };
-                                post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
-                                    &u_haze,
-                                    &self.white_tex.view,
-                                    &self.white_tex.view,
-                                )));
-                            }
-                            saki_scene::SceneFilterKind::Nostalgic => {
-                                let u_warm = QuadUniform {
-                                    rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                    color: [0.96, 0.68, 0.30, 0.28 * ai],
-                                    border_color: [0.0; 4],
-                                    params: [0.0, 0.0, 4.0, 1.2],
-                                    color_adj: [0.0, 1.0, 1.0, 0.0],
-                                };
-                                post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
-                                    &u_warm,
-                                    &self.white_tex.view,
-                                    &self.white_tex.view,
-                                )));
-                                let u_tint = QuadUniform {
-                                    rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                    color: [0.85, 0.56, 0.22, 0.14 * ai],
-                                    border_color: [0.0; 4],
-                                    params: [0.0; 4],
-                                    color_adj: [0.0, 1.0, 1.0, 0.0],
-                                };
-                                post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
-                                    &u_tint,
-                                    &self.white_tex.view,
-                                    &self.white_tex.view,
-                                )));
-                            }
-                            saki_scene::SceneFilterKind::Blur => {
-                                // 真 GPU Kawase Blur 在 Pass 2 + Pass 3 场景叠层阶段执行（位于全部 UI 之下）
-                            }
-                            saki_scene::SceneFilterKind::SnowMosaic => {
-                                let base_col = flt.color.unwrap_or([0.62, 0.65, 0.72, 1.0]);
-                                let u_snow = QuadUniform {
-                                    rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                    color: base_col,
-                                    border_color: [flt.elapsed, 0.0, 0.0, 0.0],
-                                    params: [0.0, 0.0, 10.0, ai],
-                                    color_adj: [0.0, 1.0, 1.0, 0.0],
-                                };
-                                post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
-                                    &u_snow,
-                                    &self.white_tex.view,
-                                    &self.white_tex.view,
-                                )));
-                            }
-                        }
-                    }
-                }
+                // 注：SKS `fx` 场景滤镜（dreamy / blur / nostalgic / snowmosaic）现已升级为
+                // Pass 2 的全屏着色器后处理 `encode_scene_filter_pass`（精准作用于 `scene_rt`）。
 
-                // 6. SKS `with wipe` 旋转扇形擦除
+                // 5. SKS `with wipe` 旋转扇形擦除
                 if fx.wipe_progress > 0.001 && fx.wipe_progress < 0.999 {
                     let u_wipe = QuadUniform {
-                        rect: full_scene_rect,
+                        rect: effect_rect,
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
                         color: [0.0, 0.0, 0.0, 1.0],
                         border_color: [0.0; 4],
                         params: [0.0, 0.0, 8.0, fx.wipe_progress],
                         color_adj: [0.0, 1.0, 1.0, 0.0],
+                        aux: [0.0; 4],
                     };
                     post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                         &u_wipe,
@@ -4417,12 +5787,11 @@ impl SakiRenderer {
                     )));
                 }
 
-                // 7. SKS `with blink` / `eyeopen` 双段睁眼转场（对齐原版 scene_transition_effects.dart:1282-1425，位于 Scene Pass 内不遮挡 UI）
+                // 6. SKS `with blink` / `eyeopen` 双段睁眼转场（位于 Scene Pass 内不遮挡 UI）
                 if fx.blink_progress > 0.001 && fx.blink_progress < 0.999 {
                     let p = fx.blink_progress.clamp(0.0, 1.0);
-                    let [fx0, fy0, fw, fh] = full_scene_rect;
+                    let [fx0, fy0, fw, fh] = effect_rect;
                     if p <= 0.5 {
-                        // 前半段 0.0..=0.5：旧场景以 easeIn 淡入全黑闭眼
                         let t = (p / 0.5).clamp(0.0, 1.0);
                         let ease_in = t * t * (1.26 - 0.26 * t);
                         if ease_in > 0.002 {
@@ -4433,6 +5802,7 @@ impl SakiRenderer {
                                 border_color: [0.0; 4],
                                 params: [0.0; 4],
                                 color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
                             };
                             post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                 &u,
@@ -4441,13 +5811,11 @@ impl SakiRenderer {
                             )));
                         }
                     } else {
-                        // 后半段 0.5..1.0：已切换为新场景，上下眼睑以 easeOut 带柔和羽化睁开露出新场景
                         let t = ((p - 0.5) / 0.5).clamp(0.0, 1.0);
                         let inv = 1.0 - t;
                         let ease_out = 1.0 - inv * inv * (1.26 - 0.26 * inv);
                         let close_frac = (1.0 - ease_out).clamp(0.0, 1.0);
                         let half_h = fh * 0.5 * close_frac;
-                        // 8% 屏幕高度羽化，同时在中点刚过时平滑展开避免 0.5 处出现明暗接缝
                         let open_ramp = ((1.0 - close_frac) * 5.0).clamp(0.0, 1.0);
                         let feather = (fh * 0.08 * open_ramp).min(half_h);
                         let top_solid = (half_h - feather).max(0.0);
@@ -4460,6 +5828,7 @@ impl SakiRenderer {
                                 border_color: [0.0; 4],
                                 params: [0.0; 4],
                                 color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
                             };
                             post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                 &u,
@@ -4475,6 +5844,7 @@ impl SakiRenderer {
                                 border_color: [0.0, 0.0, 0.0, 0.0],
                                 params: [0.0, 0.0, 5.0, 0.0],
                                 color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
                             };
                             post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                 &u_tg,
@@ -4489,6 +5859,7 @@ impl SakiRenderer {
                                 border_color: [0.0, 0.0, 0.0, 1.0],
                                 params: [0.0, 0.0, 5.0, 0.0],
                                 color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
                             };
                             post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                 &u_bg,
@@ -4505,6 +5876,7 @@ impl SakiRenderer {
                                 border_color: [0.0; 4],
                                 params: [0.0; 4],
                                 color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
                             };
                             post_fx_ops.push(PostFxOp::Draw(self.create_quad_bg(
                                 &u,
@@ -4523,12 +5895,7 @@ impl SakiRenderer {
                 view: &self.scene_rt.view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 1.0,
-                    }),
+                    load: wgpu::LoadOp::Clear(scene_clear_color),
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -4541,6 +5908,15 @@ impl SakiRenderer {
 
         if video_active {
             if let Some(vg) = &self.video_gpu {
+                rpass.set_scissor_rect(
+                    content_scissor[0],
+                    content_scissor[1],
+                    content_scissor[2],
+                    content_scissor[3],
+                );
+                if inset_px > 0.0 {
+                    rpass.set_viewport(0.0, inset_px, rt_w, content_h, 0.0, 1.0);
+                }
                 rpass.set_pipeline(&self.nv12_pipeline);
                 rpass.set_bind_group(0, &vg.bind_group, &[]);
                 rpass.draw(0..3, 0..1);
@@ -4549,29 +5925,129 @@ impl SakiRenderer {
         }
 
         rpass.set_bind_group(0, &screen_bg, &[]);
-        for (bg, is_mult) in &draw_items {
-            if *is_mult {
-                rpass.set_pipeline(&self.quad_pipeline_multiply);
-            } else {
-                rpass.set_pipeline(&self.quad_pipeline_alpha);
-            }
-            rpass.set_bind_group(1, bg, &[]);
+
+        // Layer 1: 画中画外围全画布底图（不施加 stage_scissor）
+        if let Some(ref bbg) = backdrop_op {
+            rpass.set_scissor_rect(
+                content_scissor[0],
+                content_scissor[1],
+                content_scissor[2],
+                content_scissor[3],
+            );
+            rpass.set_pipeline(&self.quad_pipeline_alpha);
+            rpass.set_bind_group(1, bbg, &[]);
             rpass.draw(0..6, 0..1);
         }
 
+        // Layer 2: 舞台背景（或非舞台模式下的全场景）
+        let bg_scissor = if self.stage_viewport.is_some() {
+            stage_scissor
+        } else {
+            Some(content_scissor)
+        };
+        if let Some(sc) = bg_scissor {
+            rpass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
+            for op in &bg_draw_items {
+                match op {
+                    SceneDrawOp::Quad { bg, is_mult } => {
+                        if *is_mult {
+                            rpass.set_pipeline(&self.quad_pipeline_multiply);
+                        } else {
+                            rpass.set_pipeline(&self.quad_pipeline_alpha);
+                        }
+                        rpass.set_bind_group(1, bg, &[]);
+                        rpass.draw(0..6, 0..1);
+                    }
+                    SceneDrawOp::Dissolve(bg) => {
+                        rpass.set_pipeline(&self.dissolve_pipeline);
+                        rpass.set_bind_group(1, bg, &[]);
+                        rpass.draw(0..6, 0..1);
+                    }
+                }
+            }
+        }
+
+        // Layer 3: 舞台白边（关闭 stage_scissor，位于背景之上、破框立绘之下）
+        rpass.set_scissor_rect(
+            content_scissor[0],
+            content_scissor[1],
+            content_scissor[2],
+            content_scissor[3],
+        );
+        if !stage_border_ops.is_empty() {
+            rpass.set_pipeline(&self.quad_pipeline_alpha);
+            for bg in &stage_border_ops {
+                rpass.set_bind_group(1, bg, &[]);
+                rpass.draw(0..6, 0..1);
+            }
+        }
+
+        // Layer 4: 破框角色立绘与全屏 CG（全游戏画布 content_scissor，绝不被舞台框裁切）
+        for op in &fg_draw_items {
+            match op {
+                SceneDrawOp::Quad { bg, is_mult } => {
+                    if *is_mult {
+                        rpass.set_pipeline(&self.quad_pipeline_multiply);
+                    } else {
+                        rpass.set_pipeline(&self.quad_pipeline_alpha);
+                    }
+                    rpass.set_bind_group(1, bg, &[]);
+                    rpass.draw(0..6, 0..1);
+                }
+                SceneDrawOp::Dissolve(bg) => {
+                    rpass.set_pipeline(&self.dissolve_pipeline);
+                    rpass.set_bind_group(1, bg, &[]);
+                    rpass.draw(0..6, 0..1);
+                }
+            }
+        }
+
+        if let Some(ref fbg) = fade_op {
+            if let Some(sc) = bg_scissor {
+                rpass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
+                rpass.set_pipeline(&self.quad_pipeline_alpha);
+                rpass.set_bind_group(1, fbg, &[]);
+                rpass.draw(0..6, 0..1);
+                rpass.set_scissor_rect(
+                    content_scissor[0],
+                    content_scissor[1],
+                    content_scissor[2],
+                    content_scissor[3],
+                );
+            }
+        }
+
         if let Some(cbg) = &cinematic_bg {
+            if inset_px > 0.0 {
+                rpass.set_viewport(0.0, inset_px, rt_w, content_h, 0.0, 1.0);
+            }
             rpass.set_pipeline(&self.cinematic_pipeline);
             rpass.set_bind_group(0, cbg, &[]);
             rpass.draw(0..3, 0..1);
+            if inset_px > 0.0 {
+                rpass.set_viewport(0.0, 0.0, rt_w, rt_h, 0.0, 1.0);
+            }
         }
 
         if !post_fx_ops.is_empty() {
             rpass.set_pipeline(&self.quad_pipeline_alpha);
             rpass.set_bind_group(0, &screen_bg, &[]);
-            rpass.set_scissor_rect(0, 0, self.scene_rt.width.max(1), self.scene_rt.height.max(1));
+            rpass.set_scissor_rect(
+                default_scissor[0],
+                default_scissor[1],
+                default_scissor[2],
+                default_scissor[3],
+            );
             for op in &post_fx_ops {
                 match op {
-                    PostFxOp::Scissor([x, y, w, h]) => rpass.set_scissor_rect(*x, *y, *w, *h),
+                    PostFxOp::Scissor([x, y, w, h]) => {
+                        if let Some(clipped) = intersect_scissor([*x, *y, *w, *h], content_scissor)
+                        {
+                            rpass.set_scissor_rect(clipped[0], clipped[1], clipped[2], clipped[3]);
+                        } else {
+                            rpass.set_scissor_rect(0, 0, 0, 0);
+                        }
+                    }
                     PostFxOp::Draw(bg) => {
                         rpass.set_bind_group(1, bg, &[]);
                         rpass.draw(0..6, 0..1);
@@ -4579,6 +6055,287 @@ impl SakiRenderer {
                 }
             }
         }
+    }
+
+    fn encode_scene_gaussian_blur(&self, encoder: &mut wgpu::CommandEncoder, sigma: f32) {
+        let bw = self.blur_rt_a.width.max(1) as f32;
+        let bh = self.blur_rt_a.height.max(1) as f32;
+        let sw = self.scene_rt.width.max(1) as f32;
+        let sh = self.scene_rt.height.max(1) as f32;
+        // 将目标逻辑 sigma 换算为半分辨率模糊 RT 上的 9-tap 高斯步长（两轮 H+V 乒乓彻底消除重影与环纹）
+        let scaled_sigma = (sigma.max(0.25) * (bw / sw)).clamp(0.35, 16.0);
+        let step1 = (scaled_sigma / 2.2).max(0.4);
+        let step2 = (scaled_sigma / 1.4).max(0.6);
+        self.encode_blur_fullscreen_pass(
+            encoder,
+            &self.gaussian_blur_pipeline,
+            &self.scene_rt.view,
+            &self.blur_rt_a.view,
+            [1.0 / bw, 0.0, step1, 0.0],
+        );
+        self.encode_blur_fullscreen_pass(
+            encoder,
+            &self.gaussian_blur_pipeline,
+            &self.blur_rt_a.view,
+            &self.blur_rt_b.view,
+            [0.0, 1.0 / bh, step1, 0.0],
+        );
+        if sigma > 2.5 {
+            self.encode_blur_fullscreen_pass(
+                encoder,
+                &self.gaussian_blur_pipeline,
+                &self.blur_rt_b.view,
+                &self.blur_rt_a.view,
+                [1.0 / bw, 0.0, step2, 0.0],
+            );
+            self.encode_blur_fullscreen_pass(
+                encoder,
+                &self.gaussian_blur_pipeline,
+                &self.blur_rt_a.view,
+                &self.blur_rt_b.view,
+                [0.0, 1.0 / bh, step2, 0.0],
+            );
+        }
+        let _ = sh;
+    }
+
+    fn encode_scene_filter_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        flt: &saki_scene::SceneFilterState,
+        intensity: f32,
+    ) {
+        let Some(dst_rt) = self.scene_filter_rt.as_ref() else {
+            return;
+        };
+        let [canvas_w, canvas_h] = self.virtual_canvas_size;
+        let rt_h = self.scene_rt.height.max(1) as f32;
+        let inset_px = self.effective_content_top_inset_px(rt_h);
+        let inset_uv = (inset_px / rt_h).clamp(0.0, 0.999);
+        let content_scissor = self.content_scissor_rect(self.scene_rt.width, self.scene_rt.height);
+        let (area_w, area_h, uv_min, uv_max) = (canvas_w, canvas_h, [0.0, inset_uv], [1.0, 1.0]);
+
+        let kind_f = match flt.kind {
+            saki_scene::SceneFilterKind::Dreamy => 0.0,
+            saki_scene::SceneFilterKind::Nostalgic => 1.0,
+            saki_scene::SceneFilterKind::Blur => 2.0,
+            saki_scene::SceneFilterKind::SnowMosaic => 3.0,
+        };
+        let phase = if flt.duration > 0.01 {
+            (flt.elapsed / flt.duration).fract().abs()
+        } else {
+            flt.elapsed.fract().abs()
+        };
+        let (has_custom, custom_col) = match flt.color {
+            Some(c) => (1.0, c),
+            None => (0.0, [0.0; 4]),
+        };
+        let blur_view = match flt.kind {
+            saki_scene::SceneFilterKind::Blur | saki_scene::SceneFilterKind::SnowMosaic => {
+                &self.blur_rt_b.view
+            }
+            _ => &self.scene_rt.view,
+        };
+        let u = SceneFilterUniform {
+            params0: [kind_f, intensity.clamp(0.0, 1.0), phase, has_custom],
+            params1: [area_w, area_h, uv_min[0], uv_min[1]],
+            params2: [uv_max[0], uv_max[1], 0.0, 0.0],
+            custom_color: custom_col,
+        };
+        let buf = create_uniform_buf(&self.device, &u);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene_filter_bg"),
+            layout: &self.scene_filter_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_rt.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(blur_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        let clear_col = if self.stage_viewport.is_some() {
+            self.clear_color
+        } else {
+            wgpu::Color::BLACK
+        };
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene_filter_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dst_rt.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_col),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_scissor_rect(
+            content_scissor[0],
+            content_scissor[1],
+            content_scissor[2],
+            content_scissor[3],
+        );
+        rpass.set_pipeline(&self.scene_filter_pipeline);
+        rpass.set_bind_group(0, &bg, &[]);
+        rpass.draw(0..3, 0..1);
+    }
+
+    fn encode_crt_overlay_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        dyn_op: f32,
+        stat_op: f32,
+    ) {
+        let Some(compose_rt) = self.ui_compose_rt.as_ref() else {
+            return;
+        };
+        let (tw, th) = (target_size.0.max(1) as f32, target_size.1.max(1) as f32);
+        let ui_vt = self.ui_viewport_transform(target_size.0.max(1), target_size.1.max(1));
+        let phys_inset_px = self.effective_content_top_inset_px(th);
+        let top_inset_px = if phys_inset_px > 0.0 {
+            // 独立顶栏已由 content_top_inset_px 物理隔离并在 Pass 5 绘制，禁止叠加 legacy crt_top_inset 双重偏移
+            phys_inset_px
+        } else if self.crt_top_inset > 0.01 {
+            let (_, py) = ui_vt.virtual_to_physical(0.0, self.crt_top_inset);
+            py.clamp(0.0, th)
+        } else {
+            0.0
+        };
+        let top_inset_uv = (top_inset_px / th).clamp(0.0, 0.999);
+        let content_h = (th - top_inset_px).max(1.0);
+
+        let (dyn_y_view, dyn_uv_view, dyn_is_rgba, dyn_uv_xform) = match self.crt_video_gpu.as_ref()
+        {
+            Some(VideoSlotGpu::Nv12(v)) => {
+                // Packed-Alpha-Right：逻辑内容宽度为原始视频宽度的一半 (e.g. 1708/2 = 854 x 480)
+                let logical_w = (v.width as f32 * 0.5).max(1.0);
+                let logical_h = v.height.max(1) as f32;
+                (
+                    &v.y_view,
+                    &v.uv_view,
+                    0.0,
+                    compute_cover_uv_xform(logical_w, logical_h, tw, content_h, false),
+                )
+            }
+            Some(VideoSlotGpu::Rgba(t)) => {
+                let logical_w = (t.width as f32 * 0.5).max(1.0);
+                let logical_h = t.height.max(1) as f32;
+                (
+                    &t.view,
+                    &self.white_tex.view,
+                    1.0,
+                    compute_cover_uv_xform(logical_w, logical_h, tw, content_h, false),
+                )
+            }
+            None => (
+                &self.white_tex.view,
+                &self.white_tex.view,
+                1.0,
+                [1.0, 1.0, 0.0, 0.0],
+            ),
+        };
+
+        let (stat_view, stat_uv_xform) =
+            if let Some(ref key) = self.crt_overlay.static_texture {
+                let (v, has) = self.resolve_view(Some(key));
+                if has > 0.5 {
+                    let (sw, sh) = self
+                        .texture_size(key)
+                        .map(|(w, h)| (w as f32, h as f32))
+                        .unwrap_or((tw, content_h));
+                    (v, compute_cover_uv_xform(sw, sh, tw, content_h, false))
+                } else {
+                    (&self.white_tex.view, [1.0, 1.0, 0.0, 0.0])
+                }
+            } else {
+                (&self.white_tex.view, [1.0, 1.0, 0.0, 0.0])
+            };
+
+        let u = CrtOverlayUniform {
+            params0: [dyn_op, stat_op, dyn_is_rgba, top_inset_uv],
+            dyn_uv_xform,
+            stat_uv_xform,
+            params1: [
+                if self.surface_format.is_srgb() { 1.0 } else { 0.0 },
+                if self.nearest_sampling { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+        };
+        let buf = create_uniform_buf(&self.device, &u);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("crt_overlay_bg"),
+            layout: &self.crt_overlay_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&compose_rt.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(dyn_y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(dyn_uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(stat_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+            ],
+        });
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("crt_overlay_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(self.clear_color),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&self.crt_overlay_pipeline);
+        rpass.set_bind_group(0, &bg, &[]);
+        rpass.draw(0..3, 0..1);
     }
 
     fn encode_blur_fullscreen_pass(
@@ -4639,12 +6396,14 @@ impl SakiRenderer {
         dst_view: &wgpu::TextureView,
         radius: f32,
     ) {
+        let bw = self.blur_rt_a.width.max(1) as f32;
+        let bh = self.blur_rt_a.height.max(1) as f32;
         self.encode_blur_fullscreen_pass(
             encoder,
             &self.blur_pipeline,
             src_view,
             dst_view,
-            [1.0 / 640.0, 1.0 / 360.0, radius, 0.0],
+            [1.0 / bw, 1.0 / bh, radius, 0.0],
         );
     }
 
@@ -4717,13 +6476,18 @@ impl SakiRenderer {
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
         has_scene: bool,
-        scene_blur_alpha: f32,
+        use_scene_filter_rt: bool,
         transparent_clear: bool,
         has_masked_backdrop: bool,
+        crt_active: bool,
         ui_commands: &[UiDrawCommand],
     ) {
         self.last_video_rect = None;
         let (tw, th) = (target_size.0.max(1), target_size.1.max(1));
+        let inset_px = self.effective_content_top_inset_px(th as f32);
+        let content_h = (th as f32 - inset_px).max(1.0);
+        let content_scissor = self.content_scissor_rect(tw, th);
+        let default_nearest = self.nearest_sampling;
         let elapsed_ms = if self.animated_textures.is_empty() {
             0
         } else {
@@ -4742,12 +6506,16 @@ impl SakiRenderer {
         // 预构建批量实例化数组与去重后的材质 BindGroup（将数千次逐字/逐矩形 Draw Call 合并为数十次！）
         enum UiBatchOp {
             DrawInstanced {
-                pipe: u8, // 0=alpha, 1=multiply
+                pipe: u8, // 0=alpha, 1=multiply, 3=clear
                 bg_idx: usize,
                 start: u32,
                 end: u32,
             },
-            DrawVideoRect(wgpu::BindGroup),
+            DrawVideoRect {
+                bg: wgpu::BindGroup,
+                use_ui_screen: bool,
+            },
+            DrawGlitchFullscreen(wgpu::BindGroup),
             Scissor([u32; 4]),
             FlushAndBlur,
         }
@@ -4827,8 +6595,170 @@ impl SakiRenderer {
             });
         };
 
-        // 仅当有场景/视频时才把 scene_rt blit 到主画布（使用反算全屏 rect 避免 Cover 二次裁切）
+        // 构造故障黑底抠像全屏 BindGroup 的辅助闭包
+        let build_glitch_bg = |slot: &VideoSlotGpu, dst_w: f32, dst_h: f32, opacity: f32| {
+            let (vw, vh) = slot.dimensions();
+            let uv_xform = compute_cover_uv_xform(vw as f32, vh as f32, dst_w, dst_h, false);
+            let u = GlitchVideoUniform {
+                uv_xform,
+                params: [opacity.clamp(0.0, 1.0), if slot.is_rgba() { 1.0 } else { 0.0 }, 0.0, 0.0],
+            };
+            let buf = create_uniform_buf(&self.device, &u);
+            let (y_view, uv_view) = match slot {
+                VideoSlotGpu::Nv12(v) => (&v.y_view, &v.uv_view),
+                VideoSlotGpu::Rgba(t) => (&t.view, &self.white_tex.view),
+            };
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glitch_video_bg"),
+                layout: &self.glitch_video_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(y_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(uv_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                ],
+            })
+        };
+
+        // 绘制背景视频槽（bg_video）到指定矩形的辅助闭包（支持 NV12 与 RGBA8）
+        let push_bg_video_rect = |rect: [f32; 4],
+                                  alpha: f32,
+                                  cover: bool,
+                                  instances: &mut Vec<QuadUniform>,
+                                  ops: &mut Vec<UiBatchOp>,
+                                  tex_bgs: &mut Vec<wgpu::BindGroup>,
+                                  tex_bg_map: &mut HashMap<(usize, usize, u8), usize>| {
+            let Some(slot) = self.bg_video_gpu.as_ref() else {
+                return;
+            };
+            let (vw, vh) = slot.dimensions();
+            let (draw_rect, uv_rect) = if cover {
+                // Alignment.topLeft cover 裁切（对齐主菜单 mainbackground_combined.mp4）
+                let xform = compute_cover_uv_xform(vw as f32, vh as f32, rect[2], rect[3], true);
+                (rect, [xform[2], xform[3], xform[2] + xform[0], xform[3] + xform[1]])
+            } else {
+                let fit = (rect[2] / vw.max(1) as f32).min(rect[3] / vh.max(1) as f32);
+                let dw = vw as f32 * fit;
+                let dh = vh as f32 * fit;
+                (
+                    [
+                        rect[0] + (rect[2] - dw) * 0.5,
+                        rect[1] + (rect[3] - dh) * 0.5,
+                        dw,
+                        dh,
+                    ],
+                    [0.0, 0.0, 1.0, 1.0],
+                )
+            };
+            match slot {
+                VideoSlotGpu::Nv12(vg) => {
+                    let u = VideoRectUniform {
+                        rect: draw_rect,
+                        uv_rect,
+                        alpha: [alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                    };
+                    let buf = create_uniform_buf(&self.device, &u);
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("bg_video_nv12_bg"),
+                        layout: &self.nv12_rect_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&vg.y_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&vg.uv_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                            },
+                        ],
+                    });
+                    ops.push(UiBatchOp::DrawVideoRect {
+                        bg,
+                        use_ui_screen: true,
+                    });
+                }
+                VideoSlotGpu::Rgba(tex) => {
+                    let bg_idx = get_or_create_bg(
+                        &self.device,
+                        &self.quad_inst_bgl,
+                        &self.linear_sampler,
+                        &self.nearest_sampler,
+                        tex_bgs,
+                        tex_bg_map,
+                        &tex.view,
+                        &self.white_tex.view,
+                        false,
+                    );
+                    push_inst(
+                        instances,
+                        ops,
+                        0,
+                        bg_idx,
+                        QuadUniform {
+                            rect: draw_rect,
+                            uv_rect,
+                            color: [1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)],
+                            border_color: [0.0; 4],
+                            params: [0.0; 4],
+                            color_adj: [0.0, 1.0, 1.0, 1.0],
+                            aux: [0.0; 4],
+                        },
+                    );
+                }
+            }
+        };
+
+        let has_explicit_bg_video = ui_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::BgVideo { .. }));
+        let has_explicit_glitch_video = ui_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::GlitchVideo { .. }));
+
+        // 若无场景且未通过 UiDrawCommand::BgVideo 显式指定，则自动在 UI 底层全画布绘制背景视频槽
+        if !has_scene && !has_explicit_bg_video && self.bg_video_visible && self.bg_video_gpu.is_some()
+        {
+            push_bg_video_rect(
+                [0.0, 0.0, self.virtual_canvas_size[0], self.virtual_canvas_size[1]],
+                1.0,
+                true,
+                &mut instances,
+                &mut ops,
+                &mut tex_bgs,
+                &mut tex_bg_map,
+            );
+        }
+
+        // 仅当有场景/视频时才把 scene_rt（或经全屏滤镜后处理的 scene_filter_rt）blit 到主画布
         if has_scene {
+            let scene_view = if use_scene_filter_rt {
+                self.scene_filter_rt
+                    .as_ref()
+                    .map(|t| &t.view)
+                    .unwrap_or(&self.scene_rt.view)
+            } else {
+                &self.scene_rt.view
+            };
             let bg_idx = get_or_create_bg(
                 &self.device,
                 &self.quad_inst_bgl,
@@ -4836,9 +6766,9 @@ impl SakiRenderer {
                 &self.nearest_sampler,
                 &mut tex_bgs,
                 &mut tex_bg_map,
-                &self.scene_rt.view,
+                scene_view,
                 &self.white_tex.view,
-                false,
+                default_nearest,
             );
             push_inst(
                 &mut instances,
@@ -4852,40 +6782,13 @@ impl SakiRenderer {
                     border_color: [0.0; 4],
                     params: [0.0; 4],
                     color_adj: [0.0, 1.0, 1.0, 1.0],
+                    aux: [0.0; 4],
                 },
             );
-            // 真 GPU 场景模糊叠层（位于 scene_rt 之上、全部 UI 之下）
-            if scene_blur_alpha > 0.005 {
-                let blur_bg_idx = get_or_create_bg(
-                    &self.device,
-                    &self.quad_inst_bgl,
-                    &self.linear_sampler,
-                    &self.nearest_sampler,
-                    &mut tex_bgs,
-                    &mut tex_bg_map,
-                    &self.blur_rt_b.view,
-                    &self.white_tex.view,
-                    false,
-                );
-                push_inst(
-                    &mut instances,
-                    &mut ops,
-                    0,
-                    blur_bg_idx,
-                    QuadUniform {
-                        rect: full_target_rect,
-                        uv_rect: [0.0, 0.0, 1.0, 1.0],
-                        color: [1.0, 1.0, 1.0, scene_blur_alpha.clamp(0.0, 1.0)],
-                        border_color: [0.0; 4],
-                        params: [0.0; 4],
-                        color_adj: [0.0, 1.0, 1.0, 1.0],
-                    },
-                );
-            }
         }
 
-        let mut clip_stack: Vec<[u32; 4]> = vec![[0, 0, tw, th]];
-        let mut emitted_scissor: [u32; 4] = [0, 0, tw, th];
+        let mut clip_stack: Vec<[u32; 4]> = vec![content_scissor];
+        let mut emitted_scissor: [u32; 4] = content_scissor;
 
         // 纯色/梯度/粒子实例不采样贴图，默认共用字形图集 BindGroup（nearest），
         // 让交替绘制的“按钮底色 + 按钮文字 + 边框 + 编辑器代码高亮”合并为极少次 GPU Instanced Draw Call！
@@ -4935,8 +6838,20 @@ impl SakiRenderer {
                         clip_stack.pop();
                     }
                 }
-                UiDrawCommand::Quad { .. } | UiDrawCommand::RotatedQuad { .. } => {
-                    let (rect, uv, color, border_color, params, texture) = match cmd {
+                UiDrawCommand::Quad { .. }
+                | UiDrawCommand::RotatedQuad { .. }
+                | UiDrawCommand::StyledQuad { .. } => {
+                    let (
+                        rect,
+                        uv,
+                        color,
+                        border_color,
+                        params,
+                        aux,
+                        texture,
+                        use_nearest,
+                        anim_elapsed_secs,
+                    ) = match cmd {
                         UiDrawCommand::Quad {
                             rect,
                             uv,
@@ -4951,7 +6866,10 @@ impl SakiRenderer {
                             *color,
                             *border_color,
                             [*radius, *border_width, 0.0, 0.0],
+                            [0.0; 4],
                             texture.as_ref(),
+                            default_nearest,
+                            None,
                         ),
                         UiDrawCommand::RotatedQuad {
                             rect,
@@ -4965,12 +6883,50 @@ impl SakiRenderer {
                             *color,
                             [0.0; 4],
                             [0.0, 0.0, 0.0, *rotation_rad],
+                            [0.0; 4],
                             texture.as_ref(),
+                            default_nearest,
+                            None,
                         ),
+                        UiDrawCommand::StyledQuad {
+                            rect,
+                            uv,
+                            color,
+                            border_color,
+                            border_width,
+                            radius,
+                            texture,
+                            use_linear,
+                            anim_elapsed_secs,
+                            rotation_rad,
+                        } => {
+                            let use_nearest = match use_linear {
+                                Some(true) => false,
+                                Some(false) => true,
+                                None => default_nearest,
+                            };
+                            let aux = if rotation_rad.abs() > 0.0001 {
+                                [0.5, 0.5, *rotation_rad, 0.0]
+                            } else {
+                                [0.0; 4]
+                            };
+                            (
+                                *rect,
+                                *uv,
+                                *color,
+                                *border_color,
+                                [*radius, *border_width, 0.0, 0.0],
+                                aux,
+                                texture.as_ref(),
+                                use_nearest,
+                                *anim_elapsed_secs,
+                            )
+                        }
                         _ => unreachable!(),
                     };
                     sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
-                    let (view, has_tex) = self.resolve_view_at(texture, elapsed_ms);
+                    let (view, has_tex) =
+                        self.resolve_view_timed(texture, elapsed_ms, anim_elapsed_secs);
                     let bg_idx = if has_tex < 0.5 {
                         solid_shared_bg
                     } else {
@@ -4983,7 +6939,7 @@ impl SakiRenderer {
                             &mut tex_bg_map,
                             view,
                             &self.white_tex.view,
-                            false,
+                            use_nearest,
                         )
                     };
                     push_inst(
@@ -4998,6 +6954,7 @@ impl SakiRenderer {
                             border_color,
                             params,
                             color_adj: [0.0, 1.0, 1.0, has_tex],
+                            aux,
                         },
                     );
                 }
@@ -5025,7 +6982,7 @@ impl SakiRenderer {
                             &mut tex_bg_map,
                             view,
                             &self.white_tex.view,
-                            false,
+                            default_nearest,
                         )
                     };
                     let [top, right, bottom, left] = *insets;
@@ -5072,6 +7029,7 @@ impl SakiRenderer {
                                     border_color: [0.0; 4],
                                     params: [0.0; 4],
                                     color_adj: [0.0, 1.0, 1.0, has_tex],
+                                    aux: [0.0; 4],
                                 },
                             );
                         }
@@ -5096,7 +7054,7 @@ impl SakiRenderer {
                         &mut tex_bg_map,
                         va,
                         vb,
-                        false,
+                        default_nearest,
                     );
                     push_inst(
                         &mut instances,
@@ -5110,6 +7068,7 @@ impl SakiRenderer {
                             border_color: [0.0; 4],
                             params: [0.0, 0.0, 3.0, *blend_t],
                             color_adj: [0.0, 1.0, 1.0, 1.0],
+                            aux: [0.0; 4],
                         },
                     );
                 }
@@ -5147,6 +7106,7 @@ impl SakiRenderer {
                             border_color: *border_color,
                             params: [*radius, *border_width, 2.0, 1.0],
                             color_adj: [0.0, 1.0, 1.0, has_mask],
+                            aux: [0.0; 4],
                         },
                     );
                 }
@@ -5184,9 +7144,11 @@ impl SakiRenderer {
                                 rect: g.rect,
                                 uv_rect: g.uv,
                                 color: g.color,
-                                border_color: [0.0; 4],
+                                // mode=1 下 border_color 携带单字形图集 UV 边界，供 9-tap 柔光防邻字渗色
+                                border_color: g.uv,
                                 params: [0.0, 0.0, 1.0, g.blur],
                                 color_adj: [0.0, 1.0, 1.0, 1.0],
+                                aux: [0.0; 4],
                             },
                         );
                     }
@@ -5209,6 +7171,7 @@ impl SakiRenderer {
                                 border_color: [0.0; 4],
                                 params: [p.size * 0.5, 0.0, 0.0, 0.0],
                                 color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
                             },
                         );
                     }
@@ -5227,6 +7190,7 @@ impl SakiRenderer {
                             border_color: [0.0; 4],
                             params: [0.0, 0.0, 4.0, *power],
                             color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
                         },
                     );
                 }
@@ -5244,6 +7208,7 @@ impl SakiRenderer {
                             border_color: [0.0; 4],
                             params: [0.0, 0.0, 6.0, 0.0],
                             color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
                         },
                     );
                 }
@@ -5265,6 +7230,7 @@ impl SakiRenderer {
                             border_color: *bottom_color,
                             params: [0.0, 0.0, 5.0, 0.0],
                             color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
                         },
                     );
                 }
@@ -5315,6 +7281,7 @@ impl SakiRenderer {
                             border_color: [0.0; 4],
                             params: [0.0, 0.0, mode, extra],
                             color_adj: [*brightness, 1.0, *saturation, has_tex],
+                            aux: [0.0; 4],
                         },
                     );
                 }
@@ -5342,7 +7309,7 @@ impl SakiRenderer {
                                 &mut tex_bg_map,
                                 &comp.tex.view,
                                 &self.white_tex.view,
-                                false,
+                                default_nearest,
                             );
                             push_inst(
                                 &mut instances,
@@ -5356,6 +7323,7 @@ impl SakiRenderer {
                                     border_color: [0.0; 4],
                                     params: [0.0; 4],
                                     color_adj: [0.0, 1.0, 1.0, 1.0],
+                                    aux: [0.0; 4],
                                 },
                             );
                             continue;
@@ -5373,7 +7341,7 @@ impl SakiRenderer {
                             &mut tex_bg_map,
                             view,
                             &self.white_tex.view,
-                            false,
+                            default_nearest,
                         );
                         push_inst(
                             &mut instances,
@@ -5387,6 +7355,7 @@ impl SakiRenderer {
                                 border_color: [0.0; 4],
                                 params: [0.0; 4],
                                 color_adj: [0.0, 1.0, 1.0, has_tex],
+                                aux: [0.0; 4],
                             },
                         );
                     }
@@ -5433,7 +7402,7 @@ impl SakiRenderer {
                                     &mut tex_bg_map,
                                     v,
                                     &self.white_tex.view,
-                                    false,
+                                    default_nearest,
                                 ),
                                 [0.0; 4],
                             ),
@@ -5447,7 +7416,7 @@ impl SakiRenderer {
                                     &mut tex_bg_map,
                                     fv,
                                     tv,
-                                    false,
+                                    default_nearest,
                                 ),
                                 [0.0, 0.0, 3.0, mix_t],
                             ),
@@ -5464,6 +7433,7 @@ impl SakiRenderer {
                                 border_color: [0.0; 4],
                                 params,
                                 color_adj: [0.0, 1.0, 1.0, 1.0],
+                                aux: [0.0; 4],
                             },
                         );
                     }
@@ -5484,6 +7454,7 @@ impl SakiRenderer {
                         let dy = rect[1] + (rect[3] - dh) * 0.5;
                         let u = VideoRectUniform {
                             rect: [dx, dy, dw, dh],
+                            uv_rect: [0.0, 0.0, 1.0, 1.0],
                             alpha: [*alpha, 0.0, 0.0, 0.0],
                         };
                         let buf = create_uniform_buf(&self.device, &u);
@@ -5509,9 +7480,11 @@ impl SakiRenderer {
                                 },
                             ],
                         });
-                        ops.push(UiBatchOp::DrawVideoRect(bg));
+                        ops.push(UiBatchOp::DrawVideoRect {
+                            bg,
+                            use_ui_screen: false,
+                        });
                     } else if self.external_video_underlay {
-                        // Web 端外部 liberika 画布底层透出：使用 mode=8 配合 BlendState::REPLACE 写回透明像素，让上层控制条继续浮于其上
                         push_inst(
                             &mut instances,
                             &mut ops,
@@ -5524,9 +7497,59 @@ impl SakiRenderer {
                                 border_color: [0.0; 4],
                                 params: [0.0, 0.0, 8.0, 0.0],
                                 color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
                             },
                         );
                     }
+                }
+                UiDrawCommand::BgVideo { rect, alpha, cover } => {
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    push_bg_video_rect(
+                        *rect,
+                        *alpha,
+                        *cover,
+                        &mut instances,
+                        &mut ops,
+                        &mut tex_bgs,
+                        &mut tex_bg_map,
+                    );
+                }
+                UiDrawCommand::GlitchVideo { rect, opacity } => {
+                    if let Some(slot) = self.glitch_video_gpu.as_ref() {
+                        let eff_op = (opacity.clamp(0.0, 1.0) * self.glitch_video_opacity).clamp(0.0, 1.0);
+                        if eff_op > 0.001 {
+                            let parent = *clip_stack.last().unwrap();
+                            if let Some([x, y, w, h]) = ui_vt.virtual_rect_to_scissor(*rect) {
+                                let ix = x.max(parent[0]).min(tw);
+                                let iy = y.max(parent[1]).min(th);
+                                let ix2 = (x + w).min(parent[0] + parent[2]).min(tw);
+                                let iy2 = (y + h).min(parent[1] + parent[3]).min(th);
+                                if ix < ix2 && iy < iy2 {
+                                    let sc = [ix, iy, ix2 - ix, iy2 - iy];
+                                    if sc != emitted_scissor {
+                                        emitted_scissor = sc;
+                                        ops.push(UiBatchOp::Scissor(sc));
+                                    }
+                                    let bg = build_glitch_bg(slot, tw as f32, content_h, eff_op);
+                                    ops.push(UiBatchOp::DrawGlitchFullscreen(bg));
+                                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 若未通过 UiDrawCommand::GlitchVideo 显式放置，但 glitch_video 槽有帧，则在全部 UI 之上（CRT 之下）自动叠绘
+        if !has_explicit_glitch_video {
+            if let Some(slot) = self.glitch_video_gpu.as_ref() {
+                if self.glitch_video_opacity > 0.001 {
+                    if emitted_scissor != content_scissor {
+                        ops.push(UiBatchOp::Scissor(content_scissor));
+                    }
+                    let bg = build_glitch_bg(slot, tw as f32, content_h, self.glitch_video_opacity);
+                    ops.push(UiBatchOp::DrawGlitchFullscreen(bg));
                 }
             }
         }
@@ -5582,18 +7605,19 @@ impl SakiRenderer {
             }};
         }
 
-        let render_target_view = if has_masked_backdrop {
+        let use_compose_rt = has_masked_backdrop || crt_active;
+        let render_target_view = if use_compose_rt {
             &self
                 .ui_compose_rt
                 .as_ref()
-                .expect("ui_compose_rt ensured before MaskedBackdrop")
+                .expect("ui_compose_rt ensured before MaskedBackdrop/CRT")
                 .view
         } else {
             target_view
         };
 
         {
-            let mut current_scissor: [u32; 4] = [0, 0, tw, th];
+            let mut current_scissor: [u32; 4] = content_scissor;
             let mut first_pass = true;
             for segment in ops.split(|op| matches!(op, UiBatchOp::FlushAndBlur)) {
                 if !first_pass && has_masked_backdrop {
@@ -5616,12 +7640,10 @@ impl SakiRenderer {
                     wgpu::LoadOp::Load
                 };
                 first_pass = false;
-                if segment.is_empty() && !first_pass && has_masked_backdrop {
-                    // 仅当末尾或连续空段无需开启无用的 RenderPass
-                }
                 if !segment.is_empty() {
                     let mut rp = begin_ui_rpass!(encoder, render_target_view, load, current_scissor);
-                    let mut active_pipe = 0u8; // 0=inst_alpha, 1=inst_multiply, 2=video_rect, 3=inst_clear
+                    // 0=inst_alpha, 1=inst_multiply, 2=video_rect, 3=inst_clear, 4=glitch
+                    let mut active_pipe = 0u8;
                     let mut active_bg: Option<usize> = None;
 
                     for op in segment {
@@ -5644,7 +7666,7 @@ impl SakiRenderer {
                                     } else {
                                         rp.set_pipeline(&self.quad_inst_pipeline_clear);
                                     }
-                                    if active_pipe == 2 {
+                                    if active_pipe == 2 || active_pipe == 4 {
                                         rp.set_bind_group(0, &self.ui_screen_bg, &[]);
                                         rp.set_vertex_buffer(0, self.ui_instance_buf.slice(..));
                                         active_bg = None;
@@ -5658,32 +7680,46 @@ impl SakiRenderer {
                                 rp.draw(0..6, *start..*end);
                                 draw_calls += 1;
                             }
-                            UiBatchOp::DrawVideoRect(bg) => {
-                                if active_pipe != 2 {
-                                    rp.set_pipeline(&self.nv12_rect_pipeline);
-                                    rp.set_bind_group(
-                                        0,
-                                        video_screen_bg.as_ref().unwrap_or(&self.ui_screen_bg),
-                                        &[],
-                                    );
-                                    active_pipe = 2;
-                                    active_bg = None;
-                                }
+                            UiBatchOp::DrawVideoRect { bg, use_ui_screen } => {
+                                rp.set_pipeline(&self.nv12_rect_pipeline);
+                                let screen_bg_ref = if *use_ui_screen {
+                                    &self.ui_screen_bg
+                                } else {
+                                    video_screen_bg.as_ref().unwrap_or(&self.ui_screen_bg)
+                                };
+                                rp.set_bind_group(0, screen_bg_ref, &[]);
+                                active_pipe = 2;
+                                active_bg = None;
                                 rp.set_bind_group(1, bg, &[]);
                                 rp.draw(0..6, 0..1);
+                                draw_calls += 1;
+                            }
+                            UiBatchOp::DrawGlitchFullscreen(bg) => {
+                                rp.set_pipeline(&self.glitch_video_pipeline);
+                                rp.set_bind_group(0, bg, &[]);
+                                active_pipe = 4;
+                                active_bg = None;
+                                if inset_px > 0.0 {
+                                    rp.set_viewport(0.0, inset_px, tw as f32, content_h, 0.0, 1.0);
+                                }
+                                rp.draw(0..3, 0..1);
+                                if inset_px > 0.0 {
+                                    rp.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
+                                }
                                 draw_calls += 1;
                             }
                             UiBatchOp::FlushAndBlur => {}
                         }
                     }
                 } else if matches!(load, wgpu::LoadOp::Clear(_)) {
-                    // 空 UI 帧仍需执行一次清屏
                     let _rp = begin_ui_rpass!(encoder, render_target_view, load, current_scissor);
                 }
             }
         }
 
-        if has_masked_backdrop {
+        // 仅当启用 MaskedBackdrop 且未启用 CRT 时，将 ui_compose_rt 拷回 target_view；
+        // 若启用 CRT，则由后续 encode_crt_overlay_pass 直接读取 ui_compose_rt 并合成到 target_view。
+        if has_masked_backdrop && !crt_active {
             let blit_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ui_compose_blit_bg"),
                 layout: &self.mip_bgl,
@@ -5721,6 +7757,536 @@ impl SakiRenderer {
         }
 
         self.last_ui_draw_calls = draw_calls;
+    }
+
+    /// 独立无边框顶栏渲染 Pass：直接绘制到 `target_view` 的 `[0, 0, target_w, inset_px]` 物理区域，
+    /// 位于 CRT 覆层之外（像素清晰、不受扫描线影响），并使用独立 Uniform/实例缓冲避免与主 UI Pass 冲突。
+    fn encode_top_bar_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+    ) {
+        let (tw, th) = (target_size.0.max(1), target_size.1.max(1));
+        let inset_px = self.effective_content_top_inset_px(th as f32);
+        let inset_y = inset_px.round().clamp(0.0, (th.saturating_sub(1)) as f32) as u32;
+        if inset_y == 0 || self.top_bar_commands.is_empty() {
+            return;
+        }
+        let [bw, bh] = self.top_bar_virtual_size;
+        let bar_vt = ViewportTransform::compute_with_canvas_in_rect(
+            tw as f32,
+            th as f32,
+            0.0,
+            0.0,
+            tw as f32,
+            inset_px,
+            bw,
+            bh,
+            ViewportFit::Stretch,
+        );
+        let bar_screen_bg = self.create_screen_bg_for_viewport(bar_vt);
+        let default_nearest = self.nearest_sampling;
+        let elapsed_ms = if self.animated_textures.is_empty() {
+            0
+        } else {
+            self.start_instant.elapsed().as_millis() as u64
+        };
+        let root_scissor = [0u32, 0, tw, inset_y];
+
+        enum BarBatchOp {
+            DrawInstanced {
+                bg_idx: usize,
+                start: u32,
+                end: u32,
+            },
+            Scissor([u32; 4]),
+        }
+
+        let mut instances: Vec<QuadUniform> = Vec::with_capacity(self.top_bar_commands.len() * 2 + 8);
+        let mut ops: Vec<BarBatchOp> = Vec::with_capacity(32);
+        let mut tex_bgs: Vec<wgpu::BindGroup> = Vec::with_capacity(16);
+        let mut tex_bg_map: HashMap<(usize, usize, u8), usize> = HashMap::with_capacity(16);
+
+        let get_or_create_bg = |tex_bgs: &mut Vec<wgpu::BindGroup>,
+                                tex_bg_map: &mut HashMap<(usize, usize, u8), usize>,
+                                primary: &wgpu::TextureView,
+                                secondary: &wgpu::TextureView,
+                                use_nearest: bool|
+         -> usize {
+            let key = (
+                primary as *const wgpu::TextureView as usize,
+                secondary as *const wgpu::TextureView as usize,
+                u8::from(use_nearest),
+            );
+            if let Some(&idx) = tex_bg_map.get(&key) {
+                return idx;
+            }
+            let smp = if use_nearest {
+                &self.nearest_sampler
+            } else {
+                &self.linear_sampler
+            };
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("top_bar_tex_bg"),
+                layout: &self.quad_inst_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(primary),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(secondary),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(smp),
+                    },
+                ],
+            });
+            let idx = tex_bgs.len();
+            tex_bgs.push(bg);
+            tex_bg_map.insert(key, idx);
+            idx
+        };
+
+        let push_inst = |instances: &mut Vec<QuadUniform>,
+                         ops: &mut Vec<BarBatchOp>,
+                         bg_idx: usize,
+                         u: QuadUniform| {
+            let idx = instances.len() as u32;
+            instances.push(u);
+            if let Some(BarBatchOp::DrawInstanced {
+                bg_idx: b, end, ..
+            }) = ops.last_mut()
+            {
+                if *b == bg_idx && *end == idx {
+                    *end += 1;
+                    return;
+                }
+            }
+            ops.push(BarBatchOp::DrawInstanced {
+                bg_idx,
+                start: idx,
+                end: idx + 1,
+            });
+        };
+
+        let solid_shared_bg = get_or_create_bg(
+            &mut tex_bgs,
+            &mut tex_bg_map,
+            &self.active_glyph_atlas().view,
+            &self.white_tex.view,
+            true,
+        );
+        let mut clip_stack: Vec<[u32; 4]> = vec![root_scissor];
+        let mut emitted_scissor = root_scissor;
+        let sync_scissor =
+            |clip_stack: &[[u32; 4]], emitted_scissor: &mut [u32; 4], ops: &mut Vec<BarBatchOp>| {
+                let desired = *clip_stack.last().unwrap();
+                if desired != *emitted_scissor {
+                    *emitted_scissor = desired;
+                    ops.push(BarBatchOp::Scissor(desired));
+                }
+            };
+
+        for cmd in &self.top_bar_commands {
+            match cmd {
+                UiDrawCommand::PushClip(r) => {
+                    let parent = *clip_stack.last().unwrap();
+                    let clipped = bar_vt
+                        .virtual_rect_to_scissor(*r)
+                        .and_then(|s| intersect_scissor(s, parent))
+                        .unwrap_or([0, 0, 0, 0]);
+                    clip_stack.push(clipped);
+                }
+                UiDrawCommand::PopClip => {
+                    if clip_stack.len() > 1 {
+                        clip_stack.pop();
+                    }
+                }
+                UiDrawCommand::Quad { .. }
+                | UiDrawCommand::RotatedQuad { .. }
+                | UiDrawCommand::StyledQuad { .. } => {
+                    let (
+                        rect,
+                        uv,
+                        color,
+                        border_color,
+                        params,
+                        aux,
+                        texture,
+                        use_nearest,
+                        anim_elapsed_secs,
+                    ) = match cmd {
+                        UiDrawCommand::Quad {
+                            rect,
+                            uv,
+                            color,
+                            border_color,
+                            border_width,
+                            radius,
+                            texture,
+                        } => (
+                            *rect,
+                            *uv,
+                            *color,
+                            *border_color,
+                            [*radius, *border_width, 0.0, 0.0],
+                            [0.0; 4],
+                            texture.as_ref(),
+                            default_nearest,
+                            None,
+                        ),
+                        UiDrawCommand::RotatedQuad {
+                            rect,
+                            uv,
+                            color,
+                            rotation_rad,
+                            texture,
+                        } => (
+                            *rect,
+                            *uv,
+                            *color,
+                            [0.0; 4],
+                            [0.0, 0.0, 0.0, *rotation_rad],
+                            [0.0; 4],
+                            texture.as_ref(),
+                            default_nearest,
+                            None,
+                        ),
+                        UiDrawCommand::StyledQuad {
+                            rect,
+                            uv,
+                            color,
+                            border_color,
+                            border_width,
+                            radius,
+                            texture,
+                            use_linear,
+                            anim_elapsed_secs,
+                            rotation_rad,
+                        } => (
+                            *rect,
+                            *uv,
+                            *color,
+                            *border_color,
+                            [*radius, *border_width, 0.0, 0.0],
+                            if rotation_rad.abs() > 1e-4 {
+                                [0.5, 0.5, *rotation_rad, 0.0]
+                            } else {
+                                [0.0; 4]
+                            },
+                            texture.as_ref(),
+                            match use_linear {
+                                Some(true) => false,
+                                Some(false) => true,
+                                None => default_nearest,
+                            },
+                            *anim_elapsed_secs,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    let (bg_idx, has_tex) = if texture.is_some() {
+                        let (v, ht) =
+                            self.resolve_view_timed(texture, elapsed_ms, anim_elapsed_secs);
+                        if ht > 0.5 {
+                            (
+                                get_or_create_bg(
+                                    &mut tex_bgs,
+                                    &mut tex_bg_map,
+                                    v,
+                                    &self.white_tex.view,
+                                    use_nearest,
+                                ),
+                                1.0,
+                            )
+                        } else {
+                            (solid_shared_bg, 0.0)
+                        }
+                    } else {
+                        (solid_shared_bg, 0.0)
+                    };
+                    push_inst(
+                        &mut instances,
+                        &mut ops,
+                        bg_idx,
+                        QuadUniform {
+                            rect,
+                            uv_rect: uv,
+                            color,
+                            border_color,
+                            params,
+                            color_adj: [0.0, 1.0, 1.0, has_tex],
+                            aux,
+                        },
+                    );
+                }
+                UiDrawCommand::Slice9 {
+                    rect,
+                    insets,
+                    color,
+                    texture,
+                } => {
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    let (view, has_tex) = self.resolve_view_at(Some(texture), elapsed_ms);
+                    let (sw, sh) = self
+                        .texture_size(texture)
+                        .map(|(w, h)| (w as f32, h as f32))
+                        .unwrap_or((rect[2].max(1.0), rect[3].max(1.0)));
+                    let [top, right, bottom, left] = *insets;
+                    let xs = [
+                        rect[0],
+                        rect[0] + left,
+                        rect[0] + rect[2] - right,
+                        rect[0] + rect[2],
+                    ];
+                    let ys = [
+                        rect[1],
+                        rect[1] + top,
+                        rect[1] + rect[3] - bottom,
+                        rect[1] + rect[3],
+                    ];
+                    let us = [0.0, (left / sw).min(0.5), 1.0 - (right / sw).min(0.5), 1.0];
+                    let vs = [0.0, (top / sh).min(0.5), 1.0 - (bottom / sh).min(0.5), 1.0];
+                    let bg_idx = if has_tex > 0.5 {
+                        get_or_create_bg(
+                            &mut tex_bgs,
+                            &mut tex_bg_map,
+                            view,
+                            &self.white_tex.view,
+                            default_nearest,
+                        )
+                    } else {
+                        solid_shared_bg
+                    };
+                    for row in 0..3 {
+                        for col_i in 0..3 {
+                            let rw = xs[col_i + 1] - xs[col_i];
+                            let rh = ys[row + 1] - ys[row];
+                            if rw <= 0.1 || rh <= 0.1 {
+                                continue;
+                            }
+                            push_inst(
+                                &mut instances,
+                                &mut ops,
+                                bg_idx,
+                                QuadUniform {
+                                    rect: [xs[col_i], ys[row], rw, rh],
+                                    uv_rect: [us[col_i], vs[row], us[col_i + 1], vs[row + 1]],
+                                    color: *color,
+                                    border_color: [0.0; 4],
+                                    params: [0.0; 4],
+                                    color_adj: [0.0, 1.0, 1.0, has_tex],
+                                    aux: [0.0; 4],
+                                },
+                            );
+                        }
+                    }
+                }
+                UiDrawCommand::StateBlend {
+                    rect,
+                    tex_a,
+                    tex_b,
+                    blend_t,
+                    alpha,
+                } => {
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    let (va, _) = self.resolve_view_at(Some(tex_a), elapsed_ms);
+                    let (vb, _) = self.resolve_view_at(Some(tex_b), elapsed_ms);
+                    let bg_idx = get_or_create_bg(
+                        &mut tex_bgs,
+                        &mut tex_bg_map,
+                        va,
+                        vb,
+                        default_nearest,
+                    );
+                    push_inst(
+                        &mut instances,
+                        &mut ops,
+                        bg_idx,
+                        QuadUniform {
+                            rect: *rect,
+                            uv_rect: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0, 1.0, 1.0, *alpha],
+                            border_color: [0.0; 4],
+                            params: [0.0, 0.0, 3.0, *blend_t],
+                            color_adj: [0.0, 1.0, 1.0, 1.0],
+                            aux: [0.0; 4],
+                        },
+                    );
+                }
+                UiDrawCommand::GlyphRun { glyphs } => {
+                    if glyphs.is_empty() {
+                        continue;
+                    }
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    let atlas_view = &self.active_glyph_atlas().view;
+                    let mut bg_linear: Option<usize> = None;
+                    for g in glyphs {
+                        let bg_idx = if g.blur <= 0.01 {
+                            solid_shared_bg
+                        } else {
+                            *bg_linear.get_or_insert_with(|| {
+                                get_or_create_bg(
+                                    &mut tex_bgs,
+                                    &mut tex_bg_map,
+                                    atlas_view,
+                                    &self.white_tex.view,
+                                    false,
+                                )
+                            })
+                        };
+                        push_inst(
+                            &mut instances,
+                            &mut ops,
+                            bg_idx,
+                            QuadUniform {
+                                rect: g.rect,
+                                uv_rect: g.uv,
+                                color: g.color,
+                                border_color: g.uv,
+                                params: [0.0, 0.0, 1.0, g.blur],
+                                color_adj: [0.0, 1.0, 1.0, 1.0],
+                                aux: [0.0; 4],
+                            },
+                        );
+                    }
+                }
+                UiDrawCommand::Particles { instances: parts } => {
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    for p in parts {
+                        push_inst(
+                            &mut instances,
+                            &mut ops,
+                            solid_shared_bg,
+                            QuadUniform {
+                                rect: [p.x - p.size * 0.5, p.y - p.size * 0.5, p.size, p.size],
+                                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                                color: p.color,
+                                border_color: [0.0; 4],
+                                params: [p.size * 0.5, 0.0, 0.0, 0.0],
+                                color_adj: [0.0, 1.0, 1.0, 0.0],
+                                aux: [0.0; 4],
+                            },
+                        );
+                    }
+                }
+                UiDrawCommand::RadialGlow { rect, color, power } => {
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    push_inst(
+                        &mut instances,
+                        &mut ops,
+                        solid_shared_bg,
+                        QuadUniform {
+                            rect: *rect,
+                            uv_rect: [0.0, 0.0, 1.0, 1.0],
+                            color: *color,
+                            border_color: [0.0; 4],
+                            params: [0.0, 0.0, 4.0, *power],
+                            color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
+                        },
+                    );
+                }
+                UiDrawCommand::VerticalGradient {
+                    rect,
+                    top_color,
+                    bottom_color,
+                } => {
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    push_inst(
+                        &mut instances,
+                        &mut ops,
+                        solid_shared_bg,
+                        QuadUniform {
+                            rect: *rect,
+                            uv_rect: [0.0, 0.0, 1.0, 1.0],
+                            color: *top_color,
+                            border_color: *bottom_color,
+                            params: [0.0, 0.0, 5.0, 0.0],
+                            color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
+                        },
+                    );
+                }
+                UiDrawCommand::Vignette { rect, color } => {
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    push_inst(
+                        &mut instances,
+                        &mut ops,
+                        solid_shared_bg,
+                        QuadUniform {
+                            rect: *rect,
+                            uv_rect: [0.0, 0.0, 1.0, 1.0],
+                            color: *color,
+                            border_color: [0.0; 4],
+                            params: [0.0, 0.0, 6.0, 0.0],
+                            color_adj: [0.0, 1.0, 1.0, 0.0],
+                            aux: [0.0; 4],
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if instances.is_empty() {
+            return;
+        }
+
+        use wgpu::util::DeviceExt;
+        let inst_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("top_bar_instance_buf"),
+                contents: bytemuck::cast_slice(&instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("top_bar_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_pipeline(&self.quad_inst_pipeline_alpha);
+        rp.set_bind_group(0, &bar_screen_bg, &[]);
+        rp.set_vertex_buffer(0, inst_buf.slice(..));
+        rp.set_scissor_rect(
+            root_scissor[0],
+            root_scissor[1],
+            root_scissor[2],
+            root_scissor[3],
+        );
+        let mut active_bg: Option<usize> = None;
+        for op in &ops {
+            match op {
+                BarBatchOp::Scissor([x, y, w, h]) => rp.set_scissor_rect(*x, *y, *w, *h),
+                BarBatchOp::DrawInstanced { bg_idx, start, end } => {
+                    if active_bg != Some(*bg_idx) {
+                        rp.set_bind_group(1, &tex_bgs[*bg_idx], &[]);
+                        active_bg = Some(*bg_idx);
+                    }
+                    rp.draw(0..6, *start..*end);
+                }
+            }
+        }
     }
 }
 
@@ -7214,6 +9780,988 @@ mod tests {
                 && face_px[3] == 255,
             "异尺寸预合成局部溶解表情区域应为红绿平滑交叉溶解，实际={:?}",
             face_px.0
+        );
+    }
+
+    #[test]
+    fn stage_viewport_clear_color_nearest_sampling_and_ui_capture_1080p() {
+        use saki_scene::TransformState;
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        renderer.set_nearest_sampling(true);
+        renderer.set_virtual_canvas_size(1920.0, 1080.0);
+        renderer.set_stage_viewport(Some([75.96, 88.94, 1768.08, 624.03]));
+        renderer.set_clear_color([18.0 / 255.0, 0.0, 64.0 / 255.0, 1.0]); // #120040
+
+        // 上传 1800x700 纯绿背景纹理，验证 nearest_sampling 下跳过 Mipmap (mip_levels == 1)
+        let bg_key = TextureKey::Asset("bg_stage_test.png".into());
+        let mut bg_rgba = vec![0u8; 1800 * 700 * 4];
+        for px in bg_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[30, 210, 80, 255]);
+        }
+        renderer.upload_named_rgba(bg_key.clone(), 1800, 700, &bg_rgba);
+        assert_eq!(
+            renderer.textures.get(&bg_key).map(|t| t.mip_levels),
+            Some(1),
+            "nearest_sampling 开启时静态纹理应跳过 Mipmap (mip_level_count = 1)"
+        );
+
+        let mut scene = SceneState::default();
+        scene.set_virtual_canvas_size(1920.0, 1080.0);
+        scene.set_stage_viewport(Some([75.96, 88.94, 1768.08, 624.03]));
+        let mut bg_tf = TransformState::scene_default();
+        // 故意给极大 xoffset 测试防露边位移钳制
+        bg_tf.xoffset = 600.0;
+        scene.layers.insert(
+            "master".into(),
+            vec![SceneObject {
+                tag: "bg".into(),
+                alias: None,
+                attributes: vec![],
+                layers: vec![ResolvedLayer {
+                    source: LayerSource::Image("bg_stage_test.png".into()),
+                    blend: BlendMode::Normal,
+                    zoom: 1.0,
+                    fit_to_viewport: true,
+                    crop: None,
+                    matrixcolor: MatrixColor::default(),
+                }],
+                transform: bg_tf,
+                base_transform: None,
+                atl: None,
+                zorder: 0,
+                is_scene_bg: true,
+                parallax_depth: 0.0,
+                previous_layers: None,
+                local_dissolve_elapsed: 0.0,
+                local_dissolve_duration: 0.0,
+                hiding: false,
+                auto_position: false,
+                is_cg: false,
+                sks_resource_id: None,
+                sks_pose: None,
+                sks_expression: None,
+                pose_tween: None,
+                opacity_tween: None,
+            }],
+        );
+
+        // 在舞台下方绘制 1080p 对话框 UI 区域（y=750..1050）验证场景 + UI 合成截帧
+        let ui_cmds = vec![UiDrawCommand::Quad {
+            rect: [438.0, 750.0, 1170.0, 300.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0.95, 0.85, 0.95, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            texture: None,
+        }];
+        let png = renderer
+            .render_offscreen_png(960, 540, Some(&scene), None, &ui_cmds)
+            .expect("render 1080p stage + UI offscreen");
+        let img = image::load_from_memory(&png).expect("decode PNG").to_rgba8();
+
+        // 舞台左边缘外侧 (virtual x=20, y=300 -> phys 10, 150) 必须为 #120040
+        let outer = img.get_pixel(10, 150);
+        assert!(
+            (14..=22).contains(&outer[0]) && outer[1] <= 4 && (60..=68).contains(&outer[2]),
+            "舞台外围应清屏为 #120040，实际={:?}",
+            outer.0
+        );
+        // 舞台内左缘 (virtual x=100, y=300 -> phys 50, 150)：尽管 xoffset=600 仍应防露边钳制为背景绿色
+        let stage_left = img.get_pixel(50, 150);
+        assert!(
+            stage_left[1] > 190 && stage_left[0] < 50,
+            "舞台内背景防露边钳制应完全铺满舞台左缘，实际={:?}",
+            stage_left.0
+        );
+        // 下方 UI 对话框区 (virtual x=1000, y=900 -> phys 500, 450)：应完整绘制 UI 浅粉白
+        let ui_px = img.get_pixel(500, 450);
+        assert!(
+            ui_px[0] > 230 && ui_px[1] > 205 && ui_px[2] > 230,
+            "render_offscreen_png 应完整合成 UI 层，实际={:?}",
+            ui_px.0
+        );
+    }
+
+    #[test]
+    fn silhouette_mask_reveal_rotation_and_bottom_reveal_offscreen() {
+        use saki_scene::{PosCoord, TransformState};
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        renderer.set_nearest_sampling(true);
+
+        // 构造 100x200 角色纹理：上半部分纯蓝 (0,0,255)，下半部分纯绿 (0,255,0)，最左 10px 透明
+        let mut rgba = vec![0u8; 100 * 200 * 4];
+        for y in 0..200u32 {
+            for x in 0..100u32 {
+                let idx = ((y * 100 + x) * 4) as usize;
+                if x < 10 {
+                    rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else if y < 100 {
+                    rgba[idx..idx + 4].copy_from_slice(&[0, 0, 255, 255]);
+                } else {
+                    rgba[idx..idx + 4].copy_from_slice(&[0, 255, 0, 255]);
+                }
+            }
+        }
+        renderer.upload_named_rgba(TextureKey::Asset("hero_sil.png".into()), 100, 200, &rgba);
+
+        let make_scene = |sil: Option<[f32; 4]>, mask_reveal: f32, rotate: f32, reveal_bottom: f32| {
+            let mut sc = SceneState::default();
+            sc.layers.insert(
+                "master".into(),
+                vec![SceneObject {
+                    tag: "hero".into(),
+                    alias: None,
+                    attributes: vec![],
+                    layers: vec![ResolvedLayer {
+                        source: LayerSource::Image("hero_sil.png".into()),
+                        blend: BlendMode::Normal,
+                        zoom: 1.0,
+                        fit_to_viewport: false,
+                        crop: None,
+                        matrixcolor: MatrixColor::default(),
+                    }],
+                    transform: TransformState {
+                        xpos: PosCoord::Pixels(640.0),
+                        ypos: PosCoord::Pixels(360.0),
+                        xanchor: PosCoord::Fraction(0.5),
+                        yanchor: PosCoord::Fraction(0.5),
+                        rotate,
+                        silhouette_color: sil,
+                        mask_reveal,
+                        reveal_bottom,
+                        ..TransformState::default()
+                    },
+                    base_transform: None,
+                    atl: None,
+                    zorder: 1,
+                    is_scene_bg: false,
+                    parallax_depth: 0.0,
+                    previous_layers: None,
+                    local_dissolve_elapsed: 0.0,
+                    local_dissolve_duration: 0.0,
+                    hiding: false,
+                    auto_position: false,
+                    is_cg: false,
+                    sks_resource_id: None,
+                    sks_pose: None,
+                    sks_expression: None,
+                    pose_tween: None,
+                    opacity_tween: None,
+                }],
+            );
+            sc
+        };
+
+        // 1) 全剪影 #FF66CC (255, 102, 204) + mask_reveal = 0.0
+        let pink = [1.0, 0.4, 0.8, 1.0];
+        let png_sil = renderer
+            .render_offscreen_png(1280, 720, Some(&make_scene(Some(pink), 0.0, 0.0, 1.0)), None, &[])
+            .expect("render silhouette");
+        let img_sil = image::load_from_memory(&png_sil).unwrap().to_rgba8();
+        let top_px = img_sil.get_pixel(650, 310);
+        let trans_px = img_sil.get_pixel(593, 310);
+        assert!(
+            top_px[0] > 245 && (95..=110).contains(&top_px[1]) && (198..=210).contains(&top_px[2]),
+            "全剪影非透明像素应为纯 #FF66CC，实际={:?}",
+            top_px.0
+        );
+        assert!(
+            trans_px[0] < 5 && trans_px[1] < 5 && trans_px[2] < 5,
+            "全剪影透明像素应保持透明（显示黑底），实际={:?}",
+            trans_px.0
+        );
+
+        // 2) 去蒙版半程 mask_reveal = 0.5（原蓝 (0,0,255) 与粉 (255,102,204) 混合 -> ~(128, 51, 230)）
+        let png_mid = renderer
+            .render_offscreen_png(1280, 720, Some(&make_scene(Some(pink), 0.5, 0.0, 1.0)), None, &[])
+            .expect("render unmask mid");
+        let img_mid = image::load_from_memory(&png_mid).unwrap().to_rgba8();
+        let mid_px = img_mid.get_pixel(650, 310);
+        assert!(
+            (115..=140).contains(&mid_px[0])
+                && (42..=62).contains(&mid_px[1])
+                && mid_px[2] > 215,
+            "mask_reveal=0.5 应平滑过渡回原图，实际={:?}",
+            mid_px.0
+        );
+
+        // 3) 倒挂旋转 π 弧度：原上半蓝与下半绿互换，顶部 y=310 应变为绿色
+        let png_rot = renderer
+            .render_offscreen_png(
+                1280,
+                720,
+                Some(&make_scene(None, 0.0, std::f32::consts::PI, 1.0)),
+                None,
+                &[],
+            )
+            .expect("render rotated 180 deg");
+        let img_rot = image::load_from_memory(&png_rot).unwrap().to_rgba8();
+        let rot_top = img_rot.get_pixel(640, 310);
+        let rot_bot = img_rot.get_pixel(640, 410);
+        assert!(
+            rot_top[1] > 230 && rot_top[2] < 15,
+            "旋转 π 后上方应呈现原下半部绿色，实际={:?}",
+            rot_top.0
+        );
+        assert!(
+            rot_bot[2] > 230 && rot_bot[1] < 15,
+            "旋转 π 后下方应呈现原上半部蓝色，实际={:?}",
+            rot_bot.0
+        );
+
+        // 4) 自底向上揭示 reveal_bottom = 0.5：上半部 y=310 应裁切为黑底，下半部 y=410 保留绿色
+        let png_rev = renderer
+            .render_offscreen_png(1280, 720, Some(&make_scene(None, 0.0, 0.0, 0.5)), None, &[])
+            .expect("render reveal_bottom 0.5");
+        let img_rev = image::load_from_memory(&png_rev).unwrap().to_rgba8();
+        let rev_top = img_rev.get_pixel(650, 310);
+        let rev_bot = img_rev.get_pixel(650, 410);
+        assert!(
+            rev_top[0] < 5 && rev_top[1] < 5 && rev_top[2] < 5,
+            "reveal_bottom=0.5 上半部应被裁切隐藏，实际={:?}",
+            rev_top.0
+        );
+        assert!(
+            rev_bot[1] > 230 && rev_bot[0] < 10,
+            "reveal_bottom=0.5 下半部应完整显示绿色，实际={:?}",
+            rev_bot.0
+        );
+    }
+
+    #[test]
+    fn pixel_two_stage_and_all_scene_filters_offscreen() {
+        use saki_scene::TransformState;
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+
+        let make_solid_bg = |col: [f32; 4]| SceneObject {
+            tag: "bg".into(),
+            alias: None,
+            attributes: vec![],
+            layers: vec![ResolvedLayer {
+                source: LayerSource::Solid(col),
+                blend: BlendMode::Normal,
+                zoom: 1.0,
+                fit_to_viewport: true,
+                crop: None,
+                matrixcolor: MatrixColor::default(),
+            }],
+            transform: TransformState::scene_default(),
+            base_transform: None,
+            atl: None,
+            zorder: 0,
+            is_scene_bg: true,
+            parallax_depth: 0.0,
+            previous_layers: None,
+            local_dissolve_elapsed: 0.0,
+            local_dissolve_duration: 0.0,
+            hiding: false,
+            auto_position: false,
+            is_cg: false,
+            sks_resource_id: None,
+            sks_pose: None,
+            sks_expression: None,
+            pose_tween: None,
+            opacity_tween: None,
+        };
+
+        // 1) Pixel 两阶段转场：前半段 (0.25) 保持旧画面纯红，后半段 (0.75) 切换为新画面纯蓝
+        let mut sc = SceneState::default();
+        sc.layers
+            .insert("master".into(), vec![make_solid_bg([0.0, 0.0, 1.0, 1.0])]);
+        let mut from_map = std::collections::BTreeMap::new();
+        from_map.insert("master".into(), vec![make_solid_bg([1.0, 0.0, 0.0, 1.0])]);
+        sc.active_transition = Some(saki_scene::ActiveTransition {
+            kind: saki_scene::TransitionKind::Pixel { duration: 1.0 },
+            elapsed: 0.25,
+            total_duration: 1.0,
+            from_layers: Some(from_map.clone()),
+        });
+        let png_p1 = renderer
+            .render_offscreen_png(320, 180, Some(&sc), None, &[])
+            .expect("pixel stage 1");
+        let img_p1 = image::load_from_memory(&png_p1).unwrap().to_rgba8();
+        let p1 = img_p1.get_pixel(160, 90);
+        assert!(
+            p1[0] > 230 && p1[2] < 20,
+            "Pixel 前半段应只采样旧场景红色，实际={:?}",
+            p1.0
+        );
+
+        sc.active_transition = Some(saki_scene::ActiveTransition {
+            kind: saki_scene::TransitionKind::Pixel { duration: 1.0 },
+            elapsed: 0.75,
+            total_duration: 1.0,
+            from_layers: Some(from_map),
+        });
+        let png_p2 = renderer
+            .render_offscreen_png(320, 180, Some(&sc), None, &[])
+            .expect("pixel stage 2");
+        let img_p2 = image::load_from_memory(&png_p2).unwrap().to_rgba8();
+        let p2 = img_p2.get_pixel(160, 90);
+        assert!(
+            p2[2] > 230 && p2[0] < 20,
+            "Pixel 后半段应切换采样新场景蓝色，实际={:?}",
+            p2.0
+        );
+
+        // 2) 四大场景后处理滤镜：Nostalgic / Dreamy / Blur / SnowMosaic
+        sc.active_transition = None;
+        sc.layers
+            .insert("master".into(), vec![make_solid_bg([0.2, 0.2, 0.2, 1.0])]);
+        for filter_expr in [
+            "nostalgic intensity:0.9 animation:none",
+            "dreamy intensity:0.9 animation:none",
+            "blur intensity:0.9 animation:none",
+            "snowmosaic intensity:0.8 animation:none",
+        ] {
+            sc.scene_filter = saki_scene::SceneFilterState::parse(filter_expr);
+            let png = renderer
+                .render_offscreen_png(320, 180, Some(&sc), None, &[])
+                .unwrap_or_else(|e| panic!("scene filter `{filter_expr}` 渲染失败: {e}"));
+            let img = image::load_from_memory(&png).unwrap().to_rgba8();
+            let c = img.get_pixel(160, 90);
+            if filter_expr.starts_with("nostalgic") {
+                assert!(
+                    c[0] > c[2] + 20,
+                    "nostalgic 应呈现明显暖琥珀色偏，实际={:?}",
+                    c.0
+                );
+            } else if filter_expr.starts_with("dreamy") {
+                assert!(
+                    c[0] > 65 && c[2] > 65,
+                    "dreamy 中心应提亮柔光泛白，实际={:?}",
+                    c.0
+                );
+            } else if filter_expr.starts_with("snowmosaic") {
+                assert!(
+                    c[2] > 120,
+                    "snowmosaic 应呈现冷灰蓝与雪花高亮，实际={:?}",
+                    c.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bg_video_glitch_black_key_and_crt_packed_alpha_overlay_offscreen() {
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+
+        // 1) bg_video 底层纯绿
+        let mut bg_rgba = vec![0u8; 64 * 64 * 4];
+        for px in bg_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 180, 40, 255]);
+        }
+        renderer.upload_bg_video_frame(&VideoFrameData::Rgba8 {
+            width: 64,
+            height: 64,
+            rgba: bg_rgba,
+        });
+
+        // 2) glitch_video：左半黑底 (5,5,5 -> R+G+B=15 < 24 应完全抠透)，右半亮洋红 (255,0,255 -> A'=1.0)
+        let mut glitch_rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 4;
+                if x < 32 {
+                    glitch_rgba[i..i + 4].copy_from_slice(&[5, 5, 5, 255]);
+                } else {
+                    glitch_rgba[i..i + 4].copy_from_slice(&[255, 0, 255, 255]);
+                }
+            }
+        }
+        renderer.upload_glitch_video_frame(&VideoFrameData::Rgba8 {
+            width: 64,
+            height: 64,
+            rgba: glitch_rgba,
+        });
+        renderer.set_glitch_video_opacity(1.0);
+
+        let png_glitch = renderer
+            .render_offscreen_png(320, 180, None, None, &[])
+            .expect("render bg_video + glitch black-key");
+        let img_glitch = image::load_from_memory(&png_glitch).unwrap().to_rgba8();
+        let left_px = img_glitch.get_pixel(60, 90);
+        let right_px = img_glitch.get_pixel(260, 90);
+        assert!(
+            left_px[1] > 160 && left_px[0] < 40,
+            "glitch 黑底 (5,5,5) 应被完整抠透露出底层绿色 bg_video，实际={:?}",
+            left_px.0
+        );
+        assert!(
+            right_px[0] > 235 && right_px[1] < 20 && right_px[2] > 235,
+            "glitch 亮洋红区域应完整覆在最前，实际={:?}",
+            right_px.0
+        );
+
+        // 3) 全局 CRT Packed-Alpha-Right + BlendMode.overlay
+        renderer.clear_bg_video_frame();
+        renderer.clear_glitch_video_frame();
+
+        // 构造 128x64 Packed-Alpha-Right CRT 动态帧：
+        // 左半 (0..64) 全白 (255,255,255)；右半上区全黑 (alpha=0)，右半下区全白 (alpha=1)
+        let mut crt_rgba = vec![0u8; 128 * 64 * 4];
+        for y in 0..64usize {
+            for x in 0..128usize {
+                let i = (y * 128 + x) * 4;
+                if x < 64 {
+                    crt_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else if y < 32 {
+                    crt_rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                } else {
+                    crt_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        renderer.upload_crt_video_frame(&VideoFrameData::Rgba8 {
+            width: 128,
+            height: 64,
+            rgba: crt_rgba,
+        });
+        renderer.set_crt_overlay(CrtOverlayParams {
+            enabled: true,
+            dynamic_opacity: 0.5,
+            static_opacity: 0.0,
+            static_texture: None,
+        });
+
+        // 底图画 50% 中灰 (128, 128, 128)：白光 overlay 在 dst=0.5 时理论结果=1.0，乘 opacity=0.5 后应提亮至 ~191
+        let gray_cmds = vec![UiDrawCommand::Quad {
+            rect: [0.0, 0.0, 1280.0, 720.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0.5, 0.5, 0.5, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            texture: None,
+        }];
+        let png_crt = renderer
+            .render_offscreen_png(320, 180, None, None, &gray_cmds)
+            .expect("render CRT overlay");
+        let img_crt = image::load_from_memory(&png_crt).unwrap().to_rgba8();
+        let crt_top = img_crt.get_pixel(160, 30); // 右半黑 -> alpha=0 -> 保持中灰 ~128
+        let crt_bot = img_crt.get_pixel(160, 150); // 右半白 -> alpha=1 -> overlay 提亮至 ~191
+        assert!(
+            (120..=136).contains(&crt_top[0]),
+            "CRT Packed-Alpha=0 区域应保持原中灰，实际={:?}",
+            crt_top.0
+        );
+        assert!(
+            (180..=202).contains(&crt_bot[0]),
+            "CRT Packed-Alpha=1 区域按 Overlay@0.5 应提亮至 ~191，实际={:?}",
+            crt_bot.0
+        );
+    }
+
+    #[test]
+    fn single_shot_timed_gif_clamps_to_last_frame() {
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        let key = TextureKey::Named("mouse_click_test.gif".into());
+        let red_frame = saki_assets::AnimatedRgbaFrame {
+            width: 16,
+            height: 16,
+            rgba: [255u8, 0, 0, 255].repeat(16 * 16),
+            delay_ms: 100,
+        };
+        let blue_frame = saki_assets::AnimatedRgbaFrame {
+            width: 16,
+            height: 16,
+            rgba: [0u8, 0, 255, 255].repeat(16 * 16),
+            delay_ms: 100,
+        };
+        renderer.upload_animated_premultiplied(
+            key.clone(),
+            AnimatedRgbaFrames {
+                width: 16,
+                height: 16,
+                frames: vec![red_frame, blue_frame],
+                total_duration_ms: 200,
+            },
+        );
+        assert_eq!(renderer.animated_texture_duration_ms(&key), Some(200));
+
+        // t = 0.02s -> 第 0 帧红色
+        let cmds_t0 = vec![UiDrawCommand::StyledQuad {
+            rect: [0.0, 0.0, 1280.0, 720.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            texture: Some(key.clone()),
+            use_linear: Some(false),
+            anim_elapsed_secs: Some(0.02),
+            rotation_rad: 0.0,
+        }];
+        let png0 = renderer
+            .render_offscreen_png(128, 72, None, None, &cmds_t0)
+            .expect("render gif t=0.02");
+        let px0 = image::load_from_memory(&png0)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(64, 36)
+            .0;
+        assert!(
+            px0[0] > 230 && px0[2] < 20,
+            "单次 GIF t=0.02s 应显示首帧红色，实际={px0:?}"
+        );
+
+        // t = 0.55s（远超 200ms 总时长）-> 必须钳位停留在末帧蓝色，绝不回绕到首帧红色
+        let cmds_t_end = vec![UiDrawCommand::StyledQuad {
+            rect: [0.0, 0.0, 1280.0, 720.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            texture: Some(key),
+            use_linear: Some(false),
+            anim_elapsed_secs: Some(0.55),
+            rotation_rad: 0.0,
+        }];
+        let png_end = renderer
+            .render_offscreen_png(128, 72, None, None, &cmds_t_end)
+            .expect("render gif t=0.55");
+        let px_end = image::load_from_memory(&png_end)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(64, 36)
+            .0;
+        assert!(
+            px_end[2] > 230 && px_end[0] < 20,
+            "单次 GIF 超时后应钳位至末帧蓝色，实际={px_end:?}"
+        );
+    }
+
+    #[test]
+    fn content_top_inset_and_independent_top_bar_pass_offscreen() {
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        renderer.set_virtual_canvas_size(1920.0, 1080.0);
+        renderer.set_viewport_fit(ViewportFit::Stretch);
+        renderer.set_content_top_inset_px(30.0);
+        assert_eq!(
+            renderer.content_viewport_rect(640, 360),
+            [0.0, 30.0, 640.0, 330.0]
+        );
+
+        // 顶栏绘制纯浅紫 (233, 212, 233)，游戏内容区从虚拟 y=0 开始绘制纯绿条 (30, 210, 60)
+        renderer.set_top_bar_commands(
+            vec![UiDrawCommand::Quad {
+                rect: [0.0, 0.0, 640.0, 30.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [233.0 / 255.0, 212.0 / 255.0, 233.0 / 255.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            }],
+            [640.0, 30.0],
+        );
+        // 核验统一坐标系反算：顶栏物理 y=15 -> 虚拟 y=-15；内容区物理 y=30 -> 虚拟 y=0；物理 y=360 -> 虚拟 y=1080
+        let (bvx, bvy) = renderer.physical_to_ui_virtual(640, 360, 320.0, 15.0);
+        assert!((bvx - 320.0).abs() < 0.01 && (bvy + 15.0).abs() < 0.01);
+        let (cvx0, cvy0) = renderer.physical_to_ui_virtual(640, 360, 320.0, 30.0);
+        assert!((cvx0 - 960.0).abs() < 0.01 && cvy0.abs() < 0.01);
+        let (cvx1, cvy1) = renderer.physical_to_ui_virtual(640, 360, 640.0, 360.0);
+        assert!((cvx1 - 1920.0).abs() < 0.01 && (cvy1 - 1080.0).abs() < 0.01);
+
+        // 开启强暗色 CRT 覆层，验证顶栏完全不受 CRT 影响，而下方内容区受 CRT 叠加
+        let mut crt_rgba = vec![0u8; 64 * 32 * 4];
+        for y in 0..32usize {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 4;
+                if x < 32 {
+                    crt_rgba[i..i + 4].copy_from_slice(&[40, 40, 40, 255]);
+                } else {
+                    crt_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        renderer.upload_crt_video_frame(&VideoFrameData::Rgba8 {
+            width: 64,
+            height: 32,
+            rgba: crt_rgba,
+        });
+        renderer.set_crt_overlay(CrtOverlayParams {
+            enabled: true,
+            dynamic_opacity: 0.5,
+            static_opacity: 0.0,
+            static_texture: None,
+        });
+
+        let ui_cmds = vec![
+            // 游戏内容区最顶部 10%（虚拟 y=0..108 -> 物理 y=30..63），验证不被顶栏裁切
+            UiDrawCommand::Quad {
+                rect: [0.0, 0.0, 1920.0, 108.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [30.0 / 255.0, 210.0 / 255.0, 60.0 / 255.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            },
+            // 游戏内容区下半部纯蓝
+            UiDrawCommand::Quad {
+                rect: [0.0, 108.0, 1920.0, 972.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [40.0 / 255.0, 80.0 / 255.0, 220.0 / 255.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            },
+        ];
+
+        let png = renderer
+            .render_offscreen_png(640, 360, None, None, &ui_cmds)
+            .expect("render top bar + content inset");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+
+        // 1) 顶栏中心 (320, 15) 必须保持精确原色 (233, 212, 233)，完全不受 CRT 压暗影响
+        let bar_px = img.get_pixel(320, 15).0;
+        assert!(
+            (229..=237).contains(&bar_px[0])
+                && (208..=216).contains(&bar_px[1])
+                && (229..=237).contains(&bar_px[2]),
+            "独立顶栏应不受 CRT 影响保持精确浅紫色 (233,212,233)，实际={bar_px:?}"
+        );
+
+        // 2) 游戏画布虚拟 y=0 映射到物理 y=30，取 y=45 必须完整呈现顶部绿条（经暗色 CRT 压暗后仍以绿通道主导）
+        let content_top_px = img.get_pixel(320, 45).0;
+        assert!(
+            content_top_px[1] > content_top_px[0] + 60 && content_top_px[1] > content_top_px[2] + 50,
+            "游戏画布顶部区域 (y=45) 应完整下移至顶栏下方且未被裁顶，实际={content_top_px:?}"
+        );
+        // 且受暗色 CRT (40/255 @ 0.5) 叠加后，绿通道应明显低于原始 210（约 138）
+        assert!(
+            content_top_px[1] < 175,
+            "内容区应正常受 CRT 压暗叠加，实际={content_top_px:?}"
+        );
+    }
+
+    #[test]
+    fn stage_backdrop_border_and_breakout_character_offscreen() {
+        use saki_scene::{PosCoord, TransformState};
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        renderer.set_nearest_sampling(true);
+        renderer.set_virtual_canvas_size(1920.0, 1080.0);
+        renderer.set_stage_viewport(Some([75.96, 88.94, 1768.08, 624.03]));
+        renderer.set_clear_color([18.0 / 255.0, 0.0, 64.0 / 255.0, 1.0]); // #120040
+
+        // Layer 1: 外围底图 title_background.png 模拟纹理（粉紫色 220, 125, 240）
+        let backdrop_key = TextureKey::Named("test_title_bg".into());
+        let backdrop_rgba = [220u8, 125, 240, 255].repeat(64 * 36);
+        renderer.upload_named_rgba(backdrop_key.clone(), 64, 36, &backdrop_rgba);
+        renderer.set_stage_backdrop_texture(Some(backdrop_key));
+
+        // Layer 3: 舞台白色框线（宽 8 虚拟像素）
+        renderer.set_stage_border(Some([1.0, 1.0, 1.0, 1.0]), 8.0);
+
+        // Layer 2: 舞台背景纹理（纯绿 30, 200, 70）
+        let bg_rgba = [30u8, 200, 70, 255].repeat(180 * 70);
+        renderer.upload_named_rgba(TextureKey::Asset("stage_bg_only.png".into()), 180, 70, &bg_rgba);
+
+        // Layer 4: 居中破框角色立绘（纯红 240, 30, 40），虚拟高度 920px，垂直横跨 y=20..940，同时突破舞台上边 (88.94) 与下边 (712.97)
+        let char_rgba = [240u8, 30, 40, 255].repeat(40 * 100);
+        renderer.upload_named_rgba(TextureKey::Asset("breakout_char_a.png".into()), 40, 100, &char_rgba);
+
+        // 全屏 CG 纹理（纯蓝 25, 60, 245）
+        let cg_rgba = [25u8, 60, 245, 255].repeat(64 * 36);
+        renderer.upload_named_rgba(TextureKey::Asset("fullscreen_cg.png".into()), 64, 36, &cg_rgba);
+
+        let mut scene = SceneState::default();
+        scene.set_virtual_canvas_size(1920.0, 1080.0);
+        scene.set_stage_viewport(Some([75.96, 88.94, 1768.08, 624.03]));
+        let bg_obj = SceneObject {
+            tag: "bg".into(),
+            alias: None,
+            attributes: vec![],
+            layers: vec![ResolvedLayer {
+                source: LayerSource::Image("stage_bg_only.png".into()),
+                blend: BlendMode::Normal,
+                zoom: 1.0,
+                fit_to_viewport: true,
+                crop: None,
+                matrixcolor: MatrixColor::default(),
+            }],
+            transform: TransformState::scene_default(),
+            base_transform: None,
+            atl: None,
+            zorder: 0,
+            is_scene_bg: true,
+            parallax_depth: 0.0,
+            previous_layers: None,
+            local_dissolve_elapsed: 0.0,
+            local_dissolve_duration: 0.0,
+            hiding: false,
+            auto_position: false,
+            is_cg: false,
+            sks_resource_id: None,
+            sks_pose: None,
+            sks_expression: None,
+            pose_tween: None,
+            opacity_tween: None,
+        };
+        let char_obj = SceneObject {
+            tag: "char_a".into(),
+            alias: None,
+            attributes: vec![],
+            layers: vec![ResolvedLayer {
+                source: LayerSource::Image("breakout_char_a.png".into()),
+                blend: BlendMode::Normal,
+                zoom: 1.0,
+                fit_to_viewport: false,
+                crop: None,
+                matrixcolor: MatrixColor::default(),
+            }],
+            transform: TransformState {
+                xpos: PosCoord::Fraction(0.5),
+                ypos: PosCoord::Pixels(940.0),
+                xanchor: PosCoord::Fraction(0.5),
+                yanchor: PosCoord::Fraction(1.0),
+                viewport_height_scale: Some(920.0 / 1080.0),
+                ..TransformState::default()
+            },
+            base_transform: None,
+            atl: None,
+            zorder: 10,
+            is_scene_bg: false,
+            parallax_depth: 0.0,
+            previous_layers: None,
+            local_dissolve_elapsed: 0.0,
+            local_dissolve_duration: 0.0,
+            hiding: false,
+            auto_position: false,
+            is_cg: false,
+            sks_resource_id: None,
+            sks_pose: None,
+            sks_expression: None,
+            pose_tween: None,
+            opacity_tween: None,
+        };
+        scene.layers.insert("master".into(), vec![bg_obj.clone(), char_obj]);
+
+        // 渲染 960x540（虚拟坐标 / 2 = 物理像素）
+        let png = renderer
+            .render_offscreen_png(960, 540, Some(&scene), None, &[])
+            .expect("render 4-layer stage + breakout character");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+
+        // 1) 舞台左侧外围 (virtual 20, 300 -> phys 10, 150)：必须显示外围底图粉紫色，绝非 #120040
+        let outer = img.get_pixel(10, 150).0;
+        assert!(
+            outer[0] > 200 && (110..=140).contains(&outer[1]) && outer[2] > 220,
+            "舞台外围应绘制 stage_backdrop_texture 粉紫底图，实际={outer:?}"
+        );
+        // 2) 舞台内部非角色区 (virtual 300, 300 -> phys 150, 150)：纯绿背景
+        let stage_bg_px = img.get_pixel(150, 150).0;
+        assert!(
+            stage_bg_px[1] > 180 && stage_bg_px[0] < 50,
+            "舞台内部背景区应显示绿色舞台背景，实际={stage_bg_px:?}"
+        );
+        // 3) 舞台上白边非角色区 (virtual 300, 92 -> phys 150, 46)：纯白框线
+        let border_px = img.get_pixel(150, 46).0;
+        assert!(
+            border_px[0] > 240 && border_px[1] > 240 && border_px[2] > 240,
+            "舞台上白边应位于背景之上显示纯白，实际={border_px:?}"
+        );
+        // 4) 破框立绘头顶（舞台框上方 virtual 960, 40 -> phys 480, 20）：必须为纯红，不被舞台裁剪
+        let char_above = img.get_pixel(480, 20).0;
+        assert!(
+            char_above[0] > 220 && char_above[1] < 50 && char_above[2] < 60,
+            "破框立绘头顶 (舞台上沿上方) 应完整绘制不被裁切，实际={char_above:?}"
+        );
+        // 5) 破框立绘覆盖舞台白边交界处 (virtual 960, 92 -> phys 480, 46)：纯红盖住白边（Z-Order 正确）
+        let char_over_border = img.get_pixel(480, 46).0;
+        assert!(
+            char_over_border[0] > 220 && char_over_border[1] < 50,
+            "破框立绘应位于舞台白边之上，实际={char_over_border:?}"
+        );
+        // 6) 破框立绘下身（舞台框下方 virtual 960, 820 -> phys 480, 410）：必须为纯红，不被舞台底边切平
+        let char_below = img.get_pixel(480, 410).0;
+        assert!(
+            char_below[0] > 220 && char_below[1] < 50 && char_below[2] < 60,
+            "破框立绘下身 (舞台下沿下方) 应完整延伸不被切平，实际={char_below:?}"
+        );
+
+        // 7) 激活全屏 CG（is_scene_bg=true, is_cg=true）：即使 stage_viewport 开启，CG 也必须铺满全画布覆盖外围区域
+        let cg_obj = SceneObject {
+            tag: "cg_test".into(),
+            alias: None,
+            attributes: vec![],
+            layers: vec![ResolvedLayer {
+                source: LayerSource::Image("fullscreen_cg.png".into()),
+                blend: BlendMode::Normal,
+                zoom: 1.0,
+                fit_to_viewport: true,
+                crop: None,
+                matrixcolor: MatrixColor::default(),
+            }],
+            transform: TransformState::scene_default(),
+            base_transform: None,
+            atl: None,
+            zorder: 20,
+            is_scene_bg: true,
+            parallax_depth: 0.0,
+            previous_layers: None,
+            local_dissolve_elapsed: 0.0,
+            local_dissolve_duration: 0.0,
+            hiding: false,
+            auto_position: false,
+            is_cg: true,
+            sks_resource_id: None,
+            sks_pose: None,
+            sks_expression: None,
+            pose_tween: None,
+            opacity_tween: None,
+        };
+        scene.layers.insert("master".into(), vec![bg_obj, cg_obj]);
+        let png_cg = renderer
+            .render_offscreen_png(960, 540, Some(&scene), None, &[])
+            .expect("render fullscreen CG over stage");
+        let img_cg = image::load_from_memory(&png_cg).unwrap().to_rgba8();
+        let cg_outer = img_cg.get_pixel(10, 150).0;
+        assert!(
+            cg_outer[2] > 220 && cg_outer[0] < 50,
+            "is_cg=true 全屏 CG 应覆盖完整游戏画布（含舞台外围），实际={cg_outer:?}"
+        );
+    }
+
+    #[test]
+    fn crt_overlay_srgb_rt_consistency_and_static_raster_strength_offscreen() {
+        let render_with_format = |fmt: wgpu::TextureFormat| -> Option<(u8, u8, i32)> {
+            let mut renderer = SakiRenderer::new(GraphicsBackendChoice::Auto, fmt).ok()?;
+            renderer.set_nearest_sampling(true);
+
+            // 1) Packed-Alpha-Right 动态扫描线：左半纯白，右半下区 alpha=1
+            let mut crt_dyn = vec![0u8; 128 * 64 * 4];
+            for y in 0..64usize {
+                for x in 0..128usize {
+                    let i = (y * 128 + x) * 4;
+                    if x < 64 {
+                        crt_dyn[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    } else if y < 32 {
+                        crt_dyn[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    } else {
+                        crt_dyn[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    }
+                }
+            }
+            renderer.upload_crt_video_frame(&VideoFrameData::Rgba8 {
+                width: 128,
+                height: 64,
+                rgba: crt_dyn,
+            });
+            renderer.set_crt_overlay(CrtOverlayParams {
+                enabled: true,
+                dynamic_opacity: 0.5,
+                static_opacity: 0.0,
+                static_texture: None,
+            });
+            // 注意：在 Rgba8UnormSrgb 上，中灰 sRGB=128 对应线性输入约 0.21586；在 Rgba8Unorm 上直接为 0.502
+            let gray_val = if fmt.is_srgb() { 0.21586 } else { 128.0 / 255.0 };
+            let gray_cmds = vec![UiDrawCommand::Quad {
+                rect: [0.0, 0.0, 1280.0, 720.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [gray_val, gray_val, gray_val, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            }];
+            let png_dyn = renderer
+                .render_offscreen_png(320, 180, None, None, &gray_cmds)
+                .ok()?;
+            let img_dyn = image::load_from_memory(&png_dyn).ok()?.to_rgba8();
+            let base_gray = img_dyn.get_pixel(160, 30).0[0];
+            let overlay_lit = img_dyn.get_pixel(160, 150).0[0];
+
+            // 2) 静态垂直光栅（模拟 crt1.png：奇偶列 70 与 255 交替）在纯蓝 B=255 高亮底上的光栅对比度
+            let stat_key = TextureKey::Named("test_crt1_stripes".into());
+            let mut stat_rgba = vec![0u8; 320 * 180 * 4];
+            for y in 0..180usize {
+                for x in 0..320usize {
+                    let i = (y * 320 + x) * 4;
+                    let v = if x % 2 == 0 { 70u8 } else { 255u8 };
+                    stat_rgba[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+            renderer.upload_named_rgba(stat_key.clone(), 320, 180, &stat_rgba);
+            renderer.clear_crt_video_frame();
+            renderer.set_crt_overlay(CrtOverlayParams {
+                enabled: true,
+                dynamic_opacity: 0.0,
+                static_opacity: 0.075,
+                static_texture: Some(stat_key),
+            });
+            let blue_cmds = vec![UiDrawCommand::Quad {
+                rect: [0.0, 0.0, 1280.0, 720.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, 0.5, 1.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            }];
+            let png_stat = renderer
+                .render_offscreen_png(320, 180, None, None, &blue_cmds)
+                .ok()?;
+            let img_stat = image::load_from_memory(&png_stat).ok()?.to_rgba8();
+            let b_even = img_stat.get_pixel(100, 90).0[2] as i32;
+            let b_odd = img_stat.get_pixel(101, 90).0[2] as i32;
+            Some((base_gray, overlay_lit, (b_odd - b_even).abs()))
+        };
+
+        let Some((lin_base, lin_lit, lin_swing)) =
+            render_with_format(wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        let Some((srgb_base, srgb_lit, srgb_swing)) =
+            render_with_format(wgpu::TextureFormat::Rgba8UnormSrgb)
+        else {
+            return;
+        };
+
+        assert!(
+            (184..=198).contains(&lin_lit),
+            "Rgba8Unorm CRT Overlay@0.5 应提亮至 ~191，实际={lin_lit} (base={lin_base})"
+        );
+        assert!(
+            (184..=198).contains(&srgb_lit) && (lin_lit as i32 - srgb_lit as i32).abs() <= 4,
+            "Rgba8UnormSrgb 下 CRT Overlay 必须在 sRGB 空间执行混合以防止对比度缩水：unorm={lin_lit}, srgb={srgb_lit} (srgb_base={srgb_base})"
+        );
+        assert!(
+            lin_swing >= 10 && srgb_swing >= 10,
+            "静态垂直光栅在 B=255 亮区 @0.075 应保留 ~14 级光栅对比度（不再退化为 0），unorm_swing={lin_swing}, srgb_swing={srgb_swing}"
         );
     }
 }

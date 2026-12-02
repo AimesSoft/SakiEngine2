@@ -3,6 +3,7 @@
 //! - macOS：直接将 `AppMenuBar` 注册到系统左上角原生菜单栏 (`NSApp.mainMenu`)，支持系统快捷键与原生回调；
 //! - Windows / Linux：`USES_NATIVE_SYSTEM_MENU_BAR == false`，宿主工作台读取同一份 `AppMenuBar` 在窗口顶部自绘扁平菜单栏。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// 当前平台是否由操作系统接管原生顶部菜单栏（macOS = true，Windows/Linux = false 改为窗口内自绘）。
@@ -162,11 +163,16 @@ pub struct AppMenuBar {
 }
 
 static PENDING_MENU_ACTIONS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static PENDING_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn drain_pending_menu_actions() -> Vec<String> {
     let lock = PENDING_MENU_ACTIONS.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     std::mem::take(&mut *guard)
+}
+
+pub(crate) fn take_pending_quit_request() -> bool {
+    PENDING_QUIT_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
 #[cfg(target_os = "macos")]
@@ -271,6 +277,11 @@ mod macos_impl {
                     app.orderFrontStandardAboutPanel(None);
                 }
             }
+
+            #[unsafe(method(onQuitMenuItem:))]
+            fn on_quit_menu_item(&self, _sender: Option<&AnyObject>) {
+                PENDING_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+            }
         }
     );
 
@@ -279,6 +290,24 @@ mod macos_impl {
             let cls = Self::class();
             unsafe { msg_send![cls, new] }
         }
+    }
+
+    fn store_keepalive_target() -> *const SakiNativeMenuTarget {
+        let target = SakiNativeMenuTarget::new_retained();
+        let target_ptr: *const SakiNativeMenuTarget = Retained::as_ptr(&target);
+        // 保活单例 Target，直到进程退出或下次重置菜单
+        let keep = TARGET_KEEPALIVE.get_or_init(|| Mutex::new(0));
+        if let Ok(mut kg) = keep.lock() {
+            let old = *kg;
+            let leaked = Retained::into_raw(target) as usize;
+            *kg = leaked;
+            if old != 0 {
+                unsafe {
+                    let _ = Retained::from_raw(old as *mut SakiNativeMenuTarget);
+                }
+            }
+        }
+        target_ptr
     }
 
     fn add_entry_to_menu(
@@ -346,20 +375,7 @@ mod macos_impl {
         let mut id_table = table.lock().unwrap_or_else(|e| e.into_inner());
         id_table.clear();
 
-        let target = SakiNativeMenuTarget::new_retained();
-        let target_ptr: *const SakiNativeMenuTarget = Retained::as_ptr(&target);
-        // 保活单例 Target，直到进程退出或下次重置菜单
-        let keep = TARGET_KEEPALIVE.get_or_init(|| Mutex::new(0));
-        if let Ok(mut kg) = keep.lock() {
-            let old = *kg;
-            let leaked = Retained::into_raw(target) as usize;
-            *kg = leaked;
-            if old != 0 {
-                unsafe {
-                    let _ = Retained::from_raw(old as *mut SakiNativeMenuTarget);
-                }
-            }
-        }
+        let target_ptr = store_keepalive_target();
 
         let main_menu = NSMenu::new(mtm);
         main_menu.setAutoenablesItems(false);
@@ -457,9 +473,10 @@ mod macos_impl {
             let quit = NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
                 &NSString::from_str(&format!("退出 {}", bar.app_name)),
-                Some(sel!(terminate:)),
+                Some(sel!(onQuitMenuItem:)),
                 &NSString::from_str("q"),
             );
+            quit.setTarget(Some(&*(target_ptr as *const AnyObject)));
             quit.setEnabled(true);
             app_menu.addItem(&quit);
         }
@@ -505,6 +522,31 @@ mod macos_impl {
         }
 
         app.setMainMenu(Some(&main_menu));
+    }
+
+    pub fn install_quit_interceptor() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(main_menu) = app.mainMenu() else {
+            return;
+        };
+        let target_ptr = store_keepalive_target();
+        let terminate_sel = sel!(terminate:);
+        for top_item in main_menu.itemArray() {
+            let Some(sub) = top_item.submenu() else {
+                continue;
+            };
+            for item in sub.itemArray() {
+                if item.action() == Some(terminate_sel) {
+                    unsafe {
+                        item.setAction(Some(sel!(onQuitMenuItem:)));
+                        item.setTarget(Some(&*(target_ptr as *const AnyObject)));
+                    }
+                }
+            }
+        }
     }
 
     pub fn update_states(states: &[(&str, AppMenuItemState)]) {
@@ -553,6 +595,14 @@ mod macos_impl {
                 }
             }
         }
+    }
+}
+
+/// 在支持的平台（macOS）拦截默认菜单栏中的 `terminate:` 退出项，将其转发到 `AppController::on_close_requested`。
+pub(crate) fn install_macos_quit_interceptor() {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::install_quit_interceptor();
     }
 }
 

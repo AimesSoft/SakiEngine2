@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::extended::ExtendedUiState;
 use crate::gallery::GalleryState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -229,6 +230,22 @@ pub struct DialogueState {
     /// 对话框等待指示箭头样式（`true` = 默认右箭头，常用于旁白/系统角色；`false` = 循环箭头，常用于一般角色；可通过 `dialogue_speaker_styles` 覆写）。
     #[serde(default = "default_true")]
     pub use_default_arrow: bool,
+    /// 行尾非角色控制标签列表（透传 `SksSayStmt.dialogue_tags`）。
+    #[serde(default)]
+    pub dialogue_tags: Vec<String>,
+    /// 对白播放模式：`"normal"` / `"cinematic_auto"` / `"cinematic_manual"` / `"dense_fast"` / `"knowledge_notice"`。
+    #[serde(default = "default_playback_mode")]
+    pub playback_mode: String,
+    /// 主角实时表情标签（如 `"normal"` / `"happy"` / `"shy"`）。
+    #[serde(default)]
+    pub protagonist_expression: Option<String>,
+    /// 次级主角表情标签（用于打字机行中自动切换表情）。
+    #[serde(default)]
+    pub protagonist_secondary_expression: Option<String>,
+}
+
+fn default_playback_mode() -> String {
+    "normal".into()
 }
 
 impl Default for DialogueState {
@@ -259,6 +276,10 @@ impl Default for DialogueState {
             skip_mode: false,
             can_rollback: false,
             use_default_arrow: true,
+            dialogue_tags: Vec::new(),
+            playback_mode: default_playback_mode(),
+            protagonist_expression: None,
+            protagonist_secondary_expression: None,
         }
     }
 }
@@ -548,6 +569,9 @@ pub struct UiState {
     /// 项目级对话说话人样式配置（由 `ProjectConfig.dialogue_speaker_styles` 注入）
     #[serde(skip)]
     pub speaker_styles: BTreeMap<String, saki_assets::DialogueSpeakerStyleConfig>,
+    /// 通用扩展运行时 UI 真值状态（启用像素界面或扩展配置的项目为 `Some`，标准项目为 `None`）
+    #[serde(default)]
+    pub extended: Option<ExtendedUiState>,
 }
 
 impl Default for UiState {
@@ -579,6 +603,7 @@ impl Default for UiState {
             custom_bools: BTreeMap::new(),
             is_sks_project: false,
             speaker_styles: BTreeMap::new(),
+            extended: None,
         }
     }
 }
@@ -645,6 +670,10 @@ impl UiState {
             skip_mode: false,
             can_rollback: true,
             use_default_arrow: compute_use_default_arrow("heroine", "主角"),
+            dialogue_tags: Vec::new(),
+            playback_mode: default_playback_mode(),
+            protagonist_expression: None,
+            protagonist_secondary_expression: None,
         };
         s.history = vec![
             HistoryEntry {
@@ -1558,6 +1587,14 @@ pub enum UiCommand {
     GalleryZoomCamera(f32),
     GalleryPanCamera(f32, f32),
     GalleryResetCamera,
+    // 通用扩展运行时命令
+    PopupConfirm,
+    FullscreenTextAdvance,
+    CanvasComplete,
+    SetExtendedSetting { key: String, value: String },
+    TriggerPopupSfx,
+    SetSaveTab(String),
+    TogglePlaybackLock,
     Custom { action: String, arg: Option<String> },
 }
 
@@ -1908,6 +1945,32 @@ pub fn parse_ui_action(raw: &str) -> Option<UiCommand> {
         };
     }
 
+    if let Some(rest) = s
+        .strip_prefix("set_extended_setting:")
+        .or_else(|| s.strip_prefix("extended_set_setting:"))
+    {
+        if let Some((k, v)) = rest.split_once(':') {
+            let k = k.trim();
+            if !k.is_empty() {
+                return Some(UiCommand::SetExtendedSetting {
+                    key: k.to_string(),
+                    value: v.trim().to_string(),
+                });
+            }
+        }
+        return None;
+    }
+    if let Some(tab) = s
+        .strip_prefix("save_tab:")
+        .or_else(|| s.strip_prefix("set_save_tab:"))
+    {
+        let tab = tab.trim();
+        if !tab.is_empty() {
+            return Some(UiCommand::SetSaveTab(tab.to_string()));
+        }
+        return None;
+    }
+
     match s {
         "start_game" => Some(UiCommand::StartGame),
         "continue_game" => Some(UiCommand::ContinueGame),
@@ -1932,6 +1995,11 @@ pub fn parse_ui_action(raw: &str) -> Option<UiCommand> {
         "skip_video" => Some(UiCommand::SkipVideo),
         "play_op_video" => Some(UiCommand::PlayOpVideo),
         "toggle_main_menu_theme" => Some(UiCommand::ToggleMainMenuTheme),
+        "popup_confirm" => Some(UiCommand::PopupConfirm),
+        "fullscreen_text_advance" => Some(UiCommand::FullscreenTextAdvance),
+        "canvas_complete" => Some(UiCommand::CanvasComplete),
+        "trigger_popup_sfx" => Some(UiCommand::TriggerPopupSfx),
+        "toggle_playback_lock" => Some(UiCommand::TogglePlaybackLock),
         _ => None,
     }
 }

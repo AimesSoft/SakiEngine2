@@ -262,7 +262,11 @@ pub fn convert_saki1_save_to_snapshot(
         call_stack: Vec::new(),
         save_name,
         excerpt,
-        timestamp: save::format_epoch_ms_timestamp(slot.save_time_ms),
+        timestamp: if vm.project_config.save_timestamp_format.as_deref() == Some("ymd_hm") {
+            save::format_epoch_ms_ymd_hm_timestamp(slot.save_time_ms)
+        } else {
+            save::format_epoch_ms_timestamp(slot.save_time_ms)
+        },
         vars,
         scene,
         current_music,
@@ -1443,6 +1447,14 @@ impl GameVm {
                             "script_language".into(),
                             Value::Str(self.ui.settings.script_language.clone()),
                         );
+                        if !self
+                            .has_persistent_with_aliases(crate::extended::KEY_MENU_DISPLAY_MODE)
+                        {
+                            self.persistent.data.insert(
+                                crate::extended::KEY_MENU_DISPLAY_MODE.into(),
+                                Value::Str(self.ui.settings.menu_display_mode.clone()),
+                            );
+                        }
                         let theme_key = self.main_menu_theme_key().to_string();
                         if !self.persistent.data.contains_key(&theme_key) {
                             self.persistent.data.insert(
@@ -1846,6 +1858,9 @@ impl GameVm {
                 self.restore_persisted_settings();
                 self.sync_audio_volumes();
                 self.sync_unlock_and_theme_state();
+            }
+            if report.migrated_settings || report.migrated_vars > 0 {
+                self.init_extended_module();
             }
             self.persist_flowchart_unlocked_nodes();
             self.flush_persistent();

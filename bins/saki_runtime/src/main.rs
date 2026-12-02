@@ -8,6 +8,8 @@
 
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+mod pixel_ui_host;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,9 +18,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
+use pixel_ui_host::{PixelUiRuntimeHost, app_key_to_pixel_ui_str};
 use saki_app::{
     AppAction, AppController, AppKey, AppMenu, AppMenuBar, AppMenuEntry, AppMenuItemState,
-    AppMenuShortcut, AppModifiers, PointerButton, copy_to_clipboard, run_app,
+    AppMenuShortcut, AppModifiers, PointerButton, ResizeDirection, copy_to_clipboard, run_app,
     update_native_menu_states,
 };
 use saki_assets::{LocalSaveStorage, ProjectMeta};
@@ -73,6 +76,7 @@ struct RuntimeMenuSnapshot {
 struct RuntimeController {
     vm: GameVm,
     ui: NativeUiRuntime,
+    pixel_ui: Option<PixelUiRuntimeHost>,
     custom_ui: CustomUiData,
     video: Box<dyn VideoPlayer>,
     cinematic_video: Box<dyn VideoPlayer>,
@@ -709,8 +713,74 @@ impl AppController for RuntimeController {
         format!("{} — {}", self.vm.ui.game_title, default_brand_name())
     }
 
+    fn virtual_canvas_size(&self) -> (f32, f32) {
+        self.vm.project_config.virtual_canvas_size()
+    }
+
+    fn viewport_fit(&self) -> saki_renderer::ViewportFit {
+        if self.pixel_ui.is_some() {
+            saki_renderer::ViewportFit::Stretch
+        } else {
+            saki_renderer::ViewportFit::Cover
+        }
+    }
+
+    fn true_borderless_chrome(&self) -> bool {
+        self.vm.project_config.borderless_chrome
+    }
+
+    fn hide_system_cursor(&self) -> bool {
+        self.vm.project_config.custom_cursor
+            && !self.pixel_ui.as_ref().is_some_and(|p| p.cursor_visible)
+    }
+
+    fn keep_window_aspect(&self) -> Option<f32> {
+        self.pixel_ui
+            .as_ref()
+            .and_then(|p| p.keep_window_aspect(&self.vm))
+    }
+
+    fn borderless_resize_exclusion_rect(&self) -> Option<[f32; 4]> {
+        if let Some(p) = self.pixel_ui.as_ref() {
+            Some(p.borderless_resize_exclusion_rect())
+        } else {
+            let (vw, _vh) = self.virtual_canvas_size();
+            Some([(vw - 138.0).max(0.0), 0.0, 138.0, 32.0])
+        }
+    }
+
+    fn on_close_requested(&mut self) -> bool {
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.ui.handle_close_requested(&self.vm.ui);
+            return false;
+        }
+        true
+    }
+
+    fn on_window_resized_edge_cursor(&mut self, edge: Option<ResizeDirection>) {
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.on_window_resized_edge_cursor(edge);
+        }
+    }
+
+    fn on_window_maximized_changed(&mut self, maximized: bool) {
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.is_maximized = maximized;
+        }
+    }
+
+    fn on_scale_factor_changed(&mut self, scale_factor: f64) {
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.window_scale_factor = (scale_factor as f32).max(0.5);
+        }
+    }
+
     fn menu_bar(&self) -> Option<AppMenuBar> {
-        Some(self.build_game_menu_bar())
+        if self.pixel_ui.is_some() {
+            None
+        } else {
+            Some(self.build_game_menu_bar())
+        }
     }
 
     fn on_menu_action(&mut self, action_id: &str) {
@@ -763,6 +833,17 @@ impl AppController for RuntimeController {
 
     fn on_ready(&mut self, active_backend_name: &str, renderer: &mut SakiRenderer) {
         self.vm.ui.settings.active_backend_name = active_backend_name.to_string();
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.configure_renderer(&self.vm, renderer);
+            if self.skip_splash
+                || self.auto_start
+                || self
+                    .initial_screen
+                    .is_some_and(|s| s != ActiveScreen::MainMenu)
+            {
+                p.ui.dismiss_loading_for_test();
+            }
+        }
         if self.skip_splash
             || self.auto_start
             || self
@@ -775,8 +856,10 @@ impl AppController for RuntimeController {
             renderer.ensure_asset_texture(self.vm.assets.as_ref(), &logo_path);
         }
         // 仅按需预热当前活跃界面当前可见分支的皮肤（跳过隐藏主题与未进入页面的 2x 大皮肤）
-        self.ui
-            .warm_screen_textures(self.vm.ui.screen.as_str(), Some(&self.vm.ui), renderer);
+        if self.pixel_ui.is_none() {
+            self.ui
+                .warm_screen_textures(self.vm.ui.screen.as_str(), Some(&self.vm.ui), renderer);
+        }
 
         if self.auto_start {
             self.vm.start_new_game();
@@ -805,7 +888,9 @@ impl AppController for RuntimeController {
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
     ) {
-        self.ui.check_hot_reload(renderer);
+        if self.pixel_ui.is_none() {
+            self.ui.check_hot_reload(renderer);
+        }
 
         // 开发模式全资产文件监听热重载（150ms 防抖）
         if !self.standalone_mode {
@@ -921,15 +1006,19 @@ impl AppController for RuntimeController {
                             || c.confirm_action.starts_with("click_save_slot:")
                     }));
             let shot = if need_shot {
-                renderer
-                    .render_offscreen_png(
-                        640,
-                        360,
-                        Some(&self.vm.scene),
-                        Some(self.vm.assets.as_ref()),
-                        &[],
-                    )
-                    .ok()
+                if let Some(p) = self.pixel_ui.as_mut() {
+                    p.capture_save_thumbnail(&self.vm, renderer)
+                } else {
+                    renderer
+                        .render_offscreen_png(
+                            640,
+                            360,
+                            Some(&self.vm.scene),
+                            Some(self.vm.assets.as_ref()),
+                            &[],
+                        )
+                        .ok()
+                }
             } else {
                 None
             };
@@ -984,7 +1073,9 @@ impl AppController for RuntimeController {
         self.vm.tick(dt);
         self.pump_vm_events();
         self.sync_hold_skip();
-        self.sync_native_menu_states();
+        if self.pixel_ui.is_none() {
+            self.sync_native_menu_states();
+        }
 
         // 仅在游戏剧情进行时做小窗口前瞻预解码（最多 3 张），避免主菜单/大窗口预读把显存撑爆
         if self.vm.ui.in_game {
@@ -997,33 +1088,67 @@ impl AppController for RuntimeController {
             }
         }
 
-        let mut frame_out = self
-            .ui
-            .build_frame(dt, target_size, &self.vm.ui, &self.custom_ui, renderer);
-        if self.devtools_enabled && self.devtools_state.open {
-            self.devtools_state.sync_stage_from_vm(&self.vm);
-            let vt = renderer.current_viewport_transform(target_size.0, target_size.1);
-            let pixel_scale = [vt.scale_x, vt.scale_y];
-            let overlay_cmds = render_ingame_overlay(
-                &mut self.devtools_ui,
-                &mut self.devtools_state,
-                &self.vm,
-                &mut self.ui.text,
-                pixel_scale,
+        if let Some(p) = self.pixel_ui.as_mut() {
+            let mut pixel_out = p.build_and_sync_frame(
+                dt,
+                target_size,
+                &mut self.vm,
+                renderer,
+                &mut self.pending_commands,
+                &mut self.app_actions,
             );
-            for up in self.ui.text.take_uploads() {
-                renderer.update_glyph_atlas_region(up.x, up.y, up.w, up.h, &up.rgba);
+            if self.devtools_enabled && self.devtools_state.open {
+                self.devtools_state.sync_stage_from_vm(&self.vm);
+                let vt = renderer.current_viewport_transform(target_size.0, target_size.1);
+                let pixel_scale = [vt.scale_x, vt.scale_y];
+                let overlay_cmds = render_ingame_overlay(
+                    &mut self.devtools_ui,
+                    &mut self.devtools_state,
+                    &self.vm,
+                    &mut p.ui.text,
+                    pixel_scale,
+                );
+                p.flush_text_uploads(renderer);
+                pixel_out.commands.extend(overlay_cmds);
             }
-            frame_out.draw_commands.extend(overlay_cmds);
+            renderer.render_frame(
+                target_view,
+                target_size,
+                Some(&self.vm.scene),
+                Some(self.vm.assets.as_ref()),
+                self.vm.ui.video_playing,
+                &pixel_out.commands,
+            );
+            self.pump_vm_events();
+        } else {
+            let mut frame_out = self
+                .ui
+                .build_frame(dt, target_size, &self.vm.ui, &self.custom_ui, renderer);
+            if self.devtools_enabled && self.devtools_state.open {
+                self.devtools_state.sync_stage_from_vm(&self.vm);
+                let vt = renderer.current_viewport_transform(target_size.0, target_size.1);
+                let pixel_scale = [vt.scale_x, vt.scale_y];
+                let overlay_cmds = render_ingame_overlay(
+                    &mut self.devtools_ui,
+                    &mut self.devtools_state,
+                    &self.vm,
+                    &mut self.ui.text,
+                    pixel_scale,
+                );
+                for up in self.ui.text.take_uploads() {
+                    renderer.update_glyph_atlas_region(up.x, up.y, up.w, up.h, &up.rgba);
+                }
+                frame_out.draw_commands.extend(overlay_cmds);
+            }
+            renderer.render_frame(
+                target_view,
+                target_size,
+                Some(&self.vm.scene),
+                Some(self.vm.assets.as_ref()),
+                self.vm.ui.video_playing,
+                &frame_out.draw_commands,
+            );
         }
-        renderer.render_frame(
-            target_view,
-            target_size,
-            Some(&self.vm.scene),
-            Some(self.vm.assets.as_ref()),
-            self.vm.ui.video_playing,
-            &frame_out.draw_commands,
-        );
     }
 
     fn on_pointer_move(&mut self, vx: f32, vy: f32) {
@@ -1033,6 +1158,14 @@ impl AppController for RuntimeController {
             if self.devtools_ui.contains_point(vx, vy) {
                 return;
             }
+        }
+        if let Some(p) = self.pixel_ui.as_mut() {
+            let (vw, vh) = self.vm.project_config.virtual_canvas_size();
+            let nx = ((vx / vw.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let ny = ((vy / vh.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            self.vm.scene.set_mouse_position(nx, ny);
+            p.ui.handle_pointer_move([vx, vy], &self.vm.ui);
+            return;
         }
         if self.vm.ui.is_splash_blocking() {
             return;
@@ -1068,6 +1201,12 @@ impl AppController for RuntimeController {
             if consumed {
                 return;
             }
+        }
+        if let Some(p) = self.pixel_ui.as_mut() {
+            if matches!(button, PointerButton::Left | PointerButton::Right) {
+                p.on_pointer_down([vx, vy], button == PointerButton::Right, &self.vm);
+            }
+            return;
         }
         if self.vm.ui.is_splash_blocking() {
             // 开场 Logo：400ms 内左键双击跳过（300ms 快速淡出），单击不跳过且拦截穿透
@@ -1147,6 +1286,12 @@ impl AppController for RuntimeController {
 
     fn on_pointer_up(&mut self, vx: f32, vy: f32, button: PointerButton) {
         self.pointer_pos = [vx, vy];
+        if let Some(p) = self.pixel_ui.as_mut() {
+            if button == PointerButton::Left {
+                p.ui.handle_pointer_up([vx, vy], &self.vm.ui);
+            }
+            return;
+        }
         if self.vm.ui.is_splash_blocking() {
             return;
         }
@@ -1164,6 +1309,10 @@ impl AppController for RuntimeController {
             && self.devtools_state.open
             && self.devtools_ui.on_scroll(delta_y, &mut self.devtools_state)
         {
+            return;
+        }
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.ui.handle_scroll(delta_y, &self.vm.ui);
             return;
         }
         if self.vm.ui.is_splash_blocking() {
@@ -1207,6 +1356,9 @@ impl AppController for RuntimeController {
     fn on_modifiers_changed(&mut self, modifiers: AppModifiers) {
         self.ctrl_held = modifiers.ctrl;
         self.super_held = modifiers.super_key;
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.shift_held = modifiers.shift;
+        }
         self.sync_hold_skip();
     }
 
@@ -1215,6 +1367,9 @@ impl AppController for RuntimeController {
             self.ctrl_held = false;
             self.super_held = false;
             self.flowchart_dragging = false;
+            if let Some(p) = self.pixel_ui.as_mut() {
+                p.shift_held = false;
+            }
             self.sync_hold_skip();
         }
     }
@@ -1279,6 +1434,34 @@ impl AppController for RuntimeController {
                     _ => return,
                 }
             }
+        }
+        if let Some(p) = self.pixel_ui.as_mut() {
+            let shift = modifiers.shift || p.shift_held;
+            match key {
+                AppKey::F5 => {
+                    if self.vm.ui.in_game {
+                        self.pending_commands.push(UiCommand::QuickSave);
+                    }
+                }
+                AppKey::F9 => {
+                    self.pending_commands.push(UiCommand::QuickLoad);
+                }
+                AppKey::F11 => {
+                    let next = !self.vm.ui.settings.fullscreen;
+                    self.pending_commands.push(UiCommand::SetFullscreen(next));
+                }
+                _ => {
+                    if let Some(key_str) = app_key_to_pixel_ui_str(&key) {
+                        p.ui.handle_key_down(
+                            key_str,
+                            shift,
+                            &self.vm.ui,
+                            self.devtools_enabled,
+                        );
+                    }
+                }
+            }
+            return;
         }
         let has_cmd_mod = modifiers.ctrl || modifiers.super_key || modifiers.alt;
         if self.vm.ui.is_splash_blocking() {
@@ -1948,60 +2131,116 @@ fn run() -> Result<()> {
     let explicit_devtools = args.iter().any(|a| a == "--devtools");
     let explicit_no_devtools = args.iter().any(|a| a == "--no-devtools");
 
-    let (mut vm, ui, saves_dir, standalone_mode, devtools_enabled, dev_project_root, dev_project_meta) =
-        match mode {
-            LaunchMode::Standalone { content_root } => {
-                let peek_meta = GameVm::peek_standalone_meta(&content_root);
-                let saves_dir = saves_dir_override
-                    .unwrap_or_else(|| standalone_saves_dir(&peek_meta.name));
-                let save_storage = Box::new(LocalSaveStorage::new(saves_dir.clone())?);
-                let vm = GameVm::load_standalone(content_root.clone(), save_storage)?;
-                let mut ui = NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked")?;
-                ui.attach_asset_store(vm.assets.clone());
-                println!(
-                    "[saki_runtime] Standalone 模式启动: {} | 资源根: {} | 存档目录: {}",
-                    vm.project_meta.display_name,
-                    content_root.display(),
-                    saves_dir.display()
-                );
-                let meta_clone = vm.project_meta.clone();
-                (
-                    vm,
-                    ui,
-                    saves_dir,
-                    true,
+    let (
+        mut vm,
+        ui,
+        pixel_ui,
+        saves_dir,
+        standalone_mode,
+        devtools_enabled,
+        dev_project_root,
+        dev_project_meta,
+    ) = match mode {
+        LaunchMode::Standalone { content_root } => {
+            let peek_meta = GameVm::peek_standalone_meta(&content_root);
+            let saves_dir = saves_dir_override
+                .unwrap_or_else(|| standalone_saves_dir(&peek_meta.name));
+            let save_storage = Box::new(LocalSaveStorage::new(saves_dir.clone())?);
+            let vm = GameVm::load_standalone(content_root.clone(), save_storage)?;
+            let uses_pixel_ui = vm.project_config.uses_pixel_ui();
+            let mut ui = match NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked") {
+                Ok(rt) => rt,
+                Err(_) if uses_pixel_ui => NativeUiRuntime::empty(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            ui.attach_asset_store(vm.assets.clone());
+            let pixel_ui = if uses_pixel_ui {
+                Some(PixelUiRuntimeHost::new(
+                    &vm,
+                    Vec::new(),
+                    content_root.clone(),
+                    &saves_dir,
                     explicit_devtools,
-                    content_root,
-                    meta_clone,
-                )
-            }
-            LaunchMode::DevProject { project_root } => {
-                let meta = ProjectMeta::load_or_default(&project_root);
+                    Arc::new(vm.project_config.clone()),
+                ))
+            } else {
+                None
+            };
+            println!(
+                "[saki_runtime] Standalone 模式启动: {} | 资源根: {} | 存档目录: {}",
+                vm.project_meta.display_name,
+                content_root.display(),
+                saves_dir.display()
+            );
+            let meta_clone = vm.project_meta.clone();
+            (
+                vm,
+                ui,
+                pixel_ui,
+                saves_dir,
+                true,
+                explicit_devtools,
+                content_root,
+                meta_clone,
+            )
+        }
+        LaunchMode::DevProject { project_root } => {
+            let meta = ProjectMeta::load_or_default(&project_root);
+            let saves_dir = saves_dir_override.unwrap_or_else(|| meta.game_dir.join("saves"));
+            let save_storage = Box::new(LocalSaveStorage::new(saves_dir.clone())?);
+            let vm = GameVm::load_project(project_root.clone(), save_storage)?;
+            let uses_pixel_ui = vm.project_config.uses_pixel_ui();
+
+            let mut asset_roots = vec![
+                meta.ui_src_dir.clone(),
+                meta.game_dir.clone(),
+                project_root.clone(),
+            ];
+            asset_roots.extend(meta.extra_asset_roots.clone());
+
+            let ui = if uses_pixel_ui {
+                let has_any_ui = meta.ui_src_dir.is_dir()
+                    || find_manifest_path_in_dir(&meta.ui_baked_dir).is_some();
+                if has_any_ui {
+                    if let Err(e) = ensure_ui_compiled_and_baked(&project_root, &meta) {
+                        eprintln!("[saki_runtime] 像素预设占位 UI 烘焙跳过: {e}");
+                    }
+                    NativeUiRuntime::load(meta.ui_baked_dir.clone(), asset_roots.clone())
+                        .unwrap_or_else(|_| NativeUiRuntime::empty(asset_roots.clone()))
+                } else {
+                    NativeUiRuntime::empty(asset_roots.clone())
+                }
+            } else {
                 // 开发启动时自动完成增量 ui-check + 纯数据 2x 皮肤烘焙
                 ensure_ui_compiled_and_baked(&project_root, &meta)?;
+                NativeUiRuntime::load(meta.ui_baked_dir.clone(), asset_roots.clone())?
+            };
 
-                let saves_dir = saves_dir_override.unwrap_or_else(|| meta.game_dir.join("saves"));
-                let save_storage = Box::new(LocalSaveStorage::new(saves_dir.clone())?);
-                let vm = GameVm::load_project(project_root.clone(), save_storage)?;
-
-                let mut asset_roots = vec![
-                    meta.ui_src_dir.clone(),
-                    meta.game_dir.clone(),
+            let devtools_enabled = !explicit_no_devtools;
+            let pixel_ui = if uses_pixel_ui {
+                Some(PixelUiRuntimeHost::new(
+                    &vm,
+                    asset_roots,
                     project_root.clone(),
-                ];
-                asset_roots.extend(meta.extra_asset_roots.clone());
-                let ui = NativeUiRuntime::load(meta.ui_baked_dir.clone(), asset_roots)?;
-                (
-                    vm,
-                    ui,
-                    saves_dir,
-                    false,
-                    !explicit_no_devtools,
-                    project_root,
-                    meta,
-                )
-            }
-        };
+                    &saves_dir,
+                    devtools_enabled,
+                    Arc::new(vm.project_config.clone()),
+                ))
+            } else {
+                None
+            };
+            (
+                vm,
+                ui,
+                pixel_ui,
+                saves_dir,
+                false,
+                devtools_enabled,
+                project_root,
+                meta,
+            )
+        }
+    };
 
     if let Some(lbl) = find_flag(&args, "--start-label") {
         vm.project_meta.start_label = Some(lbl);
@@ -2062,6 +2301,7 @@ fn run() -> Result<()> {
     let controller = RuntimeController {
         vm,
         ui,
+        pixel_ui,
         custom_ui: CustomUiData::default(),
         video: create_default_video_player(),
         cinematic_video: create_default_video_player(),
@@ -2118,7 +2358,6 @@ fn find_flag(args: &[String], flag: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use saki_assets::AssetStore;
     use saki_renderer::{TextureKey, UiDrawCommand};
 
     fn test_rpy_project_root() -> Option<PathBuf> {
@@ -2395,6 +2634,7 @@ mod tests {
         let mut ctrl = RuntimeController {
             vm,
             ui,
+            pixel_ui: None,
             custom_ui: CustomUiData::default(),
             video: create_default_video_player(),
             cinematic_video: create_default_video_player(),
@@ -3682,6 +3922,7 @@ mod tests {
         let mut ctrl = RuntimeController {
             vm,
             ui,
+            pixel_ui: None,
             custom_ui: CustomUiData::default(),
             video: create_default_video_player(),
             cinematic_video: create_default_video_player(),

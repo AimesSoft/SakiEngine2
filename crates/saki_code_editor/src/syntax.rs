@@ -230,13 +230,20 @@ fn match_sks_rich_tag_at(s: &str) -> Option<usize> {
         "／pass]",
         "pass]",
     ] {
-        if after.len() >= fixed.len() && after[..fixed.len()].eq_ignore_ascii_case(fixed) {
+        if after
+            .get(..fixed.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(fixed))
+        {
             return Some(1 + fixed.len());
         }
     }
     // 参数型标签：[size=...] 或 [w=...]
-    let is_param_tag = (after.len() >= 5 && after[..5].eq_ignore_ascii_case("size="))
-        || (after.len() >= 2 && after[..2].eq_ignore_ascii_case("w="));
+    let is_param_tag = after
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("size="))
+        || after
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("w="));
     if is_param_tag {
         if let Some(close_rel) = after.find(']') {
             let inner = &after[..close_rel];
@@ -626,4 +633,37 @@ fn is_ident_continue(s: &str, byte_idx: usize) -> bool {
         return false;
     };
     ch.is_alphanumeric() || ch == '_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sks_rich_tags_adjacent_to_cjk_do_not_panic() {
+        let cases = [
+            "\"主系统盘——硬盘0读取失败。[w=0.3]接口脱轨。\"",
+            "\"按她自己的话来说，应该是[人工智能]才对。\"",
+            "\"[size=1.3]放大[／size]恢复[/size]继续\"",
+            "\"[pass]瞬显[/pass]与[／pass]普通\"",
+            "\"[笑]\"",
+        ];
+        for line in cases {
+            let spans = highlight_script_line_with_rich_tags(Some("prologue.sks"), line, true);
+            assert!(!spans.is_empty());
+            for span in spans {
+                assert!(line.is_char_boundary(span.byte_start));
+                assert!(line.is_char_boundary(span.byte_end));
+            }
+        }
+
+        let line = "\"失败。[w=0.3]接口\"";
+        let spans = highlight_script_line_with_rich_tags(Some("prologue.sks"), line, true);
+        let rich: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.kind == TokenKind::PythonDollar)
+            .map(|s| &line[s.byte_start..s.byte_end])
+            .collect();
+        assert_eq!(rich, vec!["[w=0.3]"]);
+    }
 }

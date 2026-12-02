@@ -81,7 +81,13 @@ pub trait VideoPlayer: Send {
     fn resume(&mut self);
     fn stop(&mut self);
     fn seek(&mut self, _secs: f64) {}
+    fn seek_secs(&mut self, secs: f64) {
+        self.seek(secs);
+    }
     fn set_looping(&mut self, _looping: bool) {}
+    fn set_loop_start_secs(&mut self, _secs: f64) {}
+    fn set_muted(&mut self, _muted: bool) {}
+    fn set_playback_rate(&mut self, _rate: f32) {}
     fn position_secs(&self) -> f64 {
         0.0
     }
@@ -151,6 +157,7 @@ pub struct LiberikaVideoPlayer {
     inner: Option<ActiveLiberika>,
     status: VideoStatus,
     looping: bool,
+    loop_start_secs: f64,
     muted: bool,
     playback_rate: f64,
     pending_start_secs: f64,
@@ -164,6 +171,7 @@ impl LiberikaVideoPlayer {
             inner: None,
             status: VideoStatus::Idle,
             looping: false,
+            loop_start_secs: 0.0,
             muted: false,
             playback_rate: 1.0,
             pending_start_secs: 0.0,
@@ -211,9 +219,26 @@ impl LiberikaVideoPlayer {
                     erika::PlayerEvent::StateChanged(erika::PlayerState::Paused) => {
                         self.status = VideoStatus::Paused;
                     }
-                    erika::PlayerEvent::StateChanged(
-                        erika::PlayerState::Stopped | erika::PlayerState::Closed,
-                    ) => {
+                    erika::PlayerEvent::StateChanged(erika::PlayerState::Stopped) => {
+                        if self.looping {
+                            let target = Duration::from_secs_f64(self.loop_start_secs.max(0.0));
+                            let rewound =
+                                active.player.seek(target).is_ok() && active.player.play().is_ok();
+                            if rewound {
+                                if (self.playback_rate - 1.0).abs() > 0.005 {
+                                    let _ = active.player.set_playback_rate(self.playback_rate);
+                                }
+                                self.status = VideoStatus::Playing;
+                                continue;
+                            }
+                            if let Some(uri) = self.current_uri.clone() {
+                                restart_loop = Some(uri);
+                                break;
+                            }
+                        }
+                        self.status = VideoStatus::Ended;
+                    }
+                    erika::PlayerEvent::StateChanged(erika::PlayerState::Closed) => {
                         if self.looping {
                             if let Some(uri) = self.current_uri.clone() {
                                 restart_loop = Some(uri);
@@ -232,7 +257,7 @@ impl LiberikaVideoPlayer {
         if let Some(uri) = restart_loop {
             let opts = VideoOpenOptions {
                 looping: true,
-                start_secs: 0.0,
+                start_secs: self.loop_start_secs,
                 playback_rate: self.playback_rate,
                 muted: self.muted,
             };
@@ -268,7 +293,7 @@ impl VideoPlayer for LiberikaVideoPlayer {
         self.recreate_player();
         self.looping = options.looping;
         self.muted = options.muted;
-        self.playback_rate = options.playback_rate.clamp(0.1, 4.0);
+        self.playback_rate = options.playback_rate.clamp(0.1, 16.0);
         self.pending_start_secs = options.start_secs.max(0.0);
         self.current_uri = Some(uri.to_string());
         if let Some(active) = self.inner.as_ref() {
@@ -303,19 +328,51 @@ impl VideoPlayer for LiberikaVideoPlayer {
         }
         self.status = VideoStatus::Idle;
         self.looping = false;
+        self.loop_start_secs = 0.0;
         self.muted = false;
         self.pending_start_secs = 0.0;
         self.current_uri = None;
     }
 
     fn seek(&mut self, secs: f64) {
+        let clamped = secs.max(0.0);
+        if self.status == VideoStatus::Opening {
+            self.pending_start_secs = clamped;
+            return;
+        }
         if let Some(active) = self.inner.as_ref() {
-            let _ = active.player.seek(Duration::from_secs_f64(secs.max(0.0)));
+            let _ = active.player.seek(Duration::from_secs_f64(clamped));
+            if self.status == VideoStatus::Ended {
+                let _ = active.player.play();
+                self.status = VideoStatus::Playing;
+            }
         }
     }
 
     fn set_looping(&mut self, looping: bool) {
         self.looping = looping;
+    }
+
+    fn set_loop_start_secs(&mut self, secs: f64) {
+        self.loop_start_secs = secs.max(0.0);
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if muted {
+            if let Some(active) = self.inner.as_ref() {
+                while active.audio_rx.try_recv().is_ok() {}
+            }
+        }
+    }
+
+    fn set_playback_rate(&mut self, rate: f32) {
+        self.playback_rate = (rate as f64).clamp(0.1, 16.0);
+        if self.status != VideoStatus::Opening {
+            if let Some(active) = self.inner.as_ref() {
+                let _ = active.player.set_playback_rate(self.playback_rate);
+            }
+        }
     }
 
     fn position_secs(&self) -> f64 {
@@ -349,12 +406,18 @@ impl VideoPlayer for LiberikaVideoPlayer {
             latest = Some(frame);
         }
         let frame = latest?;
-        // 优先走软件平面帧；若是 VideoToolbox / D3D11VA 等硬件加速帧，通过 av_hwframe_transfer_data 下传至系统内存再提取 NV12/P010
-        let planar = frame.frame.to_planar_frame().or_else(|| {
+        // 先判断硬件解码帧（D3D11VA / VideoToolbox 等）再通过 av_hwframe_transfer_data 下传至系统内存，
+        // 避免对硬件像素格式直接调用 to_planar_frame() 触发 swscaler 不支持 d3d11 格式的报错刷屏。
+        let planar = if frame.frame.has_hw_frames_context()
+            || frame.frame.is_d3d11va()
+            || frame.frame.is_videotoolbox()
+        {
             let hw = frame.frame.decoded_frame()?;
             let sw = hw.transfer_to_system_memory().ok()?;
             sw.to_planar_frame()
-        })?;
+        } else {
+            frame.frame.to_planar_frame()
+        }?;
         let (luma, chroma) = match planar.format {
             erika::ffmpeg::PlanarPixelFormat::Nv12 => (planar.luma, planar.chroma),
             erika::ffmpeg::PlanarPixelFormat::P010 => (

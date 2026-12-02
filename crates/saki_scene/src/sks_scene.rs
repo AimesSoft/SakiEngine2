@@ -859,8 +859,16 @@ fn make_plain_layer(path: &str, fit_to_viewport: bool) -> ResolvedLayer {
 
 // ==================== 3. SKS Pose / Animation / Transition 转换 ====================
 
-/// 将 `poses.sks` 声明转换为 `TransformState` 及是否启用 `anchor=auto` 智能多角色站位。
+/// 将 `poses.sks` 声明转换为 `TransformState` 及是否启用 `anchor=auto` 智能多角色站位（默认 `1280×720` 画布）。
 pub fn sks_pose_to_transform(pose: &SksPoseDecl) -> (TransformState, bool) {
+    sks_pose_to_transform_for_canvas(pose, [crate::VIRTUAL_WIDTH, crate::VIRTUAL_HEIGHT])
+}
+
+/// 按指定虚拟画布/舞台尺寸将 `poses.sks` 声明转换为 `TransformState` 及是否启用 `anchor=auto` 智能多角色站位。
+pub fn sks_pose_to_transform_for_canvas(
+    pose: &SksPoseDecl,
+    _canvas_size: [f32; 2],
+) -> (TransformState, bool) {
     let mut tf = TransformState::default();
     let mut auto_pos = false;
     tf.xpos = PosCoord::Fraction(pose.xcenter as f32);
@@ -915,19 +923,52 @@ pub fn sks_pose_to_transform(pose: &SksPoseDecl) -> (TransformState, bool) {
     (tf, auto_pos)
 }
 
-/// 将 `animation.sks` 相对偏移关键帧转换为标准 `AtlStmt` 序列（相对 `base` 基准态计算）。
+/// 将 `animation.sks` 相对偏移关键帧转换为标准 `AtlStmt` 序列（相对 `base` 基准态计算，默认 `1280×720` 画布）。
 pub fn sks_animation_to_atl(
     base: &TransformState,
     anim: &SksAnimationDecl,
     repeat_count: Option<i32>,
 ) -> Vec<AtlStmt> {
+    sks_animation_to_atl_with_canvas(
+        base,
+        anim,
+        repeat_count,
+        [crate::VIRTUAL_WIDTH, crate::VIRTUAL_HEIGHT],
+    )
+}
+
+/// 按指定虚拟画布/舞台尺寸将 `animation.sks` 相对偏移关键帧转换为标准 `AtlStmt` 序列。
+///
+/// 属性语义（对齐 `GameScript/configs/animation.sks` 与原版 `AnimationConfigParser`）：
+/// - `xcenter` / `x`、`ycenter` / `y`：归一化坐标增量，叠加到 `base` 位置；
+/// - `scale`：叠加到 `viewport_height_scale`（或 `zoom`）；
+/// - `alpha`：叠加到 `base.alpha` 并钳制到 `0.0..=1.0`；
+/// - `rotation` / `rotate`：弧度制旋转增量（如 `3.141593` = π 表示上下翻转），叠加到 `base.rotate`；
+/// - `reveal`：自底向上裁切揭示目标进度（`0.0..=1.0`，如 `reveal+0` -> `linear 1.2 reveal+1`）；
+/// - `maskReveal`：剪影去蒙版揭示目标进度（`0.0..=1.0`，如 `ease 0.65 maskReveal+1`）。
+pub fn sks_animation_to_atl_with_canvas(
+    base: &TransformState,
+    anim: &SksAnimationDecl,
+    repeat_count: Option<i32>,
+    canvas_size: [f32; 2],
+) -> Vec<AtlStmt> {
+    let canvas_w = if canvas_size[0] > 0.0 {
+        canvas_size[0]
+    } else {
+        crate::VIRTUAL_WIDTH
+    };
+    let canvas_h = if canvas_size[1] > 0.0 {
+        canvas_size[1]
+    } else {
+        crate::VIRTUAL_HEIGHT
+    };
     let base_x = match base.xpos {
         PosCoord::Fraction(f) => f as f64,
-        PosCoord::Pixels(px) => (px / crate::VIRTUAL_WIDTH) as f64,
+        PosCoord::Pixels(px) => (px / canvas_w) as f64,
     };
     let base_y = match base.ypos {
         PosCoord::Fraction(f) => f as f64,
-        PosCoord::Pixels(px) => (px / crate::VIRTUAL_HEIGHT) as f64,
+        PosCoord::Pixels(px) => (px / canvas_h) as f64,
     };
     let base_scale = base.viewport_height_scale.map(|s| s as f64);
     let base_zoom = base.zoom as f64;
@@ -937,19 +978,31 @@ pub fn sks_animation_to_atl(
     let map_props = |props: &[(String, f64)]| -> Vec<(String, Expr)> {
         let mut out = Vec::new();
         for (k, delta) in props {
-            match k.as_str() {
-                "xcenter" => out.push(("xpos".into(), Expr::Float(base_x + delta))),
-                "ycenter" => out.push(("ypos".into(), Expr::Float(base_y + delta))),
+            match k.to_ascii_lowercase().as_str() {
+                "xcenter" | "x" => out.push(("xpos".into(), Expr::Float(base_x + delta))),
+                "ycenter" | "y" => out.push(("ypos".into(), Expr::Float(base_y + delta))),
                 "scale" => {
                     if let Some(bs) = base_scale {
-                        let target = if bs > 0.0 { (bs + delta).max(0.05) } else { (1.0 + delta).max(0.05) };
+                        let target = if bs > 0.0 {
+                            (bs + delta).max(0.05)
+                        } else {
+                            (1.0 + delta).max(0.05)
+                        };
                         out.push(("viewport_height_scale".into(), Expr::Float(target)));
                     } else {
                         out.push(("zoom".into(), Expr::Float((base_zoom + delta).max(0.05))));
                     }
                 }
-                "alpha" => out.push(("alpha".into(), Expr::Float((base_alpha + delta).clamp(0.0, 1.0)))),
+                "alpha" => {
+                    out.push(("alpha".into(), Expr::Float((base_alpha + delta).clamp(0.0, 1.0))))
+                }
                 "rotation" | "rotate" => out.push(("rotate".into(), Expr::Float(base_rot + delta))),
+                "reveal" | "reveal_bottom" | "revealbottom" => {
+                    out.push(("reveal_bottom".into(), Expr::Float(delta.clamp(0.0, 1.0))))
+                }
+                "maskreveal" | "mask_reveal" => {
+                    out.push(("mask_reveal".into(), Expr::Float(delta.clamp(0.0, 1.0))))
+                }
                 _ => {}
             }
         }
@@ -1038,8 +1091,18 @@ pub fn parse_sks_transition_with_aliases(
     }
 }
 
-/// 对图层中所有 `auto_position == true` 且非隐藏的非背景立绘执行 SKS 智能站位分布。
+/// 对图层中所有 `auto_position == true` 且非隐藏的非背景立绘执行 SKS 智能站位分布（默认 `1280×720` 画布）。
 pub fn relayout_auto_positions(objs: &mut [SceneObject]) {
+    relayout_auto_positions_for_canvas(objs, [crate::VIRTUAL_WIDTH, crate::VIRTUAL_HEIGHT]);
+}
+
+/// 按指定虚拟画布尺寸对图层中所有 `auto_position == true` 且非隐藏的非背景立绘执行 SKS 智能站位分布。
+pub fn relayout_auto_positions_for_canvas(objs: &mut [SceneObject], canvas_size: [f32; 2]) {
+    let canvas_w = if canvas_size[0] > 0.0 {
+        canvas_size[0]
+    } else {
+        crate::VIRTUAL_WIDTH
+    };
     let indices: Vec<usize> = objs
         .iter()
         .enumerate()
@@ -1084,7 +1147,7 @@ pub fn relayout_auto_positions(objs: &mut [SceneObject]) {
             .unwrap_or(obj.transform.xpos);
         let differs = match cur_target {
             PosCoord::Fraction(f) => (f - xcenter).abs() > 1e-4,
-            PosCoord::Pixels(px) => (px - xcenter * crate::VIRTUAL_WIDTH).abs() > 1e-4,
+            PosCoord::Pixels(px) => (px - xcenter * canvas_w).abs() > 1e-4,
         };
         if !differs {
             continue;
@@ -1151,6 +1214,9 @@ pub fn merge_sks_expression(existing: Option<&str>, incoming: Option<&str>) -> O
 }
 
 /// 根据 `SksCharacterDecl` 解析目标槽位 ID、资源 ID 与默认 pose。
+///
+/// 优先按角色别名 `sks_chars.get(char_key)` 精确匹配；若未命中，则按 `decl.resource_id == char_key`
+/// 确定性反查已定义角色并复用其 `slot_id`（防止剧本直接写资源 ID 如 `res_1`/`res_2` 时与 `slot_a` 产生重影槽位）。
 pub fn resolve_sks_char_target(
     char_key: &str,
     sks_chars: &HashMap<String, SksCharacterDecl>,
@@ -1160,16 +1226,47 @@ pub fn resolve_sks_char_target(
             .slot_id
             .clone()
             .unwrap_or_else(|| decl.id.clone());
-        (
+        return (
             slot,
             decl.resource_id.clone(),
             decl.default_pose_id.clone(),
             decl.default_animation.clone(),
             decl.default_animation_repeat,
-        )
-    } else {
-        (char_key.to_string(), char_key.to_string(), None, None, None)
+        );
     }
+
+    // 回退按 resource_id 反查（优先精确匹配，其次大小写不敏感匹配；并按确定性优先级择优）
+    let mut candidates: Vec<&SksCharacterDecl> = sks_chars
+        .values()
+        .filter(|d| d.resource_id == char_key)
+        .collect();
+    if candidates.is_empty() {
+        candidates = sks_chars
+            .values()
+            .filter(|d| d.resource_id.eq_ignore_ascii_case(char_key))
+            .collect();
+    }
+    fn decl_priority_key(d: &SksCharacterDecl) -> (bool, bool, usize, &str) {
+        let slot_matches_id = d.slot_id.as_deref().is_some_and(|s| s == d.id);
+        let has_slot = d.slot_id.is_some();
+        let slot_len = d.slot_id.as_deref().map(str::len).unwrap_or(usize::MAX);
+        (!slot_matches_id, !has_slot, slot_len, d.id.as_str())
+    }
+    if let Some(decl) = candidates
+        .into_iter()
+        .min_by(|a, b| decl_priority_key(a).cmp(&decl_priority_key(b)))
+    {
+        let slot = decl.slot_id.clone().unwrap_or_else(|| decl.id.clone());
+        return (
+            slot,
+            decl.resource_id.clone(),
+            decl.default_pose_id.clone(),
+            decl.default_animation.clone(),
+            decl.default_animation_repeat,
+        );
+    }
+
+    (char_key.to_string(), char_key.to_string(), None, None, None)
 }
 
 #[cfg(test)]

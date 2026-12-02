@@ -4,6 +4,7 @@
 //! 驱动原生交互控件、160ms 悬停平滑插值与父子发光传递、完整进/出转场与分层编排动效、
 //! 鼠标追随柔光光斑、GPU 粒子与 `parley + harfrust + swash` 大陆简体精排。
 
+pub mod pixel_ui;
 pub mod particles;
 pub mod text;
 

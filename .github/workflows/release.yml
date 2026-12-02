@@ -1,0 +1,801 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (e.g. v0.1.0). Leave empty to build and verify without publishing a GitHub Release.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  LIBERIKA_TAG: v0.3.8
+  WASM_BINDGEN_VERSION: 0.2.130
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract version and release mode
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+            VERSION="${TAG#v}"
+            PUBLISH="true"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            RAW_TAG="${{ inputs.tag }}"
+            if [[ "$RAW_TAG" == v* ]]; then
+              TAG="$RAW_TAG"
+            else
+              TAG="v${RAW_TAG}"
+            fi
+            VERSION="${TAG#v}"
+            PUBLISH="true"
+          else
+            VERSION="$(python3 -c '
+          import re
+          text = open("Cargo.toml", encoding="utf-8").read()
+          m = re.search(r"\[workspace\.package\][^\[]*?version\s*=\s*\"([^\"]+)\"", text, re.S)
+          assert m, "Could not find [workspace.package].version in Cargo.toml"
+          print(m.group(1))
+          ')"
+            TAG="v${VERSION}"
+            PUBLISH="false"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: tag=${TAG}, version=${VERSION}, publish=${PUBLISH}"
+
+  build-macos:
+    name: Build macOS (arm64)
+    needs: [meta]
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: macos-arm64-release
+      - name: Install native build tools
+        run: brew install nasm meson ninja pkg-config cmake
+      - name: Clone liberika (${{ env.LIBERIKA_TAG }})
+        run: |
+          git clone --depth 1 --branch "${{ env.LIBERIKA_TAG }}" \
+            https://github.com/AimesSoft/liberika.git _deps/liberika
+      - name: Cache liberika native dependencies
+        id: liberika-cache
+        uses: actions/cache@v4
+        with:
+          path: _deps/liberika/third_party/dist/aarch64-apple-darwin/lgpl
+          key: liberika-native-v1-${{ env.LIBERIKA_TAG }}-aarch64-apple-darwin-lgpl
+      - name: Build liberika native dependencies
+        if: steps.liberika-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo run --locked --manifest-path _deps/liberika/Cargo.toml -p xtask -- \
+            deps build --profile lgpl --target aarch64-apple-darwin
+      - name: Build SakiEngine2 binaries (macOS arm64)
+        env:
+          SAKI_BRAND_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          DIST="$GITHUB_WORKSPACE/_deps/liberika/third_party/dist/aarch64-apple-darwin/lgpl"
+          export ERIKA_FFMPEG_DIR="$DIST/ffmpeg"
+          export ERIKA_ZLIB_DIR="$DIST/zlib"
+          export ERIKA_DAV1D_DIR="$DIST/dav1d"
+          cargo build --release --locked -p saki_cli -p saki_runtime -p saki_launcher
+          ls -lh target/release/saki_launcher target/release/saki_runtime target/release/saki_cli
+      - name: Upload macOS arm64 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bins-macos-arm64
+          path: |
+            target/release/saki_launcher
+            target/release/saki_runtime
+            target/release/saki_cli
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64 MSVC)
+    needs: [meta]
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - name: Enable git longpaths
+        shell: pwsh
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: windows-x64-msvc-release
+      - name: Setup MSYS2 tools
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          release: false
+          update: false
+          path-type: inherit
+          install: >-
+            make
+            tar
+            diffutils
+            coreutils
+            pkgconf
+            perl
+            zip
+      - name: Select MSYS2 tool root
+        shell: pwsh
+        run: |
+          "MSYS2_ROOT=C:\msys64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install build tools (nasm, meson, ninja, LLVM/libclang)
+        shell: pwsh
+        run: |
+          function Install-ChocoPackage([string[]] $Arguments, [scriptblock] $Installed) {
+            foreach ($attempt in 1..4) {
+              choco @Arguments -y --no-progress | Out-Host
+              if ($LASTEXITCODE -eq 0 -and (& $Installed)) { return $true }
+              if ($attempt -lt 4) { Start-Sleep -Seconds (20 * $attempt) }
+            }
+            return $false
+          }
+          function Expect([bool] $Ok, [string] $What) {
+            if (-not $Ok) { Write-Host "::warning::Could not install $What from Chocolatey after retries." }
+          }
+          $nasmDir = "C:\Program Files\NASM"
+          Expect (Install-ChocoPackage @("install", "nasm") { Test-Path (Join-Path $nasmDir "nasm.exe") }) "nasm"
+          pip install --quiet meson ninja
+
+          $llvmVersion = "22.1.8"
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          $libclang = Join-Path $llvmBin "libclang.dll"
+          $minimum = [version]"22.0"
+          function Test-Libclang {
+            (Test-Path $libclang) -and [version](Get-Item $libclang).VersionInfo.ProductVersion -ge $minimum
+          }
+          if (-not (Test-Libclang)) {
+            if (-not (Install-ChocoPackage @("upgrade", "llvm", "--version=$llvmVersion") { Test-Libclang })) {
+              $installer = Join-Path $env:RUNNER_TEMP "LLVM-$llvmVersion-win64.exe"
+              curl.exe --fail --location --retry 5 --retry-all-errors --retry-delay 10 --output $installer `
+                "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVersion/LLVM-$llvmVersion-win64.exe"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Start-Process -FilePath $installer -ArgumentList "/S" -Wait
+            }
+          }
+          if (-not (Test-Libclang)) {
+            Write-Error "LLVM/libclang $minimum or newer is not installed."
+            exit 1
+          }
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          Add-Content -Path $env:GITHUB_PATH -Value $nasmDir
+      - name: Clone liberika (${{ env.LIBERIKA_TAG }})
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "${{ env.LIBERIKA_TAG }}" `
+            https://github.com/AimesSoft/liberika.git _deps/liberika
+      - name: Cache liberika native dependencies
+        id: liberika-cache
+        uses: actions/cache@v4
+        with:
+          path: _deps/liberika/third_party/dist/x86_64-pc-windows-msvc/lgpl
+          key: liberika-native-v1-${{ env.LIBERIKA_TAG }}-x86_64-pc-windows-msvc-lgpl
+      - name: Build liberika native dependencies
+        if: steps.liberika-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo run --locked --manifest-path _deps/liberika/Cargo.toml -p xtask -- \
+            deps build --profile lgpl --target x86_64-pc-windows-msvc
+      - name: Build SakiEngine2 binaries (Windows x64 MSVC)
+        shell: pwsh
+        env:
+          SAKI_BRAND_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE "_deps\liberika\third_party\dist\x86_64-pc-windows-msvc\lgpl"
+          $env:ERIKA_FFMPEG_DIR = Join-Path $dist "ffmpeg"
+          $env:ERIKA_ZLIB_DIR   = Join-Path $dist "zlib"
+          $env:ERIKA_DAV1D_DIR  = Join-Path $dist "dav1d"
+          cargo build --release --locked -p saki_cli -p saki_runtime -p saki_launcher
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item target\release\saki_launcher.exe, target\release\saki_runtime.exe, target\release\saki_cli.exe
+      - name: Upload Windows x64 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bins-windows-x64
+          path: |
+            target/release/saki_launcher.exe
+            target/release/saki_runtime.exe
+            target/release/saki_cli.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x64 GLIBC 2.35)
+    needs: [meta]
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
+    steps:
+      - name: Install build dependencies (Ubuntu 22.04, no distro FFmpeg)
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config clang libclang-dev \
+            python3 python3-venv ninja-build nasm patch xz-utils curl git ca-certificates binutils \
+            libpulse-dev libva-dev libdrm-dev libvulkan-dev libasound2-dev \
+            libfontconfig1-dev libx11-dev libwayland-dev libxkbcommon-dev
+          python3 -m venv /opt/build-tools
+          /opt/build-tools/bin/pip install --no-cache-dir meson==1.8.5
+          echo /opt/build-tools/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: linux-x64-ubuntu2204-release
+      - name: Clone liberika (${{ env.LIBERIKA_TAG }})
+        run: |
+          git clone --depth 1 --branch "${{ env.LIBERIKA_TAG }}" \
+            https://github.com/AimesSoft/liberika.git _deps/liberika
+      - name: Cache liberika native dependencies
+        id: liberika-cache
+        uses: actions/cache@v4
+        with:
+          path: _deps/liberika/third_party/dist/x86_64-unknown-linux-gnu
+          key: liberika-native-v1-${{ env.LIBERIKA_TAG }}-x86_64-unknown-linux-gnu-lgpl
+      - name: Build liberika native dependencies
+        if: steps.liberika-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          DIST_ROOT="$GITHUB_WORKSPACE/_deps/liberika/third_party/dist/x86_64-unknown-linux-gnu"
+          bash _deps/liberika/scripts/prepare_linux_headers.sh
+          PKG_CONFIG_PATH="$DIST_ROOT/linux-build-headers/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+            cargo run --locked --manifest-path _deps/liberika/Cargo.toml -p xtask -- \
+              deps build --profile lgpl --target x86_64-unknown-linux-gnu
+      - name: Build SakiEngine2 binaries (Linux x64)
+        env:
+          SAKI_BRAND_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          DIST="$GITHUB_WORKSPACE/_deps/liberika/third_party/dist/x86_64-unknown-linux-gnu/lgpl"
+          export ERIKA_USE_SYSTEM_LIBS=0
+          export ERIKA_FFMPEG_DIR="$DIST/ffmpeg"
+          export ERIKA_ZLIB_DIR="$DIST/zlib"
+          export ERIKA_DAV1D_DIR="$DIST/dav1d"
+          cargo build --release --locked -p saki_cli -p saki_runtime -p saki_launcher
+          strip --strip-unneeded target/release/saki_launcher target/release/saki_runtime target/release/saki_cli
+          ls -lh target/release/saki_launcher target/release/saki_runtime target/release/saki_cli
+      - name: Verify ELF GLIBC max version <= 2.35
+        run: |
+          python3 - target/release/saki_launcher target/release/saki_runtime target/release/saki_cli << 'PY'
+          import re, subprocess, sys
+          max_ver = (2, 35)
+          for path in sys.argv[1:]:
+              dyn = subprocess.check_output(["readelf", "-d", path], text=True, errors="replace")
+              needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
+              ver_out = subprocess.check_output(["readelf", "-V", path], text=True, errors="replace")
+              glibc_vers = sorted({
+                  tuple(int(x) for x in m.split("."))
+                  for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", ver_out)
+              })
+              highest = ".".join(str(x) for x in glibc_vers[-1]) if glibc_vers else "none"
+              print(f"[elf-check] {path}: GLIBC<={highest} | NEEDED={needed}")
+              if glibc_vers and glibc_vers[-1][:len(max_ver)] > max_ver:
+                  print(f"[elf-check] ERROR: {path} requires GLIBC_{highest} > 2.35", file=sys.stderr)
+                  sys.exit(1)
+          PY
+      - name: Upload Linux x64 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bins-linux-x64
+          path: |
+            target/release/saki_launcher
+            target/release/saki_runtime
+            target/release/saki_cli
+          if-no-files-found: error
+
+  build-web:
+    name: Build Web Runtime (WASM)
+    needs: [meta]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: web-wasm32-release
+      - name: Install wasm-bindgen-cli (${{ env.WASM_BINDGEN_VERSION }})
+        run: |
+          set -euo pipefail
+          VER="${{ env.WASM_BINDGEN_VERSION }}"
+          TMP_DIR="$(mktemp -d)"
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${VER}/wasm-bindgen-${VER}-x86_64-unknown-linux-musl.tar.gz"
+          if curl -fsSL --retry 3 "$URL" -o "$TMP_DIR/wb.tar.gz"; then
+            tar -xzf "$TMP_DIR/wb.tar.gz" -C "$TMP_DIR"
+            install -m 0755 "$TMP_DIR/wasm-bindgen-${VER}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          else
+            cargo install wasm-bindgen-cli --version "$VER" --locked
+          fi
+          rm -rf "$TMP_DIR"
+          wasm-bindgen --version
+      - name: Build saki_web_runtime and assemble web template
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target wasm32-unknown-unknown -p saki_web_runtime
+
+          rm -rf dist_web
+          mkdir -p dist_web/pkg dist_web/liberika
+
+          wasm-bindgen \
+            --target web \
+            --no-typescript \
+            --out-dir dist_web/pkg \
+            --out-name saki_web_runtime \
+            target/wasm32-unknown-unknown/release/saki_web_runtime.wasm
+
+          cp web_template/index.html dist_web/index.html
+          cp web_template/saki_web.js dist_web/saki_web.js
+          cp web_template/audio_worklet.js dist_web/audio_worklet.js
+
+          LIBERIKA_VER="${LIBERIKA_TAG#v}"
+          LIBERIKA_ZIP="liberika-web-nofont-${LIBERIKA_VER}.zip"
+          curl -fsSL --retry 5 --retry-all-errors \
+            "https://github.com/AimesSoft/liberika/releases/download/${LIBERIKA_TAG}/${LIBERIKA_ZIP}" \
+            -o "/tmp/${LIBERIKA_ZIP}"
+          unzip -qo "/tmp/${LIBERIKA_ZIP}" -d dist_web/liberika
+          rm -f dist_web/liberika/index.html "/tmp/${LIBERIKA_ZIP}"
+
+          test -f dist_web/pkg/saki_web_runtime.js
+          test -f dist_web/pkg/saki_web_runtime_bg.wasm
+          test -f dist_web/liberika/index.js
+          test -f dist_web/liberika/media.wasm
+          ls -lh dist_web dist_web/pkg dist_web/liberika
+      - name: Upload Web runtime template
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-web
+          path: dist_web
+          if-no-files-found: error
+
+  package-macos:
+    name: Package macOS (arm64)
+    needs: [meta, build-macos, build-windows, build-linux, build-web]
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-macos-arm64
+          path: _artifacts/macos-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-windows-x64
+          path: _artifacts/windows-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-linux-x64
+          path: _artifacts/linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-web
+          path: _artifacts/web
+      - name: Assemble, sign, and archive SakiEngine2.app
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          APP="SakiEngine2.app"
+          rm -rf "$APP" dist
+          mkdir -p dist \
+            "$APP/Contents/MacOS" \
+            "$APP/Contents/Resources/fonts" \
+            "$APP/Contents/Resources/runtime_templates/macos-arm64" \
+            "$APP/Contents/Resources/runtime_templates/windows-x64" \
+            "$APP/Contents/Resources/runtime_templates/linux-x64" \
+            "$APP/Contents/Resources/runtime_templates/web"
+
+          cp _artifacts/macos-arm64/saki_launcher "$APP/Contents/MacOS/saki_launcher"
+          cp _artifacts/macos-arm64/saki_runtime  "$APP/Contents/MacOS/saki_runtime"
+          cp _artifacts/macos-arm64/saki_cli      "$APP/Contents/MacOS/saki_cli"
+          chmod +x "$APP/Contents/MacOS/"*
+
+          cp _artifacts/macos-arm64/saki_runtime     "$APP/Contents/Resources/runtime_templates/macos-arm64/saki_runtime"
+          cp _artifacts/windows-x64/saki_runtime.exe "$APP/Contents/Resources/runtime_templates/windows-x64/saki_runtime.exe"
+          cp _artifacts/linux-x64/saki_runtime       "$APP/Contents/Resources/runtime_templates/linux-x64/saki_runtime"
+          chmod +x \
+            "$APP/Contents/Resources/runtime_templates/macos-arm64/saki_runtime" \
+            "$APP/Contents/Resources/runtime_templates/linux-x64/saki_runtime"
+          cp -R _artifacts/web/. "$APP/Contents/Resources/runtime_templates/web/"
+
+          cp -R launcher_ui_baked "$APP/Contents/Resources/launcher_ui_baked"
+
+          # Generate icon.icns from launcher_ui_src/icon.png using sips + iconutil
+          TMP_ICON="$(mktemp -d)"
+          ICONSET="$TMP_ICON/icon.iconset"
+          mkdir -p "$ICONSET"
+          for entry in \
+            "16:icon_16x16.png" \
+            "32:icon_16x16@2x.png" \
+            "32:icon_32x32.png" \
+            "64:icon_32x32@2x.png" \
+            "128:icon_128x128.png" \
+            "256:icon_128x128@2x.png" \
+            "256:icon_256x256.png" \
+            "512:icon_256x256@2x.png" \
+            "512:icon_512x512.png" \
+            "1024:icon_512x512@2x.png"; do
+            sz="${entry%%:*}"
+            fname="${entry#*:}"
+            sips -z "$sz" "$sz" launcher_ui_src/icon.png --out "$ICONSET/$fname" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
+          rm -rf "$TMP_ICON"
+
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>zh_CN</string>
+            <key>CFBundleDisplayName</key>
+            <string>SakiEngine2</string>
+            <key>CFBundleExecutable</key>
+            <string>saki_launcher</string>
+            <key>CFBundleIconFile</key>
+            <string>icon.icns</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.aimessoft.sakiengine2</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>SakiEngine2</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          find "$APP" -name '.DS_Store' -delete
+          codesign --force --deep --sign - "$APP"
+          OUT_ZIP="dist/SakiEngine2-${VERSION}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT_ZIP"
+          ls -lh "$OUT_ZIP"
+      - name: Upload macOS release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/SakiEngine2-*-macos-arm64.zip
+          if-no-files-found: error
+
+  package-windows:
+    name: Package Windows (x64)
+    needs: [meta, build-macos, build-windows, build-linux, build-web]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-macos-arm64
+          path: _artifacts/macos-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-windows-x64
+          path: _artifacts/windows-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-linux-x64
+          path: _artifacts/linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-web
+          path: _artifacts/web
+      - name: Assemble Windows portable package and embed icons
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $stageName = "SakiEngine2-$env:VERSION-windows-x64"
+          $distDir   = "dist"
+          $stageDir  = Join-Path $distDir $stageName
+          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+
+          New-Item -ItemType Directory -Force -Path `
+            $stageDir, `
+            (Join-Path $stageDir "runtime_templates\macos-arm64"), `
+            (Join-Path $stageDir "runtime_templates\windows-x64"), `
+            (Join-Path $stageDir "runtime_templates\linux-x64"), `
+            (Join-Path $stageDir "runtime_templates\web") | Out-Null
+
+          Copy-Item "_artifacts\windows-x64\saki_launcher.exe" (Join-Path $stageDir "saki_launcher.exe")
+          Copy-Item "_artifacts\windows-x64\saki_runtime.exe"  (Join-Path $stageDir "saki_runtime.exe")
+          Copy-Item "_artifacts\windows-x64\saki_cli.exe"      (Join-Path $stageDir "saki_cli.exe")
+
+          $cli = Join-Path $stageDir "saki_cli.exe"
+          & $cli embed-exe-icon (Join-Path $stageDir "saki_launcher.exe") "launcher_ui_src\icon.png"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cli embed-exe-icon (Join-Path $stageDir "saki_runtime.exe") "launcher_ui_src\icon.png"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item "_artifacts\macos-arm64\saki_runtime"      (Join-Path $stageDir "runtime_templates\macos-arm64\saki_runtime")
+          Copy-Item (Join-Path $stageDir "saki_runtime.exe")   (Join-Path $stageDir "runtime_templates\windows-x64\saki_runtime.exe")
+          Copy-Item "_artifacts\linux-x64\saki_runtime"        (Join-Path $stageDir "runtime_templates\linux-x64\saki_runtime")
+          Copy-Item -Recurse "_artifacts\web\*"                (Join-Path $stageDir "runtime_templates\web")
+
+          Copy-Item -Recurse "launcher_ui_baked" (Join-Path $stageDir "launcher_ui_baked")
+
+          if (Test-Path (Join-Path $stageDir "launcher_ui_src")) {
+            throw "launcher_ui_src must not be included in portable Windows package!"
+          }
+      - name: Write Windows README and archive ZIP
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE_NAME="SakiEngine2-${VERSION}-windows-x64"
+          STAGE_DIR="dist/${STAGE_NAME}"
+          ZIP_PATH="dist/${STAGE_NAME}.zip"
+
+          cat > "${STAGE_DIR}/README-Windows.txt" <<EOF
+          SakiEngine2 (v${VERSION}) — Windows x64 Portable Release
+          ========================================================
+
+          目录说明 / Package Layout:
+          - saki_launcher.exe     图形启动器与创作工作台 (SakiEngine2 Studio)
+          - saki_runtime.exe      纯 Rust 游戏运行时 (wgpu DX12/Vulkan + liberika 硬件视频解码)
+          - saki_cli.exe          命令行工具 (UI 校验/烘焙、剧本预编译导出、图标注入等)
+          - launcher_ui_baked/    预烘焙 2x 高清启动器 UI 皮肤与布局清单
+          - runtime_templates/    免编译全四端导出模板 (macOS arm64 / Windows x64 / Linux x64 / Web)
+
+          快速上手 / Quick Start:
+          1. 解压整个文件夹后，直接双击 saki_launcher.exe 即可启动。
+          2. 可在启动器内新建工程，或点击「打开项目目录」导入已有 .sks 工程。
+          3. 导出 macOS / Windows / Linux / Web 独立游戏无需安装 Rust 或 Visual Studio，直接在「构建与发布」一键导出。
+          EOF
+
+          python - "dist" "${STAGE_NAME}" "${ZIP_PATH}" << 'PY'
+          import os, sys, zipfile
+          dist_dir, stage_name, zip_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          stage_root = os.path.join(dist_dir, stage_name)
+          exec_suffixes = (
+              "/runtime_templates/macos-arm64/saki_runtime",
+              "/runtime_templates/linux-x64/saki_runtime",
+          )
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for root, dirs, files in os.walk(stage_root):
+                  dirs.sort()
+                  files.sort()
+                  for fname in files:
+                      if fname == ".DS_Store":
+                          continue
+                      full = os.path.join(root, fname)
+                      rel = os.path.relpath(full, dist_dir).replace(os.sep, "/")
+                      if rel.endswith(exec_suffixes):
+                          zi = zipfile.ZipInfo(rel)
+                          zi.compress_type = zipfile.ZIP_DEFLATED
+                          zi.external_attr = 0o100755 << 16
+                          with open(full, "rb") as f:
+                              zf.writestr(zi, f.read())
+                      else:
+                          zf.write(full, rel)
+          PY
+          ls -lh "${ZIP_PATH}"
+      - name: Upload Windows release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/SakiEngine2-*-windows-x64.zip
+          if-no-files-found: error
+
+  package-linux:
+    name: Package Linux (x64)
+    needs: [meta, build-macos, build-windows, build-linux, build-web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-macos-arm64
+          path: _artifacts/macos-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-windows-x64
+          path: _artifacts/windows-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-linux-x64
+          path: _artifacts/linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-web
+          path: _artifacts/web
+      - name: Assemble Linux portable archive
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE_NAME="SakiEngine2-${VERSION}-linux-x64"
+          STAGE_DIR="dist/${STAGE_NAME}"
+          rm -rf dist
+          mkdir -p \
+            "$STAGE_DIR/runtime_templates/macos-arm64" \
+            "$STAGE_DIR/runtime_templates/windows-x64" \
+            "$STAGE_DIR/runtime_templates/linux-x64" \
+            "$STAGE_DIR/runtime_templates/web"
+
+          cp _artifacts/linux-x64/saki_launcher "$STAGE_DIR/saki_launcher"
+          cp _artifacts/linux-x64/saki_runtime  "$STAGE_DIR/saki_runtime"
+          cp _artifacts/linux-x64/saki_cli      "$STAGE_DIR/saki_cli"
+          chmod +x "$STAGE_DIR/saki_launcher" "$STAGE_DIR/saki_runtime" "$STAGE_DIR/saki_cli"
+
+          cp _artifacts/macos-arm64/saki_runtime     "$STAGE_DIR/runtime_templates/macos-arm64/saki_runtime"
+          cp _artifacts/windows-x64/saki_runtime.exe "$STAGE_DIR/runtime_templates/windows-x64/saki_runtime.exe"
+          cp _artifacts/linux-x64/saki_runtime       "$STAGE_DIR/runtime_templates/linux-x64/saki_runtime"
+          chmod +x \
+            "$STAGE_DIR/runtime_templates/macos-arm64/saki_runtime" \
+            "$STAGE_DIR/runtime_templates/linux-x64/saki_runtime"
+          cp -R _artifacts/web/. "$STAGE_DIR/runtime_templates/web/"
+
+          cp -R launcher_ui_baked "$STAGE_DIR/launcher_ui_baked"
+          cp launcher_ui_src/icon.png "$STAGE_DIR/icon.png"
+
+          if [ -d "$STAGE_DIR/launcher_ui_src" ]; then
+            echo "ERROR: launcher_ui_src must not be included in portable Linux package!" >&2
+            exit 1
+          fi
+
+          cat > "$STAGE_DIR/SakiEngine2.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=SakiEngine2
+          Comment=Pure Rust Visual Novel / AVG Engine & Studio
+          Exec=sh -c 'cd "$(dirname "$1")" && ./saki_launcher' -- %k
+          Icon=icon
+          Terminal=false
+          Categories=Development;Game;
+          EOF
+
+          cat > "$STAGE_DIR/README-Linux.txt" <<EOF
+          SakiEngine2 (v${VERSION}) — Linux x64 Portable Release (GLIBC >= 2.35)
+          ======================================================================
+
+          目录说明 / Package Layout:
+          - saki_launcher         图形启动器与创作工作台 (SakiEngine2 Studio)
+          - saki_runtime          纯 Rust 游戏运行时 (wgpu Vulkan/GL + liberika 硬件视频解码)
+          - saki_cli              命令行工具 (UI 校验/烘焙、剧本预编译导出、图标注入等)
+          - launcher_ui_baked/    预烘焙 2x 高清启动器 UI 皮肤与布局清单
+          - runtime_templates/    免编译全四端导出模板 (macOS arm64 / Windows x64 / Linux x64 / Web)
+          - icon.png              应用图标
+          - SakiEngine2.desktop   桌面快捷方式模板
+
+          快速上手 / Quick Start:
+          1. 解压后运行 \`./saki_launcher\` 即可启动（支持 Ubuntu 22.04+ / Debian 12+ / Fedora / Arch / Steam Deck）。
+          2. 可在启动器内新建工程，或点击「打开项目目录」导入已有 .sks 工程。
+          3. 导出 macOS / Windows / Linux / Web 独立游戏无需安装 Rust 工具链，直接在「构建与发布」一键导出。
+          EOF
+
+          find "$STAGE_DIR" -name '.DS_Store' -delete
+          OUT_TAR="dist/${STAGE_NAME}.tar.gz"
+          tar -C dist -czf "$OUT_TAR" "$STAGE_NAME"
+          ls -lh "$OUT_TAR"
+      - name: Upload Linux release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: dist/SakiEngine2-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, package-macos, package-windows, package-linux]
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download packaged release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify exact 3 release assets
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets/
+          EXPECTED=(
+            "SakiEngine2-${VERSION}-macos-arm64.zip"
+            "SakiEngine2-${VERSION}-windows-x64.zip"
+            "SakiEngine2-${VERSION}-linux-x64.tar.gz"
+          )
+          for f in "${EXPECTED[@]}"; do
+            test -f "release-assets/$f"
+          done
+          COUNT="$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          if [ "$COUNT" -ne 3 ]; then
+            echo "ERROR: Expected exactly 3 release assets, found $COUNT" >&2
+            exit 1
+          fi
+      - name: Publish GitHub Release (${{ needs.meta.outputs.tag }})
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: SakiEngine2 ${{ needs.meta.outputs.tag }}
+          make_latest: true
+          files: |
+            release-assets/SakiEngine2-${{ needs.meta.outputs.version }}-macos-arm64.zip
+            release-assets/SakiEngine2-${{ needs.meta.outputs.version }}-windows-x64.zip
+            release-assets/SakiEngine2-${{ needs.meta.outputs.version }}-linux-x64.tar.gz
+          body: |
+            ## SakiEngine2 ${{ needs.meta.outputs.tag }}
+
+            纯 Rust 跨平台视觉小说 / AVG 引擎与创作工作台（开箱即用，内置全四端导出模板）。
+            Pure Rust cross-platform Visual Novel / AVG engine & Studio (ready to run out of the box with all 4 export templates bundled).
+
+            ### 下载与使用 / Downloads & Quick Start
+
+            每个发行包均内置 `saki_launcher` + `saki_runtime` + `saki_cli` + 预烘焙 2x 启动器 UI + 完整 `runtime_templates/`（`macos-arm64` / `windows-x64` / `linux-x64` / `web`），解压即可运行并一键导出全四端独立游戏：
+
+            | 平台 / Platform | 发行包 / Archive | 说明 / Notes |
+            | --- | --- | --- |
+            | **macOS (Apple Silicon / arm64)** | `SakiEngine2-${{ needs.meta.outputs.version }}-macos-arm64.zip` | 解压得到 `SakiEngine2.app`（已 Ad-hoc 签名）；首次启动如遇系统提示，右键「打开」或执行 `xattr -dr com.apple.quarantine SakiEngine2.app` |
+            | **Windows (x64)** | `SakiEngine2-${{ needs.meta.outputs.version }}-windows-x64.zip` | 解压后直接双击 `saki_launcher.exe`（已嵌入应用图标） |
+            | **Linux (x64, GLIBC ≥ 2.35)** | `SakiEngine2-${{ needs.meta.outputs.version }}-linux-x64.tar.gz` | 兼容 Ubuntu 22.04+ / Debian 12+ / Fedora / Arch / Steam Deck；解压后运行 `./saki_launcher` |
+
+            ### 核心亮点 / Highlights
+            - **纯 Rust 渲染与运行时**：基于 `wgpu` 的跨平台硬件渲染管线、`liberika` (FFmpeg 8 LGPL) 硬件视频解码、声明式 HTML/CSS 2x 原生 UI 烘焙与运行时布局引擎。
+            - **像素风画中画 UI 与扩展 VM/渲染能力**：支持像素风画中画（PiP）UI 配置文件、丰富的场景与转场着色器、以及增强的 SKS 脚本虚拟机与存档契约。
+            - **零依赖全四端一键导出**：内建 macOS arm64、Windows x64、Linux x64 与 Web/WASM（含 `liberika-web` 视频运行时）导出模板，无需安装 Rust/VS 工具链即可打包分发。

@@ -872,6 +872,9 @@ mod web_impl {
                     UiEvent::ToggleFullscreen(fs) => {
                         self.pending_fullscreen = Some(fs);
                     }
+                    UiEvent::SetAspectRatio(_) => {
+                        // 网页版画布宽高比由浏览器视口与舞台投影自适应管理
+                    }
                     UiEvent::RequestBackendSwitch(_) => {
                         self.vm.show_toast("网页版由浏览器自动管理 WebGPU / WebGL2 后端");
                     }

@@ -13,8 +13,9 @@ use saki_script::{
 pub use sks_scene::{
     AnimeOverlayState, FilterAnimKind, SceneFilterKind, SceneFilterState, ShakeState,
     SksAssetIndex, SksCharacterLayerSet, merge_sks_expression, parse_sks_transition,
-    parse_sks_transition_with_aliases, relayout_auto_positions, resolve_sks_char_target,
-    sks_animation_to_atl, sks_pose_to_transform,
+    parse_sks_transition_with_aliases, relayout_auto_positions, relayout_auto_positions_for_canvas,
+    resolve_sks_char_target, sks_animation_to_atl, sks_animation_to_atl_with_canvas,
+    sks_pose_to_transform, sks_pose_to_transform_for_canvas,
 };
 
 pub const VIRTUAL_WIDTH: f32 = 1280.0;
@@ -99,6 +100,10 @@ impl PosCoord {
     }
 }
 
+fn default_reveal_bottom() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransformState {
     pub xpos: PosCoord,
@@ -114,11 +119,21 @@ pub struct TransformState {
     #[serde(default)]
     pub viewport_height_scale: Option<f32>,
     pub alpha: f32,
+    /// 旋转角度（弧度制，正值顺时针，例如 `π ≈ 3.141593` 表示上下倒挂翻转）。
     pub rotate: f32,
     #[serde(default)]
     pub blur: f32,
     pub crop: Option<[f32; 4]>,
     pub matrixcolor: MatrixColor,
+    /// 纯色剪影蒙版颜色（RGBA 0..1，用于 `stage.mask` 如 `#FF66CC`；`None` 表示不启用剪影蒙版）。
+    #[serde(default)]
+    pub silhouette_color: Option<[f32; 4]>,
+    /// 剪影去蒙版揭示进度（`0.0` = 全剪影，`1.0` = 还原原图；对应 `animation.sks` 中的 `maskReveal`）。
+    #[serde(default)]
+    pub mask_reveal: f32,
+    /// 自底向上裁切揭示进度（默认 `1.0` 完整显示，`0.0` 完全裁切；对应 `animation.sks` 中的 `reveal`）。
+    #[serde(default = "default_reveal_bottom")]
+    pub reveal_bottom: f32,
 }
 
 impl Default for TransformState {
@@ -139,6 +154,9 @@ impl Default for TransformState {
             blur: 0.0,
             crop: None,
             matrixcolor: MatrixColor::default(),
+            silhouette_color: None,
+            mask_reveal: 0.0,
+            reveal_bottom: 1.0,
         }
     }
 }
@@ -220,8 +238,15 @@ impl TransformState {
             "yzoom" => self.yzoom = f,
             "viewport_height_scale" => self.viewport_height_scale = Some(f.max(0.0)),
             "alpha" => self.alpha = f.clamp(0.0, 1.0),
-            "rotate" => self.rotate = f,
+            "rotate" | "rotation" => self.rotate = f,
             "blur" => self.blur = f.max(0.0),
+            "mask_reveal" | "maskReveal" | "maskreveal" => self.mask_reveal = f.clamp(0.0, 1.0),
+            "reveal_bottom" | "reveal" | "revealBottom" => self.reveal_bottom = f.clamp(0.0, 1.0),
+            "silhouette_color" => match value {
+                Value::Str(s) => self.silhouette_color = parse_hex_color(s),
+                Value::None => self.silhouette_color = None,
+                _ => {}
+            },
             "crop" => {
                 if let Value::List(items) = value {
                     if items.len() >= 4 {
@@ -244,6 +269,25 @@ impl TransformState {
     }
 
     pub fn lerp(&self, target: &TransformState, t: f32) -> TransformState {
+        self.lerp_with_canvas(target, t, [VIRTUAL_WIDTH, VIRTUAL_HEIGHT])
+    }
+
+    pub fn lerp_with_canvas(
+        &self,
+        target: &TransformState,
+        t: f32,
+        canvas_size: [f32; 2],
+    ) -> TransformState {
+        let canvas_w = if canvas_size[0] > 0.0 {
+            canvas_size[0]
+        } else {
+            VIRTUAL_WIDTH
+        };
+        let canvas_h = if canvas_size[1] > 0.0 {
+            canvas_size[1]
+        } else {
+            VIRTUAL_HEIGHT
+        };
         let mix = |a: f32, b: f32| a + (b - a) * t;
         let lerp_coord = |a: PosCoord, b: PosCoord, axis: f32| -> PosCoord {
             match (a, b) {
@@ -253,10 +297,10 @@ impl TransformState {
             }
         };
         TransformState {
-            xpos: lerp_coord(self.xpos, target.xpos, VIRTUAL_WIDTH),
-            ypos: lerp_coord(self.ypos, target.ypos, VIRTUAL_HEIGHT),
-            xanchor: lerp_coord(self.xanchor, target.xanchor, VIRTUAL_WIDTH),
-            yanchor: lerp_coord(self.yanchor, target.yanchor, VIRTUAL_HEIGHT),
+            xpos: lerp_coord(self.xpos, target.xpos, canvas_w),
+            ypos: lerp_coord(self.ypos, target.ypos, canvas_h),
+            xanchor: lerp_coord(self.xanchor, target.xanchor, canvas_w),
+            yanchor: lerp_coord(self.yanchor, target.yanchor, canvas_h),
             xoffset: mix(self.xoffset, target.xoffset),
             yoffset: mix(self.yoffset, target.yoffset),
             zoom: mix(self.zoom, target.zoom),
@@ -294,6 +338,25 @@ impl TransformState {
                     mix(self.matrixcolor.tint[3], target.matrixcolor.tint[3]),
                 ],
             },
+            silhouette_color: match (self.silhouette_color, target.silhouette_color) {
+                (Some(a), Some(b)) => Some([
+                    mix(a[0], b[0]),
+                    mix(a[1], b[1]),
+                    mix(a[2], b[2]),
+                    mix(a[3], b[3]),
+                ]),
+                (Some(a), None) => {
+                    if t >= 1.0 {
+                        None
+                    } else {
+                        Some(a)
+                    }
+                }
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+            mask_reveal: mix(self.mask_reveal, target.mask_reveal).clamp(0.0, 1.0),
+            reveal_bottom: mix(self.reveal_bottom, target.reveal_bottom).clamp(0.0, 1.0),
         }
     }
 }
@@ -547,8 +610,18 @@ impl SceneObject {
         })
     }
 
-    /// 返回对象当前目标水平位置占画布宽度的比例（0.0..=1.0）。
+    /// 返回对象当前目标水平位置占画布宽度的比例（0.0..=1.0，默认 `1280` 画布宽）。
     pub fn target_x_fraction(&self) -> f32 {
+        self.target_x_fraction_for_canvas(VIRTUAL_WIDTH)
+    }
+
+    /// 按指定虚拟画布宽度返回对象当前目标水平位置占画布宽度的比例（0.0..=1.0）。
+    pub fn target_x_fraction_for_canvas(&self, canvas_width: f32) -> f32 {
+        let w = if canvas_width > 0.0 {
+            canvas_width
+        } else {
+            VIRTUAL_WIDTH
+        };
         let xpos = self
             .pose_tween
             .as_ref()
@@ -556,8 +629,44 @@ impl SceneObject {
             .unwrap_or(self.transform.xpos);
         match xpos {
             PosCoord::Fraction(f) => f,
-            PosCoord::Pixels(px) => px / VIRTUAL_WIDTH,
+            PosCoord::Pixels(px) => px / w,
         }
+    }
+
+    /// 读取当前剪影蒙版颜色（`None` 表示未启用）。
+    pub fn silhouette_color(&self) -> Option<[f32; 4]> {
+        self.transform.silhouette_color
+    }
+
+    /// 读取当前剪影去蒙版揭示进度（`0.0` = 全剪影，`1.0` = 原图）。
+    pub fn mask_reveal(&self) -> f32 {
+        self.transform.mask_reveal
+    }
+
+    /// 读取当前自底向上揭示进度（`0.0` = 裁切隐藏，`1.0` = 完整显示）。
+    pub fn reveal_bottom(&self) -> f32 {
+        self.transform.reveal_bottom
+    }
+
+    /// 设置或清除对象剪影蒙版颜色（同时重置 `mask_reveal` 为 `0.0`，并同步基准变换与补间目标）。
+    pub fn set_silhouette_color(&mut self, color: Option<[f32; 4]>) {
+        self.transform.silhouette_color = color;
+        self.transform.mask_reveal = 0.0;
+        if let Some(base) = self.base_transform.as_mut() {
+            base.silhouette_color = color;
+            base.mask_reveal = 0.0;
+        }
+        if let Some(tw) = self.pose_tween.as_mut() {
+            tw.from.silhouette_color = color;
+            tw.to.silhouette_color = color;
+            tw.from.mask_reveal = 0.0;
+            tw.to.mask_reveal = 0.0;
+        }
+    }
+
+    /// 清除对象剪影蒙版。
+    pub fn clear_silhouette_mask(&mut self) {
+        self.set_silhouette_color(None);
     }
 }
 
@@ -1664,6 +1773,14 @@ pub struct ScriptCanvasState {
     pub revision: u64,
 }
 
+fn default_transition_speed_multiplier() -> f32 {
+    1.0
+}
+
+fn default_scene_canvas_size() -> [f32; 2] {
+    [VIRTUAL_WIDTH, VIRTUAL_HEIGHT]
+}
+
 /// 完整可序列化场景状态（进存档与回滚快照）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneState {
@@ -1711,6 +1828,18 @@ pub struct SceneState {
     /// 项目级自定义转场别名映射（`旧转场名 -> 通用转场名`，由 `ProjectConfig.transition_aliases` 注入）
     #[serde(skip)]
     pub transition_aliases: BTreeMap<String, String>,
+    /// 项目级默认场景转场名称（如 `"pixel"` / `"fade"` / `"diss"`；`None` 走引擎默认 `TransitionKind::default_scene()`）。
+    #[serde(default)]
+    pub default_transition: Option<String>,
+    /// 场景转场播放速度倍率（默认 `1.0`；`> 1.0` 加快，`< 1.0` 放慢）。
+    #[serde(default = "default_transition_speed_multiplier")]
+    pub transition_speed_multiplier: f32,
+    /// 虚拟逻辑画布尺寸 `[width, height]`（默认 `[1280.0, 720.0]`；供 `poses.sks`/`animation.sks` 与自动站位换算）。
+    #[serde(default = "default_scene_canvas_size")]
+    pub virtual_canvas_size: [f32; 2],
+    /// 可选画中画舞台视口 `[x, y, w, h]`（虚拟画布坐标；`None` 表示整幅虚拟画布）。
+    #[serde(default)]
+    pub stage_viewport: Option<[f32; 4]>,
 }
 
 impl Default for SceneState {
@@ -1738,6 +1867,10 @@ impl Default for SceneState {
             active_canvas: None,
             canvas_revision: 0,
             transition_aliases: BTreeMap::new(),
+            default_transition: None,
+            transition_speed_multiplier: default_transition_speed_multiplier(),
+            virtual_canvas_size: default_scene_canvas_size(),
+            stage_viewport: None,
         }
     }
 }
@@ -1758,6 +1891,149 @@ impl SceneState {
         self.pending_transition_from = None;
     }
 
+    /// 配置项目级默认转场名称（如 `Some("pixel".into())`；传 `None` 或空串恢复引擎默认）。
+    pub fn set_default_transition(&mut self, name: Option<String>) {
+        self.default_transition = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    /// 按 `default_transition` 与 `transition_aliases` 解析当前项目默认场景转场。
+    pub fn resolve_default_scene_transition(&self) -> Option<TransitionKind> {
+        if let Some(name) = self.default_transition.as_deref() {
+            parse_sks_transition_with_aliases(name, &self.transition_aliases)
+        } else {
+            Some(TransitionKind::default_scene())
+        }
+    }
+
+    /// 配置场景转场播放速度倍率（有效正值；默认 `1.0`）。
+    pub fn set_transition_speed_multiplier(&mut self, multiplier: f32) {
+        if multiplier.is_finite() && multiplier > 0.0 {
+            self.transition_speed_multiplier = multiplier.clamp(0.05, 32.0);
+        }
+    }
+
+    /// 配置虚拟画布逻辑尺寸（默认 `[1280.0, 720.0]`；忽略非正值）。
+    pub fn set_virtual_canvas_size(&mut self, width: f32, height: f32) {
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.virtual_canvas_size = [width, height];
+        }
+    }
+
+    /// 配置可选画中画舞台视口 `[x, y, w, h]`（虚拟画布坐标）。
+    pub fn set_stage_viewport(&mut self, viewport: Option<[f32; 4]>) {
+        self.stage_viewport = viewport.filter(|vp| {
+            vp.iter().all(|v| v.is_finite()) && vp[2] > 0.0 && vp[3] > 0.0
+        });
+    }
+
+    /// 返回当前生效的背景舞台逻辑尺寸 `[w, h]`（若配置了 `stage_viewport` 则取其宽高，否则取 `virtual_canvas_size`）。
+    pub fn active_stage_size(&self) -> [f32; 2] {
+        if let Some([_, _, w, h]) = self.stage_viewport {
+            if w > 0.0 && h > 0.0 {
+                return [w, h];
+            }
+        }
+        self.virtual_canvas_size
+    }
+
+    /// 按槽位名/角色名/资源 ID 设置单个在场角色立绘的纯色剪影蒙版（如 `stage.mask target=slot:heroine color=#FF66CC`）。
+    /// 返回是否命中至少一个对象。
+    pub fn set_silhouette_color(&mut self, target: &str, color: [f32; 4]) -> bool {
+        self.apply_silhouette_color_inner(target, Some(color), None)
+    }
+
+    /// 按槽位名/角色名/资源 ID 清除单个在场角色立绘的纯色剪影蒙版（如 `stage.mask.clear target=slot:heroine`）。
+    /// 返回是否命中至少一个对象。
+    pub fn clear_silhouette_color(&mut self, target: &str) -> bool {
+        self.apply_silhouette_color_inner(target, None, None)
+    }
+
+    /// 结合 `DisplayableCatalog`（支持 `characters.sks` 别名到槽位解析）设置或清除在场角色剪影蒙版。
+    pub fn set_sks_silhouette_color(
+        &mut self,
+        target: &str,
+        color: Option<[f32; 4]>,
+        catalog: &DisplayableCatalog,
+    ) -> bool {
+        self.apply_silhouette_color_inner(target, color, Some(catalog))
+    }
+
+    fn apply_silhouette_color_inner(
+        &mut self,
+        raw_target: &str,
+        color: Option<[f32; 4]>,
+        catalog: Option<&DisplayableCatalog>,
+    ) -> bool {
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let (has_slot_prefix, norm_target) = if let Some(rest) = trimmed
+            .strip_prefix("slot:")
+            .or_else(|| trimmed.strip_prefix("SLOT:"))
+        {
+            (true, rest.trim())
+        } else {
+            (false, trimmed)
+        };
+        if norm_target.is_empty() {
+            return false;
+        }
+
+        let (resolved_slot, resolved_res) = if let Some(cat) = catalog {
+            let (slot, res, _, _, _) = resolve_sks_char_target(norm_target, &cat.sks_characters);
+            (Some(slot), Some(res))
+        } else {
+            (None, None)
+        };
+
+        let Some(objs) = self.layers.get_mut("master") else {
+            return false;
+        };
+
+        // 1. 优先精确匹配槽位 / 标签（避免 `slot:heroine_shadow_1` 误伤共享 `resource_id="heroine"` 的其他槽位）
+        let mut matched = false;
+        for obj in objs.iter_mut() {
+            if obj.is_scene_bg || obj.is_cg {
+                continue;
+            }
+            let key = obj.alias.as_deref().unwrap_or(obj.tag.as_str());
+            let slot_hit = key.eq_ignore_ascii_case(norm_target)
+                || key.eq_ignore_ascii_case(trimmed)
+                || (!has_slot_prefix
+                    && resolved_slot
+                        .as_deref()
+                        .is_some_and(|s| key.eq_ignore_ascii_case(s)));
+            if slot_hit {
+                obj.set_silhouette_color(color);
+                matched = true;
+            }
+        }
+        if matched || has_slot_prefix {
+            return matched;
+        }
+
+        // 2. 非显式 `slot:` 目标且未命中槽位名时，回退按 `sks_resource_id` 匹配
+        for obj in objs.iter_mut() {
+            if obj.is_scene_bg || obj.is_cg {
+                continue;
+            }
+            let res_hit = obj.sks_resource_id.as_deref().is_some_and(|r| {
+                r.eq_ignore_ascii_case(norm_target)
+                    || resolved_res
+                        .as_deref()
+                        .is_some_and(|rr| r.eq_ignore_ascii_case(rr))
+            });
+            if res_hit {
+                obj.set_silhouette_color(color);
+                matched = true;
+            }
+        }
+        matched
+    }
+
     /// 将所有图层对象收束至当前静态终态，用于生成存档/回滚稳态快照。
     pub fn settle_for_snapshot(&mut self) {
         self.active_transition = None;
@@ -1767,7 +2043,7 @@ impl SceneState {
             let before_len = objs.len();
             objs.retain(|o| !o.hiding);
             if objs.len() != before_len {
-                relayout_auto_positions(objs);
+                relayout_auto_positions_for_canvas(objs, self.virtual_canvas_size);
             }
             for o in objs.iter_mut() {
                 if let Some(tween) = o.pose_tween.take() {
@@ -2313,10 +2589,16 @@ impl SceneState {
             }
 
             let base_transform = transform.clone();
+            let stage_size = self.active_stage_size();
             let runner = animation
                 .and_then(|an_name| catalog.sks_animations.get(an_name))
                 .map(|anim| {
-                    let atl = sks_animation_to_atl(&base_transform, anim, repeat_count);
+                    let atl = sks_animation_to_atl_with_canvas(
+                        &base_transform,
+                        anim,
+                        repeat_count,
+                        stage_size,
+                    );
                     let mut r = AtlRunner::new(atl);
                     r.tick(0.0, &mut transform, ctx);
                     r
@@ -2428,7 +2710,11 @@ impl SceneState {
             .sks_characters
             .get(character)
             .and_then(|d| d.slot_id.as_ref())
-            .is_some();
+            .is_some()
+            || catalog
+                .sks_characters
+                .values()
+                .any(|d| d.resource_id == resource_id && d.slot_id.as_deref() == Some(slot_tag.as_str()));
         let objs = self.layers.entry("master".into()).or_default();
         let existing_idx = objs
             .iter()
@@ -2459,10 +2745,11 @@ impl SceneState {
             final_expr.as_deref(),
         );
 
+        let canvas_size = self.virtual_canvas_size;
         let pose_id = position.or(def_pose_id.as_deref());
         let (mut transform, mut auto_position) = if let Some(pid) = pose_id {
             if let Some(pdecl) = catalog.sks_poses.get(pid) {
-                sks_pose_to_transform(pdecl)
+                sks_pose_to_transform_for_canvas(pdecl, canvas_size)
             } else {
                 (TransformState::default(), false)
             }
@@ -2479,7 +2766,7 @@ impl SceneState {
             .get("auto_pose")
             .or_else(|| catalog.sks_poses.get("pose"))
         {
-            sks_pose_to_transform(auto_p)
+            sks_pose_to_transform_for_canvas(auto_p, canvas_size)
         } else {
             let mut tf = TransformState::default();
             tf.viewport_height_scale = Some(0.0);
@@ -2496,6 +2783,17 @@ impl SceneState {
             }
         }
 
+        // 在场未隐藏的角色切换站位/表情/动画时保留既有剪影蒙版（确保 `silhouette_unmask` 在 `at pose` 上平滑去蒙版）
+        if let Some(idx) = existing_idx {
+            if !objs[idx].hiding {
+                transform.silhouette_color = objs[idx].transform.silhouette_color;
+                transform.mask_reveal = objs[idx].transform.mask_reveal;
+            } else {
+                transform.silhouette_color = None;
+                transform.mask_reveal = 0.0;
+            }
+        }
+
         let base_transform = transform.clone();
         let eff_anim = animation.or(def_anim.as_deref());
         let eff_rep = repeat_count.or(def_anim_rep);
@@ -2504,17 +2802,22 @@ impl SceneState {
             let old_tf = objs[idx].transform.clone();
             let prev_layers = objs[idx].layers.clone();
             let was_hiding = objs[idx].hiding;
-            let pose_changed = transforms_pose_differ(&old_tf, &base_transform);
+            let pose_changed = transforms_pose_differ_for_canvas(&old_tf, &base_transform, canvas_size);
 
             let runner = eff_anim
                 .and_then(|an_name| catalog.sks_animations.get(an_name))
                 .and_then(|anim| {
-                    let atl = sks_animation_to_atl(&base_transform, anim, eff_rep);
+                    let atl = sks_animation_to_atl_with_canvas(
+                        &base_transform,
+                        anim,
+                        eff_rep,
+                        canvas_size,
+                    );
                     if atl.is_empty() {
                         return None;
                     }
                     let mut r = AtlRunner::new(atl);
-                    if !pose_changed {
+                    if !pose_changed || was_hiding {
                         r.tick(0.0, &mut transform, ctx);
                     }
                     (!r.finished).then_some(r)
@@ -2526,7 +2829,7 @@ impl SceneState {
                 objs[idx].local_dissolve_duration = 0.30;
             }
             objs[idx].layers = layers;
-            if pose_changed {
+            if pose_changed && !was_hiding {
                 objs[idx].pose_tween = Some(PoseTween {
                     from: old_tf.clone(),
                     to: base_transform.clone(),
@@ -2560,7 +2863,12 @@ impl SceneState {
             let runner = eff_anim
                 .and_then(|an_name| catalog.sks_animations.get(an_name))
                 .and_then(|anim| {
-                    let atl = sks_animation_to_atl(&base_transform, anim, eff_rep);
+                    let atl = sks_animation_to_atl_with_canvas(
+                        &base_transform,
+                        anim,
+                        eff_rep,
+                        canvas_size,
+                    );
                     if atl.is_empty() {
                         return None;
                     }
@@ -2603,7 +2911,7 @@ impl SceneState {
             objs.sort_by_key(|o| o.zorder);
         }
 
-        relayout_auto_positions(objs);
+        relayout_auto_positions_for_canvas(objs, canvas_size);
     }
 
     /// SKS `cg` 命令：全屏铺满 CG 展示与差分切换，清除先前普通 CG 槽位并支持动画与转场。
@@ -2648,11 +2956,12 @@ impl SceneState {
             final_expr.as_deref(),
         );
 
+        let canvas_size = self.virtual_canvas_size;
         let mut transform = if let Some(pid) = position {
             catalog
                 .sks_poses
                 .get(pid)
-                .map(|p| sks_pose_to_transform(p).0)
+                .map(|p| sks_pose_to_transform_for_canvas(p, canvas_size).0)
                 .unwrap_or_else(TransformState::scene_default)
         } else {
             TransformState::scene_default()
@@ -2661,7 +2970,12 @@ impl SceneState {
         let runner = animation
             .and_then(|an_name| catalog.sks_animations.get(an_name))
             .map(|anim| {
-                let atl = sks_animation_to_atl(&base_transform, anim, repeat_count);
+                let atl = sks_animation_to_atl_with_canvas(
+                    &base_transform,
+                    anim,
+                    repeat_count,
+                    canvas_size,
+                );
                 let mut r = AtlRunner::new(atl);
                 r.tick(0.0, &mut transform, ctx);
                 r
@@ -2713,7 +3027,8 @@ impl SceneState {
         }
     }
 
-    /// SKS `hide <char> [immediate]`：按角色别名或槽位移除立绘/CG 并重排自动站位。
+    /// SKS `hide <char> [immediate]`：按角色别名或槽位移除立绘/CG 并重排自动站位；
+    /// 若目标名匹配当前激活的 `active_canvas`（如 `hide memory_veil`），同步清除画布。
     pub fn apply_sks_hide(
         &mut self,
         character: &str,
@@ -2721,8 +3036,21 @@ impl SceneState {
         catalog: &DisplayableCatalog,
     ) {
         self.capture_transition_snapshot_if_needed();
+        if self
+            .active_canvas
+            .as_ref()
+            .is_some_and(|c| c.id.eq_ignore_ascii_case(character.trim()))
+        {
+            self.active_canvas = None;
+        }
         let (slot_tag, resource_id, _, _, _) =
             resolve_sks_char_target(character, &catalog.sks_characters);
+        let has_explicit_slot = catalog
+            .sks_characters
+            .get(character)
+            .and_then(|d| d.slot_id.as_ref())
+            .is_some();
+        let canvas_size = self.virtual_canvas_size;
         if let Some(objs) = self.layers.get_mut("master") {
             let matches_target = |o: &SceneObject| -> bool {
                 if character.eq_ignore_ascii_case("cg") {
@@ -2731,12 +3059,13 @@ impl SceneState {
                     let key = o.alias.as_deref().unwrap_or(o.tag.as_str());
                     key == slot_tag.as_str()
                         || key == character
-                        || o.sks_resource_id.as_deref() == Some(resource_id.as_str())
+                        || (!has_explicit_slot
+                            && o.sks_resource_id.as_deref() == Some(resource_id.as_str()))
                 }
             };
             if immediate {
                 objs.retain(|o| !matches_target(o));
-                relayout_auto_positions(objs);
+                relayout_auto_positions_for_canvas(objs, canvas_size);
             } else {
                 for obj in objs.iter_mut() {
                     if matches_target(obj) && !obj.hiding {
@@ -2908,6 +3237,7 @@ impl SceneState {
         self.mouse_norm[0] += (self.mouse_target[0] - self.mouse_norm[0]) * smooth;
         self.mouse_norm[1] += (self.mouse_target[1] - self.mouse_norm[1]) * smooth;
 
+        let canvas_size = self.virtual_canvas_size;
         for objs in self.layers.values_mut() {
             let mut removed_any = false;
             for obj in objs.iter_mut() {
@@ -2927,7 +3257,7 @@ impl SceneState {
                         atl_dt = excess;
                     } else {
                         let eased = ease_in_out_cubic(p);
-                        let lerped = tween.from.lerp(&tween.to, eased);
+                        let lerped = tween.from.lerp_with_canvas(&tween.to, eased, canvas_size);
                         apply_pose_geometry(&mut obj.transform, &lerped);
                     }
                 }
@@ -2967,7 +3297,7 @@ impl SceneState {
                 removed_any = true;
             }
             if removed_any {
-                relayout_auto_positions(objs);
+                relayout_auto_positions_for_canvas(objs, canvas_size);
             }
         }
 
@@ -2981,7 +3311,14 @@ impl SceneState {
         }
 
         if let Some(tr) = self.active_transition.as_mut() {
-            tr.elapsed += dt;
+            let speed = if self.transition_speed_multiplier.is_finite()
+                && self.transition_speed_multiplier > 0.0
+            {
+                self.transition_speed_multiplier
+            } else {
+                1.0
+            };
+            tr.elapsed += dt * speed;
             if tr.is_done() {
                 self.active_transition = None;
             }
@@ -3514,15 +3851,33 @@ fn pos_coord_differs(a: PosCoord, b: PosCoord, axis: f32) -> bool {
 }
 
 fn transforms_pose_differ(a: &TransformState, b: &TransformState) -> bool {
+    transforms_pose_differ_for_canvas(a, b, [VIRTUAL_WIDTH, VIRTUAL_HEIGHT])
+}
+
+fn transforms_pose_differ_for_canvas(
+    a: &TransformState,
+    b: &TransformState,
+    canvas_size: [f32; 2],
+) -> bool {
+    let cw = if canvas_size[0] > 0.0 {
+        canvas_size[0]
+    } else {
+        VIRTUAL_WIDTH
+    };
+    let ch = if canvas_size[1] > 0.0 {
+        canvas_size[1]
+    } else {
+        VIRTUAL_HEIGHT
+    };
     let vhs_diff = match (a.viewport_height_scale, b.viewport_height_scale) {
         (Some(va), Some(vb)) => (va - vb).abs() > 1e-4,
         (None, None) => false,
         _ => true,
     };
-    pos_coord_differs(a.xpos, b.xpos, VIRTUAL_WIDTH)
-        || pos_coord_differs(a.ypos, b.ypos, VIRTUAL_HEIGHT)
-        || pos_coord_differs(a.xanchor, b.xanchor, VIRTUAL_WIDTH)
-        || pos_coord_differs(a.yanchor, b.yanchor, VIRTUAL_HEIGHT)
+    pos_coord_differs(a.xpos, b.xpos, cw)
+        || pos_coord_differs(a.ypos, b.ypos, ch)
+        || pos_coord_differs(a.xanchor, b.xanchor, cw)
+        || pos_coord_differs(a.yanchor, b.yanchor, ch)
         || (a.zoom - b.zoom).abs() > 1e-4
         || (a.xzoom - b.xzoom).abs() > 1e-4
         || (a.yzoom - b.yzoom).abs() > 1e-4
@@ -4522,5 +4877,269 @@ mod tests {
             LayerSource::Image("images/cg/cg_cp0_q1.webp".into())
         );
         assert!(q1_objs[0].layers[0].fit_to_viewport);
+    }
+
+    #[test]
+    fn silhouette_mask_reveal_rotation_resource_slot_and_scene_config() {
+        use saki_script::{SksAnimKeyframe, SksAnimationDecl, SksCharacterDecl, SksPoseDecl};
+
+        let mut catalog = DisplayableCatalog::default();
+        catalog.sks_characters.insert(
+            "slot_a".into(),
+            SksCharacterDecl {
+                id: "slot_a".into(),
+                display_name: "角色甲".into(),
+                resource_id: "res_1".into(),
+                default_pose_id: Some("pose".into()),
+                slot_id: Some("slot_a".into()),
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        catalog.sks_characters.insert(
+            "slot_a_unknown".into(),
+            SksCharacterDecl {
+                id: "slot_a_unknown".into(),
+                display_name: "神秘角色".into(),
+                resource_id: "res_1".into(),
+                default_pose_id: Some("pose".into()),
+                slot_id: Some("slot_a".into()),
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        catalog.sks_characters.insert(
+            "slot_a_alt".into(),
+            SksCharacterDecl {
+                id: "slot_a_alt".into(),
+                display_name: "角色甲".into(),
+                resource_id: "res_2".into(),
+                default_pose_id: Some("pose".into()),
+                slot_id: Some("slot_a".into()),
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        catalog.sks_characters.insert(
+            "heroine".into(),
+            SksCharacterDecl {
+                id: "heroine".into(),
+                display_name: "角色乙".into(),
+                resource_id: "heroine".into(),
+                default_pose_id: Some("pose".into()),
+                slot_id: Some("heroine".into()),
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        catalog.sks_characters.insert(
+            "heroine_shadow_1".into(),
+            SksCharacterDecl {
+                id: "heroine_shadow_1".into(),
+                display_name: "".into(),
+                resource_id: "heroine".into(),
+                default_pose_id: Some("pose".into()),
+                slot_id: Some("heroine_shadow_1".into()),
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+
+        catalog.sks_poses.insert(
+            "pose".into(),
+            SksPoseDecl {
+                id: "pose".into(),
+                scale: 2.7,
+                xcenter: 0.5,
+                ycenter: 1.42,
+                anchor: "center".into(),
+            },
+        );
+        catalog.sks_poses.insert(
+            "stage_right".into(),
+            SksPoseDecl {
+                id: "stage_right".into(),
+                scale: 2.7,
+                xcenter: 0.58,
+                ycenter: 1.42,
+                anchor: "center".into(),
+            },
+        );
+
+        catalog.sks_animations.insert(
+            "silhouette_unmask".into(),
+            SksAnimationDecl {
+                name: "silhouette_unmask".into(),
+                profile: "saki".into(),
+                preset_properties: vec![],
+                keyframes: vec![SksAnimKeyframe {
+                    kind: "ease".into(),
+                    duration: 0.65,
+                    properties: vec![("maskReveal".into(), 1.0)],
+                }],
+            },
+        );
+        catalog.sks_animations.insert(
+            "reveal_from_bottom".into(),
+            SksAnimationDecl {
+                name: "reveal_from_bottom".into(),
+                profile: "saki".into(),
+                preset_properties: vec![("reveal".into(), 0.0)],
+                keyframes: vec![SksAnimKeyframe {
+                    kind: "linear".into(),
+                    duration: 1.2,
+                    properties: vec![("reveal".into(), 1.0)],
+                }],
+            },
+        );
+        catalog.sks_animations.insert(
+            "silhouette_from_top".into(),
+            SksAnimationDecl {
+                name: "silhouette_from_top".into(),
+                profile: "saki".into(),
+                preset_properties: vec![
+                    ("rotation".into(), 3.141593),
+                    ("ycenter".into(), -0.45),
+                ],
+                keyframes: vec![SksAnimKeyframe {
+                    kind: "ease".into(),
+                    duration: 0.45,
+                    properties: vec![("ycenter".into(), 0.0)],
+                }],
+            },
+        );
+
+        // 1. resolve_sks_char_target 按 resource_id 反查复用 slot_id（防止 res_1/res_2 与 slot_a 产生重影）
+        let (slot1, res1, _, _, _) = resolve_sks_char_target("res_1", &catalog.sks_characters);
+        assert_eq!(slot1, "slot_a");
+        assert_eq!(res1, "res_1");
+        let (slot2, res2, _, _, _) = resolve_sks_char_target("res_2", &catalog.sks_characters);
+        assert_eq!(slot2, "slot_a");
+        assert_eq!(res2, "res_2");
+
+        let mut ctx = MapEvalContext::default();
+        let mut scene = SceneState::default();
+        scene.set_virtual_canvas_size(1920.0, 1080.0);
+        scene.set_stage_viewport(Some([75.96, 88.94, 1768.08, 624.03]));
+        scene.set_default_transition(Some("pixel".into()));
+        scene.set_transition_speed_multiplier(2.0);
+        assert_eq!(
+            scene.resolve_default_scene_transition(),
+            Some(TransitionKind::Pixel { duration: 0.8 })
+        );
+        assert_eq!(scene.active_stage_size(), [1768.08, 624.03]);
+
+        // 2. 先出 slot_a，再出 res_2 复用同一槽位不重影
+        scene.apply_sks_show("slot_a", Some("pose1"), Some("normal"), None, None, None, &catalog, &mut ctx);
+        scene.apply_sks_show("res_2", Some("pose1"), Some("happysmile"), None, None, None, &catalog, &mut ctx);
+        let slot_a_objs: Vec<&SceneObject> = scene.layers["master"]
+            .iter()
+            .filter(|o| o.tag == "slot_a" || o.sks_resource_id.as_deref() == Some("res_2"))
+            .collect();
+        assert_eq!(slot_a_objs.len(), 1, "res_2 必须复用 slot:slot_a 而非新建重影槽位");
+        assert_eq!(slot_a_objs[0].sks_resource_id.as_deref(), Some("res_2"));
+
+        // 3. 粉色剪影蒙版 + 独立槽位隔离 + silhouette_unmask 平滑插值 mask_reveal
+        let pink = parse_hex_color("#FF66CC").unwrap();
+        scene.apply_sks_show("heroine", Some("pose1"), Some("neutral"), Some("pose"), None, None, &catalog, &mut ctx);
+        scene.apply_sks_show(
+            "heroine_shadow_1",
+            Some("pose1"),
+            Some("neutral"),
+            Some("stage_right"),
+            Some("silhouette_from_top"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        assert!(scene.set_silhouette_color("slot:heroine", pink));
+
+        let heroine = scene.layers["master"].iter().find(|o| o.tag == "heroine").unwrap();
+        let shadow1 = scene.layers["master"].iter().find(|o| o.tag == "heroine_shadow_1").unwrap();
+        assert_eq!(heroine.silhouette_color(), Some(pink));
+        assert_eq!(heroine.mask_reveal(), 0.0);
+        assert_eq!(shadow1.silhouette_color(), None, "slot:heroine 不应误伤 slot:heroine_shadow_1");
+        assert!((shadow1.transform.rotate - 3.141593).abs() < 1e-4, "rotation 应为弧度制 π");
+
+        // 触发 silhouette_unmask，剪影色应保留且 mask_reveal 随 tick 从 0 -> 1 平滑过渡
+        scene.apply_sks_show(
+            "heroine",
+            Some("pose1"),
+            Some("neutral"),
+            Some("pose"),
+            Some("silhouette_unmask"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        for _ in 0..4 {
+            scene.tick(0.08, &mut ctx);
+        }
+        let heroine_mid = scene.layers["master"].iter().find(|o| o.tag == "heroine").unwrap();
+        assert_eq!(heroine_mid.silhouette_color(), Some(pink));
+        assert!(
+            heroine_mid.mask_reveal() > 0.2 && heroine_mid.mask_reveal() < 0.9,
+            "mask_reveal 中段应在 0..1 之间，实际 {}",
+            heroine_mid.mask_reveal()
+        );
+        for _ in 0..10 {
+            scene.tick(0.08, &mut ctx);
+        }
+        let heroine_end = scene.layers["master"].iter().find(|o| o.tag == "heroine").unwrap();
+        assert!((heroine_end.mask_reveal() - 1.0).abs() < 1e-4);
+
+        // clear_silhouette_color 清除蒙版并复位 mask_reveal
+        assert!(scene.clear_silhouette_color("slot:heroine"));
+        let heroine_cleared = scene.layers["master"].iter().find(|o| o.tag == "heroine").unwrap();
+        assert_eq!(heroine_cleared.silhouette_color(), None);
+        assert_eq!(heroine_cleared.mask_reveal(), 0.0);
+
+        // hide heroine_shadow_1 只移除 heroine_shadow_1，不影响共享 resource_id="heroine" 的 slot:heroine
+        scene.apply_sks_hide("heroine_shadow_1", true, &catalog);
+        assert!(scene.layers["master"].iter().any(|o| o.tag == "heroine"));
+        assert!(!scene.layers["master"].iter().any(|o| o.tag == "heroine_shadow_1"));
+
+        // 4. reveal_from_bottom 从 0.0 线性插值到 1.0
+        scene.apply_sks_show(
+            "heroine",
+            Some("pose1"),
+            Some("neutral"),
+            Some("pose"),
+            Some("reveal_from_bottom"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        let heroine_r0 = scene.layers["master"].iter().find(|o| o.tag == "heroine").unwrap();
+        assert!((heroine_r0.reveal_bottom() - 0.0).abs() < 1e-4);
+        for _ in 0..6 {
+            scene.tick(0.1, &mut ctx);
+        }
+        let heroine_r_mid = scene.layers["master"].iter().find(|o| o.tag == "heroine").unwrap();
+        assert!(
+            (heroine_r_mid.reveal_bottom() - 0.5).abs() < 0.05,
+            "reveal_bottom 半程应接近 0.5，实际 {}",
+            heroine_r_mid.reveal_bottom()
+        );
+        for _ in 0..8 {
+            scene.tick(0.1, &mut ctx);
+        }
+        let heroine_r_end = scene.layers["master"].iter().find(|o| o.tag == "heroine").unwrap();
+        assert!((heroine_r_end.reveal_bottom() - 1.0).abs() < 1e-4);
+
+        // 5. hide memory_veil 同步清除 active_canvas
+        scene.apply_sks_canvas(Some("memory_veil"));
+        assert!(scene.active_canvas.is_some());
+        scene.apply_sks_hide("memory_veil", false, &catalog);
+        assert!(scene.active_canvas.is_none());
+
+        // 6. transition_speed_multiplier = 2.0 使 0.8s pixel 转场在 0.4s 完成
+        scene.trigger_transition(TransitionKind::Pixel { duration: 0.8 });
+        for _ in 0..4 {
+            scene.tick(0.08, &mut ctx);
+        }
+        assert!(scene.active_transition.is_some());
+        scene.tick(0.09, &mut ctx);
+        assert!(scene.active_transition.is_none());
     }
 }

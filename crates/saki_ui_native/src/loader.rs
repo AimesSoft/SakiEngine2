@@ -24,6 +24,27 @@ use crate::types::{
 };
 
 impl NativeUiRuntime {
+    /// 创建一个空清单的占位原生 UI 运行时（供纯自绘定制模块在无 `ui_baked/` 时的优雅回退使用）。
+    pub fn empty(asset_roots: Vec<PathBuf>) -> Self {
+        Self::from_parts(
+            UiManifest {
+                version: 1,
+                canvas: [1280, 720],
+                source_hash: String::new(),
+                baked_with_chrome: false,
+                fonts: Vec::new(),
+                screens: Vec::new(),
+            },
+            PathBuf::new(),
+            asset_roots,
+            TextEngine::new(),
+            None,
+            HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
+    }
+
     pub fn load(baked_dir: PathBuf, asset_roots: Vec<PathBuf>) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         let (manifest, manifest_path) = load_manifest_from_dir(&baked_dir)?;

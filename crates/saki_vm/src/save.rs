@@ -625,6 +625,10 @@ pub fn now_timestamp_string() -> String {
     Local::now().format("%m-%d %H:%M").to_string()
 }
 
+pub fn now_ymd_hm_timestamp_string() -> String {
+    Local::now().format("%Y/%m/%d %H:%M").to_string()
+}
+
 pub fn format_epoch_ms_timestamp(epoch_ms: i64) -> String {
     if epoch_ms > 0 {
         if let Some(dt_utc) = DateTime::from_timestamp_millis(epoch_ms) {
@@ -632,6 +636,18 @@ pub fn format_epoch_ms_timestamp(epoch_ms: i64) -> String {
         }
     }
     now_timestamp_string()
+}
+
+pub fn format_epoch_ms_ymd_hm_timestamp(epoch_ms: i64) -> String {
+    if epoch_ms > 0 {
+        if let Some(dt_utc) = DateTime::from_timestamp_millis(epoch_ms) {
+            return dt_utc
+                .with_timezone(&Local)
+                .format("%Y/%m/%d %H:%M")
+                .to_string();
+        }
+    }
+    now_ymd_hm_timestamp_string()
 }
 
 pub fn normalize_save_excerpt(raw: &str) -> String {
