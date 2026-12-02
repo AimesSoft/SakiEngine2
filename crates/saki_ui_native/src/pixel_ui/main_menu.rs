@@ -5,12 +5,14 @@ use saki_renderer::UiDrawCommand;
 use saki_vm::{ActiveScreen, UiState};
 
 use crate::pixel_ui::draw_helpers::{
-    HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, ease_out_cubic, lerp_rgba,
-    push_pixel_image, push_pixel_image_flip_y, push_pixel_text_styled, push_solid_rect, sfx,
-    with_alpha,
+    HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, cover_uv_centered,
+    cover_uv_top_left, ease_out_cubic, lerp_rgba, push_pixel_image, push_pixel_image_flip_y,
+    push_pixel_text_styled, push_solid_rect, push_styled_image, sfx, with_alpha,
 };
+use crate::pixel_ui::stage_dialogue::probe_texture_aspect;
 use crate::pixel_ui::{
-    LoadingKind, LoadingOverlayState, PixelHostAction, PixelHostInput, PixelUiRuntime,
+    LoadingKind, LoadingOverlayState, MenuSpaceTab, PixelHostAction, PixelHostInput,
+    PixelUiRuntime,
 };
 
 /// 加载条高亮拖尾节数。
@@ -239,14 +241,25 @@ pub(crate) fn draw_loading_screen(rt: &mut PixelUiRuntime, cmds: &mut Vec<UiDraw
     let pal = rt.palette;
     let menu_font = rt.menu_font_stack();
 
-    // 1. 底色 + loading_background.png
+    // 1. 底色 + loading_background.png（按图片真实宽高比或默认 16:9 做居中 BoxFit.cover，严禁拉伸）
     push_solid_rect(
         cmds,
         [0.0, 0.0, logical_w, logical_h],
         with_alpha(pal.brand_purple_loading, fade_alpha),
     );
     let bg_tex = rt.resolve_tex("gui/loading_background.png");
-    push_pixel_image(cmds, [0.0, 0.0, logical_w, logical_h], bg_tex, fade_alpha);
+    let bg_aspect = probe_texture_aspect(rt, &bg_tex).unwrap_or(16.0 / 9.0);
+    let bg_uv = cover_uv_centered(bg_aspect, logical_w, logical_h);
+    push_styled_image(
+        cmds,
+        [0.0, 0.0, logical_w, logical_h],
+        bg_uv,
+        [1.0, 1.0, 1.0, fade_alpha.clamp(0.0, 1.0)],
+        bg_tex,
+        Some(false),
+        None,
+        0.0,
+    );
 
     // 2. 正中垂直居列：LOADING... (34px) + 16px 间距 + 分段拼片进度条 (30px 高)
     let dots = ((loading.elapsed / 0.32).floor() as usize) % 3 + 1;
@@ -258,7 +271,7 @@ pub(crate) fn draw_loading_screen(rt: &mut PixelUiRuntime, cmds: &mut Vec<UiDraw
     let group_h = 34.0 + 16.0 + 30.0;
     let group_top = (logical_h - group_h) * 0.5;
 
-    let label_rect = [0.0, group_top, logical_w, 38.0];
+    let label_rect = [0.0, group_top, logical_w, 34.0];
     push_pixel_text_styled(
         cmds,
         &mut rt.text,
@@ -282,9 +295,23 @@ pub(crate) fn draw_loading_screen(rt: &mut PixelUiRuntime, cmds: &mut Vec<UiDraw
     let progress = compute_loading_progress(&loading);
     let bar_top = group_top + 34.0 + 16.0;
     let pieces = compute_loading_bar_pieces(loading.piece_count, logical_w * 0.5, bar_top);
-    let anchor_index = ((progress * (loading.piece_count.saturating_sub(1)) as f32).round()
-        as usize)
-        .min(loading.piece_count.saturating_sub(1));
+    let anchor_index: Option<usize> = if progress <= 0.0 || pieces.is_empty() {
+        None
+    } else {
+        let start_x = pieces.first().map(|p| p.rect[0]).unwrap_or(0.0);
+        let end_x = pieces
+            .iter()
+            .map(|p| p.rect[0] + p.rect[2])
+            .fold(start_x, f32::max);
+        let total_w = (end_x - start_x).max(0.0);
+        let target_x = start_x + total_w * progress.clamp(0.0, 1.0);
+        Some(
+            pieces
+                .iter()
+                .position(|p| p.rect[0] + p.rect[2] >= target_x)
+                .unwrap_or(pieces.len() - 1),
+        )
+    };
 
     let base_tex = [
         rt.resolve_tex("gui/loading_bar/bar1.png"),
@@ -306,14 +333,16 @@ pub(crate) fn draw_loading_screen(rt: &mut PixelUiRuntime, cmds: &mut Vec<UiDraw
             push_pixel_image(cmds, p.rect, base_tex[idx].clone(), 0.3 * fade_alpha);
         }
         // 高亮拖尾
-        if let Some(trail_a) =
-            loading_piece_trail_alpha(p.index, anchor_index, LOADING_TRAIL_LENGTH)
-        {
-            let a = trail_a * fade_alpha;
-            if p.flip_y {
-                push_pixel_image_flip_y(cmds, p.rect, fill_tex[idx].clone(), a);
-            } else {
-                push_pixel_image(cmds, p.rect, fill_tex[idx].clone(), a);
+        if let Some(anchor) = anchor_index {
+            if let Some(trail_a) =
+                loading_piece_trail_alpha(p.index, anchor, LOADING_TRAIL_LENGTH)
+            {
+                let a = trail_a * fade_alpha;
+                if p.flip_y {
+                    push_pixel_image_flip_y(cmds, p.rect, fill_tex[idx].clone(), a);
+                } else {
+                    push_pixel_image(cmds, p.rect, fill_tex[idx].clone(), a);
+                }
             }
         }
     }
@@ -362,7 +391,7 @@ pub(crate) fn try_skip_main_menu_intro(rt: &mut PixelUiRuntime) -> bool {
 /// 返回本帧是否请求宿主对背景视频执行 `seek`（用于双击跳过或播到尾部循环到 `loop_start_secs`）。
 pub(crate) fn draw_main_menu(
     rt: &mut PixelUiRuntime,
-    _state: &UiState,
+    state: &UiState,
     host: &PixelHostInput,
     cmds: &mut Vec<UiDrawCommand>,
 ) -> Option<f32> {
@@ -408,7 +437,8 @@ pub(crate) fn draw_main_menu(
         push_solid_rect(cmds, [0.0, 0.0, logical_w, logical_h], pal.menu_fallback_bg);
     }
 
-    // 双击跳帧瞬间垫图防闪烁（来自 config.pixel_ui.main_menu.first_frame_image）
+    // 双击跳帧瞬间垫图防闪烁（来自 config.pixel_ui.main_menu.first_frame_image，
+    // 按 Alignment.topLeft + BoxFit.cover 裁剪，与背景视频零拉伸无缝衔接）
     if rt.main_menu.show_first_frame_fallback && (loop_start <= 0.0 || pos < loop_start) {
         if let Some(fb_path) = mm_cfg
             .first_frame_image
@@ -417,7 +447,18 @@ pub(crate) fn draw_main_menu(
             .filter(|s| !s.is_empty())
         {
             let fb = rt.resolve_tex(fb_path);
-            push_pixel_image(cmds, [0.0, 0.0, logical_w, logical_h], fb, 1.0);
+            let fb_aspect = probe_texture_aspect(rt, &fb).unwrap_or(16.0 / 9.0);
+            let fb_uv = cover_uv_top_left(fb_aspect, logical_w, logical_h);
+            push_styled_image(
+                cmds,
+                [0.0, 0.0, logical_w, logical_h],
+                fb_uv,
+                [1.0, 1.0, 1.0, 1.0],
+                fb,
+                Some(true),
+                None,
+                0.0,
+            );
         }
     }
 
@@ -451,39 +492,58 @@ pub(crate) fn draw_main_menu(
     let (main_alpha, quit_alpha) =
         compute_main_menu_opacities(&mm_cfg, pos, rt.main_menu.intro_skipped);
 
-    // 3. 左侧主按钮列：left=67.2 (3.5%), top=432.0 (40%), 字号 40px, 项间距 27px
-    let items: &[(&str, &str, HitAction)] = &[
-        ("mm_start", "START", HitAction::MainMenuStart),
-        ("mm_load", "LOAD", HitAction::MainMenuLoad),
-        ("mm_settings", "SETTINGS", HitAction::MainMenuSettings),
-        ("mm_about", "ABOUT", HitAction::MainMenuAbout),
-        ("mm_gallery", "GALLERY", HitAction::MainMenuGallery),
+    // 3. 左侧主按钮列：left=67.2 (3.5%), top=432.0 (40%), 字号 40px, 按钮高 44px, 项间距 27px (步距 71px)
+    let items: &[(&str, &str, HitAction, Option<MenuSpaceTab>)] = &[
+        ("mm_start", "START", HitAction::MainMenuStart, None),
+        (
+            "mm_load",
+            "LOAD",
+            HitAction::MainMenuLoad,
+            Some(MenuSpaceTab::Load),
+        ),
+        (
+            "mm_settings",
+            "SETTINGS",
+            HitAction::MainMenuSettings,
+            Some(MenuSpaceTab::Settings),
+        ),
+        (
+            "mm_about",
+            "ABOUT",
+            HitAction::MainMenuAbout,
+            Some(MenuSpaceTab::About),
+        ),
+        (
+            "mm_gallery",
+            "GALLERY",
+            HitAction::MainMenuGallery,
+            Some(MenuSpaceTab::Gallery),
+        ),
     ];
+
+    let menu_display_mode = state
+        .extended
+        .as_ref()
+        .map(|ext| ext.settings.menu_display_mode.as_str())
+        .unwrap_or(state.settings.menu_display_mode.as_str());
+    let is_windowed_menu_open = rt.menu_space.active_tab.is_some()
+        && menu_display_mode.eq_ignore_ascii_case("windowed");
 
     let btn_left = logical_w * 0.035; // 67.2
     let mut btn_y = logical_h * 0.40; // 432.0
-    let btn_h = 44.7;
+    let btn_h = 44.0;
     let btn_gap = 27.0;
 
     if main_alpha > 0.002 {
-        for (id, label, action) in items {
-            let ht = rt.hover_t(id);
+        for (id, label, action, tab_opt) in items {
+            let is_active_tab = is_windowed_menu_open
+                && tab_opt.is_some_and(|tab| rt.menu_space.active_tab == Some(tab));
+            let ht = if is_active_tab { 1.0 } else { rt.hover_t(id) };
             let glow_col = lerp_rgba(pal.menu_glow_default, pal.menu_glow_hover, ht);
-            let text_col = with_alpha(
-                lerp_rgba(pal.menu_text, [0.97, 0.91, 0.97, 1.0], ht * 0.45),
-                main_alpha,
-            );
+            let text_col = with_alpha(pal.menu_text, main_alpha);
             let shadows = [
-                TextShadowSpec::glow(
-                    with_alpha(glow_col, (0.92 + 0.08 * ht) * main_alpha),
-                    6.0,
-                    0.0,
-                ),
-                TextShadowSpec::glow(
-                    with_alpha(glow_col, (0.48 + 0.20 * ht) * main_alpha),
-                    9.5,
-                    0.0,
-                ),
+                TextShadowSpec::glow(with_alpha(glow_col, main_alpha), 6.0, 0.0),
+                TextShadowSpec::glow(with_alpha(glow_col, main_alpha), 6.0, 0.0),
             ];
             let draw_rect = [btn_left, btn_y, 380.0, btn_h];
             let metrics = push_pixel_text_styled(
@@ -528,9 +588,8 @@ pub(crate) fn draw_main_menu(
         let text_col = with_alpha(lerp_rgba(pal.quit_normal, pal.quit_hover, ht), quit_alpha);
         let glow_col = lerp_rgba(pal.brand_purple_loading, pal.menu_glow_hover, ht);
         let shadows = [
-            TextShadowSpec::glow(with_alpha(glow_col, 1.0 * quit_alpha), 6.0, 0.0),
-            TextShadowSpec::glow(with_alpha(glow_col, 0.90 * quit_alpha), 9.5, 0.0),
-            TextShadowSpec::glow(with_alpha(glow_col, 0.55 * quit_alpha), 13.5, 0.0),
+            TextShadowSpec::glow(with_alpha(glow_col, quit_alpha), 6.0, 0.0),
+            TextShadowSpec::glow(with_alpha(glow_col, quit_alpha), 6.0, 0.0),
         ];
         let quit_y = logical_h - logical_h * 0.06 - btn_h;
         let draw_rect = [btn_left, quit_y, 260.0, btn_h];

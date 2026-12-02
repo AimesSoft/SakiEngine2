@@ -749,16 +749,34 @@ fn visual_parity_p0_p1_p2_regressions() {
             } if p.contains("gui/scroll_bar.png")
         )));
 
+        // 画廊模式禁用 hover 与 save_hover.png；Load/Save 模式全 6 格（含空槽位）允许 hover 显示 save_hover.png
         state.screen = ActiveScreen::Gallery;
         rt.mouse_pos = [960.0, 420.0];
         let out_gal = rt.build_frame(&state, &PixelHostInput::default());
-        assert!(out_gal.commands.iter().any(|c| matches!(
-            c,
-            UiDrawCommand::StyledQuad {
-                texture: Some(TextureKey::Asset(p)),
-                ..
-            } if p.contains("gui/save/save_hover.png")
-        )));
+        assert!(
+            !out_gal.commands.iter().any(|c| matches!(
+                c,
+                UiDrawCommand::StyledQuad {
+                    texture: Some(TextureKey::Asset(p)),
+                    ..
+                } if p.contains("gui/save/save_hover.png")
+            )),
+            "画廊模式不得绘制 save_hover.png"
+        );
+
+        state.screen = ActiveScreen::Load;
+        rt.mouse_pos = [960.0, 420.0];
+        let out_load_empty = rt.build_frame(&state, &PixelHostInput::default());
+        assert!(
+            out_load_empty.commands.iter().any(|c| matches!(
+                c,
+                UiDrawCommand::StyledQuad {
+                    texture: Some(TextureKey::Asset(p)),
+                    ..
+                } if p.contains("gui/save/save_hover.png")
+            )),
+            "Load 模式空槽位 hover 应绘制 save_hover.png"
+        );
 
         state.screen = ActiveScreen::History;
         state.history = (0..30)
@@ -793,4 +811,981 @@ fn visual_parity_p0_p1_p2_regressions() {
             "LOG 滚动条底端 ({sb_bottom}) 必须位于返回按钮顶边 ({return_top}) 上方"
         );
     }
+}
+
+#[test]
+fn slider_quantize_dedup_guards_and_independent_sfx() {
+    use crate::pixel_ui::MenuSpaceTab;
+    use crate::pixel_ui::draw_helpers::HitAction;
+    use crate::pixel_ui::menu_space::quantize_slider_value;
+    use saki_vm::ConfirmModal;
+
+    // 1. 步进量化规则验证
+    assert_eq!(quantize_slider_value("crt_level", 4.6, 10), 5.0);
+    assert_eq!(quantize_slider_value("crt_animated_level", 9.7, 10), 10.0);
+    assert!((quantize_slider_value("music_volume", 0.52, 20) - 0.50).abs() < 1e-5);
+    assert!((quantize_slider_value("sound_volume", 0.53, 20) - 0.55).abs() < 1e-5);
+    assert!((quantize_slider_value("dialog_opacity", 0.734, 100) - 0.73).abs() < 1e-5);
+    assert_eq!(quantize_slider_value("text_cps", 52.0, 190), 50.0);
+    assert_eq!(quantize_slider_value("text_cps", 53.0, 190), 55.0);
+
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.screen = ActiveScreen::Settings;
+    state.extended = Some(ExtendedUiState::default());
+
+    let host = PixelHostInput::default();
+    let _ = rt.build_frame(&state, &host);
+    assert_eq!(rt.menu_space.active_tab, Some(MenuSpaceTab::Settings));
+
+    // 找到 crt_level 滑块热区（若不在首屏则直接定位 text_cps 或 dialog_opacity 滑块）
+    let slider_hit = rt
+        .hit_regions
+        .iter()
+        .find(|r| matches!(&r.action, HitAction::SettingsSlider { key, .. } if key == "dialog_opacity"))
+        .cloned()
+        .expect("设置页首屏应注册 dialog_opacity 滑块热区");
+    let track = match slider_hit.action {
+        HitAction::SettingsSlider { track_rect, .. } => track_rect,
+        _ => unreachable!(),
+    };
+
+    // 2. 按下后开始拖拽并记录 is_dragging_slider == true，同时独立更新 last_slider_sound_at
+    rt.clock = 1.0;
+    rt.last_hover_sound_at = 0.99; // 模拟刚播过 hover 音效
+    rt.pending_vm_commands.clear();
+    rt.pending_sounds.clear();
+    let start_x = track[0] + track[2] * 0.50;
+    let mid_y = track[1] + track[3] * 0.5;
+    rt.handle_pointer_down([start_x, mid_y], false, &state);
+    assert!(rt.is_dragging_slider());
+    assert_eq!(rt.pending_vm_commands.len(), 1);
+    assert_eq!(rt.pending_sounds, vec!["ui_adjust"]);
+    assert!((rt.last_slider_sound_at - 1.0).abs() < 1e-5);
+    assert!((rt.last_hover_sound_at - 0.99).abs() < 1e-5);
+
+    // 3. 在同一量化步进内微小移动：既不重复推 VM 命令，也不播放音效
+    rt.pending_vm_commands.clear();
+    rt.pending_sounds.clear();
+    rt.clock = 1.2;
+    rt.handle_pointer_move([start_x + 0.1, mid_y], &state);
+    assert!(rt.pending_vm_commands.is_empty());
+    assert!(rt.pending_sounds.is_empty());
+
+    // 4. 跨步进移动但未到 0.09s 节流窗：推命令但不播音效；到 0.09s 后播音效（且不受 hover 音效时间戳干扰）
+    rt.clock = 1.05;
+    rt.handle_pointer_move([track[0] + track[2] * 0.60, mid_y], &state);
+    assert_eq!(rt.pending_vm_commands.len(), 1);
+    assert!(rt.pending_sounds.is_empty());
+
+    rt.pending_vm_commands.clear();
+    rt.clock = 1.12;
+    rt.last_hover_sound_at = 1.11;
+    rt.handle_pointer_move([track[0] + track[2] * 0.70, mid_y], &state);
+    assert_eq!(rt.pending_vm_commands.len(), 1);
+    assert_eq!(rt.pending_sounds, vec!["ui_adjust"]);
+
+    // 5. 强状态守卫：!mouse_down 立即终止拖拽
+    rt.pending_vm_commands.clear();
+    rt.mouse_down = false;
+    rt.handle_pointer_move([track[0] + track[2] * 0.80, mid_y], &state);
+    assert!(!rt.is_dragging_slider());
+    assert!(rt.pending_vm_commands.is_empty());
+
+    // 6. 强状态守卫：离开 Settings Tab / VM 确认弹窗时立即终止拖拽
+    rt.handle_pointer_down([start_x, mid_y], false, &state);
+    assert!(rt.is_dragging_slider());
+    rt.menu_space.active_tab = Some(MenuSpaceTab::Load);
+    rt.pending_vm_commands.clear();
+    rt.handle_pointer_move([track[0] + track[2] * 0.85, mid_y], &state);
+    assert!(!rt.is_dragging_slider());
+    assert!(rt.pending_vm_commands.is_empty());
+
+    rt.menu_space.active_tab = Some(MenuSpaceTab::Settings);
+    rt.handle_pointer_down([start_x, mid_y], false, &state);
+    assert!(rt.is_dragging_slider());
+    state.confirm = Some(ConfirmModal {
+        message: "测试弹窗".into(),
+        confirm_action: "return_to_title".into(),
+    });
+    rt.pending_vm_commands.clear();
+    rt.handle_pointer_move([track[0] + track[2] * 0.90, mid_y], &state);
+    assert!(!rt.is_dragging_slider());
+    assert!(rt.pending_vm_commands.is_empty());
+    state.confirm = None;
+
+    // 7. 非松手退出路径（Esc / 右键 / cancel_all_drags / handle_close_requested）均清空拖拽态
+    rt.handle_pointer_down([start_x, mid_y], false, &state);
+    assert!(rt.is_dragging_slider());
+    rt.cancel_all_drags();
+    assert!(!rt.is_dragging_slider());
+    assert!(!rt.mouse_down);
+
+    rt.handle_pointer_down([start_x, mid_y], false, &state);
+    assert!(rt.is_dragging_slider());
+    rt.handle_key_down("Escape", false, &state, false);
+    assert!(!rt.is_dragging_slider());
+    rt.glitch.active = false;
+    rt.glitch.pending_action = None;
+
+    rt.handle_pointer_down([start_x, mid_y], false, &state);
+    assert!(rt.is_dragging_slider());
+    rt.handle_pointer_down([start_x, mid_y], true, &state);
+    assert!(!rt.is_dragging_slider());
+    rt.glitch.active = false;
+    rt.glitch.pending_action = None;
+
+    rt.handle_pointer_down([start_x, mid_y], false, &state);
+    assert!(rt.is_dragging_slider());
+    rt.handle_close_requested(&state);
+    assert!(!rt.is_dragging_slider());
+    rt.overlays.confirm_dialog = None;
+
+    // 8. 局内开设置页时双击不得被底层对话框滚动条误吞
+    rt.dialogue.scrollbar_track_rect = [500.0, 500.0, 40.0, 120.0];
+    rt.dialogue.max_scroll = 200.0;
+    rt.dialogue.scroll_offset = 0.0;
+    rt.menu_space.active_tab = Some(MenuSpaceTab::Settings);
+    rt.handle_double_click([520.0, 550.0], &state);
+    assert_eq!(rt.dialogue.scroll_offset, 0.0);
+}
+
+#[test]
+fn topbar_double_click_maximizes_only_on_drag_area_and_icon_matches_state() {
+    use crate::pixel_ui::draw_helpers::HitAction;
+    use saki_renderer::TextureKey;
+
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::MainMenu;
+    state.settings.fullscreen = false;
+
+    // 1. 普通窗口态显示 fullscreen.png；最大化态显示 windows.png
+    let host_win = PixelHostInput {
+        is_fullscreen: false,
+        is_maximized: false,
+        ..Default::default()
+    };
+    let out_win = rt.build_frame(&state, &host_win);
+    assert!(out_win.top_bar_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::StyledQuad {
+            texture: Some(TextureKey::Asset(p)),
+            ..
+        } if p.contains("gui/windows/fullscreen.png")
+    )));
+    assert!(!out_win.top_bar_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::StyledQuad {
+            texture: Some(TextureKey::Asset(p)),
+            ..
+        } if p.contains("gui/windows/windows.png")
+    )));
+
+    let host_max = PixelHostInput {
+        is_fullscreen: false,
+        is_maximized: true,
+        ..Default::default()
+    };
+    let out_max = rt.build_frame(&state, &host_max);
+    assert!(out_max.top_bar_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::StyledQuad {
+            texture: Some(TextureKey::Asset(p)),
+            ..
+        } if p.contains("gui/windows/windows.png")
+    )));
+
+    // 2. 顶栏空白区域双击发射 ToggleMaximizeWindow（绝不发射 ToggleFullscreen）
+    let _ = rt.build_frame(&state, &host_win);
+    rt.pending_host_actions.clear();
+    rt.handle_double_click([640.0, -16.0], &state);
+    assert_eq!(
+        rt.pending_host_actions,
+        vec![PixelHostAction::ToggleMaximizeWindow]
+    );
+
+    // 3. 右上角三颗按钮与顶部缩放边缘双击均不得发射 ToggleMaximizeWindow 或 ToggleFullscreen
+    for action in [
+        HitAction::TopBarMinimize,
+        HitAction::TopBarToggleFullscreen,
+        HitAction::TopBarClose,
+    ] {
+        let r = rt
+            .hit_regions
+            .iter()
+            .find(|h| h.action == action)
+            .expect("顶栏控制按钮应已注册")
+            .rect;
+        rt.pending_host_actions.clear();
+        rt.handle_double_click([r[0] + r[2] * 0.5, r[1] + r[3] * 0.5], &state);
+        assert!(
+            rt.pending_host_actions.is_empty(),
+            "双击按钮 {:?} 不应发射顶栏最大化或全屏动作，实际: {:?}",
+            action,
+            rt.pending_host_actions
+        );
+    }
+
+    let north_edge = rt
+        .hit_regions
+        .iter()
+        .find(|h| h.id == "win_resize_n")
+        .expect("应注册顶部缩放边缘")
+        .rect;
+    rt.pending_host_actions.clear();
+    rt.handle_double_click(
+        [north_edge[0] + 100.0, north_edge[1] + 1.0],
+        &state,
+    );
+    assert!(
+        rt.pending_host_actions.is_empty(),
+        "双击顶部 8 向缩放边缘不应触发最大化"
+    );
+
+    // 4. 全屏态顶栏空白区双击不触发 ToggleMaximizeWindow
+    state.settings.fullscreen = true;
+    rt.pending_host_actions.clear();
+    rt.handle_double_click([640.0, -16.0], &state);
+    assert!(rt.pending_host_actions.is_empty());
+}
+
+#[test]
+fn gaussian_energy_conserving_text_shadows_and_ui_parity() {
+    use crate::pixel_ui::draw_helpers::{TextShadowSpec, palette, push_pixel_text_styled};
+    use crate::pixel_ui::menu_space::{pagination_item_alphas, save_slot_date_style};
+    use saki_renderer::PREBLURRED_GLYPH_BLUR;
+    use saki_vm::{FullscreenTextState, HistoryEntry};
+
+    // 1. 存档日期透明度与单层柔和黑影参数严格对齐
+    let (a0, s0) = save_slot_date_style(0.0);
+    assert!((a0 - 0.5).abs() < 1e-5);
+    assert!((s0.color[3] - (0xAA as f32 / 255.0) * 0.5).abs() < 1e-5);
+    assert_eq!(s0.blur, 4.0);
+    assert_eq!(s0.spread, 0.0);
+    assert_eq!(s0.offset, [0.0, 0.0]);
+
+    let (a1, s1) = save_slot_date_style(1.0);
+    assert!((a1 - 1.0).abs() < 1e-5);
+    assert!((s1.color[3] - (0xAA as f32 / 255.0)).abs() < 1e-5);
+
+    // 2. 分页条禁用/常态/选中透明度严格对齐原版（禁用 0.35/0.35，常态 0.50/1.0，选中 1.0/1.0）
+    assert_eq!(pagination_item_alphas(false, 0.0), (0.35, 0.35));
+    assert_eq!(pagination_item_alphas(false, 1.0), (0.35, 0.35));
+    assert_eq!(pagination_item_alphas(true, 0.0), (0.50, 1.0));
+    assert_eq!(pagination_item_alphas(true, 1.0), (1.0, 1.0));
+
+    // 3. 2× Shadow(#9A16BB, blur=6.0) 对 32px 文本仅发射 2 条阴影 GlyphRun（每字形 1 个真高斯 Quad，而非 16 个假环）
+    //    且实测真实高斯图集字形双层叠加中心有效覆盖度落在清晰可读区间（35%–75%）
+    {
+        let mut engine = TextEngine::new();
+        let _ = engine.take_uploads();
+        let mut cmds = Vec::new();
+        let shadows = [
+            TextShadowSpec::glow(palette::MENU_GLOW_DEFAULT, 6.0, 0.0),
+            TextShadowSpec::glow(palette::MENU_GLOW_DEFAULT, 6.0, 0.0),
+        ];
+        push_pixel_text_styled(
+            &mut cmds,
+            &mut engine,
+            "LOAD",
+            [0.0, 0.0, 260.0, 60.0],
+            "PixelUI",
+            32.0,
+            400,
+            1.0,
+            1.2,
+            "left",
+            palette::MENU_TEXT,
+            &shadows,
+            false,
+            true,
+            [1.0, 1.0],
+            Some("en-US"),
+        );
+        let runs: Vec<&[saki_renderer::GlyphQuad]> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.as_slice()),
+                _ => None,
+            })
+            .collect();
+        // 2 条阴影 GlyphRun + 1 条锐利前景 GlyphRun = 3
+        assert_eq!(runs.len(), 3, "2 层模糊阴影 + 1 层前景应恰好发射 3 条 GlyphRun");
+        let fg_len = runs[2].len();
+        assert_eq!(fg_len, 4, "LOAD 应包含 4 个前景字形");
+        for shadow_idx in 0..2 {
+            assert_eq!(
+                runs[shadow_idx].len(),
+                fg_len,
+                "每条高斯模糊阴影每字形仅允许发 1 个 Quad（严禁 RING8 多圈拷贝）"
+            );
+            for (sg, fg) in runs[shadow_idx].iter().zip(runs[2].iter()) {
+                assert_eq!(sg.blur, PREBLURRED_GLYPH_BLUR);
+                assert_eq!(sg.color, palette::MENU_GLOW_DEFAULT);
+                // 模糊字形包围盒必须比前景字形四边对称外扩
+                assert!(sg.rect[2] > fg.rect[2] + 8.0);
+                assert!(sg.rect[3] > fg.rect[3] + 8.0);
+            }
+        }
+        assert!(runs[2].iter().all(|g| g.blur == 0.0));
+
+        // 检视实际上传到字形图集的真二维高斯模糊字形：验证双层叠加峰值覆盖度落在 35%–75% 且边缘归零
+        let uploads = engine.take_uploads();
+        // 4 个唯一字符（L/O/A/D），每个字符 1 份模糊图 + 1 份前景图（2 条相同 blur 阴影共享同一缓存键！）
+        assert_eq!(
+            uploads.len(),
+            8,
+            "2 条相同 blur 阴影应 100% 命中同一字形缓存键，总上传数应为 4 模糊 + 4 锐利 = 8"
+        );
+        // 前 4 次上传是 4 个高斯模糊阴影字形（带有 1px 透明白保护边）
+        for up in &uploads[..4] {
+            let max_a = up.rgba.chunks_exact(4).map(|px| px[3]).max().unwrap_or(0) as f32 / 255.0;
+            let two_layer_cov = 1.0 - (1.0 - max_a).powi(2);
+            assert!(
+                two_layer_cov >= 0.35 && two_layer_cov <= 0.78,
+                "32px 字形双层 blur=6 真实高斯叠加峰值覆盖度应清晰可读（35%–78%），实际 {:.1}% (单层 {:.1}%)",
+                two_layer_cov * 100.0,
+                max_a * 100.0
+            );
+            // 验证 1px 保护边全透明，防止双线性采样串色
+            for x in 0..up.w as usize {
+                assert_eq!(up.rgba[x * 4 + 3], 0, "顶保护边必须全透明");
+                assert_eq!(
+                    up.rgba[((up.h as usize - 1) * up.w as usize + x) * 4 + 3],
+                    0,
+                    "底保护边必须全透明"
+                );
+            }
+        }
+    }
+
+    // 4. 全色域（黑 / 深紫 / 蓝紫 / 亮白）完全统一透传颜色与真高斯掩码，零 luma 特判
+    {
+        let mut engine = TextEngine::new();
+        let sample_colors = [
+            ("black", [0.0, 0.0, 0.0, 1.0]),
+            ("deep_purple", palette::MENU_GLOW_DEFAULT),
+            ("blue_purple", palette::LOG_PROTAG_GLOW),
+            ("bright_white", [0.996, 0.937, 0.996, 1.0]),
+        ];
+        let mut ref_uvs: Option<Vec<[f32; 4]>> = None;
+        for (name, col) in sample_colors {
+            let mut cmds = Vec::new();
+            let sh = TextShadowSpec::glow(col, 6.0, 0.0);
+            push_pixel_text_styled(
+                &mut cmds,
+                &mut engine,
+                "LOAD",
+                [0.0, 0.0, 260.0, 60.0],
+                "PixelUI",
+                40.0,
+                400,
+                1.0,
+                1.2,
+                "left",
+                [1.0, 1.0, 1.0, 1.0],
+                &[sh],
+                false,
+                true,
+                [1.0, 1.0],
+                Some("en-US"),
+            );
+            let shadow_run = match &cmds[0] {
+                UiDrawCommand::GlyphRun { glyphs } => glyphs,
+                other => panic!("{name} 首条指令应为阴影 GlyphRun，实际 {other:?}"),
+            };
+            assert_eq!(shadow_run.len(), 4);
+            assert!(shadow_run.iter().all(|g| g.color == col && g.blur == PREBLURRED_GLYPH_BLUR));
+            let uvs: Vec<[f32; 4]> = shadow_run.iter().map(|g| g.uv).collect();
+            if let Some(ref expected) = ref_uvs {
+                assert_eq!(&uvs, expected, "{name} 全色域应 100% 复用同一真高斯字形图集 UV");
+            } else {
+                ref_uvs = Some(uvs);
+            }
+        }
+    }
+
+    // 5. 存档日期常态黑影（24px w100 细体, blur=4.0, alpha=0.333）：1 条阴影 GlyphRun 且峰值黑度极柔和（8%–22%）
+    {
+        let mut engine = TextEngine::new();
+        let _ = engine.take_uploads();
+        let mut cmds = Vec::new();
+        push_pixel_text_styled(
+            &mut cmds,
+            &mut engine,
+            "2026/04/06",
+            [0.0, 0.0, 300.0, 40.0],
+            "Helvetica Neue, Segoe UI, PingFang SC, Microsoft YaHei, Arial, sans-serif",
+            24.0,
+            100,
+            1.0,
+            0.0,
+            "left",
+            [0.9, 0.82, 0.9, a0],
+            &[s0],
+            false,
+            true,
+            [1.0, 1.0],
+            Some("en-US"),
+        );
+        let runs: Vec<&[saki_renderer::GlyphQuad]> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(runs.len(), 2, "存档日期应为 1 条阴影 GlyphRun + 1 条前景 GlyphRun");
+        assert_eq!(runs[0].len(), runs[1].len());
+        assert!(runs[0].iter().all(|g| g.blur == PREBLURRED_GLYPH_BLUR));
+        let uploads = engine.take_uploads();
+        // 唯一字符 '2','0','6','/','4' 共 5 个：前 5 次上传是高斯模糊阴影，后 5 次是锐利前景
+        assert_eq!(uploads.len(), 10, "2026/04/06 含 5 个唯一字符，应上传 5 模糊 + 5 锐利");
+        let blur_uploads = &uploads[..5];
+        let mut max_eff_blackness = 0.0f32;
+        for up in blur_uploads {
+            let mask_peak = up.rgba.chunks_exact(4).map(|px| px[3]).max().unwrap_or(0) as f32 / 255.0;
+            let eff_blackness = s0.color[3] * mask_peak;
+            max_eff_blackness = max_eff_blackness.max(eff_blackness);
+            assert!(
+                eff_blackness > 0.015 && eff_blackness <= 0.22,
+                "存档日期常态黑影单字峰值黑度应柔和且无死黑描边，实际 {:.1}% (shadow_a={:.3}, mask_peak={:.3})",
+                eff_blackness * 100.0,
+                s0.color[3],
+                mask_peak
+            );
+        }
+        assert!(
+            max_eff_blackness >= 0.03 && max_eff_blackness <= 0.22,
+            "存档日期常态黑影整串峰值黑度应落在柔和区间（3%–22%，w100 细体约 4%–14%），实际 {:.1}%",
+            max_eff_blackness * 100.0
+        );
+        // 悬停态 shadow_alpha 翻倍（0.667）：仍保持柔和透明黑影（6%–44%），彻底无死黑描边
+        let hover_eff_blackness = max_eff_blackness * (s1.color[3] / s0.color[3]);
+        assert!(
+            hover_eff_blackness >= 0.06 && hover_eff_blackness <= 0.44,
+            "存档日期悬停黑影峰值黑度应柔和，实际 {:.1}%",
+            hover_eff_blackness * 100.0
+        );
+    }
+
+    // 6. 硬描边（blur=0, spread>0）与锐利单偏移投影（blur=0, spread=0）保持原有清晰行为
+    {
+        let mut engine = TextEngine::new();
+        let mut outline_cmds = Vec::new();
+        push_pixel_text_styled(
+            &mut outline_cmds,
+            &mut engine,
+            "A",
+            [0.0, 0.0, 80.0, 40.0],
+            "PixelUI",
+            36.0,
+            400,
+            1.0,
+            0.0,
+            "left",
+            [1.0; 4],
+            &[TextShadowSpec::outline(palette::CHOICE_OUTLINE, 0.7)],
+            false,
+            true,
+            [1.0, 1.0],
+            Some("en-US"),
+        );
+        let outline_quads: Vec<_> = outline_cmds
+            .iter()
+            .flat_map(|c| match c {
+                UiDrawCommand::GlyphRun { glyphs } => glyphs.as_slice(),
+                _ => &[],
+            })
+            .collect();
+        // 4 方向描边 + 1 前景 = 5
+        assert_eq!(outline_quads.len(), 5);
+        assert!(outline_quads.iter().all(|g| g.blur == 0.0));
+
+        let mut drop_cmds = Vec::new();
+        push_pixel_text_styled(
+            &mut drop_cmds,
+            &mut engine,
+            "A",
+            [0.0, 0.0, 80.0, 40.0],
+            "PixelUI",
+            12.0,
+            700,
+            1.0,
+            0.0,
+            "left",
+            [1.0, 0.0, 1.0, 1.0],
+            &[TextShadowSpec::drop([1.0, 1.0, 1.0, 0.8], [0.5, 0.5], 0.0)],
+            false,
+            true,
+            [1.0, 1.0],
+            Some("en-US"),
+        );
+        let drop_quads: Vec<_> = drop_cmds
+            .iter()
+            .flat_map(|c| match c {
+                UiDrawCommand::GlyphRun { glyphs } => glyphs.as_slice(),
+                _ => &[],
+            })
+            .collect();
+        // 1 锐利偏移投影 + 1 前景 = 2
+        assert_eq!(drop_quads.len(), 2);
+        assert!(drop_quads.iter().all(|g| g.blur == 0.0));
+        assert!((drop_quads[0].color[3] - 0.8).abs() < 1e-5);
+    }
+
+    // 7. LOG 正文无阴影且常态前景 alpha = 0.50
+    {
+        let cfg = sample_project_config();
+        let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), cfg);
+        rt.dismiss_loading_for_test();
+        let mut state = UiState::default();
+        state.in_game = true;
+        state.screen = ActiveScreen::History;
+        state.history = vec![
+            HistoryEntry {
+                index: 0,
+                speaker: String::new(),
+                text: "这是一条未选中的历史正文".into(),
+                voice: None,
+                can_jump: false,
+                time_label: String::new(),
+            },
+            HistoryEntry {
+                index: 1,
+                speaker: String::new(),
+                text: "这是一条默认选中的最新历史正文".into(),
+                voice: None,
+                can_jump: false,
+                time_label: String::new(),
+            },
+        ];
+        // 鼠标放在屏幕外避免悬停激活第 0 条
+        rt.mouse_pos = [0.0, 0.0];
+        let out = rt.build_frame(&state, &PixelHostInput::default());
+        // 找到位于裁剪区内的两个正文 GlyphRun（最后两个 GlyphRun，标题在它们之前）
+        let glyph_runs: Vec<&[saki_renderer::GlyphQuad]> = out
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert!(glyph_runs.len() >= 3, "LOG 页面应包含大标题与两条正文 GlyphRun");
+        let body_run_inactive = glyph_runs[glyph_runs.len() - 2];
+        let body_run_active = glyph_runs[glyph_runs.len() - 1];
+        assert!(
+            body_run_inactive.iter().all(|g| g.blur == 0.0),
+            "LOG 未选中正文不得包含任何阴影字形"
+        );
+        assert!(
+            body_run_active.iter().all(|g| g.blur == 0.0),
+            "LOG 选中正文不得包含任何阴影字形"
+        );
+        assert!(
+            (body_run_inactive[0].color[3] - 0.50).abs() < 1e-4,
+            "LOG 未选中正文前景透明度应严格为 0.50，实际 {}",
+            body_run_inactive[0].color[3]
+        );
+        assert!(
+            (body_run_active[0].color[3] - 1.0).abs() < 1e-4,
+            "LOG 选中正文前景透明度应为 1.0，实际 {}",
+            body_run_active[0].color[3]
+        );
+    }
+
+    // 8. fullscreen_text 非 plain 演出走真二维高斯阴影字形（1 Quad/字形，blur == PREBLURRED_GLYPH_BLUR）
+    {
+        let cfg = sample_project_config();
+        let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), cfg);
+        rt.dismiss_loading_for_test();
+        let mut state = UiState::default();
+        state.in_game = true;
+        state.screen = ActiveScreen::Dialogue;
+        state.extended = Some(ExtendedUiState {
+            fullscreen_text: Some(FullscreenTextState {
+                text: "全屏演出测试".into(),
+                plain: false,
+                elapsed: 1.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let out = rt.build_frame(&state, &PixelHostInput::default());
+        let mut shadow_quads = 0usize;
+        let mut fg_quads = 0usize;
+        for cmd in &out.commands {
+            if let UiDrawCommand::GlyphRun { glyphs } = cmd {
+                for g in glyphs {
+                    assert!(
+                        g.blur <= 0.01,
+                        "fullscreen_text 阴影不得使用旧 9-tap 伪模糊，实际 blur={}",
+                        g.blur
+                    );
+                    if g.blur == PREBLURRED_GLYPH_BLUR {
+                        shadow_quads += 1;
+                    } else if g.blur == 0.0 {
+                        fg_quads += 1;
+                    }
+                }
+            }
+        }
+        assert!(shadow_quads >= 6, "非 plain 全屏演出应发射真二维高斯阴影字形");
+        assert_eq!(shadow_quads, 6, "全屏 6 字应恰好发射 6 个真高斯阴影 Quad");
+        assert!(fg_quads >= 6);
+    }
+
+    // 8. 非 Retina 1× 小窗口（pixel_scale < 1.0）：layout 与 measure 保持一致且字号不被放大 1.5 倍
+    {
+        let mut eng = TextEngine::new();
+        let (q_full, m_full) = eng.layout_pixel_text(
+            "SAVE 2026",
+            [0.0, 0.0, 400.0, 60.0],
+            "PixelUI",
+            32.0,
+            400,
+            1.0,
+            0.0,
+            "left",
+            [1.0; 4],
+            true,
+            true,
+            [1.0, 1.0],
+            Some("en-US"),
+        );
+        let scale_720 = [1280.0 / 1920.0, 720.0 / 1080.0];
+        let (q_720, m_720) = eng.layout_pixel_text(
+            "SAVE 2026",
+            [0.0, 0.0, 400.0, 60.0],
+            "PixelUI",
+            32.0,
+            400,
+            1.0,
+            0.0,
+            "left",
+            [1.0; 4],
+            true,
+            true,
+            scale_720,
+            Some("en-US"),
+        );
+        let m_wrap_720 = eng.measure_pixel_text_wrapped(
+            "SAVE 2026",
+            400.0,
+            "PixelUI",
+            32.0,
+            400,
+            1.0,
+            0.0,
+            scale_720,
+            Some("en-US"),
+        );
+        assert!(!q_full.is_empty() && !q_720.is_empty());
+        assert!(
+            (m_720.max_line_width - m_wrap_720.max_line_width).abs() < 1.0,
+            "720p 下 layout 与 measure 宽度应一致: {} vs {}",
+            m_720.max_line_width,
+            m_wrap_720.max_line_width
+        );
+        assert!(
+            (m_720.max_line_width - m_full.max_line_width).abs() < m_full.max_line_width * 0.15,
+            "720p 下逻辑字宽不得被 1.0 下限错误放大 1.5x: 720p={} vs 1080p={}",
+            m_720.max_line_width,
+            m_full.max_line_width
+        );
+    }
+}
+
+#[test]
+fn dynamic_logical_canvas_zero_stretch_across_aspect_ratios() {
+    use crate::pixel_ui::draw_helpers::{cover_uv_centered, cover_uv_top_left};
+    use crate::pixel_ui::stage_dialogue::compute_dialogue_grid_scale;
+    use saki_renderer::TextureKey;
+
+    let mut raw_cfg = (*sample_project_config()).clone();
+    raw_cfg.pixel_ui.main_menu.first_frame_image =
+        Some("Assets/gui/main_bg_first_frame.png".into());
+    let cfg = Arc::new(raw_cfg);
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), cfg.clone());
+
+    // 1. 基准画布与 set_runtime_logical_size 过滤非法值校验
+    assert_eq!(rt.base_logical_size(), (1920.0, 1080.0));
+    assert_eq!(rt.logical_size(), (1920.0, 1080.0));
+    rt.set_runtime_logical_size(0.0, 1080.0);
+    rt.set_runtime_logical_size(f32::NAN, 1080.0);
+    rt.set_runtime_logical_size(1920.0, -50.0);
+    assert_eq!(rt.logical_size(), (1920.0, 1080.0));
+
+    // 2. 1920×1080 下 DialogueLayout1080p::for_canvas 必须与 STANDARD 逐像素完全一致
+    let std_from_canvas = DialogueLayout1080p::for_canvas(1920.0, 1080.0);
+    assert_eq!(std_from_canvas, DialogueLayout1080p::STANDARD);
+
+    // 3. 覆盖 5 种典型屏幕比例：16:9 / 16:10 / 5:4 / MacBook 刘海屏 / 21:9 超宽屏
+    let cases: &[(&str, f32, f32, f32)] = &[
+        ("16:9", 1920.0, 1080.0, 6.0),
+        ("16:10", 1728.0, 1080.0, 5.4),
+        ("5:4", 1350.0, 1080.0, 4.21875),
+        ("macbook_notch", 1663.0, 1080.0, 1663.0 / 320.0),
+        ("21:9", 2560.0, 1080.0, 6.0),
+    ];
+
+    let assert_rect_in_bounds = |name: &str, case: &str, r: [f32; 4], lw: f32, lh: f32| {
+        assert!(
+            r[2] > 0.0 && r[3] > 0.0,
+            "{case}/{name}: 宽高必须为正: {r:?}"
+        );
+        assert!(
+            r[0] >= -0.05 && r[1] >= -0.05 && r[0] + r[2] <= lw + 0.05 && r[1] + r[3] <= lh + 0.05,
+            "{case}/{name}: 矩形越界 {r:?} (canvas={lw}x{lh})"
+        );
+    };
+
+    for &(label, lw, lh, expect_grid_scale) in cases {
+        rt.set_runtime_logical_size(lw, lh);
+        assert_eq!(rt.logical_size(), (lw, lh));
+        assert_eq!(rt.base_logical_size(), (1920.0, 1080.0));
+
+        // 3.1 对话框动态网格缩放与全部 18+ 元素零拉伸、零越界校验
+        let gs = compute_dialogue_grid_scale(lw, lh);
+        assert!(
+            (gs - expect_grid_scale).abs() < 1e-4,
+            "{label}: grid_scale={gs} != {expect_grid_scale}"
+        );
+        let l = DialogueLayout1080p::for_canvas(lw, lh);
+        let all_rects: &[(&str, [f32; 4], f32, f32)] = &[
+            ("background", l.background, 195.0, 50.0),
+            ("avatar", l.avatar, 47.0, 50.0),
+            ("line", l.line, 300.0, 50.0),
+            ("text_viewport_ordinary", l.text_viewport_ordinary, 187.0, 30.45),
+            ("text_viewport_authored", l.text_viewport_authored, 187.0, 37.0),
+            ("namebox", l.namebox, 47.0, 8.0),
+            ("read_tag", l.read_tag, 16.0, 8.0),
+            ("auto", l.auto, 13.0, 21.0),
+            ("skip", l.skip, 13.0, 21.0),
+            ("pause", l.pause, 27.0, 20.0),
+            ("lock", l.lock, 13.0, 7.0),
+            ("other", l.other, 13.0, 7.0),
+            ("dontsee", l.dontsee, 9.0, 7.0),
+            ("quicksave", l.quicksave, 11.0, 11.0),
+            ("quickload", l.quickload, 11.0, 11.0),
+            ("save", l.save, 12.0, 11.0),
+            ("load", l.load, 12.0, 11.0),
+            ("settings", l.settings, 12.0, 12.0),
+            ("hidden_line", l.hidden_line, 287.0, 1.0),
+            ("hidden_toggle", l.hidden_toggle, 9.0, 7.0),
+        ];
+        for &(elem, rect, gw, gh) in all_rects {
+            assert_rect_in_bounds(elem, label, rect, lw, lh);
+            let actual_aspect = rect[2] / rect[3];
+            let design_aspect = gw / gh;
+            assert!(
+                (actual_aspect - design_aspect).abs() < 1e-3,
+                "{label}/{elem}: 纵横比发生拉伸 actual={actual_aspect} vs design={design_aspect}"
+            );
+        }
+        // 超宽屏对话框水平居中
+        if lw > 1920.0 {
+            let line_center = l.line[0] + l.line[2] * 0.5;
+            assert!(
+                (line_center - lw * 0.5).abs() < 0.05,
+                "{label}: 对话框应水平居中 line_center={line_center}, lw/2={}",
+                lw * 0.5
+            );
+        }
+
+        // 3.2 25.5:9 画中画舞台框居中、合法边界与精确纵横比
+        let (stage, _u_scale) = compute_stage_frame_rect(lw, lh, true);
+        assert_rect_in_bounds("stage_frame", label, stage, lw, lh);
+        let stage_aspect = stage[2] / stage[3];
+        assert!(
+            (stage_aspect - 25.5 / 9.0).abs() < 1e-3,
+            "{label}: 舞台纵横比应为 25.5:9，实测={stage_aspect}"
+        );
+        let stage_cx = stage[0] + stage[2] * 0.5;
+        assert!(
+            (stage_cx - lw * 0.5).abs() < 0.1,
+            "{label}: 舞台框应水平居中 cx={stage_cx} vs {}",
+            lw * 0.5
+        );
+
+        // 3.3 Cover UV 零拉伸校验（居中加载背景 + 左上主菜单首帧垫图）
+        let src_aspect = 16.0 / 9.0;
+        let dst_aspect = lw / lh;
+        let uv_c = cover_uv_centered(src_aspect, lw, lh);
+        let uv_tl = cover_uv_top_left(src_aspect, lw, lh);
+        for (tag, uv) in [("centered", uv_c), ("top_left", uv_tl)] {
+            assert!(
+                uv[0] >= -1e-5 && uv[1] >= -1e-5 && uv[2] <= 1.0 + 1e-5 && uv[3] <= 1.0 + 1e-5,
+                "{label}/{tag}: UV 越界 {uv:?}"
+            );
+            let du = uv[2] - uv[0];
+            let dv = uv[3] - uv[1];
+            let sampled_aspect = (du / dv) * src_aspect;
+            assert!(
+                (sampled_aspect - dst_aspect).abs() < 1e-3,
+                "{label}/{tag}: Cover UV 存在拉伸 sampled={sampled_aspect} vs dst={dst_aspect}"
+            );
+        }
+        assert!((uv_c[0] + uv_c[2] - 1.0).abs() < 1e-5 && (uv_c[1] + uv_c[3] - 1.0).abs() < 1e-5);
+        assert_eq!(uv_tl[0], 0.0);
+        assert_eq!(uv_tl[1], 0.0);
+
+        // 3.4 实际走一遍 build_frame：菜单窗口自动重算居中且在边界内，加载背景与首帧垫图均使用正确 Cover UV
+        let mut state = UiState::default();
+        state.screen = ActiveScreen::Settings;
+        state.settings.menu_display_mode = "windowed".into();
+        let host = PixelHostInput {
+            dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        rt.start_loading(LoadingKind::Startup);
+        let out_load = rt.build_frame(&state, &host);
+        assert_rect_in_bounds("menu_window", label, rt.menu_space.window_rect, lw, lh);
+        let load_bg_uv = out_load.commands.iter().find_map(|c| match c {
+            UiDrawCommand::StyledQuad {
+                uv,
+                texture: Some(TextureKey::Asset(p)),
+                ..
+            } if p.ends_with("loading_background.png") => Some(*uv),
+            _ => None,
+        });
+        assert_eq!(
+            load_bg_uv,
+            Some(uv_c),
+            "{label}: 加载页背景图应使用居中 BoxFit.cover UV"
+        );
+
+        // 主菜单双击跳过触发首帧垫图，校验 Alignment.topLeft Cover UV
+        rt.dismiss_loading_for_test();
+        state.screen = ActiveScreen::MainMenu;
+        state.in_game = false;
+        rt.main_menu.show_first_frame_fallback = true;
+        let out_mm = rt.build_frame(&state, &host);
+        let fb_uv = out_mm.commands.iter().find_map(|c| match c {
+            UiDrawCommand::StyledQuad {
+                uv,
+                texture: Some(TextureKey::Asset(p)),
+                ..
+            } if p.ends_with("main_bg_first_frame.png") => Some(*uv),
+            _ => None,
+        });
+        assert_eq!(
+            fb_uv,
+            Some(uv_tl),
+            "{label}: 主菜单首帧垫图应使用 Alignment.topLeft BoxFit.cover UV"
+        );
+    }
+}
+
+#[test]
+fn fps_overlay_uses_real_frame_interval_at_10fps_and_120fps() {
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.extended = Some(ExtendedUiState {
+        settings: saki_vm::ExtendedSettingsState {
+            show_fps_overlay: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // 1. 10 FPS（真实墙钟间隔 0.1s，即便 sim_dt 被钳制为 0.05s 也必须准确报 10.0 而非 20.0）
+    let mut rt_10 = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt_10.dismiss_loading_for_test();
+    let host_10 = PixelHostInput {
+        dt: 0.05,
+        frame_interval_secs: 0.1,
+        fps: 20.0,
+        ..Default::default()
+    };
+    for _ in 0..9 {
+        let _ = rt_10.build_frame(&state, &host_10);
+    }
+    assert_eq!(rt_10.overlays.fps_display, None);
+    // 插入一帧 > 2.0s 的休眠/后台异常间隔，必须被过滤而不拉歪均值
+    let host_spike = PixelHostInput {
+        dt: 0.15,
+        frame_interval_secs: 3.5,
+        fps: 10.0,
+        ..Default::default()
+    };
+    let _ = rt_10.build_frame(&state, &host_spike);
+    assert_eq!(rt_10.overlays.fps_display, None);
+    // 第 10 帧有效采样使窗口总耗时达到 1.0s，准确刷新为 10.0 FPS
+    let _ = rt_10.build_frame(&state, &host_10);
+    let fps_10 = rt_10
+        .overlays
+        .fps_display
+        .expect("10 FPS window should commit after ~1.0s");
+    assert!(
+        (fps_10 - 10.0).abs() < 0.05,
+        "expected ~10.0 FPS, got {fps_10}"
+    );
+    assert!(rt_10.overlays.fps_samples.is_empty());
+
+    // 2. 120 FPS（真实墙钟间隔 1/120s ≈ 0.008333s）：约 0.5s（60 帧）后准确刷新为 120.0 FPS
+    let mut rt_120 =
+        PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt_120.dismiss_loading_for_test();
+    let host_120 = PixelHostInput {
+        dt: 1.0 / 120.0,
+        frame_interval_secs: 1.0 / 120.0,
+        fps: 120.0,
+        ..Default::default()
+    };
+    for _ in 0..60 {
+        let _ = rt_120.build_frame(&state, &host_120);
+    }
+    let fps_120 = rt_120
+        .overlays
+        .fps_display
+        .expect("120 FPS window should commit after ~0.5s");
+    assert!(
+        (fps_120 - 120.0).abs() < 0.2,
+        "expected ~120.0 FPS, got {fps_120}"
+    );
+
+    // 3. 极低帧率（5 FPS, frame_interval_secs = 0.2s）：满足 samples >= 4 && sum >= 0.95 在 5 帧(~1s) 刷新为 5.0
+    let mut rt_5 = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt_5.dismiss_loading_for_test();
+    let host_5 = PixelHostInput {
+        dt: 0.15,
+        frame_interval_secs: 0.2,
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        let _ = rt_5.build_frame(&state, &host_5);
+    }
+    let fps_5 = rt_5
+        .overlays
+        .fps_display
+        .expect("5 FPS window should commit after 5 frames (~1.0s)");
+    assert!((fps_5 - 5.0).abs() < 0.05, "expected ~5.0 FPS, got {fps_5}");
+
+    // 4. frame_interval_secs == 0.0 时兼容回退使用 host.dt
+    let mut rt_fallback =
+        PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt_fallback.dismiss_loading_for_test();
+    let host_fb = PixelHostInput {
+        dt: 1.0 / 60.0,
+        frame_interval_secs: 0.0,
+        ..Default::default()
+    };
+    for _ in 0..30 {
+        let _ = rt_fallback.build_frame(&state, &host_fb);
+    }
+    let fps_fb = rt_fallback
+        .overlays
+        .fps_display
+        .expect("fallback dt window should commit after ~0.5s");
+    assert!(
+        (fps_fb - 60.0).abs() < 0.1,
+        "expected ~60.0 FPS fallback, got {fps_fb}"
+    );
 }

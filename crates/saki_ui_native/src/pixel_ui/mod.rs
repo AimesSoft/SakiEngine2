@@ -63,6 +63,8 @@ pub struct PixelHostInput {
     pub window_resize_edge: Option<ResizeEdge>,
     pub fps: f32,
     pub dt: f32,
+    /// 真实墙钟帧间隔（秒，未受 `sim_dt` 钳位；`<= 0.0` 时由 FPS 统计自动回退 `dt`）。
+    pub frame_interval_secs: f32,
     pub is_dev_mode: bool,
     pub pixel_scale: [f32; 2],
     /// 宿主窗口 DPI 缩放因子（Windows 100%=1.0 / 150%(144 DPI)=1.5 / macOS Retina=2.0）。
@@ -81,6 +83,7 @@ impl Default for PixelHostInput {
             window_resize_edge: None,
             fps: 60.0,
             dt: 1.0 / 60.0,
+            frame_interval_secs: 0.0,
             is_dev_mode: false,
             pixel_scale: [1.0, 1.0],
             window_scale_factor: 1.0,
@@ -136,6 +139,7 @@ pub enum PixelHostAction {
     DragWindow,
     DragResizeWindow(ResizeEdge),
     MinimizeWindow,
+    ToggleMaximizeWindow,
     ToggleFullscreen,
     ForceQuit,
     SetKeepAspect(bool),
@@ -457,6 +461,7 @@ pub struct PixelSliderDrag {
     pub min: f32,
     pub max: f32,
     pub steps: u32,
+    pub last_applied_value: f32,
 }
 
 /// 菜单空间像素滚动条拖拽状态。
@@ -469,13 +474,30 @@ pub struct PixelScrollbarDrag {
     pub reverse: bool,
 }
 
+/// 按 `max_w = lw * 0.85, max_h = lh * 0.85` 动态计算内接 4:3 居中菜单窗口矩形（1080p 下 `1224×918` 居中）。
+pub(crate) fn compute_default_menu_window_rect(lw: f32, lh: f32) -> [f32; 4] {
+    let max_w = (lw * 0.85).max(1.0);
+    let max_h = (lh * 0.85).max(1.0);
+    let (mut w, mut h) = if max_w / max_h > 4.0 / 3.0 {
+        (max_h * (4.0 / 3.0), max_h)
+    } else {
+        (max_w, max_w * (3.0 / 4.0))
+    };
+    w = w.min(lw).max(menu_space::MENU_WINDOW_MIN_W.min(lw));
+    h = h.min(lh).max(menu_space::MENU_WINDOW_MIN_H.min(lh));
+    let x = ((lw - w) * 0.5).max(0.0);
+    let y = ((lh - h) * 0.5).max(0.0);
+    [x, y, w, h]
+}
+
 /// 菜单空间共享状态。
 #[derive(Debug, Clone)]
 pub struct MenuSpaceState {
     pub active_tab: Option<MenuSpaceTab>,
     pub standalone_log: bool,
-    /// 窗口模式矩形（1080p 默认 `1224 × 918` 居中，最小 `360 × 270`）。
+    /// 窗口模式矩形（按 `0.85 * canvas` 内接 4:3 居中，1080p 默认 `1224 × 918` 居中，最小 `360 × 270`）。
     pub window_rect: [f32; 4],
+    pub last_canvas_size: [f32; 2],
     pub dragging_window_offset: Option<[f32; 2]>,
     pub resizing_window: Option<(ResizeEdge, [f32; 2], [f32; 4])>,
     pub settings_scroll: f32,
@@ -502,12 +524,8 @@ impl Default for MenuSpaceState {
         Self {
             active_tab: None,
             standalone_log: false,
-            window_rect: [
-                (PIXEL_LOGICAL_W - 1224.0) * 0.5,
-                (PIXEL_LOGICAL_H - 918.0) * 0.5,
-                1224.0,
-                918.0,
-            ],
+            window_rect: compute_default_menu_window_rect(PIXEL_LOGICAL_W, PIXEL_LOGICAL_H),
+            last_canvas_size: [PIXEL_LOGICAL_W, PIXEL_LOGICAL_H],
             dragging_window_offset: None,
             resizing_window: None,
             settings_scroll: 0.0,
@@ -565,6 +583,7 @@ pub struct PixelConfirmState {
 pub struct CursorTrailSample {
     pub pos: [f32; 2],
     pub age: f32,
+    pub kind: PixelCursorKind,
 }
 
 /// 顶栏、弹窗、Canvas、FPS、Shift+H 编辑器与自定义光标共享状态。
@@ -630,6 +649,7 @@ pub struct PixelUiRuntime {
     pub(crate) clock: f32,
     pub(crate) last_dt: f32,
     pub(crate) frame_seq: u64,
+    pub(crate) runtime_logical_size: [f32; 2],
     pub(crate) pixel_scale: [f32; 2],
     pub(crate) window_scale_factor: f32,
 
@@ -646,6 +666,7 @@ pub struct PixelUiRuntime {
     pub(crate) pending_host_actions: Vec<PixelHostAction>,
     pub(crate) pending_sounds: Vec<String>,
     pub(crate) last_hover_sound_at: f32,
+    pub(crate) last_slider_sound_at: f32,
 
     pub(crate) loading: Option<LoadingOverlayState>,
     pub(crate) main_menu: MainMenuState,
@@ -691,12 +712,8 @@ impl PixelUiRuntime {
             &config.pixel_ui.loading,
         ));
         let mut menu_space = MenuSpaceState::default();
-        menu_space.window_rect = [
-            ((lw - 1224.0) * 0.5).max(0.0),
-            ((lh - 918.0) * 0.5).max(0.0),
-            1224.0f32.min(lw),
-            918.0f32.min(lh),
-        ];
+        menu_space.window_rect = compute_default_menu_window_rect(lw, lh);
+        menu_space.last_canvas_size = [lw, lh];
         let mut overlays = OverlaysState::default();
         overlays.cursor_last_sample_pos = [lw * 0.5, lh * 0.5];
 
@@ -711,6 +728,7 @@ impl PixelUiRuntime {
             clock: 0.0,
             last_dt: 1.0 / 60.0,
             frame_seq: 0,
+            runtime_logical_size: [lw, lh],
             pixel_scale: [1.0, 1.0],
             window_scale_factor: 1.0,
             mouse_pos: [lw * 0.5, lh * 0.5],
@@ -725,6 +743,7 @@ impl PixelUiRuntime {
             pending_host_actions: Vec::new(),
             pending_sounds: Vec::new(),
             last_hover_sound_at: -1.0,
+            last_slider_sound_at: -1.0,
             loading,
             main_menu: MainMenuState::default(),
             dialogue: DialogueUiState::default(),
@@ -734,14 +753,32 @@ impl PixelUiRuntime {
         }
     }
 
-    /// 返回当前生效的像素逻辑画布尺寸（配置了 `canvas_size` 时尊重 `config.virtual_canvas_size()`，缺省为 `1920 × 1080`）。
+    /// 动态更新当前运行时的像素逻辑画布尺寸（仅在正有限值且有实际变化时更新，避免无意义抖动）。
+    pub fn set_runtime_logical_size(&mut self, w: f32, h: f32) {
+        if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0 {
+            return;
+        }
+        if (self.runtime_logical_size[0] - w).abs() > 0.01
+            || (self.runtime_logical_size[1] - h).abs() > 0.01
+        {
+            self.runtime_logical_size = [w, h];
+        }
+    }
+
+    /// 返回配置中的基准像素逻辑画布尺寸（配置了 `canvas_size` 时尊重 `config.virtual_canvas_size()`，缺省为 `1920 × 1080`）。
     #[inline]
-    pub fn logical_size(&self) -> (f32, f32) {
+    pub fn base_logical_size(&self) -> (f32, f32) {
         if self.config.canvas_size.is_some() {
             self.config.virtual_canvas_size()
         } else {
             (PIXEL_LOGICAL_W, PIXEL_LOGICAL_H)
         }
+    }
+
+    /// 返回当前生效的动态像素逻辑画布尺寸（默认等于 `base_logical_size()`，可随窗口真实内容区比例动态更新）。
+    #[inline]
+    pub fn logical_size(&self) -> (f32, f32) {
+        (self.runtime_logical_size[0], self.runtime_logical_size[1])
     }
 
     /// 返回配置的主菜单背景视频逻辑路径（若未配置则为 `None`）。
@@ -808,8 +845,28 @@ impl PixelUiRuntime {
         self.loading = None;
     }
 
+    /// 取消全部进行中的拖拽状态（滑块、滚动条、菜单窗口拖拽/缩放，供宿主失焦等场景调用）。
+    pub fn cancel_all_drags(&mut self) {
+        self.mouse_down = false;
+        self.pressed_id = None;
+        self.dialogue.dragging_scrollbar = false;
+        let _ = menu_space::handle_menu_space_pointer_up(self);
+    }
+
+    /// 返回当前是否正在拖拽设置滑块（供宿主层防抖 CRT 动态视频重建等场景查询）。
+    pub fn is_dragging_slider(&self) -> bool {
+        self.menu_space.dragging_slider.is_some()
+    }
+
+    /// 取出输入处理阶段（`handle_pointer_*` / `handle_key_down` 等）暂存的待派发 VM 命令，
+    /// 供宿主在每帧 `vm.dispatch` 之前提前消费，消除滑块拖动等操作的 1 帧视觉滞后。
+    pub fn take_pending_vm_commands(&mut self) -> Vec<UiCommand> {
+        std::mem::take(&mut self.pending_vm_commands)
+    }
+
     /// 触发指定类型的加载过渡页（时长与分段数来自 `config.pixel_ui.loading`）。
     pub fn start_loading(&mut self, kind: LoadingKind) {
+        self.cancel_all_drags();
         let cfg = &self.config.pixel_ui.loading;
         self.loading = Some(match kind {
             LoadingKind::Startup => LoadingOverlayState::startup_from_config(cfg),
@@ -892,6 +949,8 @@ impl PixelUiRuntime {
         state: &UiState,
         pending_action: Option<PendingGlitchAction>,
     ) {
+        self.dialogue.dragging_scrollbar = false;
+        let _ = menu_space::handle_menu_space_pointer_up(self);
         if self.config.pixel_ui.glitch_videos.is_empty() {
             if let Some(act) = pending_action {
                 self.execute_pending_glitch_action(act);
@@ -953,6 +1012,8 @@ impl PixelUiRuntime {
         show_overlay_background: bool,
         target: ConfirmTarget,
     ) {
+        self.dialogue.dragging_scrollbar = false;
+        let _ = menu_space::handle_menu_space_pointer_up(self);
         self.overlays.confirm_dialog = Some(PixelConfirmState {
             message,
             mode,
@@ -966,6 +1027,7 @@ impl PixelUiRuntime {
     fn sync_menu_space_from_screen(&mut self, state: &UiState) {
         if let Some(tab) = MenuSpaceTab::from_screen(state.screen) {
             if self.menu_space.active_tab != Some(tab) {
+                let _ = menu_space::handle_menu_space_pointer_up(self);
                 self.menu_space.active_tab = Some(tab);
                 self.menu_space.standalone_log = tab == MenuSpaceTab::Log;
                 if tab == MenuSpaceTab::Log {
@@ -975,6 +1037,9 @@ impl PixelUiRuntime {
                 }
             }
         } else if matches!(state.screen, ActiveScreen::MainMenu | ActiveScreen::Dialogue) {
+            if self.menu_space.active_tab.is_some() {
+                let _ = menu_space::handle_menu_space_pointer_up(self);
+            }
             self.menu_space.active_tab = None;
             self.menu_space.standalone_log = false;
         }
@@ -1064,11 +1129,15 @@ impl PixelUiRuntime {
     fn execute_pending_glitch_action(&mut self, action: PendingGlitchAction) {
         match action {
             PendingGlitchAction::OpenMenuTab(tab) => {
+                self.dialogue.dragging_scrollbar = false;
+                let _ = menu_space::handle_menu_space_pointer_up(self);
                 self.menu_space.active_tab = Some(tab);
                 self.menu_space.standalone_log = tab == MenuSpaceTab::Log;
                 self.push_vm_cmd(UiCommand::OpenScreen(tab.to_screen()));
             }
             PendingGlitchAction::CloseMenuSpace => {
+                self.dialogue.dragging_scrollbar = false;
+                let _ = menu_space::handle_menu_space_pointer_up(self);
                 self.menu_space.active_tab = None;
                 self.menu_space.standalone_log = false;
                 self.push_vm_cmd(UiCommand::CloseOverlay);
@@ -1091,6 +1160,12 @@ impl PixelUiRuntime {
         self.hit_regions.clear();
         let mut cmds: Vec<UiDrawCommand> = Vec::with_capacity(256);
         let (logical_w, logical_h) = self.logical_size();
+        if (self.menu_space.last_canvas_size[0] - logical_w).abs() > 0.5
+            || (self.menu_space.last_canvas_size[1] - logical_h).abs() > 0.5
+        {
+            self.menu_space.window_rect = compute_default_menu_window_rect(logical_w, logical_h);
+            self.menu_space.last_canvas_size = [logical_w, logical_h];
+        }
 
         let is_main_menu = state.screen == ActiveScreen::MainMenu && !state.in_game;
         let top_bar_height_px = compute_top_bar_height_px_with_dpi(
@@ -1400,7 +1475,7 @@ impl PixelUiRuntime {
 
     // ==================== 外部事件输入入口 ====================
 
-    pub fn handle_pointer_move(&mut self, pos: [f32; 2], _state: &UiState) {
+    pub fn handle_pointer_move(&mut self, pos: [f32; 2], state: &UiState) {
         self.mouse_pos = pos;
         let dx = pos[0] - self.overlays.cursor_last_sample_pos[0];
         let dy = pos[1] - self.overlays.cursor_last_sample_pos[1];
@@ -1413,19 +1488,32 @@ impl PixelUiRuntime {
             if self.overlays.cursor_trail.len() >= 7 {
                 self.overlays.cursor_trail.remove(0);
             }
-            self.overlays.cursor_trail.push(CursorTrailSample { pos, age: 0.0 });
+            self.overlays.cursor_trail.push(CursorTrailSample {
+                pos,
+                age: 0.0,
+                kind: self.active_cursor,
+            });
         }
 
         // 对话框简易滚动条拖拽
-        if self.dialogue.dragging_scrollbar && self.dialogue.max_scroll > 0.5 {
-            let tr = self.dialogue.scrollbar_track_rect;
-            let frac = ((pos[1] - tr[1]) / tr[3].max(1.0)).clamp(0.0, 1.0);
-            self.dialogue.scroll_offset = frac * self.dialogue.max_scroll;
-            return;
+        if self.dialogue.dragging_scrollbar {
+            if !self.mouse_down
+                || self.menu_space.active_tab.is_some()
+                || self.overlays.confirm_dialog.is_some()
+                || state.confirm.is_some()
+                || self.glitch.active
+            {
+                self.dialogue.dragging_scrollbar = false;
+            } else if self.dialogue.max_scroll > 0.5 {
+                let tr = self.dialogue.scrollbar_track_rect;
+                let frac = ((pos[1] - tr[1]) / tr[3].max(1.0)).clamp(0.0, 1.0);
+                self.dialogue.scroll_offset = frac * self.dialogue.max_scroll;
+                return;
+            }
         }
 
         // 委托给菜单空间处理窗口拖拽/缩放、滑块与滚动条拖拽
-        let _ = menu_space::handle_menu_space_pointer_move(self, pos);
+        let _ = menu_space::handle_menu_space_pointer_move(self, pos, state);
     }
 
     pub fn handle_pointer_down(&mut self, pos: [f32; 2], right_button: bool, state: &UiState) {
@@ -1438,6 +1526,8 @@ impl PixelUiRuntime {
 
         // 右键逻辑：关闭菜单空间或关闭表情编辑器或隐藏对话栏
         if right_button {
+            self.dialogue.dragging_scrollbar = false;
+            let _ = menu_space::handle_menu_space_pointer_up(self);
             if self.overlays.expr_editor_open {
                 self.overlays.expr_editor_open = false;
                 self.overlays.expr_editor_preview = None;
@@ -1495,10 +1585,7 @@ impl PixelUiRuntime {
 
     pub fn handle_pointer_up(&mut self, pos: [f32; 2], _state: &UiState) {
         self.mouse_pos = pos;
-        self.mouse_down = false;
-        self.pressed_id = None;
-        self.dialogue.dragging_scrollbar = false;
-        let _ = menu_space::handle_menu_space_pointer_up(self);
+        self.cancel_all_drags();
     }
 
     pub fn handle_double_click(&mut self, pos: [f32; 2], state: &UiState) {
@@ -1506,6 +1593,33 @@ impl PixelUiRuntime {
         if self.loading.is_some() || self.glitch.active {
             return;
         }
+
+        // 优先查询当前命中热区：仅当命中顶栏空白拖拽区（TopBarDrag）且非全屏时切换窗口等比最大化/还原，
+        // 严格排除右上角 3 颗按钮与 8 方向缩放边缘，且绝不切入原生全屏。
+        let hit_action = self
+            .hit_regions
+            .iter()
+            .rev()
+            .find(|r| r.contains(pos))
+            .map(|r| r.action.clone());
+        if matches!(hit_action, Some(HitAction::TopBarDrag)) {
+            if !state.settings.fullscreen {
+                self.push_host_action(PixelHostAction::ToggleMaximizeWindow);
+            }
+            return;
+        }
+        if matches!(
+            hit_action,
+            Some(
+                HitAction::TopBarMinimize
+                    | HitAction::TopBarToggleFullscreen
+                    | HitAction::TopBarClose
+                    | HitAction::WindowResizeEdge(_)
+            )
+        ) {
+            return;
+        }
+
         // 主菜单双击跳过开场直接跳转到配置的循环起点
         if state.screen == ActiveScreen::MainMenu
             && !state.in_game
@@ -1516,18 +1630,14 @@ impl PixelUiRuntime {
                 return;
             }
         }
-        // 顶栏空白区域双击切换最大化/全屏（独立顶栏命中区位于 y ∈ [-top_bar_h, 0)）
-        let top_bar_h = compute_top_bar_logical_height_with_dpi(
-            state.settings.fullscreen,
-            self.pixel_scale,
-            self.window_scale_factor,
-        );
-        if top_bar_h > 0.0 && pos[1] >= -top_bar_h && pos[1] < 0.0 {
-            self.push_host_action(PixelHostAction::ToggleFullscreen);
-            return;
-        }
-        // 对话框滚动条区域双击回到底部
-        if point_in_rect(pos, self.dialogue.scrollbar_track_rect) {
+        // 对话框滚动条区域双击回到底部（须在无菜单空间/无确认弹窗的局内对话界面生效）
+        if self.menu_space.active_tab.is_none()
+            && self.overlays.confirm_dialog.is_none()
+            && state.in_game
+            && state.screen == ActiveScreen::Dialogue
+            && self.dialogue.max_scroll > 0.5
+            && point_in_rect(pos, self.dialogue.scrollbar_track_rect)
+        {
             self.dialogue.scroll_offset = self.dialogue.max_scroll;
             return;
         }
@@ -1545,7 +1655,8 @@ impl PixelUiRuntime {
         }
         // 游戏内对话界面：先优先滚动超过 3 行的当前对白正文；否则执行滚轮回退/打开日志或推进
         if state.in_game && state.screen == ActiveScreen::Dialogue && state.dialogue.visible {
-            let vp = stage_dialogue::dialogue_text_viewport_rect(state);
+            let (lw, lh) = self.logical_size();
+            let vp = stage_dialogue::dialogue_text_viewport_rect_for_canvas(state, lw, lh);
             if self.dialogue.max_scroll > 0.5 && point_in_rect(self.mouse_pos, vp) {
                 let next = (self.dialogue.scroll_offset - delta_y * 36.0)
                     .clamp(0.0, self.dialogue.max_scroll);
@@ -1648,6 +1759,7 @@ impl PixelUiRuntime {
 
     /// 宿主窗口关闭请求（Alt+F4 / Cmd+Q / 系统关闭按钮）统一走退出确认弹窗。
     pub fn handle_close_requested(&mut self, state: &UiState) {
+        self.cancel_all_drags();
         if self.loading.as_ref().is_some_and(|l| l.kind == LoadingKind::Quit) {
             return;
         }

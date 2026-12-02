@@ -948,17 +948,21 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
     let state = &slot.snapshot.current_state;
     let mut scene = SceneState::default();
     scene.mouse_parallax_enabled = vm.ui.settings.mouse_parallax;
+    scene.set_auto_lighting_config(vm.project_config.auto_lighting.clone());
 
     let mut objs: Vec<SceneObject> = Vec::new();
     let mut next_zorder = 0i32;
 
     // 1. 背景
+    let mut migrated_bg_raw: Option<String> = None;
+    let mut migrated_bg_path: Option<String> = None;
     if let Some(bg_raw) = state
         .background
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        migrated_bg_raw = Some(bg_raw.to_string());
         let layers = if let Some(rgba) = parse_hex_color(bg_raw) {
             vec![ResolvedLayer {
                 source: LayerSource::Solid(rgba),
@@ -969,6 +973,7 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
                 matrixcolor: MatrixColor::default(),
             }]
         } else if let Some(path) = vm.catalog.sks_assets.find_background(bg_raw) {
+            migrated_bg_path = Some(path.to_string());
             vec![ResolvedLayer {
                 source: LayerSource::Image(path.to_string()),
                 blend: BlendMode::Normal,
@@ -985,6 +990,10 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
                 for l in &mut ls {
                     l.fit_to_viewport = true;
                 }
+                migrated_bg_path = ls.iter().find_map(|l| match &l.source {
+                    LayerSource::Image(p) if !p.is_empty() => Some(p.clone()),
+                    _ => None,
+                });
                 ls
             } else {
                 Vec::new()
@@ -1014,6 +1023,7 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
             sks_expression: None,
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: MatrixColor::default(),
         });
         next_zorder += 1;
     }
@@ -1069,6 +1079,7 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
             sks_expression: ch.expression.clone(),
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: MatrixColor::default(),
         });
         next_zorder += 1;
     }
@@ -1149,6 +1160,7 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
             sks_expression: ch.expression.clone(),
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: MatrixColor::default(),
         });
         next_zorder += 1;
     }
@@ -1167,6 +1179,16 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
 
     scene.next_zorder = next_zorder;
     scene.layers.insert("master".into(), objs);
+    scene.current_scene_lighting = migrated_bg_raw.as_deref().and_then(|name| {
+        saki_scene::derive_scene_lighting_with_config(
+            name,
+            migrated_bg_path.as_deref(),
+            scene.auto_lighting_config.as_ref(),
+        )
+    });
+    if scene.uses_auto_lighting_matrix() {
+        scene.refresh_auto_lighting_on_layer("master", &vm.catalog);
+    }
 
     // 5. 场景滤镜（v20+）
     if let Some(ref filter) = state.scene_filter {

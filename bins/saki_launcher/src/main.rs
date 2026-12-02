@@ -23,6 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Local;
@@ -63,6 +64,21 @@ const ALL_EXPORT_TARGETS: &[&str] = &["macos-arm64", "windows-x64", "linux-x64",
 const BASE_VIEWPORT_RECT: [f32; 4] = [192.0, 42.0, 592.0, 333.0];
 const BASE_CENTER_DOCK_RECT: [f32; 4] = [184.0, 396.0, 608.0, 324.0];
 const BASE_RIGHT_EDITOR_RECT: [f32; 4] = [793.0, 68.0, 487.0, 652.0];
+const EDITOR_LIVE_PREVIEW_DEBOUNCE_MS: u64 = 250;
+
+fn summarize_live_preview_error(err: &str) -> String {
+    let one_line = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_CHARS: usize = 48;
+    let mut out = String::new();
+    for (idx, ch) in one_line.chars().enumerate() {
+        if idx >= MAX_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 struct LauncherApp {
     workspace_root: PathBuf,
@@ -116,6 +132,10 @@ struct LauncherApp {
     force_custom_menu_bar: bool,
     viewport_focused: bool,
     code_editor: RpyCodeEditor,
+    editor_live_preview_file: Option<String>,
+    editor_live_preview_rev: u64,
+    editor_live_preview_deadline: Option<Instant>,
+    editor_live_preview_had_error: bool,
     last_exec_loc: Option<(String, usize)>,
     last_pixel_scale: [f32; 2],
     pointer: [f32; 2],
@@ -225,6 +245,10 @@ impl LauncherApp {
             force_custom_menu_bar: false,
             viewport_focused: false,
             code_editor,
+            editor_live_preview_file: None,
+            editor_live_preview_rev: 0,
+            editor_live_preview_deadline: None,
+            editor_live_preview_had_error: false,
             last_exec_loc: None,
             last_pixel_scale: [1.0, 1.0],
             pointer: [640.0, 360.0],
@@ -947,6 +971,7 @@ impl LauncherApp {
                 if let Some((rel, line)) = first_script {
                     self.open_script_in_editor(&rel, line);
                 }
+                self.sync_editor_live_preview_baseline(true);
             }
             Err(e) => {
                 self.push_log(&format!("加载工作台嵌入式会话失败: {e}"));
@@ -1062,6 +1087,7 @@ impl LauncherApp {
                 self.push_log(&format!("打开剧本文件失败 ({rel}): {e}"));
                 return;
             }
+            self.sync_editor_live_preview_baseline(true);
         }
         self.dev_state.script_syntax_sks = rel.to_ascii_lowercase().ends_with(".sks");
         if let Some(line) = goto_line {
@@ -1080,6 +1106,117 @@ impl LauncherApp {
             let (cur_line, _) = self.code_editor.cursor_line_col();
             if self.code_editor.open_file(disk, rel).is_ok() {
                 self.code_editor.goto_line(cur_line);
+                self.sync_editor_live_preview_baseline(false);
+            }
+        }
+    }
+
+    fn sync_editor_live_preview_baseline(&mut self, clear_error: bool) {
+        self.editor_live_preview_file = self.code_editor.current_rel_path().map(str::to_string);
+        self.editor_live_preview_rev = self.code_editor.revision();
+        self.editor_live_preview_deadline = None;
+        if clear_error && self.editor_live_preview_had_error {
+            self.editor_live_preview_had_error = false;
+            self.code_editor.set_toolbar_notice(None);
+        }
+    }
+
+    fn poll_editor_live_preview(&mut self) -> bool {
+        if !self.in_workbench || self.game.is_none() {
+            self.editor_live_preview_deadline = None;
+            return false;
+        }
+
+        let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) else {
+            self.editor_live_preview_file = None;
+            self.editor_live_preview_rev = 0;
+            self.editor_live_preview_deadline = None;
+            if self.editor_live_preview_had_error {
+                self.editor_live_preview_had_error = false;
+                self.code_editor.set_toolbar_notice(None);
+            }
+            return false;
+        };
+
+        if detect_script_format(&rel).is_none() {
+            self.editor_live_preview_deadline = None;
+            if self.editor_live_preview_file.as_deref() != Some(rel.as_str()) {
+                self.editor_live_preview_file = Some(rel);
+                self.editor_live_preview_rev = self.code_editor.revision();
+                if self.editor_live_preview_had_error {
+                    self.editor_live_preview_had_error = false;
+                    self.code_editor.set_toolbar_notice(None);
+                }
+            }
+            return false;
+        }
+
+        let rev = self.code_editor.revision();
+        if self.editor_live_preview_file.as_deref() != Some(rel.as_str()) {
+            self.editor_live_preview_file = Some(rel);
+            self.editor_live_preview_rev = rev;
+            self.editor_live_preview_deadline = None;
+            if self.editor_live_preview_had_error {
+                self.editor_live_preview_had_error = false;
+                self.code_editor.set_toolbar_notice(None);
+            }
+            return false;
+        }
+
+        if rev != self.editor_live_preview_rev {
+            self.editor_live_preview_rev = rev;
+            self.editor_live_preview_deadline =
+                Some(Instant::now() + Duration::from_millis(EDITOR_LIVE_PREVIEW_DEBOUNCE_MS));
+        }
+
+        let Some(deadline) = self.editor_live_preview_deadline else {
+            return false;
+        };
+        if Instant::now() < deadline {
+            return false;
+        }
+        self.editor_live_preview_deadline = None;
+
+        let buf = self.code_editor.text();
+        let reload_outcome: std::result::Result<String, String> = {
+            let Some(g) = self.game.as_mut() else {
+                return false;
+            };
+            match g
+                .vm
+                .reload_scripts_preserving_position_with_override(&rel, &buf)
+            {
+                Ok(_rep) => {
+                    g.pump_vm_events();
+                    if g.paused {
+                        g.vm.scene.settle_for_snapshot();
+                        g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                    }
+                    let default_lang = g.vm.ui.settings.default_script_language.clone();
+                    self.dev_state.sync_from_vm(&g.vm);
+                    Ok(default_lang)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        };
+
+        match reload_outcome {
+            Ok(default_lang) => {
+                self.code_editor.set_default_script_language(&default_lang);
+                if self.editor_live_preview_had_error {
+                    self.editor_live_preview_had_error = false;
+                    self.code_editor.set_toolbar_notice(None);
+                }
+                self.sync_workbench_ui_fields();
+                true
+            }
+            Err(err_msg) => {
+                // 脚本未写完或有语法错误：保留旧预览完全不更新，仅在编辑器顶部栏静默提示，不弹 Toast
+                self.editor_live_preview_had_error = true;
+                let summary = summarize_live_preview_error(&err_msg);
+                self.code_editor
+                    .set_toolbar_notice(Some(format!("脚本未完成，预览暂不更新：{summary}")));
+                false
             }
         }
     }
@@ -1205,6 +1342,7 @@ impl LauncherApp {
                                 let (cur_line, _) = self.code_editor.cursor_line_col();
                                 if self.code_editor.open_file(disk, rel).is_ok() {
                                     self.code_editor.goto_line(cur_line);
+                                    self.sync_editor_live_preview_baseline(false);
                                 }
                             }
                         }
@@ -1214,11 +1352,16 @@ impl LauncherApp {
                                     g.pump_vm_events();
                                     if g.paused {
                                         g.vm.scene.settle_for_snapshot();
+                                        g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
                                     }
                                     let default_lang =
                                         g.vm.ui.settings.default_script_language.clone();
                                     self.code_editor.set_default_script_language(&default_lang);
                                     self.dev_state.sync_from_vm(&g.vm);
+                                    if self.editor_live_preview_had_error {
+                                        self.editor_live_preview_had_error = false;
+                                        self.code_editor.set_toolbar_notice(None);
+                                    }
                                     let msg = format!(
                                         "已保存 {} 个多语言文件并热重载（{} 个剧本，定位：{}）",
                                         paths.len(),
@@ -1254,6 +1397,9 @@ impl LauncherApp {
         };
         match self.code_editor.save() {
             Ok(true) => {
+                self.editor_live_preview_file = Some(rel.clone());
+                self.editor_live_preview_rev = self.code_editor.revision();
+                self.editor_live_preview_deadline = None;
                 self.localization_panel.reload_file_from_disk(&rel);
                 if let Some(g) = self.game.as_mut() {
                     match g.vm.reload_scripts_preserving_position() {
@@ -1261,10 +1407,13 @@ impl LauncherApp {
                             g.pump_vm_events();
                             if g.paused {
                                 g.vm.scene.settle_for_snapshot();
+                                g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
                             }
                             let default_lang = g.vm.ui.settings.default_script_language.clone();
                             self.code_editor.set_default_script_language(&default_lang);
                             self.dev_state.sync_from_vm(&g.vm);
+                            self.editor_live_preview_had_error = false;
+                            self.code_editor.set_toolbar_notice(None);
                             let msg = format!(
                                 "已保存 {rel} 并热重载（{} 个剧本，定位：{}）",
                                 rep.reloaded_files, rep.matched_by
@@ -1273,12 +1422,20 @@ impl LauncherApp {
                             self.show_toast(&msg);
                         }
                         Err(e) => {
-                            let msg = format!("已保存 {rel}，但剧本热重载失败：{e}");
+                            let err_str = e.to_string();
+                            self.editor_live_preview_had_error = true;
+                            let summary = summarize_live_preview_error(&err_str);
+                            self.code_editor.set_toolbar_notice(Some(format!(
+                                "脚本未完成，预览暂不更新：{summary}"
+                            )));
+                            let msg = format!("已保存 {rel}，但剧本热重载失败：{err_str}");
                             self.push_log(&msg);
-                            self.show_toast(&format!("热重载失败：{e}"));
+                            self.show_toast(&format!("热重载失败：{err_str}"));
                         }
                     }
                 } else {
+                    self.editor_live_preview_had_error = false;
+                    self.code_editor.set_toolbar_notice(None);
                     self.push_log(&format!("已保存 {rel}"));
                     self.show_toast(&format!("已保存 {rel}"));
                 }
@@ -2426,6 +2583,7 @@ impl LauncherApp {
             if self.code_editor.open_file(dest, new_rel.clone()).is_ok() {
                 self.code_editor.goto_line(1);
                 self.dev_state.script_syntax_sks = new_rel.to_ascii_lowercase().ends_with(".sks");
+                self.sync_editor_live_preview_baseline(true);
             }
             self.switch_right_tab("editor");
             self.code_editor.focused = true;
@@ -3316,6 +3474,9 @@ impl AppController for LauncherApp {
             if self.process_pending_dev_actions(renderer) {
                 need_sync = true;
             }
+            if self.poll_editor_live_preview() {
+                need_sync = true;
+            }
 
             // 60fps 离屏渲染嵌入式游戏到槽位 1 -> TextureKey::Named("editor_game_view")
             if let Some(g) = self.game.as_mut() {
@@ -3550,11 +3711,19 @@ impl AppController for LauncherApp {
             self.code_editor.on_pointer_up();
             self.localization_panel.on_pointer_up();
             let vp_rect = self.viewport_rect();
-            if point_in_rect(vx, vy, vp_rect) {
-                let (gx, gy) = self.map_to_viewport_coords(vx, vy);
+            let in_vp = point_in_rect(vx, vy, vp_rect);
+            if self.game.is_some() {
+                // 无论鼠标松开坐标是否在预览视口内，都通知运行中的预览实例结束拖拽，防止滑块卡死
+                let (gx, gy) = if in_vp {
+                    self.map_to_viewport_coords(vx, vy)
+                } else {
+                    (-1.0, -1.0)
+                };
                 if let Some(g) = self.game.as_mut() {
                     g.on_viewport_pointer_up(gx, gy, button);
                 }
+            }
+            if in_vp {
                 return;
             }
         }
@@ -4795,6 +4964,120 @@ mod tests {
 
         let g = app.game.as_mut().unwrap();
         assert!(!g.vm.search_dialogues("热重载新插入台词", 10).is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[test]
+    fn workbench_editor_live_preview_freezes_on_error_and_recovers_without_save() {
+        let real_ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        if find_manifest_path_in_dir(&real_ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        let tmp_ws = std::env::temp_dir().join(format!(
+            "saki_launcher_live_preview_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_ws);
+        let proj_dir = tmp_ws.join("Examples/LivePreviewSks");
+        let labels_dir = proj_dir.join("GameScript/labels");
+        let tmp_ui_src = tmp_ws.join("tmp_ui_src");
+        let ui_baked_dir = proj_dir.join("ui_baked");
+        let saves_dir = tmp_ws.join("saves");
+        fs::create_dir_all(&labels_dir).unwrap();
+        fs::create_dir_all(&tmp_ui_src).unwrap();
+        fs::write(
+            proj_dir.join("project.json"),
+            r#"{"name":"LivePreviewSks","display_name":"实时预览测试","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        let start_sks = labels_dir.join("start.sks");
+        fs::write(&start_sks, "label start\n\"原始舞台台词\"\nreturn\n").unwrap();
+        fs::write(
+            tmp_ui_src.join("screens.saki.html"),
+            "<section data-saki-screen=\"main_menu\"><button data-saki-action=\"start_game\" data-saki-widget=\"button\">开始</button></section>\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_ui_src.join("style.css"),
+            "section { position:absolute; inset:0; }\n",
+        )
+        .unwrap();
+        bake_ui(&BakeOptions {
+            ui_src_dir: tmp_ui_src,
+            out_baked_dir: ui_baked_dir,
+            out_rs_path: None,
+            extra_asset_roots: vec![proj_dir.clone()],
+            use_chrome: false,
+        })
+        .unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&real_ws);
+        let mut app = LauncherApp::new(
+            tmp_ws.clone(),
+            ui_runtime,
+            None,
+            true,
+            Some("LivePreviewSks".into()),
+            false,
+            Some(saves_dir),
+        );
+        assert!(app.in_workbench && app.game.is_some());
+        assert_eq!(
+            app.code_editor.current_rel_path(),
+            Some("GameScript/labels/start.sks")
+        );
+        assert_eq!(
+            app.game.as_ref().unwrap().vm.ui.dialogue.full_text,
+            "原始舞台台词"
+        );
+        app.ui_state.toast = None;
+
+        // 1. 在编辑器内存中删掉当前句末尾闭合引号（不保存），防抖到期后应冻结旧预览并提示顶部栏错误、不弹 Toast
+        app.code_editor.focused = true;
+        app.code_editor.goto_line(2);
+        app.code_editor.on_key(AppKey::End, AppModifiers::default());
+        app.code_editor
+            .on_key(AppKey::Backspace, AppModifiers::default());
+        assert!(app.code_editor.is_dirty());
+        assert!(!app.poll_editor_live_preview());
+        assert!(app.editor_live_preview_deadline.is_some());
+
+        app.editor_live_preview_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!app.poll_editor_live_preview());
+        assert!(app.editor_live_preview_had_error);
+        let notice = app
+            .code_editor
+            .toolbar_notice()
+            .expect("语法错误时应在编辑器顶部栏显示提示");
+        assert!(notice.contains("脚本未完成，预览暂不更新"));
+        assert!(app.ui_state.toast.is_none(), "实时预览报错不得弹打扰打字的 Toast");
+        assert_eq!(
+            app.game.as_ref().unwrap().vm.ui.dialogue.full_text,
+            "原始舞台台词",
+            "语法错误期间必须完整保留旧预览台词"
+        );
+
+        // 2. 在编辑器中补齐引号并改写台词（仍不保存），防抖到期后立刻更新预览并清除顶部栏提示
+        app.code_editor.insert_text("·实时已改\"");
+        assert!(!app.poll_editor_live_preview());
+        assert!(app.editor_live_preview_deadline.is_some());
+
+        app.editor_live_preview_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(app.poll_editor_live_preview());
+        assert!(!app.editor_live_preview_had_error);
+        assert_eq!(app.code_editor.toolbar_notice(), None);
+        assert_eq!(
+            app.game.as_ref().unwrap().vm.ui.dialogue.full_text,
+            "原始舞台台词·实时已改"
+        );
+
+        // 磁盘文件仍保持未保存前的旧内容
+        let disk_src = fs::read_to_string(&start_sks).unwrap();
+        assert!(disk_src.contains("原始舞台台词"));
 
         let _ = fs::remove_dir_all(&tmp_ws);
     }

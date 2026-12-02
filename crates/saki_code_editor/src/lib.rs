@@ -462,6 +462,14 @@ impl RpyCodeEditor {
         self.toolbar_notice.as_deref()
     }
 
+    pub fn set_toolbar_notice(&mut self, notice: Option<String>) {
+        self.toolbar_notice = notice;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.current_rev
+    }
+
     pub fn set_playing_voice(&mut self, path: Option<String>) {
         self.playing_voice = path;
     }
@@ -672,7 +680,7 @@ impl RpyCodeEditor {
         if text.is_empty() {
             return;
         }
-        let clean = text.replace("\r\n", "\n");
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
         self.ime_preedit.clear();
         if self.projected_cache.is_some() {
             self.insert_text_projected(&clean);
@@ -2504,28 +2512,33 @@ impl RpyCodeEditor {
         else {
             return false;
         };
+        let clean_rep = replacement.replace("\r\n", "\n").replace('\r', "\n");
         let raw_line = self.line_text_no_newline(line_idx);
         let raw_len = raw_line.chars().count();
         let line_raw_start = self.rope.line_to_char(line_idx);
+        let has_nl = clean_rep.contains('\n');
 
-        if !proj.is_localizable {
+        // 0. 1:1 直编行（非可本地化行，或视图文本与原始行完全一致、无隐藏语种的纯单语言行）：直接操作 rope，零限制
+        if !proj.is_localizable || raw_line == proj.view_text {
+            let sc = start_col.min(raw_len);
+            let ec = end_col.min(raw_len).max(sc);
             self.push_undo_checkpoint();
-            self.rope
-                .remove((line_raw_start + start_col)..(line_raw_start + end_col));
-            if !replacement.is_empty() {
-                self.rope.insert(line_raw_start + start_col, replacement);
+            if ec > sc {
+                self.rope
+                    .remove((line_raw_start + sc)..(line_raw_start + ec));
+            }
+            if !clean_rep.is_empty() {
+                self.rope.insert(line_raw_start + sc, &clean_rep);
             }
             self.toolbar_notice = None;
             self.bump_rev();
             self.rebuild_projected_cache();
-            if replacement.contains('\n') {
-                let raw_pos = line_raw_start + start_col + replacement.chars().count();
-                let new_line = self.rope.char_to_line(raw_pos.min(self.rope.len_chars()));
-                let new_col = raw_pos.saturating_sub(self.rope.line_to_char(new_line));
-                self.cursor = self.view_line_col_to_char(new_line, new_col);
+            let (target_line, target_col) = if has_nl {
+                cursor_after_replacement(line_idx, sc, &clean_rep)
             } else {
-                self.cursor = self.view_line_col_to_char(line_idx, new_cursor_col_after);
-            }
+                (line_idx, new_cursor_col_after)
+            };
+            self.cursor = self.view_line_col_to_char(target_line, target_col);
             self.anchor = None;
             self.preferred_col = None;
             self.caret_clock = 0.0;
@@ -2537,40 +2550,31 @@ impl RpyCodeEditor {
         }
 
         let view_len = proj.view_text.chars().count();
+        let sc = start_col.min(view_len);
+        let ec = end_col.min(view_len).max(sc);
         let q_open = proj.raw_prefix_chars;
         let suffix_len = proj.raw_suffix_end_char - proj.raw_suffix_start_char;
         let q_close = view_len.saturating_sub(suffix_len + 1);
-        let has_nl = replacement.contains('\n') || replacement.contains('\r');
 
-        // 1. 前缀区编辑（引号前）
-        if end_col <= q_open {
-            if has_nl && !(start_col == 0 && end_col == 0) {
-                self.toolbar_notice =
-                    Some("单语言视图不支持在台词行内部换行，请切换到「全部源码」".into());
-                return false;
-            }
-            if replacement.contains('"') {
-                self.toolbar_notice =
-                    Some("单语言视图禁止在行首前缀插入引号，请切换到「全部源码」".into());
-                return false;
-            }
+        // 1. 优先无损局部写回 — 前缀区编辑（引号前、不含引号、且非行内换行）
+        if ec <= q_open && !clean_rep.contains('"') && (!has_nl || (sc == 0 && ec == 0)) {
             self.push_undo_checkpoint();
-            self.rope
-                .remove((line_raw_start + start_col)..(line_raw_start + end_col));
-            if !replacement.is_empty() {
-                self.rope.insert(line_raw_start + start_col, replacement);
+            if ec > sc {
+                self.rope
+                    .remove((line_raw_start + sc)..(line_raw_start + ec));
+            }
+            if !clean_rep.is_empty() {
+                self.rope.insert(line_raw_start + sc, &clean_rep);
             }
             self.toolbar_notice = None;
             self.bump_rev();
             self.rebuild_projected_cache();
-            if has_nl {
-                let raw_pos = line_raw_start + start_col + replacement.chars().count();
-                let new_line = self.rope.char_to_line(raw_pos.min(self.rope.len_chars()));
-                let new_col = raw_pos.saturating_sub(self.rope.line_to_char(new_line));
-                self.cursor = self.view_line_col_to_char(new_line, new_col);
+            let (target_line, target_col) = if has_nl {
+                cursor_after_replacement(line_idx, sc, &clean_rep)
             } else {
-                self.cursor = self.view_line_col_to_char(line_idx, new_cursor_col_after);
-            }
+                (line_idx, new_cursor_col_after)
+            };
+            self.cursor = self.view_line_col_to_char(target_line, target_col);
             self.anchor = None;
             self.preferred_col = None;
             self.caret_clock = 0.0;
@@ -2581,38 +2585,31 @@ impl RpyCodeEditor {
             return true;
         }
 
-        // 2. 后缀区编辑（闭合引号之后）
-        if start_col >= q_close + 1 {
-            if has_nl && !(start_col == view_len && end_col == view_len) {
-                self.toolbar_notice =
-                    Some("单语言视图不支持在台词行内部换行，请切换到「全部源码」".into());
-                return false;
-            }
-            if replacement.contains('"') {
-                self.toolbar_notice =
-                    Some("单语言视图禁止在行尾参数插入引号，请切换到「全部源码」".into());
-                return false;
-            }
-            let rel_s = start_col - (q_close + 1);
-            let rel_e = end_col - (q_close + 1);
+        // 2. 优先无损局部写回 — 后缀区编辑（闭合引号后、不含引号、且非行内换行）
+        if sc >= q_close + 1
+            && !clean_rep.contains('"')
+            && (!has_nl || (sc == view_len && ec == view_len))
+        {
+            let rel_s = sc - (q_close + 1);
+            let rel_e = ec - (q_close + 1);
             let raw_s = line_raw_start + proj.raw_suffix_start_char + rel_s;
             let raw_e = line_raw_start + proj.raw_suffix_start_char + rel_e;
             self.push_undo_checkpoint();
-            self.rope.remove(raw_s..raw_e);
-            if !replacement.is_empty() {
-                self.rope.insert(raw_s, replacement);
+            if raw_e > raw_s {
+                self.rope.remove(raw_s..raw_e);
+            }
+            if !clean_rep.is_empty() {
+                self.rope.insert(raw_s, &clean_rep);
             }
             self.toolbar_notice = None;
             self.bump_rev();
             self.rebuild_projected_cache();
-            if has_nl {
-                let raw_pos = raw_s + replacement.chars().count();
-                let new_line = self.rope.char_to_line(raw_pos.min(self.rope.len_chars()));
-                let new_col = raw_pos.saturating_sub(self.rope.line_to_char(new_line));
-                self.cursor = self.view_line_col_to_char(new_line, new_col);
+            let (target_line, target_col) = if has_nl {
+                cursor_after_replacement(line_idx, sc, &clean_rep)
             } else {
-                self.cursor = self.view_line_col_to_char(line_idx, new_cursor_col_after);
-            }
+                (line_idx, new_cursor_col_after)
+            };
+            self.cursor = self.view_line_col_to_char(target_line, target_col);
             self.anchor = None;
             self.preferred_col = None;
             self.caret_clock = 0.0;
@@ -2623,90 +2620,172 @@ impl RpyCodeEditor {
             return true;
         }
 
-        // 3. 目标语种译文内部编辑（含 missing_target 占位 "" 内部）
-        if let Some(vr) = proj.target_content_view_chars.clone() {
-            if start_col >= vr.start && end_col <= vr.end {
-                if has_nl {
-                    self.toolbar_notice = Some("多语言文本不能包含换行符".into());
-                    return false;
-                }
-                let old_chars: Vec<char> = proj
-                    .view_text
-                    .chars()
-                    .skip(vr.start)
-                    .take(vr.end - vr.start)
-                    .collect();
-                let rel_s = start_col - vr.start;
-                let rel_e = end_col - vr.start;
-                let mut new_val = String::new();
-                for ch in &old_chars[..rel_s] {
-                    new_val.push(*ch);
-                }
-                new_val.push_str(replacement);
-                for ch in &old_chars[rel_e..] {
-                    new_val.push(*ch);
-                }
-
-                match replace_line_localized_value(
-                    &raw_line,
-                    target_lang,
-                    self.default_script_language,
-                    &new_val,
-                ) {
-                    Ok(updated_raw_line) => {
-                        self.push_undo_checkpoint();
-                        self.rope
-                            .remove(line_raw_start..(line_raw_start + raw_len));
-                        self.rope.insert(line_raw_start, &updated_raw_line);
-                        self.toolbar_notice = None;
-                        self.bump_rev();
-                        self.rebuild_projected_cache();
-                        self.cursor = self.view_line_col_to_char(line_idx, new_cursor_col_after);
-                        self.anchor = None;
-                        self.preferred_col = None;
-                        self.caret_clock = 0.0;
-                        self.recompute_find_matches();
-                        self.need_ensure_cursor_x = true;
-                        self.ensure_line_visible(line_idx);
-                        return true;
+        // 3. 优先无损局部写回 — 目标语种译文内部编辑（不含换行与未转义引号，无损保留其他语种）
+        if !has_nl {
+            if let Some(vr) = proj.target_content_view_chars.clone() {
+                if sc >= vr.start && ec <= vr.end {
+                    let old_chars: Vec<char> = proj
+                        .view_text
+                        .chars()
+                        .skip(vr.start)
+                        .take(vr.end - vr.start)
+                        .collect();
+                    let rel_s = sc - vr.start;
+                    let rel_e = ec - vr.start;
+                    let mut new_val = String::new();
+                    for ch in &old_chars[..rel_s] {
+                        new_val.push(*ch);
                     }
-                    Err(err_msg) => {
-                        self.toolbar_notice = Some(err_msg);
-                        return false;
+                    new_val.push_str(&clean_rep);
+                    for ch in &old_chars[rel_e..] {
+                        new_val.push(*ch);
+                    }
+
+                    if !contains_unescaped_quote(&new_val) {
+                        match replace_line_localized_value(
+                            &raw_line,
+                            target_lang,
+                            self.default_script_language,
+                            &new_val,
+                        ) {
+                            Ok(updated_raw_line) => {
+                                self.push_undo_checkpoint();
+                                self.rope
+                                    .remove(line_raw_start..(line_raw_start + raw_len));
+                                self.rope.insert(line_raw_start, &updated_raw_line);
+                                self.toolbar_notice = None;
+                                self.bump_rev();
+                                self.rebuild_projected_cache();
+                                self.cursor =
+                                    self.view_line_col_to_char(line_idx, new_cursor_col_after);
+                                self.anchor = None;
+                                self.preferred_col = None;
+                                self.caret_clock = 0.0;
+                                self.recompute_find_matches();
+                                self.need_ensure_cursor_x = true;
+                                self.ensure_line_visible(line_idx);
+                                return true;
+                            }
+                            Err(err_msg) => {
+                                self.toolbar_notice = Some(err_msg);
+                                return false;
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 4. 整行删除/清空
-        if start_col == 0 && end_col == view_len && replacement.is_empty() {
-            self.push_undo_checkpoint();
-            self.rope
-                .remove(line_raw_start..(line_raw_start + raw_len));
-            self.toolbar_notice = None;
-            self.bump_rev();
-            self.rebuild_projected_cache();
-            self.cursor = self.view_line_col_to_char(line_idx, 0);
-            self.anchor = None;
-            self.preferred_col = None;
-            self.caret_clock = 0.0;
-            self.recompute_find_matches();
-            self.need_ensure_cursor_x = true;
-            return true;
+        // 4. 跨边界自由编辑（删改引号、行内回车拆行、插引号、多行粘贴、整行改写等）：
+        //    不再拦截，直接以当前可见文本应用编辑写回 rope，并用 undo checkpoint 保证 Cmd+Z 一键无损还原！
+        let view_chars: Vec<char> = proj.view_text.chars().collect();
+        let mut updated_view = String::new();
+        for ch in &view_chars[..sc] {
+            updated_view.push(*ch);
+        }
+        updated_view.push_str(&clean_rep);
+        for ch in &view_chars[ec..] {
+            updated_view.push(*ch);
         }
 
-        // 5. 边界/未标注行保护拦截
-        if proj.target_content_view_chars.is_none()
-            && start_col >= q_open + 1
-            && end_col <= q_close
-        {
-            self.toolbar_notice =
-                Some("该行尚未标注多语言标签，请切到默认语言或「全部源码」编辑".into());
-        } else {
-            self.toolbar_notice =
-                Some("单语言视图已锁定引号边界，跨区修改请切换到「全部源码」".into());
+        self.push_undo_checkpoint();
+        if raw_len > 0 {
+            self.rope
+                .remove(line_raw_start..(line_raw_start + raw_len));
         }
-        false
+        if !updated_view.is_empty() {
+            self.rope.insert(line_raw_start, &updated_view);
+        }
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.rebuild_projected_cache();
+        let (target_line, target_col) = if has_nl {
+            cursor_after_replacement(line_idx, sc, &clean_rep)
+        } else {
+            (line_idx, sc + clean_rep.chars().count())
+        };
+        self.cursor = self.view_line_col_to_char(target_line, target_col);
+        self.anchor = None;
+        self.preferred_col = None;
+        self.caret_clock = 0.0;
+        self.recompute_find_matches();
+        self.need_ensure_cursor_x = true;
+        let cur_line = self.view_char_to_line_col(self.cursor).0;
+        self.ensure_line_visible(cur_line);
+        true
+    }
+
+    fn replace_multiline_projected(
+        &mut self,
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+        replacement: &str,
+    ) -> bool {
+        let clean_rep = replacement.replace("\r\n", "\n").replace('\r', "\n");
+        let start_raw = self.line_text_no_newline(start_line);
+        let start_view = self.view_line_text_no_newline(start_line);
+        let end_raw = self.line_text_no_newline(end_line);
+        let end_view = self.view_line_text_no_newline(end_line);
+
+        let start_view_len = start_view.chars().count();
+        let end_view_len = end_view.chars().count();
+        let sc = start_col.min(start_view_len);
+        let ec = end_col.min(end_view_len);
+        let start_plain = start_raw == start_view;
+        let end_plain = end_raw == end_view;
+
+        let can_direct_raw = if clean_rep.is_empty() {
+            (sc == 0 && (ec == 0 || ec == end_view_len || end_plain))
+                || (start_plain && (ec == end_view_len || end_plain))
+        } else {
+            (start_plain && end_plain) || (sc == 0 && ec == 0 && clean_rep.ends_with('\n'))
+        };
+
+        self.push_undo_checkpoint();
+        if can_direct_raw {
+            let raw_s = self.rope.line_to_char(start_line) + sc;
+            let raw_e = if ec == 0 {
+                self.rope.line_to_char(end_line)
+            } else if ec == end_view_len && !end_plain {
+                self.rope.line_to_char(end_line) + end_raw.chars().count()
+            } else {
+                self.rope.line_to_char(end_line) + ec
+            };
+            if raw_e > raw_s {
+                self.rope.remove(raw_s..raw_e);
+            }
+            if !clean_rep.is_empty() {
+                self.rope.insert(raw_s, &clean_rep);
+            }
+        } else {
+            let prefix_keep: String = start_view.chars().take(sc).collect();
+            let suffix_keep: String = end_view.chars().skip(ec).collect();
+            let merged = format!("{prefix_keep}{clean_rep}{suffix_keep}");
+            let raw_line_s = self.rope.line_to_char(start_line);
+            let raw_line_e = self.rope.line_to_char(end_line) + end_raw.chars().count();
+            if raw_line_e > raw_line_s {
+                self.rope.remove(raw_line_s..raw_line_e);
+            }
+            if !merged.is_empty() {
+                self.rope.insert(raw_line_s, &merged);
+            }
+        }
+
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.rebuild_projected_cache();
+        let (target_line, target_col) = cursor_after_replacement(start_line, sc, &clean_rep);
+        self.cursor = self.view_line_col_to_char(target_line, target_col);
+        self.anchor = None;
+        self.preferred_col = None;
+        self.caret_clock = 0.0;
+        self.recompute_find_matches();
+        self.need_ensure_cursor_x = true;
+        let cur_line = self.view_char_to_line_col(self.cursor).0;
+        self.ensure_line_visible(cur_line);
+        true
     }
 
     fn delete_selection_projected(&mut self) -> bool {
@@ -2718,45 +2797,7 @@ impl RpyCodeEditor {
         if start_line == end_line {
             return self.edit_projected_single_line(start_line, start_col, end_col, "", start_col);
         }
-
-        let end_view_len = self.view_line_char_len(end_line);
-        let whole_lines = start_col == 0 && (end_col == 0 || end_col == end_view_len);
-        let both_non_localizable = self.projected_cache.as_ref().is_some_and(|c| {
-            let s_loc = c.lines.get(start_line).is_some_and(|e| e.proj.is_localizable);
-            let e_loc = c.lines.get(end_line).is_some_and(|e| e.proj.is_localizable);
-            !s_loc && !e_loc
-        });
-
-        if !whole_lines && !both_non_localizable {
-            self.toolbar_notice =
-                Some("跨行选区包含局部多语言台词，请整行选择或切换到「全部源码」".into());
-            return false;
-        }
-
-        let raw_s = if start_col == 0 {
-            self.rope.line_to_char(start_line)
-        } else {
-            self.rope.line_to_char(start_line) + start_col
-        };
-        let raw_e = if end_col == 0 {
-            self.rope.line_to_char(end_line)
-        } else if whole_lines {
-            self.rope.line_to_char(end_line) + self.line_text_no_newline(end_line).chars().count()
-        } else {
-            self.rope.line_to_char(end_line) + end_col
-        };
-
-        self.push_undo_checkpoint();
-        self.rope.remove(raw_s..raw_e);
-        self.toolbar_notice = None;
-        self.bump_rev();
-        self.rebuild_projected_cache();
-        self.cursor = self.view_line_col_to_char(start_line, start_col);
-        self.anchor = None;
-        self.preferred_col = None;
-        self.caret_clock = 0.0;
-        self.need_ensure_cursor_x = true;
-        true
+        self.replace_multiline_projected(start_line, start_col, end_line, end_col, "")
     }
 
     fn insert_text_projected(&mut self, clean: &str) {
@@ -2766,11 +2807,10 @@ impl RpyCodeEditor {
             if start_line == end_line {
                 let new_col = start_col + clean.chars().count();
                 self.edit_projected_single_line(start_line, start_col, end_col, clean, new_col);
-                return;
+            } else {
+                self.replace_multiline_projected(start_line, start_col, end_line, end_col, clean);
             }
-            if !self.delete_selection_projected() {
-                return;
-            }
+            return;
         }
         let (line_idx, col) = self.view_char_to_line_col(self.cursor);
         let new_col = col + clean.chars().count();
@@ -2778,45 +2818,41 @@ impl RpyCodeEditor {
     }
 
     fn insert_newline_projected(&mut self) {
-        if self.selection_range().is_some() && !self.delete_selection_projected() {
-            return;
-        }
-        let (line_idx, col) = self.view_char_to_line_col(self.cursor);
-        let Some(proj) = self
-            .projected_cache
-            .as_ref()
-            .and_then(|c| c.lines.get(line_idx))
-            .map(|e| e.proj.clone())
-        else {
-            return;
-        };
-        let raw_line = self.line_text_no_newline(line_idx);
-        let view_len = proj.view_text.chars().count();
-
-        if !proj.is_localizable {
-            let before_chars: String = raw_line.chars().take(col).collect();
+        if let Some((sel_s, sel_e)) = self.selection_range() {
+            let (start_line, start_col) = self.view_char_to_line_col(sel_s);
+            let (end_line, end_col) = self.view_char_to_line_col(sel_e);
+            let start_view = self.view_line_text_no_newline(start_line);
+            let before_chars: String = start_view.chars().take(start_col).collect();
             let mut indent = leading_spaces(&before_chars);
             if before_chars.trim_end().ends_with(':') {
                 indent += 4;
             }
-            let ins = format!("\n{}", " ".repeat(indent));
-            self.edit_projected_single_line(line_idx, col, col, &ins, col);
+            let ins = if start_col == 0 {
+                "\n".to_string()
+            } else {
+                format!("\n{}", " ".repeat(indent))
+            };
+            if start_line == end_line {
+                self.edit_projected_single_line(start_line, start_col, end_col, &ins, start_col);
+            } else {
+                self.replace_multiline_projected(start_line, start_col, end_line, end_col, &ins);
+            }
             return;
         }
 
-        if col == 0 {
-            self.edit_projected_single_line(line_idx, 0, 0, "\n", 0);
-        } else if col == view_len {
-            let mut indent = leading_spaces(&raw_line);
-            if raw_line.trim_end().ends_with(':') {
-                indent += 4;
-            }
-            let ins = format!("\n{}", " ".repeat(indent));
-            self.edit_projected_single_line(line_idx, view_len, view_len, &ins, view_len);
-        } else {
-            self.toolbar_notice =
-                Some("单语言视图不支持在台词行内部换行，请切换到「全部源码」".into());
+        let (line_idx, col) = self.view_char_to_line_col(self.cursor);
+        let view_line = self.view_line_text_no_newline(line_idx);
+        let before_chars: String = view_line.chars().take(col).collect();
+        let mut indent = leading_spaces(&before_chars);
+        if before_chars.trim_end().ends_with(':') {
+            indent += 4;
         }
+        let ins = if col == 0 {
+            "\n".to_string()
+        } else {
+            format!("\n{}", " ".repeat(indent))
+        };
+        self.edit_projected_single_line(line_idx, col, col, &ins, col);
     }
 
     fn backspace_projected(&mut self) {
@@ -2858,26 +2894,35 @@ impl RpyCodeEditor {
 
     fn merge_with_prev_line_projected(&mut self, line_idx: usize) {
         let prev_idx = line_idx - 1;
-        let prev_empty = self.line_text_no_newline(prev_idx).is_empty();
-        let cur_empty = self.line_text_no_newline(line_idx).is_empty();
-        let both_non_localizable = self.projected_cache.as_ref().is_some_and(|c| {
-            let p_loc = c.lines.get(prev_idx).is_some_and(|e| e.proj.is_localizable);
-            let c_loc = c.lines.get(line_idx).is_some_and(|e| e.proj.is_localizable);
-            !p_loc && !c_loc
-        });
-        if !prev_empty && !cur_empty && !both_non_localizable {
-            self.toolbar_notice =
-                Some("单语言视图禁止跨行合并台词，请切换到「全部源码」".into());
-            return;
-        }
+        let prev_raw = self.line_text_no_newline(prev_idx);
+        let cur_raw = self.line_text_no_newline(line_idx);
+        let prev_view = self.view_line_text_no_newline(prev_idx);
+        let cur_view = self.view_line_text_no_newline(line_idx);
+        let prev_view_len = prev_view.chars().count();
 
-        let prev_view_len = self.view_line_char_len(prev_idx);
         let line_start = self.rope.line_to_char(line_idx);
         if line_start == 0 {
             return;
         }
+
         self.push_undo_checkpoint();
-        self.rope.remove((line_start - 1)..line_start);
+        if prev_raw.is_empty()
+            || cur_raw.is_empty()
+            || (prev_raw == prev_view && cur_raw == cur_view)
+        {
+            // 至少有一行为空行，或两行均无隐藏语种：直接删除换行符，完全无损保留另一行多语言标签
+            self.rope.remove((line_start - 1)..line_start);
+        } else {
+            // 两行均非空且含隐藏语种：以当前可见文本拼接写回，并可通过 Cmd+Z 一键无损还原
+            let prev_raw_start = self.rope.line_to_char(prev_idx);
+            let cur_raw_end = line_start + cur_raw.chars().count();
+            let merged = format!("{prev_view}{cur_view}");
+            self.rope.remove(prev_raw_start..cur_raw_end);
+            if !merged.is_empty() {
+                self.rope.insert(prev_raw_start, &merged);
+            }
+        }
+
         self.toolbar_notice = None;
         self.bump_rev();
         self.rebuild_projected_cache();
@@ -3029,6 +3074,34 @@ pub fn extract_voice_path(line: &str) -> Option<String> {
 
 fn leading_spaces(s: &str) -> usize {
     s.chars().take_while(|&c| c == ' ').count()
+}
+
+fn contains_unescaped_quote(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            let mut backslashes = 0usize;
+            let mut cur = idx;
+            while cur > 0 && bytes[cur - 1] == b'\\' {
+                backslashes += 1;
+                cur -= 1;
+            }
+            if backslashes % 2 == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cursor_after_replacement(line_idx: usize, start_col: usize, replacement: &str) -> (usize, usize) {
+    if let Some(last_nl) = replacement.rfind('\n') {
+        let nl_count = replacement.bytes().filter(|&b| b == b'\n').count();
+        let tail_cols = replacement[last_nl + 1..].chars().count();
+        (line_idx + nl_count, tail_cols)
+    } else {
+        (line_idx, start_col + replacement.chars().count())
+    }
 }
 
 fn char_word_class(c: char) -> u8 {
@@ -3650,32 +3723,79 @@ mod tests {
             "  nan\"\" sad // 尾注"
         );
 
-        // 3. 在 en 视图修改第 2 行（1-based）译文，完整保留 nan"..."、/zhs、/ja 缩写、happy // 注释
+        // 3. 在 en 视图测试：
+        //    (a) 自由删改引号、自由行内回车拆行、自由跨行合并均不再拦截，且 Undo 可一键无损恢复完整多语言源码；
+        //    (b) 正常译文编辑无损保留 nan"..."、/zhs、/ja 缩写、happy // 注释；
+        //    (c) revision() 单调递增且 set_toolbar_notice() 可读写。
+        let rev0 = ed.revision();
+        ed.set_toolbar_notice(Some("测试提示".into()));
+        assert_eq!(ed.toolbar_notice(), Some("测试提示"));
+        ed.set_toolbar_notice(None);
+        assert_eq!(ed.toolbar_notice(), None);
+
         ed.goto_line(2);
         // 移至闭合引号前（"  nan\"Hello" 中 H=6, o=10, end_of_content=11）
         for _ in 0..11 {
             ed.on_key(AppKey::Right, AppModifiers::default());
         }
-        // 在 target_content 末尾按 Delete 应被边界保护拦截，不能误删闭合引号
+        // 在 target_content 末尾按 Delete：允许自由删除闭合引号，且 Undo 无损恢复完整多语言行
         ed.on_key(AppKey::Delete, AppModifiers::default());
-        assert!(ed.toolbar_notice().is_some());
+        assert_eq!(ed.toolbar_notice(), None);
+        assert!(ed.revision() > rev0);
+        assert_eq!(
+            ed.view_line_text_no_newline(1),
+            "  nan\"Hello happy // 注释"
+        );
+        assert!(ed.undo());
         assert_eq!(ed.text(), raw_doc);
 
-        // 退回至开引号后第 1 个字符位置（col=7 -> start=6），按 Backspace 同样应被拦截
+        // 移至开引号后第 1 个字符位置（col=6），按 Backspace：允许自由删除开引号，且 Undo 无损恢复
         ed.goto_line(2);
         for _ in 0..6 {
             ed.on_key(AppKey::Right, AppModifiers::default());
         }
         ed.on_key(AppKey::Backspace, AppModifiers::default());
-        assert!(ed.toolbar_notice().is_some());
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(
+            ed.view_line_text_no_newline(1),
+            "  nanHello\" happy // 注释"
+        );
+        assert!(ed.undo());
         assert_eq!(ed.text(), raw_doc);
 
-        // 非法裸 `/` 拦截生效
+        // 在台词行内部按回车拆行：允许自由拆行，且 Undo 无损恢复
+        ed.goto_line(2);
+        for _ in 0..8 {
+            ed.on_key(AppKey::Right, AppModifiers::default());
+        }
+        ed.on_key(AppKey::Enter, AppModifiers::default());
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(1), "  nan\"He");
+        assert_eq!(ed.view_line_text_no_newline(2), "  llo\" happy // 注释");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), raw_doc);
+
+        // 在第 3 行行首按 Backspace 跨行合并两句台词：允许自由合并，且 Undo 无损恢复
+        ed.goto_line(3);
+        ed.on_key(AppKey::Backspace, AppModifiers::default());
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(
+            ed.view_line_text_no_newline(1),
+            "  nan\"Hello\" happy // 注释  nan\"\" sad // 尾注"
+        );
+        assert!(ed.undo());
+        assert_eq!(ed.text(), raw_doc);
+
+        // 译文内部输入裸 `/` 时保护多语言标签 `/en .../` 不被破坏
+        ed.goto_line(2);
+        for _ in 0..6 {
+            ed.on_key(AppKey::Right, AppModifiers::default());
+        }
         ed.on_text_commit("a/b");
         assert!(ed.toolbar_notice().is_some());
         assert_eq!(ed.text(), raw_doc);
 
-        // 合法修改 en 译文（包含 [/size] 自动转全角 [／size]）
+        // 合法修改 en 译文（包含 [/size] 自动转全角 [／size]），完整无损保留 /zhs、/ja 与注释
         for _ in 0..5 {
             ed.on_key(AppKey::Delete, AppModifiers::default());
         }
@@ -3756,5 +3876,85 @@ mod tests {
         assert!(ed
             .view_line_text_no_newline(1)
             .contains("/zhs 原文/ /en [size=1.2]World[／size]/ /ja こんにちは/"));
+    }
+
+    #[test]
+    fn sks_plain_single_lang_free_editing_zero_guardrails() {
+        let mut ed = RpyCodeEditor::new();
+        let src = "label start\n\"第一句旁白\"\nlh \"早安世界\"\n";
+        ed.load_from_str(None, Some("GameScript/labels/start.sks".into()), src);
+        ed.focused = true;
+        assert_eq!(ed.lang_view(), ScriptLangView::Lang("zhs"));
+
+        // 1. 删除左引号与右引号均零拦截，且 Undo 可无损恢复
+        ed.goto_line(2); // "第一句旁白"
+        ed.on_key(AppKey::Delete, AppModifiers::default()); // 删左引号 "
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(1), "第一句旁白\"");
+        ed.on_key(AppKey::End, AppModifiers::default());
+        ed.on_key(AppKey::Backspace, AppModifiers::default()); // 删右引号 "
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(1), "第一句旁白");
+        assert!(ed.undo());
+        assert!(ed.undo());
+        assert_eq!(ed.text(), src);
+
+        // 2. 行中回车拆行 + 退格合并两行均零拦截
+        ed.goto_line(3); // lh "早安世界"
+        for _ in 0..6 {
+            // l(1) h(2) ' '(3) "(4) 早(5) 安(6)
+            ed.on_key(AppKey::Right, AppModifiers::default());
+        }
+        ed.on_key(AppKey::Enter, AppModifiers::default());
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(2), "lh \"早安");
+        assert_eq!(ed.view_line_text_no_newline(3), "世界\"");
+        assert_eq!(ed.cursor_line_col(), (4, 1));
+
+        // 退格跨行合并回原行
+        ed.on_key(AppKey::Backspace, AppModifiers::default());
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(2), "lh \"早安世界\"");
+        assert_eq!(ed.text(), src);
+
+        // 3. 新起一行自由输入完整带引号的新台词（含未闭合中间态）
+        ed.goto_line(3);
+        ed.on_key(AppKey::End, AppModifiers::default());
+        ed.on_key(AppKey::Enter, AppModifiers::default());
+        ed.on_text_commit("\"新台词");
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(3), "\"新台词");
+        ed.on_text_commit("\"");
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(3), "\"新台词\"");
+
+        // 4. 在行内任意位置多行粘贴
+        ed.goto_line(2);
+        ed.on_key(AppKey::Right, AppModifiers::default()); // col=1 (在 " 之后)
+        ed.on_text_commit("前段\"\n\"后段");
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(1), "\"前段\"");
+        assert_eq!(ed.view_line_text_no_newline(2), "\"后段第一句旁白\"");
+
+        // 5. 跨行框选删除（从第 2 行行中框选到第 4 行行中）
+        ed.goto_line(2);
+        for _ in 0..2 {
+            ed.on_key(AppKey::Right, AppModifiers::default());
+        }
+        let mut shift = AppModifiers::default();
+        shift.shift = true;
+        ed.on_key(AppKey::Down, shift);
+        ed.on_key(AppKey::Down, shift);
+        ed.on_key(AppKey::Right, shift);
+        assert!(ed.selection_range().is_some());
+        ed.on_key(AppKey::Backspace, AppModifiers::default());
+        assert_eq!(ed.toolbar_notice(), None);
+        assert_eq!(ed.view_line_text_no_newline(1), "\"前\"早安世界\"");
+
+        // Undo 一键撤销跨行删除
+        assert!(ed.undo());
+        assert_eq!(ed.view_line_text_no_newline(1), "\"前段\"");
+        assert_eq!(ed.view_line_text_no_newline(2), "\"后段第一句旁白\"");
+        assert_eq!(ed.view_line_text_no_newline(3), "lh \"早安世界\"");
     }
 }

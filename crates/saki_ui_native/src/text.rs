@@ -22,9 +22,156 @@ use parley::{
 use saki_assets::AssetStore;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::FontRef;
-use saki_renderer::GlyphQuad;
+use saki_renderer::{GlyphQuad, PREBLURRED_GLYPH_BLUR};
 
 const ATLAS_SIZE: u32 = 2048;
+
+/// 将 Flutter / Skia `Shadow(blurRadius)` 精确换算为二维高斯标准差 `sigma`
+///（与 Flutter `Shadow.convertRadiusToSigma` / Skia `SkMaskFilter::MakeBlur` 逐字节一致）。
+#[inline]
+pub fn skia_blur_radius_to_sigma(blur_radius: f32) -> f32 {
+    if blur_radius > 0.0 {
+        blur_radius * 0.57735 + 0.5
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn quantize_blur_sigma_half_px(sigma_phys: f32) -> u16 {
+    if !sigma_phys.is_finite() || sigma_phys <= 0.05 {
+        0
+    } else {
+        (sigma_phys.clamp(0.25, 64.0) * 2.0).round().max(1.0) as u16
+    }
+}
+
+/// 对单通道 Alpha 位图执行与 Skia `SkMaskFilter::MakeBlur` 数学 1:1 等价的二维可分离高斯卷积（水平 1D + 垂直 1D）。
+///
+/// 返回 `(blurred_alpha, out_w, out_h, pad_phys, downsample)`：
+/// - `sigma <= 7.0`：`downsample = 1`（1:1 原生像素精确卷积，覆盖所有常规正文/菜单/设置/存档日期模糊）；
+/// - `7.0 < sigma <= 14.0`：`downsample = 2`；`sigma > 14.0`：`downsample = 3`（仅用于大标题/高 DPI 大半径光晕，
+///   通过能量守恒箱式降采样 + `sigma_ds = sigma / ds` + 渲染端 `linear_sampler` 双线性采样，兼顾丝滑品质与图集紧凑性）；
+/// - `pad_phys` 为四边外扩物理像素数，对应字形物理包围盒：
+///   `left_phys = src_left - pad_phys`，`top_phys = src_top + pad_phys`，
+///   `width_phys = (out_w * ds) as f32`，`height_phys = (out_h * ds) as f32`。
+pub fn gaussian_blur_alpha_mask(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    sigma: f32,
+) -> (Vec<u8>, usize, usize, usize, usize) {
+    if w == 0 || h == 0 || src.len() < w * h || !sigma.is_finite() || sigma <= 0.05 {
+        return (src.get(..w * h).unwrap_or(&[]).to_vec(), w, h, 0, 1);
+    }
+
+    let ds: usize = if sigma > 14.0 {
+        3
+    } else if sigma > 7.0 {
+        2
+    } else {
+        1
+    };
+    let sigma_ds = sigma / ds as f32;
+    let radius = (2.5 * sigma_ds).ceil().max(1.0).min(24.0) as usize;
+    let pad_phys = radius * ds;
+
+    // 1. 构造精确归一化 1D 高斯核（长度 2*radius + 1，sum == 1.0）
+    let klen = radius * 2 + 1;
+    let mut kernel = vec![0.0f32; klen];
+    let inv_two_sq = 0.5 / (sigma_ds * sigma_ds);
+    let mut ksum = 0.0f32;
+    for (i, slot) in kernel.iter_mut().enumerate() {
+        let d = i as f32 - radius as f32;
+        let v = (-d * d * inv_two_sq).exp();
+        *slot = v;
+        ksum += v;
+    }
+    let inv_ksum = 1.0 / ksum.max(1e-8);
+    for v in &mut kernel {
+        *v *= inv_ksum;
+    }
+
+    // 2. 构建四边零填充工作缓冲（ds == 1 零降采样拷贝；ds > 1 能量守恒箱式降采样）
+    let src_ds_w = (w + ds - 1) / ds;
+    let src_ds_h = (h + ds - 1) / ds;
+    let out_w = src_ds_w + radius * 2;
+    let out_h = src_ds_h + radius * 2;
+    let mut padded = vec![0.0f32; out_w * out_h];
+
+    if ds == 1 {
+        for y in 0..h {
+            let src_row = &src[y * w..(y + 1) * w];
+            let dst_off = (y + radius) * out_w + radius;
+            for x in 0..w {
+                padded[dst_off + x] = src_row[x] as f32;
+            }
+        }
+    } else {
+        let inv_area = 1.0 / (ds * ds) as f32;
+        for y in 0..h {
+            let dy = radius + y / ds;
+            let src_row = &src[y * w..(y + 1) * w];
+            let dst_row = dy * out_w;
+            for x in 0..w {
+                let dx = radius + x / ds;
+                padded[dst_row + dx] += src_row[x] as f32 * inv_area;
+            }
+        }
+    }
+
+    // 3. 水平 1D 高斯卷积（仅遍历非零行区间 [radius, radius + src_ds_h)）
+    let mut horiz = vec![0.0f32; out_w * out_h];
+    let sx_min = radius;
+    let sx_max = radius + src_ds_w;
+    for y in radius..(radius + src_ds_h) {
+        let row_off = y * out_w;
+        for x in 0..out_w {
+            let k_lo = (sx_min + radius).saturating_sub(x);
+            let k_hi = klen.min((sx_max + radius).saturating_sub(x));
+            let mut acc = 0.0f32;
+            for k in k_lo..k_hi {
+                let sx = x + k - radius;
+                acc += padded[row_off + sx] * kernel[k];
+            }
+            horiz[row_off + x] = acc;
+        }
+    }
+
+    // 4. 垂直 1D 高斯卷积（逐行累加，自动向量化）
+    let mut out = vec![0u8; out_w * out_h];
+    let mut row_acc = vec![0.0f32; out_w];
+    let sy_min = radius;
+    let sy_max = radius + src_ds_h;
+    for y in 0..out_h {
+        row_acc.fill(0.0);
+        let k_lo = (sy_min + radius).saturating_sub(y);
+        let k_hi = klen.min((sy_max + radius).saturating_sub(y));
+        for k in k_lo..k_hi {
+            let sy = y + k - radius;
+            let w_k = kernel[k];
+            let src_row = &horiz[sy * out_w..(sy + 1) * out_w];
+            for x in 0..out_w {
+                row_acc[x] += src_row[x] * w_k;
+            }
+        }
+        let dst_row = &mut out[y * out_w..(y + 1) * out_w];
+        for x in 0..out_w {
+            dst_row[x] = row_acc[x].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    (out, out_w, out_h, pad_phys, ds)
+}
+
+/// 像素文本阴影/描边层规格（供 `TextEngine::layout_pixel_text_with_shadows` 单次排版后批量光栅化）。
+#[derive(Debug, Clone, Copy)]
+pub struct PixelTextShadowLayer {
+    pub color: [f32; 4],
+    pub offset: [f32; 2],
+    pub blur: f32,
+    pub spread: f32,
+}
 
 /// 像素文本排版返回的度量摘要（供 3 行滚动视口、分支选项行数与 CTC 锚点计算）。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -42,6 +189,8 @@ struct GlyphCacheKey {
     glyph_id: u16,
     size_tenths: u16,
     coords_hash: u64,
+    /// 物理像素高斯模糊标准差（按 `0.5px` 步进量化，`0` 表示锐利前景字形）。
+    blur_sigma_half_px: u16,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +307,15 @@ struct CachedPositionedGlyph {
     rel_x_phys: f32,
     rel_y_phys: f32,
     char_index: usize,
+}
+
+struct PendingPixelGlyph {
+    font: parley::FontData,
+    glyph_id: u16,
+    font_size: f32,
+    norm_coords: Vec<i16>,
+    rel_x_phys: f32,
+    rel_y_phys: f32,
 }
 
 pub struct TextEngine {
@@ -465,6 +623,31 @@ impl TextEngine {
         h
     }
 
+    fn alloc_atlas_rect(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if w == 0 || h == 0 || w + 4 >= ATLAS_SIZE || h + 4 >= ATLAS_SIZE {
+            return None;
+        }
+        // 货架式分配图集（留 2px 保护边）
+        if self.cursor_x + w + 2 >= ATLAS_SIZE {
+            self.cursor_x = 2;
+            self.cursor_y += self.row_height + 2;
+            self.row_height = 0;
+        }
+        if self.cursor_y + h + 2 >= ATLAS_SIZE {
+            self.cursor_x = 2;
+            self.cursor_y = 2;
+            self.row_height = 0;
+            self.glyphs.clear();
+            self.layout_cache.clear();
+            self.atlas_gen = self.atlas_gen.wrapping_add(1);
+        }
+        let ax = self.cursor_x;
+        let ay = self.cursor_y;
+        self.cursor_x += w + 2;
+        self.row_height = self.row_height.max(h);
+        Some((ax, ay))
+    }
+
     fn rasterize_glyph(
         &mut self,
         font_data: &parley::FontData,
@@ -472,7 +655,19 @@ impl TextEngine {
         phys_font_size: f32,
         norm_coords: &[i16],
     ) -> Option<CachedGlyph> {
+        self.rasterize_glyph_with_blur(font_data, glyph_id, phys_font_size, norm_coords, 0.0)
+    }
+
+    fn rasterize_glyph_with_blur(
+        &mut self,
+        font_data: &parley::FontData,
+        glyph_id: u16,
+        phys_font_size: f32,
+        norm_coords: &[i16],
+        blur_sigma_phys: f32,
+    ) -> Option<CachedGlyph> {
         let size_tenths = (phys_font_size.clamp(6.0, 256.0) * 10.0).round() as u16;
+        let blur_sigma_half_px = quantize_blur_sigma_half_px(blur_sigma_phys);
         let mut chash = 0xcbf2_9ce4_8422_2325u64;
         for &c in norm_coords {
             chash ^= (c as u16) as u64;
@@ -484,6 +679,7 @@ impl TextEngine {
             glyph_id,
             size_tenths,
             coords_hash: chash,
+            blur_sigma_half_px,
         };
         if let Some(&g) = self.glyphs.get(&key) {
             return Some(g);
@@ -532,63 +728,116 @@ impl TextEngine {
             return Some(empty);
         }
 
-        // 货架式分配图集（留 2px 保护边）
-        if self.cursor_x + gw + 2 >= ATLAS_SIZE {
-            self.cursor_x = 2;
-            self.cursor_y += self.row_height + 2;
-            self.row_height = 0;
-        }
-        if self.cursor_y + gh + 2 >= ATLAS_SIZE {
-            self.cursor_x = 2;
-            self.cursor_y = 2;
-            self.row_height = 0;
-            self.glyphs.clear();
-            self.layout_cache.clear();
-            self.atlas_gen = self.atlas_gen.wrapping_add(1);
-        }
-        let ax = self.cursor_x;
-        let ay = self.cursor_y;
-        self.cursor_x += gw + 2;
-        self.row_height = self.row_height.max(gh);
+        let inv = 1.0 / ATLAS_SIZE as f32;
 
-        let mut rgba = Vec::with_capacity((gw * gh * 4) as usize);
-        match img.content {
-            swash::scale::image::Content::Mask => {
-                for &cov in &img.data {
-                    rgba.extend_from_slice(&[255, 255, 255, cov]);
+        if blur_sigma_half_px == 0 {
+            let (ax, ay) = self.alloc_atlas_rect(gw, gh)?;
+            let mut rgba = Vec::with_capacity((gw * gh * 4) as usize);
+            match img.content {
+                swash::scale::image::Content::Mask => {
+                    for &cov in &img.data {
+                        rgba.extend_from_slice(&[255, 255, 255, cov]);
+                    }
+                }
+                swash::scale::image::Content::Color => {
+                    rgba.extend_from_slice(&img.data);
+                }
+                swash::scale::image::Content::SubpixelMask => {
+                    for px in img.data.chunks_exact(4) {
+                        let avg = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+                        rgba.extend_from_slice(&[255, 255, 255, avg]);
+                    }
                 }
             }
+
+            self.pending_uploads.push(AtlasUpload {
+                x: ax,
+                y: ay,
+                w: gw,
+                h: gh,
+                rgba,
+            });
+
+            let cached = CachedGlyph {
+                uv: [
+                    ax as f32 * inv,
+                    ay as f32 * inv,
+                    (ax + gw) as f32 * inv,
+                    (ay + gh) as f32 * inv,
+                ],
+                width_phys: gw as f32,
+                height_phys: gh as f32,
+                left_phys: img.placement.left as f32,
+                top_phys: img.placement.top as f32,
+            };
+            self.glyphs.insert(key, cached);
+            return Some(cached);
+        }
+
+        // 真二维可分离高斯模糊阴影字形：提取 Alpha 掩码 -> 精确 1D 水平 + 1D 垂直高斯卷积 -> 带 1px 全透明白边打包入图集
+        let pixel_count = (gw * gh) as usize;
+        let mut alpha_mask = Vec::with_capacity(pixel_count);
+        match img.content {
+            swash::scale::image::Content::Mask => {
+                alpha_mask.extend_from_slice(&img.data[..pixel_count.min(img.data.len())]);
+                alpha_mask.resize(pixel_count, 0);
+            }
             swash::scale::image::Content::Color => {
-                rgba.extend_from_slice(&img.data);
+                for px in img.data.chunks_exact(4) {
+                    alpha_mask.push(px[3]);
+                }
+                alpha_mask.resize(pixel_count, 0);
             }
             swash::scale::image::Content::SubpixelMask => {
                 for px in img.data.chunks_exact(4) {
                     let avg = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
-                    rgba.extend_from_slice(&[255, 255, 255, avg]);
+                    alpha_mask.push(avg);
                 }
+                alpha_mask.resize(pixel_count, 0);
+            }
+        }
+
+        let eff_sigma = blur_sigma_half_px as f32 * 0.5;
+        let (blurred, out_w, out_h, pad_phys, ds) =
+            gaussian_blur_alpha_mask(&alpha_mask, gw as usize, gh as usize, eff_sigma);
+
+        // 上传带 1px 透明白保护边，杜绝双线性采样器在图集重置后采到邻字或陈旧纹素
+        let upload_w = out_w as u32 + 2;
+        let upload_h = out_h as u32 + 2;
+        let (ax, ay) = self.alloc_atlas_rect(upload_w, upload_h)?;
+        let mut rgba = vec![255u8; (upload_w * upload_h * 4) as usize];
+        // 将全部像素 Alpha 清零，再写入内部模糊 Alpha 矩阵
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 0;
+        }
+        let stride = upload_w as usize * 4;
+        for y in 0..out_h {
+            let src_row = &blurred[y * out_w..(y + 1) * out_w];
+            let dst_off = (y + 1) * stride + 4;
+            for x in 0..out_w {
+                rgba[dst_off + x * 4 + 3] = src_row[x];
             }
         }
 
         self.pending_uploads.push(AtlasUpload {
             x: ax,
             y: ay,
-            w: gw,
-            h: gh,
+            w: upload_w,
+            h: upload_h,
             rgba,
         });
 
-        let inv = 1.0 / ATLAS_SIZE as f32;
         let cached = CachedGlyph {
             uv: [
-                ax as f32 * inv,
-                ay as f32 * inv,
-                (ax + gw) as f32 * inv,
-                (ay + gh) as f32 * inv,
+                (ax + 1) as f32 * inv,
+                (ay + 1) as f32 * inv,
+                (ax + 1 + out_w as u32) as f32 * inv,
+                (ay + 1 + out_h as u32) as f32 * inv,
             ],
-            width_phys: gw as f32,
-            height_phys: gh as f32,
-            left_phys: img.placement.left as f32,
-            top_phys: img.placement.top as f32,
+            width_phys: (out_w * ds) as f32,
+            height_phys: (out_h * ds) as f32,
+            left_phys: img.placement.left as f32 - pad_phys as f32,
+            top_phys: img.placement.top as f32 + pad_phys as f32,
         };
         self.glyphs.insert(key, cached);
         Some(cached)
@@ -1198,10 +1447,9 @@ impl TextEngine {
         loaded_count
     }
 
-    /// 像素对齐排版：支持自定义行高（支持 `1.0` 精确倍行高）、字距、最大宽自动折行，
-    /// 并返回完整行高/行数/最宽行/末字符光标锚点（专供 3 行滚动视口、分支选项与 CTC 指示器使用）。
+    /// 内部像素文本排版（仅执行 `parley` 折行与定位，不光栅化），供锐利前景与真二维高斯阴影复用。
     #[allow(clippy::too_many_arguments)]
-    pub fn layout_pixel_text(
+    fn shape_pixel_text(
         &mut self,
         text: &str,
         rect: [f32; 4],
@@ -1211,34 +1459,34 @@ impl TextEngine {
         line_height: f32,
         letter_spacing: f32,
         text_align: &str,
-        color: [f32; 4],
         v_center: bool,
         no_wrap: bool,
         pixel_scale: [f32; 2],
         locale_override: Option<&str>,
-    ) -> (Vec<GlyphQuad>, PixelTextMetrics) {
+    ) -> (Vec<PendingPixelGlyph>, PixelTextMetrics, f32, f32, f32, f32, f32) {
         let eff_line_h = if line_height > 4.0 {
             line_height
         } else {
             font_size * line_height.max(0.85)
         };
+        let scale_x = pixel_scale[0].max(0.5);
+        let scale_y = pixel_scale[1].max(0.5);
+        let dpr = ((scale_x + scale_y) * 0.5).clamp(0.5, 4.0);
+        let inner_x_phys = rect[0] * scale_x;
+        let inner_y_phys = rect[1] * scale_y;
+
         if text.is_empty() || rect[2] <= 1.0 || rect[3] <= 1.0 {
             return (
                 Vec::new(),
-                PixelTextMetrics {
-                    total_height: 0.0,
-                    max_line_width: 0.0,
-                    line_count: 0,
-                    last_caret: None,
-                },
+                PixelTextMetrics::default(),
+                inner_x_phys,
+                inner_y_phys,
+                scale_x,
+                scale_y,
+                dpr,
             );
         }
 
-        let scale_x = pixel_scale[0].max(0.5);
-        let scale_y = pixel_scale[1].max(0.5);
-        let dpr = ((scale_x + scale_y) * 0.5).clamp(1.0, 4.0);
-        let inner_x_phys = rect[0] * scale_x;
-        let inner_y_phys = rect[1] * scale_y;
         let inner_w_phys = rect[2].max(4.0) * scale_x;
         let inner_h_phys = rect[3].max(font_size) * scale_y;
 
@@ -1323,14 +1571,6 @@ impl TextEngine {
             0.0
         };
 
-        struct PendingPixelGlyph {
-            font: parley::FontData,
-            glyph_id: u16,
-            font_size: f32,
-            norm_coords: Vec<i16>,
-            rel_x_phys: f32,
-            rel_y_phys: f32,
-        }
         let mut pending: Vec<PendingPixelGlyph> = Vec::with_capacity(text.chars().count());
         let mut last_caret_phys: Option<[f32; 3]> = None;
 
@@ -1365,16 +1605,127 @@ impl TextEngine {
             }
         }
 
+        let last_caret = last_caret_phys.map(|c| {
+            [
+                (inner_x_phys + c[0]) / scale_x,
+                (inner_y_phys + c[1]) / scale_y,
+                c[2] / scale_y,
+            ]
+        });
+
+        (
+            pending,
+            PixelTextMetrics {
+                total_height,
+                max_line_width,
+                line_count,
+                last_caret,
+            },
+            inner_x_phys,
+            inner_y_phys,
+            scale_x,
+            scale_y,
+            dpr,
+        )
+    }
+
+    /// 像素对齐排版：支持自定义行高（支持 `1.0` 精确倍行高）、字距、最大宽自动折行，
+    /// 并返回完整行高/行数/最宽行/末字符光标锚点（专供 3 行滚动视口、分支选项与 CTC 指示器使用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_pixel_text(
+        &mut self,
+        text: &str,
+        rect: [f32; 4],
+        font_stack: &str,
+        font_size: f32,
+        font_weight: u16,
+        line_height: f32,
+        letter_spacing: f32,
+        text_align: &str,
+        color: [f32; 4],
+        v_center: bool,
+        no_wrap: bool,
+        pixel_scale: [f32; 2],
+        locale_override: Option<&str>,
+    ) -> (Vec<GlyphQuad>, PixelTextMetrics) {
+        self.layout_pixel_text_with_blur(
+            text,
+            rect,
+            font_stack,
+            font_size,
+            font_weight,
+            line_height,
+            letter_spacing,
+            text_align,
+            color,
+            0.0,
+            [0.0, 0.0],
+            v_center,
+            no_wrap,
+            pixel_scale,
+            locale_override,
+        )
+    }
+
+    /// 带可选真二维可分离高斯模糊的像素文本排版（`blur_radius > 0.01` 时使用与 Skia
+    /// `SkMaskFilter::MakeBlur` 1:1 等价的预卷积图集字形，每个字形仅发 1 个 Quad）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_pixel_text_with_blur(
+        &mut self,
+        text: &str,
+        rect: [f32; 4],
+        font_stack: &str,
+        font_size: f32,
+        font_weight: u16,
+        line_height: f32,
+        letter_spacing: f32,
+        text_align: &str,
+        color: [f32; 4],
+        blur_radius: f32,
+        offset: [f32; 2],
+        v_center: bool,
+        no_wrap: bool,
+        pixel_scale: [f32; 2],
+        locale_override: Option<&str>,
+    ) -> (Vec<GlyphQuad>, PixelTextMetrics) {
+        let (pending, metrics, inner_x_phys, inner_y_phys, scale_x, scale_y, dpr) = self
+            .shape_pixel_text(
+                text,
+                rect,
+                font_stack,
+                font_size,
+                font_weight,
+                line_height,
+                letter_spacing,
+                text_align,
+                v_center,
+                no_wrap,
+                pixel_scale,
+                locale_override,
+            );
+        if pending.is_empty() {
+            return (Vec::new(), metrics);
+        }
+
+        let is_blurred = blur_radius > 0.01;
+        let sigma_phys = if is_blurred {
+            skia_blur_radius_to_sigma(blur_radius) * dpr
+        } else {
+            0.0
+        };
+        let quad_blur = if is_blurred { PREBLURRED_GLYPH_BLUR } else { 0.0 };
+
         let mut quads: Vec<GlyphQuad> = Vec::with_capacity(pending.len());
         for _attempt in 0..2 {
             let gen_before = self.atlas_gen;
             quads.clear();
             for pg in &pending {
-                let Some(cg) = self.rasterize_glyph(
+                let Some(cg) = self.rasterize_glyph_with_blur(
                     &pg.font,
                     pg.glyph_id,
                     pg.font_size,
                     &pg.norm_coords,
+                    sigma_phys,
                 ) else {
                     continue;
                 };
@@ -1384,6 +1735,201 @@ impl TextEngine {
                 let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
                 let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
                 quads.push(GlyphQuad {
+                    rect: [
+                        gx_phys / scale_x + offset[0],
+                        gy_phys / scale_y + offset[1],
+                        cg.width_phys / scale_x,
+                        cg.height_phys / scale_y,
+                    ],
+                    uv: cg.uv,
+                    color,
+                    blur: quad_blur,
+                });
+            }
+            if self.atlas_gen == gen_before {
+                break;
+            }
+        }
+
+        (quads, metrics)
+    }
+
+    /// 单次排版同时生成全部阴影/描边层与锐利前景层（所有层在同一 `atlas_gen` 重试保护内完成，
+    /// 彻底避免重复 `parley` 排版与同帧图集重置失配）。
+    ///
+    /// 返回 `(shadow_runs, fg_quads, metrics)`：
+    /// - `blur > 0.01` 的阴影层：每条阴影返回 1 个 `Vec<GlyphQuad>`（每字形 1 个真高斯模糊 Quad，原样透传颜色与偏移）；
+    /// - `blur <= 0.01 && spread > 0.01`：4 向锐利硬描边；
+    /// - `blur <= 0.01 && spread <= 0.01`：锐利单偏移投影。
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_pixel_text_with_shadows(
+        &mut self,
+        text: &str,
+        rect: [f32; 4],
+        font_stack: &str,
+        font_size: f32,
+        font_weight: u16,
+        line_height: f32,
+        letter_spacing: f32,
+        text_align: &str,
+        color: [f32; 4],
+        shadows: &[PixelTextShadowLayer],
+        v_center: bool,
+        no_wrap: bool,
+        pixel_scale: [f32; 2],
+        locale_override: Option<&str>,
+    ) -> (Vec<Vec<GlyphQuad>>, Vec<GlyphQuad>, PixelTextMetrics) {
+        let (pending, metrics, inner_x_phys, inner_y_phys, scale_x, scale_y, dpr) = self
+            .shape_pixel_text(
+                text,
+                rect,
+                font_stack,
+                font_size,
+                font_weight,
+                line_height,
+                letter_spacing,
+                text_align,
+                v_center,
+                no_wrap,
+                pixel_scale,
+                locale_override,
+            );
+        if pending.is_empty() {
+            return (Vec::new(), Vec::new(), metrics);
+        }
+
+        let mut shadow_runs: Vec<Vec<GlyphQuad>> = Vec::with_capacity(shadows.len());
+        let mut fg_quads: Vec<GlyphQuad> = Vec::with_capacity(pending.len());
+
+        for _attempt in 0..2 {
+            let gen_before = self.atlas_gen;
+            shadow_runs.clear();
+            fg_quads.clear();
+
+            for &sh in shadows {
+                if sh.color[3] <= 0.005 {
+                    continue;
+                }
+                if sh.blur > 0.01 {
+                    let sigma_phys = skia_blur_radius_to_sigma(sh.blur) * dpr;
+                    let mut run = Vec::with_capacity(pending.len());
+                    for pg in &pending {
+                        let Some(cg) = self.rasterize_glyph_with_blur(
+                            &pg.font,
+                            pg.glyph_id,
+                            pg.font_size,
+                            &pg.norm_coords,
+                            sigma_phys,
+                        ) else {
+                            continue;
+                        };
+                        if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
+                            continue;
+                        }
+                        let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
+                        let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
+                        run.push(GlyphQuad {
+                            rect: [
+                                gx_phys / scale_x + sh.offset[0],
+                                gy_phys / scale_y + sh.offset[1],
+                                cg.width_phys / scale_x,
+                                cg.height_phys / scale_y,
+                            ],
+                            uv: cg.uv,
+                            color: sh.color,
+                            blur: PREBLURRED_GLYPH_BLUR,
+                        });
+                    }
+                    if !run.is_empty() {
+                        shadow_runs.push(run);
+                    }
+                } else if sh.spread > 0.01 {
+                    let d = sh.spread;
+                    let mut run = Vec::with_capacity(pending.len() * 4);
+                    let dirs = [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)];
+                    for &(ox, oy) in &dirs {
+                        for pg in &pending {
+                            let Some(cg) = self.rasterize_glyph_with_blur(
+                                &pg.font,
+                                pg.glyph_id,
+                                pg.font_size,
+                                &pg.norm_coords,
+                                0.0,
+                            ) else {
+                                continue;
+                            };
+                            if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
+                                continue;
+                            }
+                            let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
+                            let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
+                            run.push(GlyphQuad {
+                                rect: [
+                                    gx_phys / scale_x + sh.offset[0] + ox,
+                                    gy_phys / scale_y + sh.offset[1] + oy,
+                                    cg.width_phys / scale_x,
+                                    cg.height_phys / scale_y,
+                                ],
+                                uv: cg.uv,
+                                color: sh.color,
+                                blur: 0.0,
+                            });
+                        }
+                    }
+                    if !run.is_empty() {
+                        shadow_runs.push(run);
+                    }
+                } else {
+                    let mut run = Vec::with_capacity(pending.len());
+                    for pg in &pending {
+                        let Some(cg) = self.rasterize_glyph_with_blur(
+                            &pg.font,
+                            pg.glyph_id,
+                            pg.font_size,
+                            &pg.norm_coords,
+                            0.0,
+                        ) else {
+                            continue;
+                        };
+                        if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
+                            continue;
+                        }
+                        let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
+                        let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
+                        run.push(GlyphQuad {
+                            rect: [
+                                gx_phys / scale_x + sh.offset[0],
+                                gy_phys / scale_y + sh.offset[1],
+                                cg.width_phys / scale_x,
+                                cg.height_phys / scale_y,
+                            ],
+                            uv: cg.uv,
+                            color: sh.color,
+                            blur: 0.0,
+                        });
+                    }
+                    if !run.is_empty() {
+                        shadow_runs.push(run);
+                    }
+                }
+            }
+
+            for pg in &pending {
+                let Some(cg) = self.rasterize_glyph_with_blur(
+                    &pg.font,
+                    pg.glyph_id,
+                    pg.font_size,
+                    &pg.norm_coords,
+                    0.0,
+                ) else {
+                    continue;
+                };
+                if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
+                    continue;
+                }
+                let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
+                let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
+                fg_quads.push(GlyphQuad {
                     rect: [
                         gx_phys / scale_x,
                         gy_phys / scale_y,
@@ -1395,28 +1941,13 @@ impl TextEngine {
                     blur: 0.0,
                 });
             }
+
             if self.atlas_gen == gen_before {
                 break;
             }
         }
 
-        let last_caret = last_caret_phys.map(|c| {
-            [
-                (inner_x_phys + c[0]) / scale_x,
-                (inner_y_phys + c[1]) / scale_y,
-                c[2] / scale_y,
-            ]
-        });
-
-        (
-            quads,
-            PixelTextMetrics {
-                total_height,
-                max_line_width,
-                line_count,
-                last_caret,
-            },
-        )
+        (shadow_runs, fg_quads, metrics)
     }
 
     /// 轻量测量像素文本在给定宽度下折行后的行数、最大行宽与总高度（不光栅化字形）。
@@ -1448,7 +1979,7 @@ impl TextEngine {
         }
         let scale_x = pixel_scale[0].max(0.5);
         let scale_y = pixel_scale[1].max(0.5);
-        let dpr = ((scale_x + scale_y) * 0.5).clamp(1.0, 4.0);
+        let dpr = ((scale_x + scale_y) * 0.5).clamp(0.5, 4.0);
         let normalized_stack = build_pixel_font_stack(
             font_stack,
             &self.pixel_font_fallbacks,
@@ -1508,6 +2039,43 @@ impl TextEngine {
         align: &str,
         valign: &str,
         color: [f32; 4],
+        pixel_scale: [f32; 2],
+        locale_override: Option<&str>,
+    ) -> (Vec<GlyphQuad>, [f32; 2]) {
+        self.layout_vertical_text_with_blur(
+            text,
+            rect,
+            font_stack,
+            font_size,
+            font_weight,
+            col_gap,
+            char_gap,
+            right_to_left,
+            align,
+            valign,
+            color,
+            0.0,
+            pixel_scale,
+            locale_override,
+        )
+    }
+
+    /// 带可选真二维可分离高斯模糊的竖排文本排版（供 `stage.fullscreen_text` 竖排阴影使用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_vertical_text_with_blur(
+        &mut self,
+        text: &str,
+        rect: [f32; 4],
+        font_stack: &str,
+        font_size: f32,
+        font_weight: u16,
+        col_gap: f32,
+        char_gap: f32,
+        right_to_left: bool,
+        align: &str,
+        valign: &str,
+        color: [f32; 4],
+        blur_radius: f32,
         pixel_scale: [f32; 2],
         locale_override: Option<&str>,
     ) -> (Vec<GlyphQuad>, [f32; 2]) {
@@ -1594,7 +2162,7 @@ impl TextEngine {
                     cell_w,
                     cell_h,
                 ];
-                let (glyphs, _) = self.layout_pixel_text(
+                let (glyphs, _) = self.layout_pixel_text_with_blur(
                     s,
                     cell_rect,
                     font_stack,
@@ -1604,6 +2172,8 @@ impl TextEngine {
                     0.0,
                     "center",
                     color,
+                    blur_radius,
+                    [0.0, 0.0],
                     true,
                     true,
                     pixel_scale,
@@ -2016,5 +2586,73 @@ mod tests {
         assert!(engine.layout_cache.keys().any(|k| k.locale_override.as_deref() == Some("ja-JP")));
         let _ = engine.measure_text_width_with_opts("直骨", "PingFang SC", 20.0, [1.0, 1.0], ja_opts);
         assert!(engine.measure_cache.keys().any(|k| k.locale_override.as_deref() == Some("ja-JP")));
+    }
+
+    #[test]
+    fn skia_gaussian_blur_mask_conserves_energy_and_decays_smoothly() {
+        // 1. 验证 Skia blurRadius -> sigma 换算与 Flutter Shadow.convertRadiusToSigma 逐字节一致
+        assert_eq!(skia_blur_radius_to_sigma(0.0), 0.0);
+        assert!((skia_blur_radius_to_sigma(6.0) - (6.0 * 0.57735 + 0.5)).abs() < 1e-6);
+        assert!((skia_blur_radius_to_sigma(4.0) - (4.0 * 0.57735 + 0.5)).abs() < 1e-6);
+
+        // 2. 构造 32px 像素字体典型竖笔画（4×24 实心像素块），检验 ds=1 (sigma=4.0) 能量守恒与平滑衰减
+        let (w, h) = (4usize, 24usize);
+        let src = vec![255u8; w * h];
+        let src_sum: f64 = src.iter().map(|&v| v as f64).sum();
+
+        let (blurred, out_w, out_h, pad, ds) = gaussian_blur_alpha_mask(&src, w, h, 4.0);
+        assert_eq!(ds, 1);
+        assert_eq!(pad, 10);
+        assert_eq!(out_w, w + pad * 2);
+        assert_eq!(out_h, h + pad * 2);
+        let out_sum: f64 = blurred.iter().map(|&v| v as f64).sum();
+        let rel_err = (out_sum - src_sum).abs() / src_sum;
+        assert!(
+            rel_err < 0.01,
+            "ds=1 高斯卷积总 Alpha 积分误差必须 < 1%，实际: {:.4}% (src={src_sum}, out={out_sum})",
+            rel_err * 100.0
+        );
+
+        let cx = out_w / 2;
+        let cy = out_h / 2;
+        let center_cov = blurred[cy * out_w + cx] as f32 / 255.0;
+        let mid_cov = blurred[cy * out_w + (cx + 4)] as f32 / 255.0;
+        let edge_cov = blurred[cy * out_w] as f32 / 255.0;
+        assert!(
+            center_cov > mid_cov && mid_cov > edge_cov,
+            "中心峰值 ({center_cov:.3}) > 外围 ({mid_cov:.3}) > 边缘 ({edge_cov:.3})"
+        );
+        assert!(
+            edge_cov < 0.03,
+            "边界处高斯尾应平滑归零，实际 edge_cov={edge_cov:.4}"
+        );
+        // 双层叠加（2× Shadow blur=6.0）中心有效覆盖度应清晰可读（35%–75%）
+        let two_layer_center = 1.0 - (1.0 - center_cov).powi(2);
+        assert!(
+            two_layer_center >= 0.35 && two_layer_center <= 0.75,
+            "32px 典型笔画双层 blur=6 叠加中心覆盖度应在 35%–75%，实际: {:.1}% (单层 {:.1}%)",
+            two_layer_center * 100.0,
+            center_cov * 100.0
+        );
+
+        // 3. 验证大半径降采样分支（sigma=11.0 -> ds=2, sigma=19.5 -> ds=3）同样能量守恒且紧凑
+        for (sigma, expect_ds) in [(11.0f32, 2usize), (19.5f32, 3usize)] {
+            let (bw, bh) = (24usize, 36usize);
+            let block = vec![255u8; bw * bh];
+            let b_src_sum: f64 = block.iter().map(|&v| v as f64).sum();
+            let (b_out, bow, boh, _bpad, bds) = gaussian_blur_alpha_mask(&block, bw, bh, sigma);
+            assert_eq!(bds, expect_ds);
+            let b_out_sum: f64 =
+                b_out.iter().map(|&v| v as f64).sum::<f64>() * (bds * bds) as f64;
+            let b_err = (b_out_sum - b_src_sum).abs() / b_src_sum;
+            assert!(
+                b_err < 0.015,
+                "sigma={sigma} ds={bds} 能量守恒误差应 < 1.5%，实际 {:.4}%",
+                b_err * 100.0
+            );
+            let b_center = b_out[(boh / 2) * bow + (bow / 2)] as f32 / 255.0;
+            let b_edge = b_out[(boh / 2) * bow] as f32 / 255.0;
+            assert!(b_center > b_edge && b_edge < 0.03);
+        }
     }
 }

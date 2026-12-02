@@ -5,6 +5,7 @@ pub mod sks_scene;
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
+use saki_assets::{AutoLightingConfig, AutoLightingFilterSpec};
 use saki_script::{
     AtlStmt, BinOp, EvalContext, Expr, ImageSpec, LayeredImageDecl, SksAnimationDecl,
     SksCharacterDecl, SksPoseDecl, Value, eval_expr,
@@ -599,6 +600,9 @@ pub struct SceneObject {
     pub pose_tween: Option<PoseTween>,
     #[serde(default)]
     pub opacity_tween: Option<OpacityTween>,
+    /// 由自动场景光照系统计算的环境滤镜（独立于 `transform.matrixcolor`，不覆盖 ATL/手动调色，且随转场快照与存档保留）。
+    #[serde(default)]
+    pub auto_lighting_mc: MatrixColor,
 }
 
 impl SceneObject {
@@ -1840,6 +1844,9 @@ pub struct SceneState {
     /// 可选画中画舞台视口 `[x, y, w, h]`（虚拟画布坐标；`None` 表示整幅虚拟画布）。
     #[serde(default)]
     pub stage_viewport: Option<[f32; 4]>,
+    /// 项目级自动光照规则与滤镜参数（运行时由 `ProjectConfig.auto_lighting` 注入）。
+    #[serde(skip)]
+    pub auto_lighting_config: Option<AutoLightingConfig>,
 }
 
 impl Default for SceneState {
@@ -1871,6 +1878,7 @@ impl Default for SceneState {
             transition_speed_multiplier: default_transition_speed_multiplier(),
             virtual_canvas_size: default_scene_canvas_size(),
             stage_viewport: None,
+            auto_lighting_config: None,
         }
     }
 }
@@ -1926,6 +1934,106 @@ impl SceneState {
         self.stage_viewport = viewport.filter(|vp| {
             vp.iter().all(|v| v.is_finite()) && vp[2] > 0.0 && vp[3] > 0.0
         });
+    }
+
+    /// 注入项目级自动光照配置（`ProjectConfig.auto_lighting`）。
+    pub fn set_auto_lighting_config(&mut self, config: Option<AutoLightingConfig>) {
+        self.auto_lighting_config = config;
+    }
+
+    /// 是否开启了自动光照且允许对角色立绘施加渲染期色彩矩阵滤镜。
+    pub fn uses_auto_lighting_matrix(&self) -> bool {
+        self.auto_lighting_config
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.apply_matrix_filter)
+    }
+
+    /// 将当前场景光照名称解析为对应的渲染期 `MatrixColor`（默认沿用《夜航船》精确正片叠底色值 `#F9DCD2` / `#C7CFE7`）。
+    pub fn resolve_auto_lighting_matrixcolor(&self, lighting: Option<&str>) -> MatrixColor {
+        let Some(raw_key) = lighting.map(str::trim).filter(|s| !s.is_empty()) else {
+            return MatrixColor::default();
+        };
+        let key_lower = raw_key.to_ascii_lowercase();
+        if matches!(key_lower.as_str(), "none" | "day" | "lighting_none") {
+            return MatrixColor::default();
+        }
+        if let Some(cfg) = self.auto_lighting_config.as_ref() {
+            if let Some(spec) = cfg
+                .filters
+                .get(raw_key)
+                .or_else(|| {
+                    cfg.filters
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(raw_key))
+                        .map(|(_, v)| v)
+                })
+            {
+                return matrixcolor_from_auto_lighting_spec(spec);
+            }
+        }
+        default_nightboat_matrixcolor(&key_lower)
+    }
+
+    fn should_apply_auto_lighting_to_object(
+        &self,
+        obj: &SceneObject,
+        catalog: &DisplayableCatalog,
+    ) -> bool {
+        if !self.uses_auto_lighting_matrix() || obj.is_scene_bg || obj.is_cg {
+            return false;
+        }
+        let has_lighting_group = catalog
+            .layered_images
+            .get(&obj.tag)
+            .is_some_and(|d| d.groups.iter().any(|g| g.name == "lighting"));
+        if has_lighting_group {
+            return false;
+        }
+        let Some(cfg) = self.auto_lighting_config.as_ref() else {
+            return false;
+        };
+        let keys = object_lighting_identity_keys(obj);
+        if cfg
+            .exclude_tags
+            .iter()
+            .any(|ex| keys.iter().any(|k| k.eq_ignore_ascii_case(ex.trim())))
+        {
+            return false;
+        }
+        if !cfg.target_tags.is_empty()
+            && !cfg
+                .target_tags
+                .iter()
+                .any(|tg| keys.iter().any(|k| k.eq_ignore_ascii_case(tg.trim())))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// 刷新指定图层全部在场对象的 `auto_lighting_mc`（用于 `dev_set_background`、`show bg` 原位切图与旧存档迁移）。
+    pub fn refresh_auto_lighting_on_layer(&mut self, layer: &str, catalog: &DisplayableCatalog) {
+        let mc = if self.uses_auto_lighting_matrix() {
+            self.resolve_auto_lighting_matrixcolor(self.current_scene_lighting.as_deref())
+        } else {
+            MatrixColor::default()
+        };
+        let mut flags = Vec::new();
+        if let Some(objs) = self.layers.get(layer) {
+            flags.extend(
+                objs.iter()
+                    .map(|o| self.should_apply_auto_lighting_to_object(o, catalog)),
+            );
+        }
+        if let Some(objs) = self.layers.get_mut(layer) {
+            for (o, apply) in objs.iter_mut().zip(flags) {
+                o.auto_lighting_mc = if apply {
+                    mc.clone()
+                } else {
+                    MatrixColor::default()
+                };
+            }
+        }
     }
 
     /// 返回当前生效的背景舞台逻辑尺寸 `[w, h]`（若配置了 `stage_viewport` 则取其宽高，否则取 `virtual_canvas_size`）。
@@ -2451,7 +2559,7 @@ impl SceneState {
             }
         } else {
             let obj = SceneObject {
-                tag,
+                tag: tag.clone(),
                 alias: imspec.alias.clone(),
                 attributes: merged_attrs,
                 layers,
@@ -2472,9 +2580,45 @@ impl SceneState {
                 sks_expression: None,
                 pose_tween: None,
                 opacity_tween: None,
+                auto_lighting_mc: MatrixColor::default(),
             };
             objs.push(obj);
             objs.sort_by_key(|o| o.zorder);
+        }
+
+        let updated_bg_path = if tag == "bg" {
+            self.layers
+                .get(layer_name)
+                .and_then(|v| v.iter().find(|o| o.tag == "bg"))
+                .and_then(|o| o.first_image_path().map(str::to_string))
+        } else {
+            None
+        };
+        if tag == "bg" {
+            let joined = imspec.name.join(" ");
+            self.current_scene_lighting = derive_scene_lighting_with_config(
+                &joined,
+                updated_bg_path.as_deref(),
+                self.auto_lighting_config.as_ref(),
+            );
+            if self.uses_auto_lighting_matrix() {
+                self.refresh_auto_lighting_on_layer(layer_name, catalog);
+            }
+        } else {
+            let lighting_mc = self.resolve_auto_lighting_matrixcolor(self.current_scene_lighting.as_deref());
+            let target_idx = self.layers.get(layer_name).and_then(|v| {
+                v.iter().position(|o| o.alias.as_deref().unwrap_or(o.tag.as_str()) == key_tag.as_str())
+            });
+            if let Some(i) = target_idx {
+                let apply = self
+                    .layers
+                    .get(layer_name)
+                    .and_then(|v| v.get(i))
+                    .is_some_and(|o| self.should_apply_auto_lighting_to_object(o, catalog));
+                if let Some(o) = self.layers.get_mut(layer_name).and_then(|v| v.get_mut(i)) {
+                    o.auto_lighting_mc = if apply { lighting_mc } else { MatrixColor::default() };
+                }
+            }
         }
     }
 
@@ -2493,6 +2637,8 @@ impl SceneState {
         self.scene_filter = None;
         self.current_scene_lighting = None;
         let mut new_objs = Vec::new();
+        let mut primary_bg_name: Option<String> = None;
+        let mut primary_bg_asset_path: Option<String> = None;
 
         let specs: Vec<&str> = if extra_layers.is_empty() {
             vec![background]
@@ -2521,6 +2667,9 @@ impl SceneState {
                     matrixcolor: MatrixColor::default(),
                 }]
             } else if let Some(path) = catalog.sks_assets.find_background(name_only) {
+                if layer_idx == 0 {
+                    primary_bg_asset_path = Some(path.to_string());
+                }
                 vec![ResolvedLayer {
                     source: LayerSource::Image(path.to_string()),
                     blend: BlendMode::Normal,
@@ -2537,11 +2686,20 @@ impl SceneState {
                     for l in &mut ls {
                         l.fit_to_viewport = fit_to_viewport;
                     }
+                    if layer_idx == 0 && primary_bg_asset_path.is_none() {
+                        primary_bg_asset_path = ls.iter().find_map(|l| match &l.source {
+                            LayerSource::Image(p) if !p.is_empty() => Some(p.clone()),
+                            _ => None,
+                        });
+                    }
                     ls
                 } else {
                     Vec::new()
                 }
             };
+            if layer_idx == 0 {
+                primary_bg_name = Some(name_only.to_string());
+            }
 
             let mut transform = TransformState::scene_default();
             let mut parallax_depth = 0.22f32;
@@ -2631,9 +2789,17 @@ impl SceneState {
                 sks_expression: None,
                 pose_tween: None,
                 opacity_tween: None,
+                auto_lighting_mc: MatrixColor::default(),
             });
         }
 
+        self.current_scene_lighting = primary_bg_name.as_deref().and_then(|name| {
+            derive_scene_lighting_with_config(
+                name,
+                primary_bg_asset_path.as_deref(),
+                self.auto_lighting_config.as_ref(),
+            )
+        });
         self.layers.insert("master".into(), new_objs);
     }
 
@@ -2859,6 +3025,7 @@ impl SceneState {
             objs[idx].sks_resource_id = Some(resource_id);
             objs[idx].sks_pose = final_pose;
             objs[idx].sks_expression = final_expr;
+            objs[idx].auto_lighting_mc = MatrixColor::default();
         } else {
             let runner = eff_anim
                 .and_then(|an_name| catalog.sks_animations.get(an_name))
@@ -2881,7 +3048,7 @@ impl SceneState {
             self.next_zorder += 1;
             let zorder = self.next_zorder;
             objs.push(SceneObject {
-                tag: slot_tag,
+                tag: slot_tag.clone(),
                 alias: None,
                 attributes: Vec::new(),
                 layers,
@@ -2907,11 +3074,35 @@ impl SceneState {
                     elapsed: 0.0,
                     duration: 0.30,
                 }),
+                auto_lighting_mc: MatrixColor::default(),
             });
             objs.sort_by_key(|o| o.zorder);
         }
 
         relayout_auto_positions_for_canvas(objs, canvas_size);
+
+        if self.uses_auto_lighting_matrix() {
+            let lighting_mc =
+                self.resolve_auto_lighting_matrixcolor(self.current_scene_lighting.as_deref());
+            let target_idx = self
+                .layers
+                .get("master")
+                .and_then(|v| v.iter().position(|o| o.tag == slot_tag));
+            if let Some(i) = target_idx {
+                let apply = self
+                    .layers
+                    .get("master")
+                    .and_then(|v| v.get(i))
+                    .is_some_and(|o| self.should_apply_auto_lighting_to_object(o, catalog));
+                if let Some(o) = self.layers.get_mut("master").and_then(|v| v.get_mut(i)) {
+                    o.auto_lighting_mc = if apply {
+                        lighting_mc
+                    } else {
+                        MatrixColor::default()
+                    };
+                }
+            }
+        }
     }
 
     /// SKS `cg` 命令：全屏铺满 CG 展示与差分切换，清除先前普通 CG 槽位并支持动画与转场。
@@ -3022,6 +3213,7 @@ impl SceneState {
                 sks_expression: final_expr,
                 pose_tween: None,
                 opacity_tween: None,
+                auto_lighting_mc: MatrixColor::default(),
             });
             objs.sort_by_key(|o| o.zorder);
         }
@@ -3532,42 +3724,231 @@ pub struct TransitionFrameEffects {
     pub pixel_progress: f32,
 }
 
-pub fn derive_scene_lighting(name_parts: &[String]) -> Option<String> {
-    if name_parts.first().map(String::as_str) != Some("bg") {
-        return None;
+fn object_lighting_identity_keys(obj: &SceneObject) -> Vec<String> {
+    let mut keys = Vec::with_capacity(3);
+    keys.push(obj.tag.to_ascii_lowercase());
+    if let Some(a) = obj.alias.as_deref() {
+        keys.push(a.to_ascii_lowercase());
     }
-    let components: Vec<String> = name_parts[1..].iter().map(|p| p.to_lowercase()).collect();
-    for part in &components {
-        if part.contains("夕阳") || part.contains("黄昏") || part.contains("傍晚") {
-            return Some("dusk".into());
-        }
-        for seg in part.split(['_', '-']) {
-            if matches!(seg, "sunset" | "dusk" | "evening")
-                || seg.starts_with("sunset")
-                || seg.starts_with("dusk")
-                || seg.starts_with("evening")
-            {
-                return Some("dusk".into());
+    if let Some(r) = obj.sks_resource_id.as_deref() {
+        keys.push(r.to_ascii_lowercase());
+    }
+    keys
+}
+
+fn matrixcolor_from_auto_lighting_spec(spec: &AutoLightingFilterSpec) -> MatrixColor {
+    MatrixColor {
+        brightness: spec.brightness,
+        contrast: spec.contrast,
+        saturation: spec.saturation,
+        tint: spec.resolved_tint(),
+    }
+}
+
+/// 内置夜航船默认精确正片叠底色值（黄昏 `#F9DCD2`、夜晚 `#C7CFE7`）。
+fn default_nightboat_matrixcolor(lighting_lower: &str) -> MatrixColor {
+    match lighting_lower {
+        "dusk" => MatrixColor {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            tint: [249.0 / 255.0, 220.0 / 255.0, 210.0 / 255.0, 1.0],
+        },
+        "night" => MatrixColor {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            tint: [199.0 / 255.0, 207.0 / 255.0, 231.0 / 255.0, 1.0],
+        },
+        _ => MatrixColor::default(),
+    }
+}
+
+fn token_matches_keyword_any_segment(token_lower: &str, kw_lower: &str) -> bool {
+    if kw_lower.is_empty() {
+        return false;
+    }
+    if !kw_lower.is_ascii() {
+        return token_lower.contains(kw_lower);
+    }
+    for space_part in token_lower.split_whitespace() {
+        for seg in space_part.split(['_', '-', '/']) {
+            if seg == kw_lower {
+                return true;
             }
-        }
-    }
-    for part in &components {
-        if part.contains("夜晚")
-            || part.contains("夜幕")
-            || part.contains("深夜")
-            || part.contains("夜间")
-        {
-            return Some("night".into());
-        }
-        if let Some(last) = part.split(['_', '-']).next_back() {
-            if let Some(rest) = last.strip_prefix("night") {
-                if rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit()) {
-                    return Some("night".into());
+            if let Some(rest) = seg.strip_prefix(kw_lower) {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    return true;
                 }
             }
         }
     }
+    false
+}
+
+/// 夜晚词严格仅匹配末尾分词段（可带纯数字编号如 `night2` / `yoru`），避免 `night_market_day` 被误判为夜晚。
+fn token_matches_keyword_last_segment(token_lower: &str, kw_lower: &str) -> bool {
+    if kw_lower.is_empty() {
+        return false;
+    }
+    if !kw_lower.is_ascii() {
+        return token_lower.contains(kw_lower);
+    }
+    for space_part in token_lower.split_whitespace() {
+        if let Some(last) = space_part.split(['_', '-', '/']).next_back() {
+            if last == kw_lower {
+                return true;
+            }
+            if let Some(rest) = last.strip_prefix(kw_lower) {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 根据背景名称与实际资源路径结合 `AutoLightingConfig` 推导当前场景时段（如 `Some("dusk")` / `Some("night")` / `None`）。
+pub fn derive_scene_lighting_with_config(
+    raw_name: &str,
+    resolved_asset_path: Option<&str>,
+    cfg: Option<&AutoLightingConfig>,
+) -> Option<String> {
+    if let Some(c) = cfg {
+        if !c.enabled {
+            return None;
+        }
+    }
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || parse_hex_color(trimmed).is_some() {
+        return None;
+    }
+
+    let raw_lower = trimmed.to_ascii_lowercase();
+    let stripped_bg = raw_lower.strip_prefix("bg ").unwrap_or(&raw_lower).trim();
+    let normalized_dash = stripped_bg
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-");
+
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    if !stripped_bg.is_empty() {
+        candidates.push(stripped_bg.to_string());
+    }
+    if !normalized_dash.is_empty() && normalized_dash != stripped_bg {
+        candidates.push(normalized_dash);
+    }
+    let stem_lower = resolved_asset_path.and_then(|p| {
+        std::path::Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+    });
+    if let Some(stem) = stem_lower.as_ref() {
+        if !stem.is_empty() && !candidates.iter().any(|c| c == stem) {
+            candidates.push(stem.clone());
+        }
+    }
+
+    // Priority 1: `exact_backgrounds` 显式映射或排除
+    if let Some(c) = cfg {
+        for cand in &candidates {
+            if let Some(mapped) = c
+                .exact_backgrounds
+                .get(cand)
+                .or_else(|| {
+                    c.exact_backgrounds
+                        .iter()
+                        .find(|(k, _)| k.trim().to_ascii_lowercase() == *cand)
+                        .map(|(_, v)| v)
+                })
+            {
+                let v = mapped.trim();
+                let vl = v.to_ascii_lowercase();
+                if vl.is_empty() || matches!(vl.as_str(), "none" | "day" | "lighting_none") {
+                    return None;
+                }
+                return Some(v.to_string());
+            }
+        }
+    }
+
+    // CG/道具回退路径防护：除非 `exact_backgrounds` 显式声明，否则不误触发环境滤镜
+    if let Some(path) = resolved_asset_path {
+        let p_norm = path.replace('\\', "/").to_ascii_lowercase();
+        if p_norm.contains("/images/cg/")
+            || p_norm.contains("/images/items/")
+            || p_norm.starts_with("images/cg/")
+            || p_norm.starts_with("images/items/")
+        {
+            return None;
+        }
+    }
+
+    const DEFAULT_DUSK: &[&str] = &["sunset", "dusk", "evening", "夕阳", "黄昏", "傍晚"];
+    const DEFAULT_NIGHT: &[&str] = &["night", "夜晚", "夜幕", "深夜", "夜间"];
+
+    let dusk_kws: Vec<String> = match cfg {
+        Some(c) if !c.dusk_keywords.is_empty() => c
+            .dusk_keywords
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect(),
+        _ => DEFAULT_DUSK.iter().map(|s| (*s).to_string()).collect(),
+    };
+    let night_kws: Vec<String> = match cfg {
+        Some(c) if !c.night_keywords.is_empty() => c
+            .night_keywords
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect(),
+        _ => DEFAULT_NIGHT.iter().map(|s| (*s).to_string()).collect(),
+    };
+
+    // Priority 2: 黄昏
+    for kw in &dusk_kws {
+        for cand in &candidates {
+            if token_matches_keyword_any_segment(cand, kw) {
+                return Some("dusk".into());
+            }
+        }
+    }
+
+    // Priority 3: 夜晚（仅匹配末尾词段以免疫 `night_market_day`）
+    for kw in &night_kws {
+        for cand in &candidates {
+            if token_matches_keyword_last_segment(cand, kw) {
+                return Some("night".into());
+            }
+        }
+    }
+
+    // Priority 4: 自定义时段关键词
+    if let Some(c) = cfg {
+        for (period, kws) in &c.custom_keywords {
+            for kw in kws {
+                let kl = kw.trim().to_ascii_lowercase();
+                for cand in &candidates {
+                    if token_matches_keyword_any_segment(cand, &kl) {
+                        return Some(period.clone());
+                    }
+                }
+            }
+        }
+    }
+
     None
+}
+
+pub fn derive_scene_lighting(name_parts: &[String]) -> Option<String> {
+    if name_parts.first().map(String::as_str) != Some("bg") {
+        return None;
+    }
+    let joined = name_parts.join(" ");
+    derive_scene_lighting_with_config(&joined, None, None)
 }
 
 pub fn parse_transition_expr(expr: &Expr, ctx: &mut dyn EvalContext) -> Option<TransitionKind> {
@@ -5141,5 +5522,174 @@ mod tests {
         assert!(scene.active_transition.is_some());
         scene.tick(0.09, &mut ctx);
         assert!(scene.active_transition.is_none());
+    }
+
+    #[test]
+    fn auto_lighting_derives_sks_and_rpy_time_of_day_and_applies_nightboat_filters() {
+        use saki_assets::{AssetError, AssetStore};
+        use saki_script::{LayeredGroup, SksCharacterDecl};
+        use std::path::PathBuf;
+
+        struct MemStore(Vec<String>);
+        impl AssetStore for MemStore {
+            fn read_bytes(&self, _: &str) -> Result<Vec<u8>, AssetError> {
+                Ok(Vec::new())
+            }
+            fn exists(&self, p: &str) -> bool {
+                self.0.iter().any(|f| f == p)
+            }
+            fn list_files(&self) -> Vec<String> {
+                self.0.clone()
+            }
+            fn resolve_disk_path(&self, _: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let cfg = AutoLightingConfig {
+            enabled: true,
+            apply_matrix_filter: true,
+            target_tags: Vec::new(),
+            exclude_tags: vec!["bookitem".into(), "book".into()],
+            dusk_keywords: vec!["yuu".into(), "sunset".into(), "dusk".into(), "黄昏".into()],
+            night_keywords: vec!["yoru".into(), "night".into(), "夜晚".into()],
+            custom_keywords: BTreeMap::new(),
+            exact_backgrounds: BTreeMap::from([
+                ("shiokegate17".into(), "dusk".into()),
+                ("bl".into(), "none".into()),
+            ]),
+            filters: BTreeMap::from([
+                (
+                    "dusk".into(),
+                    AutoLightingFilterSpec {
+                        hex: Some("#F9DCD2".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "night".into(),
+                    AutoLightingFilterSpec {
+                        hex: Some("#C7CFE7".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        };
+        let cfg_ref = Some(&cfg);
+
+        // 1. SKS 与 Ren'Py 背景名匹配、抗误判及 CG 防护
+        assert_eq!(derive_scene_lighting_with_config("home yuu2", None, cfg_ref).as_deref(), Some("dusk"));
+        assert_eq!(derive_scene_lighting_with_config("home-yuu", None, cfg_ref).as_deref(), Some("dusk"));
+        assert_eq!(derive_scene_lighting_with_config("schoolgate2-yuu", None, cfg_ref).as_deref(), Some("dusk"));
+        assert_eq!(derive_scene_lighting_with_config("shiokegate17", None, cfg_ref).as_deref(), Some("dusk"));
+        assert_eq!(derive_scene_lighting_with_config("sky yoru", None, cfg_ref).as_deref(), Some("night"));
+        assert_eq!(derive_scene_lighting_with_config("stone-yoru", None, cfg_ref).as_deref(), Some("night"));
+        assert_eq!(derive_scene_lighting_with_config("lab-yoru", None, cfg_ref).as_deref(), Some("night"));
+        assert_eq!(derive_scene_lighting_with_config("stone-asa", None, cfg_ref), None);
+        assert_eq!(derive_scene_lighting_with_config("schoolgate", None, cfg_ref), None);
+        assert_eq!(derive_scene_lighting_with_config("bl", None, cfg_ref), None);
+        assert_eq!(derive_scene_lighting_with_config("#ffffff", None, cfg_ref), None);
+        assert_eq!(derive_scene_lighting_with_config("bg night_market night_market_01_day", None, cfg_ref), None);
+        assert_eq!(
+            derive_scene_lighting_with_config("cg_cp0_q1", Some("Assets/images/cg/cg_cp0_q1.webp"), cfg_ref),
+            None
+        );
+
+        // 2. SKS 切场 + 出场着色 + 排除物件 + 转场快照隔离 + 含 group lighting 不双倍叠加
+        let store = MemStore(vec![
+            "Assets/images/backgrounds/schoolgate-yuu.webp".into(),
+            "Assets/images/backgrounds/schoolgate.webp".into(),
+            "Assets/images/backgrounds/sky-yoru.webp".into(),
+            "Assets/images/characters/hero1-pose1.webp".into(),
+            "Assets/images/characters/hero1-neutral.webp".into(),
+            "Assets/images/characters/book-pose1.webp".into(),
+        ]);
+        let mut catalog = DisplayableCatalog::default();
+        catalog.sks_assets = SksAssetIndex::build_from_store(&store);
+        catalog.sks_characters.insert(
+            "x".into(),
+            SksCharacterDecl {
+                id: "x".into(),
+                display_name: "主角".into(),
+                resource_id: "hero1".into(),
+                default_pose_id: Some("pose".into()),
+                slot_id: None,
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        catalog.sks_characters.insert(
+            "bookitem".into(),
+            SksCharacterDecl {
+                id: "bookitem".into(),
+                display_name: String::new(),
+                resource_id: "book".into(),
+                default_pose_id: None,
+                slot_id: None,
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        catalog.layered_images.insert(
+            "yuman".into(),
+            LayeredImageDecl {
+                name: "yuman".into(),
+                zoom: None,
+                always: Vec::new(),
+                groups: vec![LayeredGroup {
+                    name: "lighting".into(),
+                    attributes: Vec::new(),
+                }],
+                standalone_attrs: Vec::new(),
+            },
+        );
+
+        let mut scene = SceneState::default();
+        scene.set_auto_lighting_config(Some(cfg));
+        let mut ctx = MapEvalContext::default();
+
+        scene.apply_sks_scene("schoolgate-yuu", &[], None, None, &catalog, &mut ctx);
+        assert_eq!(scene.current_scene_lighting.as_deref(), Some("dusk"));
+
+        scene.apply_sks_show("x", Some("pose1"), Some("neutral"), None, None, None, &catalog, &mut ctx);
+        scene.apply_sks_show("bookitem", Some("pose1"), None, None, None, None, &catalog, &mut ctx);
+
+        let hero = scene.layers["master"].iter().find(|o| o.tag == "x").unwrap();
+        assert!((hero.auto_lighting_mc.tint[0] - 249.0 / 255.0).abs() < 1e-5);
+        assert!((hero.auto_lighting_mc.tint[1] - 220.0 / 255.0).abs() < 1e-5);
+        assert!((hero.auto_lighting_mc.tint[2] - 210.0 / 255.0).abs() < 1e-5);
+        assert_eq!(hero.transform.matrixcolor, MatrixColor::default());
+
+        let book = scene.layers["master"].iter().find(|o| o.tag == "bookitem").unwrap();
+        assert_eq!(book.auto_lighting_mc, MatrixColor::default());
+
+        // 切回白天应通过转场快照保留旧黄昏立绘，并把当前场景时段清空
+        scene.clear_pending_transition_snapshot();
+        scene.apply_sks_scene("schoolgate", &[], None, None, &catalog, &mut ctx);
+        assert_eq!(scene.current_scene_lighting, None);
+        let snap_hero = scene
+            .pending_transition_from
+            .as_ref()
+            .unwrap()
+            .get("master")
+            .unwrap()
+            .iter()
+            .find(|o| o.tag == "x")
+            .unwrap();
+        assert!((snap_hero.auto_lighting_mc.tint[0] - 249.0 / 255.0).abs() < 1e-5);
+
+        // 切换至夜晚底图
+        scene.apply_sks_scene("sky yoru", &[], None, None, &catalog, &mut ctx);
+        assert_eq!(scene.current_scene_lighting.as_deref(), Some("night"));
+        scene.apply_sks_show("x", Some("pose1"), Some("neutral"), None, None, None, &catalog, &mut ctx);
+        let night_hero = scene.layers["master"].iter().find(|o| o.tag == "x").unwrap();
+        assert!((night_hero.auto_lighting_mc.tint[0] - 199.0 / 255.0).abs() < 1e-5);
+        assert!((night_hero.auto_lighting_mc.tint[1] - 207.0 / 255.0).abs() < 1e-5);
+        assert!((night_hero.auto_lighting_mc.tint[2] - 231.0 / 255.0).abs() < 1e-5);
+
+        // 含 `group lighting` 的 layeredimage 不再重复叠加矩阵滤镜
+        let mut r_obj = night_hero.clone();
+        r_obj.tag = "yuman".into();
+        assert!(!scene.should_apply_auto_lighting_to_object(&r_obj, &catalog));
     }
 }

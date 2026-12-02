@@ -82,6 +82,9 @@ struct RuntimeController {
     cinematic_video: Box<dyn VideoPlayer>,
     cinematic_active: bool,
     last_cinematic_nonce: u64,
+    window_occluded: bool,
+    video_paused_by_occlusion: bool,
+    cinematic_paused_by_occlusion: bool,
     preferred_backend: GraphicsBackendChoice,
     backend_settings_path: PathBuf,
     app_actions: Vec<AppAction>,
@@ -117,6 +120,7 @@ struct RuntimeController {
 
 impl Drop for RuntimeController {
     fn drop(&mut self) {
+        self.vm.flush_persistent_settings();
         self.vm.flush_persistent();
     }
 }
@@ -626,6 +630,7 @@ impl RuntimeController {
         for ev in events {
             match ev {
                 UiEvent::QuitRequested => {
+                    self.vm.flush_persistent_settings();
                     self.vm.flush_persistent();
                     self.app_actions.push(AppAction::Quit);
                 }
@@ -636,6 +641,7 @@ impl RuntimeController {
                     self.app_actions.push(AppAction::SetAspectRatio(ratio));
                 }
                 UiEvent::RequestBackendSwitch(choice) => {
+                    self.vm.flush_persistent_settings();
                     self.vm.flush_persistent();
                     self.app_actions.push(AppAction::RestartWithBackend {
                         choice,
@@ -643,6 +649,7 @@ impl RuntimeController {
                     });
                 }
                 UiEvent::PlayVideo { path, looping } => {
+                    self.video_paused_by_occlusion = false;
                     self.vm.audio.clear_video_pcm();
                     let opts = VideoOpenOptions {
                         looping,
@@ -656,9 +663,11 @@ impl RuntimeController {
                     }
                 }
                 UiEvent::PauseVideo => {
+                    self.video_paused_by_occlusion = false;
                     self.video.pause();
                 }
                 UiEvent::ResumeVideo => {
+                    self.video_paused_by_occlusion = false;
                     self.video.resume();
                 }
                 UiEvent::SeekVideo(secs) => {
@@ -669,6 +678,7 @@ impl RuntimeController {
                     self.video.set_looping(looping);
                 }
                 UiEvent::StopVideo => {
+                    self.video_paused_by_occlusion = false;
                     self.video.stop();
                     self.vm.audio.clear_video_pcm();
                 }
@@ -682,6 +692,7 @@ impl RuntimeController {
                     if self.cinematic_active && self.last_cinematic_nonce == nonce {
                         continue;
                     }
+                    self.cinematic_paused_by_occlusion = false;
                     let opts = VideoOpenOptions {
                         looping,
                         start_secs,
@@ -700,6 +711,7 @@ impl RuntimeController {
                     }
                 }
                 UiEvent::StopCinematicVideo => {
+                    self.cinematic_paused_by_occlusion = false;
                     self.cinematic_video.stop();
                     self.cinematic_active = false;
                 }
@@ -713,13 +725,25 @@ impl AppController for RuntimeController {
         format!("{} — {}", self.vm.ui.game_title, default_brand_name())
     }
 
+    fn initial_size(&self) -> (u32, u32) {
+        if let Some(p) = self.pixel_ui.as_ref() {
+            p.initial_window_size(&self.vm)
+        } else {
+            (1280, 720)
+        }
+    }
+
     fn virtual_canvas_size(&self) -> (f32, f32) {
-        self.vm.project_config.virtual_canvas_size()
+        if let Some(p) = self.pixel_ui.as_ref() {
+            p.ui.logical_size()
+        } else {
+            self.vm.project_config.virtual_canvas_size()
+        }
     }
 
     fn viewport_fit(&self) -> saki_renderer::ViewportFit {
         if self.pixel_ui.is_some() {
-            saki_renderer::ViewportFit::Stretch
+            saki_renderer::ViewportFit::Contain
         } else {
             saki_renderer::ViewportFit::Cover
         }
@@ -769,9 +793,60 @@ impl AppController for RuntimeController {
         }
     }
 
+    fn on_window_fullscreen_changed(&mut self, fullscreen: bool) {
+        // 静默同步真实窗口全屏态，绝不反向发射 SetFullscreen 造成回环
+        self.vm.sync_window_fullscreen(fullscreen);
+    }
+
     fn on_scale_factor_changed(&mut self, scale_factor: f64) {
         if let Some(p) = self.pixel_ui.as_mut() {
             p.window_scale_factor = (scale_factor as f32).max(0.5);
+        }
+    }
+
+    fn frame_rate_limit(&self) -> u32 {
+        self.vm
+            .ui
+            .extended
+            .as_ref()
+            .map(|e| e.settings.frame_rate_limit)
+            .unwrap_or(0)
+    }
+
+    fn on_occluded_changed(&mut self, occluded: bool) {
+        self.window_occluded = occluded;
+        if occluded {
+            if matches!(
+                self.video.status(),
+                VideoStatus::Playing | VideoStatus::Opening
+            ) {
+                self.video.pause();
+                self.video_paused_by_occlusion = true;
+            }
+            if matches!(
+                self.cinematic_video.status(),
+                VideoStatus::Playing | VideoStatus::Opening
+            ) {
+                self.cinematic_video.pause();
+                self.cinematic_paused_by_occlusion = true;
+            }
+            if let Some(p) = self.pixel_ui.as_mut() {
+                p.on_occluded_changed(true);
+            }
+        } else {
+            if self.video_paused_by_occlusion {
+                self.video_paused_by_occlusion = false;
+                self.video.resume();
+            }
+            if self.cinematic_paused_by_occlusion {
+                self.cinematic_paused_by_occlusion = false;
+                if self.cinematic_active {
+                    self.cinematic_video.resume();
+                }
+            }
+            if let Some(p) = self.pixel_ui.as_mut() {
+                p.on_occluded_changed(false);
+            }
         }
     }
 
@@ -834,7 +909,7 @@ impl AppController for RuntimeController {
     fn on_ready(&mut self, active_backend_name: &str, renderer: &mut SakiRenderer) {
         self.vm.ui.settings.active_backend_name = active_backend_name.to_string();
         if let Some(p) = self.pixel_ui.as_mut() {
-            p.configure_renderer(&self.vm, renderer);
+            p.configure_renderer(&mut self.vm, renderer);
             if self.skip_splash
                 || self.auto_start
                 || self
@@ -994,6 +1069,15 @@ impl AppController for RuntimeController {
             self.devtools_state.sync_stage_from_vm(&self.vm);
         }
 
+        // 先合并像素 UI 输入阶段（PointerDown / CursorMoved / KeyDown 等）堆积的 VM 命令，
+        // 在本帧渲染前即完成 vm.dispatch，彻底消除滑块拖动 1 帧视觉滞后。
+        if let Some(p) = self.pixel_ui.as_mut() {
+            let input_cmds = p.drain_pending_vm_commands();
+            if !input_cmds.is_empty() {
+                self.pending_commands.extend(input_cmds);
+            }
+        }
+
         // 消费 UI 交互命令（存档前抓取 640x360 16:9 高清游戏场景缩略图）
         let queued = std::mem::take(&mut self.pending_commands);
         for cmd in queued {
@@ -1046,7 +1130,10 @@ impl AppController for RuntimeController {
                     matches!(status, VideoStatus::Playing),
                 );
             }
-            if matches!(self.video.status(), VideoStatus::Ended | VideoStatus::Error) {
+            let video_status = self.video.status();
+            let video_finished = matches!(video_status, VideoStatus::Ended)
+                || (matches!(video_status, VideoStatus::Error) && !self.window_occluded);
+            if video_finished {
                 if !gallery_film_open {
                     renderer.clear_video_frame();
                 }
@@ -1057,6 +1144,7 @@ impl AppController for RuntimeController {
         // 推进第二路静音 liberika 后期叠层视频滤镜帧
         if self.cinematic_active {
             if self.vm.scene.cinematic_video.is_none() {
+                self.cinematic_paused_by_occlusion = false;
                 self.cinematic_video.stop();
                 self.cinematic_active = false;
                 renderer.clear_cinematic_video_frame();
@@ -1160,7 +1248,8 @@ impl AppController for RuntimeController {
             }
         }
         if let Some(p) = self.pixel_ui.as_mut() {
-            let (vw, vh) = self.vm.project_config.virtual_canvas_size();
+            // 与 renderer.virtual_canvas_size() / vm.scene 保持唯一真相的当前动态逻辑画布尺寸
+            let (vw, vh) = p.ui.logical_size();
             let nx = ((vx / vw.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
             let ny = ((vy / vh.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
             self.vm.scene.set_mouse_position(nx, ny);
@@ -1288,7 +1377,7 @@ impl AppController for RuntimeController {
         self.pointer_pos = [vx, vy];
         if let Some(p) = self.pixel_ui.as_mut() {
             if button == PointerButton::Left {
-                p.ui.handle_pointer_up([vx, vy], &self.vm.ui);
+                p.on_pointer_up([vx, vy], &mut self.vm);
             }
             return;
         }
@@ -1301,6 +1390,7 @@ impl AppController for RuntimeController {
             self.ui
                 .on_pointer_up(vx, vy, &self.vm.ui, &mut self.pending_commands);
             self.flush_ui_sounds();
+            self.vm.flush_persistent_settings();
         }
     }
 
@@ -1366,10 +1456,14 @@ impl AppController for RuntimeController {
         if !focused {
             self.ctrl_held = false;
             self.super_held = false;
+            self.gallery_dragging = false;
             self.flowchart_dragging = false;
+            self.ui.cancel_drag();
             if let Some(p) = self.pixel_ui.as_mut() {
                 p.shift_held = false;
+                p.ui.cancel_all_drags();
             }
+            self.vm.flush_persistent_settings();
             self.sync_hold_skip();
         }
     }
@@ -2307,6 +2401,9 @@ fn run() -> Result<()> {
         cinematic_video: create_default_video_player(),
         cinematic_active: false,
         last_cinematic_nonce: 0,
+        window_occluded: false,
+        video_paused_by_occlusion: false,
+        cinematic_paused_by_occlusion: false,
         preferred_backend,
         backend_settings_path: saves_dir.join("graphics_backend.json"),
         app_actions: Vec::new(),
@@ -2640,6 +2737,9 @@ mod tests {
             cinematic_video: create_default_video_player(),
             cinematic_active: false,
             last_cinematic_nonce: 0,
+            window_occluded: false,
+            video_paused_by_occlusion: false,
+            cinematic_paused_by_occlusion: false,
             preferred_backend: GraphicsBackendChoice::Auto,
             backend_settings_path: tmp_saves.join("graphics_backend.json"),
             app_actions: Vec::new(),
@@ -3928,6 +4028,9 @@ mod tests {
             cinematic_video: create_default_video_player(),
             cinematic_active: false,
             last_cinematic_nonce: 0,
+            window_occluded: false,
+            video_paused_by_occlusion: false,
+            cinematic_paused_by_occlusion: false,
             preferred_backend: GraphicsBackendChoice::Auto,
             backend_settings_path: tmp_saves.join("graphics_backend.json"),
             app_actions: Vec::new(),

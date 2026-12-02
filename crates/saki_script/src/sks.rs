@@ -25,6 +25,17 @@ fn is_escaped_quote(s: &str, byte_idx: usize) -> bool {
     backslashes % 2 == 1
 }
 
+fn count_unescaped_double_quotes(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut count = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' && !is_escaped_quote(s, idx) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// 移除双引号外的 `//` 行注释，保留引号内的 `//`（与 `SksLineUtils.stripLineCommentOutsideQuotes` 等价）。
 pub fn strip_line_comment_outside_quotes(line: &str) -> &str {
     let bytes = line.as_bytes();
@@ -775,6 +786,14 @@ fn parse_story_sks(src: &str, id_gen: &mut NodeIdGen) -> Result<Vec<Node>, Parse
             continue;
         }
 
+        if count_unescaped_double_quotes(trimmed) % 2 == 1 {
+            return Err(ParseError::Syntax {
+                file: id_gen.file.clone(),
+                line: line_no,
+                message: format!("SKS 双引号未闭合: {trimmed}"),
+            });
+        }
+
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.is_empty() {
             i += 1;
@@ -859,6 +878,14 @@ fn parse_story_sks(src: &str, id_gen: &mut NodeIdGen) -> Result<Vec<Node>, Parse
                     if mline.starts_with("endmenu") {
                         break;
                     }
+                    let mquotes = count_unescaped_double_quotes(mline);
+                    if mquotes % 2 == 1 {
+                        return Err(ParseError::Syntax {
+                            file: id_gen.file.clone(),
+                            line: mline_no,
+                            message: format!("SKS 菜单选项双引号未闭合: {mline}"),
+                        });
+                    }
                     if let Some((caption, target_label, condition)) = parse_menu_choice_line(mline)
                     {
                         let jump_node = id_gen.make(
@@ -872,6 +899,12 @@ fn parse_story_sks(src: &str, id_gen: &mut NodeIdGen) -> Result<Vec<Node>, Parse
                             caption,
                             condition,
                             body: vec![jump_node],
+                        });
+                    } else if mquotes > 0 {
+                        return Err(ParseError::Syntax {
+                            file: id_gen.file.clone(),
+                            line: mline_no,
+                            message: format!("非法 SKS 菜单选项语法: {mline}"),
                         });
                     }
                     i += 1;
@@ -1237,6 +1270,12 @@ fn parse_story_sks(src: &str, id_gen: &mut NodeIdGen) -> Result<Vec<Node>, Parse
                 } else if let Some(say) = parse_sks_say(trimmed) {
                     let node = id_gen.make(line_no, Stmt::SksSay(say));
                     push_stmt(&mut top_nodes, &mut current_label, node);
+                } else if count_unescaped_double_quotes(trimmed) > 0 {
+                    return Err(ParseError::Syntax {
+                        file: id_gen.file.clone(),
+                        line: line_no,
+                        message: format!("无法解析包含双引号的 SKS 语句: {trimmed}"),
+                    });
                 }
             }
         }
@@ -2375,6 +2414,89 @@ endmenu
                 );
             }
             other => panic!("expected Menu, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sks_unclosed_double_quotes_return_syntax_error_without_false_positives() {
+        // 1. 旁白未闭合双引号应返回 ParseError::Syntax 且行号精确
+        let err1 = crate::parse_script_file(
+            "GameScript/labels/unclosed_narration.sks",
+            "label start\n\"你好\n",
+        )
+        .expect_err("未闭合旁白引号必须报错");
+        match err1 {
+            crate::ParseError::Syntax { line, message, .. } => {
+                assert_eq!(line, 2);
+                assert!(message.contains("双引号未闭合"), "unexpected msg: {message}");
+            }
+        }
+
+        // 2. 角色台词未闭合双引号应返回 ParseError::Syntax
+        let err2 = crate::parse_script_file(
+            "GameScript/labels/unclosed_say.sks",
+            "label start\nlh \"还没写完\n",
+        )
+        .expect_err("未闭合角色台词引号必须报错");
+        match err2 {
+            crate::ParseError::Syntax { line, message, .. } => {
+                assert_eq!(line, 2);
+                assert!(message.contains("双引号未闭合"), "unexpected msg: {message}");
+            }
+        }
+
+        // 3. 含转义引号但仍未闭合应报错
+        let err3 = crate::parse_script_file(
+            "GameScript/labels/unclosed_escaped.sks",
+            "label start\nlh \"她说\\\"还没闭合\\\"\n",
+        )
+        .expect_err("结尾为转义引号时实际未闭合必须报错");
+        match err3 {
+            crate::ParseError::Syntax { line, .. } => assert_eq!(line, 2),
+        }
+
+        // 4. menu 项未闭合双引号应报错
+        let err4 = crate::parse_script_file(
+            "GameScript/labels/unclosed_menu.sks",
+            "label start\nmenu\n    \"未闭合选项 target_a\nendmenu\n",
+        )
+        .expect_err("菜单项未闭合引号必须报错");
+        match err4 {
+            crate::ParseError::Syntax { line, .. } => assert_eq!(line, 3),
+        }
+
+        // 5. 补全闭合双引号 + 注释中的双引号 + 合法转义引号均应正常解析
+        let valid_src = r#"
+// "独立注释里的单个双引号不应报错
+label start
+"你好" // "行尾注释里的单个双引号也不应报错
+lh "她说\"你好\"，然后笑了。"
+lh "结尾带反斜杠\\"
+scene bg_sky with diss // "背景注释
+play music theme.ogg
+api stage.fullscreen_text text="测试\"转义\"" wait=true
+menu
+    "选项\"A\"" target_a // "菜单注释
+endmenu
+"#;
+        let sf = crate::parse_script_file("GameScript/labels/valid_quotes.sks", valid_src)
+            .expect("合法 SKS 双引号、转义引号与注释引号不应误报");
+        let Stmt::Label { body, .. } = &sf.statements[0].stmt else {
+            panic!("expected label");
+        };
+        assert_eq!(body.len(), 7);
+        match &body[1].stmt {
+            Stmt::SksSay(s) => {
+                assert_eq!(s.character.as_deref(), Some("lh"));
+                assert_eq!(s.dialogue, "她说\"你好\"，然后笑了。");
+            }
+            other => panic!("expected SksSay, got {other:?}"),
+        }
+        match &body[2].stmt {
+            Stmt::SksSay(s) => {
+                assert_eq!(s.dialogue, "结尾带反斜杠\\");
+            }
+            other => panic!("expected SksSay, got {other:?}"),
         }
     }
 }

@@ -1,13 +1,17 @@
 //! 画中画舞台外挂 Chrome、320×180×6 像素网格对话框、分支选项菜单与播控状态指示器。
 
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::{Mutex, OnceLock};
+
 use saki_assets::DialogueExtConfig;
-use saki_renderer::UiDrawCommand;
+use saki_renderer::{TextureKey, UiDrawCommand};
 use saki_vm::UiState;
 
 use crate::pixel_ui::draw_helpers::{
     HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, ease_in_out_cubic, lerp_rgba,
     parse_hex_rgba, push_glowing_pixel_icon, push_pixel_image, push_pixel_text_styled,
-    push_rect_outline, push_solid_rect, push_styled_image, with_alpha,
+    push_solid_rect, push_styled_image, with_alpha,
 };
 use crate::pixel_ui::l10n::{
     STATUS_WAVE_DOTS, TooltipKey, UiLang, format_top_right_status, read_tag_label,
@@ -15,23 +19,50 @@ use crate::pixel_ui::l10n::{
 };
 use crate::pixel_ui::PixelUiRuntime;
 
-/// 对话框设计网格倍率：`320×180 × 6 = 1920×1080`。
+/// 对话框设计画布逻辑宽（`320`）与高（`180`），底条设计高度（`55`）。
+pub const DIALOGUE_DESIGN_W: f32 = 320.0;
+pub const DIALOGUE_DESIGN_H: f32 = 180.0;
+pub const DIALOGUE_STRIP_H: f32 = 55.0;
+/// 对话框 1080p 基准设计网格倍率：`320×180 × 6 = 1920×1080`。
 pub const DIALOGUE_GRID_SCALE: f32 = 6.0;
-/// 对话框逻辑底条总高：`55 × 6 = 330px`，贴底起始 Y = `1080 - 330 = 750px`。
+/// 对话框 1080p 基准底条贴底起始 Y = `1080 - 330 = 750px`。
 pub const DIALOGUE_BAR_TOP: f32 = 750.0;
+
+/// 计算任意逻辑画布尺寸下 `320×180` 像素网格对话框的统一缩放倍率 `min(w/320, h/180)`。
+#[inline]
+pub fn compute_dialogue_grid_scale(logical_w: f32, logical_h: f32) -> f32 {
+    if !logical_w.is_finite() || !logical_h.is_finite() || logical_w <= 0.0 || logical_h <= 0.0 {
+        return 0.0;
+    }
+    (logical_w / DIALOGUE_DESIGN_W).min(logical_h / DIALOGUE_DESIGN_H)
+}
+
+/// 将 `320×55` 对话框设计网格坐标按给定原点与倍率映射到逻辑画布绝对坐标。
+#[inline]
+const fn dialogue_grid_rect_with(
+    origin_x: f32,
+    origin_y: f32,
+    grid_scale: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> [f32; 4] {
+    [
+        origin_x + x * grid_scale,
+        origin_y + y * grid_scale,
+        w * grid_scale,
+        h * grid_scale,
+    ]
+}
 
 /// 将 `320×55` 对话框设计网格坐标映射到 `1920×1080` 逻辑绝对坐标。
 #[inline]
 pub const fn dialogue_grid_rect(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
-    [
-        x * DIALOGUE_GRID_SCALE,
-        DIALOGUE_BAR_TOP + y * DIALOGUE_GRID_SCALE,
-        w * DIALOGUE_GRID_SCALE,
-        h * DIALOGUE_GRID_SCALE,
-    ]
+    dialogue_grid_rect_with(0.0, DIALOGUE_BAR_TOP, DIALOGUE_GRID_SCALE, x, y, w, h)
 }
 
-/// 现行 `320×180 × 6` 对话框全部 18 个元素的精确 1080p 坐标表（便于绘制与单元测试逐项校验）。
+/// 现行 `320×180` 对话框全部 18 个元素的逻辑画布坐标表（支持 1080p 基准与任意动态比例画布）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DialogueLayout1080p {
     pub background: [f32; 4],
@@ -79,6 +110,40 @@ impl DialogueLayout1080p {
         hidden_line: dialogue_grid_rect(11.0, 49.0, 287.0, 1.0),
         hidden_toggle: dialogue_grid_rect(12.0, 43.0, 9.0, 7.0),
     };
+
+    /// 按当前动态逻辑画布尺寸生成贴底、水平居中的像素网格对话框布局（`1920×1080` 下与 `STANDARD` 逐像素一致）。
+    pub fn for_canvas(logical_w: f32, logical_h: f32) -> Self {
+        let grid_scale = compute_dialogue_grid_scale(logical_w, logical_h);
+        let bar_w = DIALOGUE_DESIGN_W * grid_scale;
+        let bar_h = DIALOGUE_STRIP_H * grid_scale;
+        let origin_x = (logical_w - bar_w) * 0.5;
+        let origin_y = logical_h - bar_h;
+        let g = |x: f32, y: f32, w: f32, h: f32| {
+            dialogue_grid_rect_with(origin_x, origin_y, grid_scale, x, y, w, h)
+        };
+        Self {
+            background: g(73.0, 0.0, 195.0, 50.0),
+            avatar: g(25.0, 0.0, 47.0, 50.0),
+            line: g(10.0, 0.0, 300.0, 50.0),
+            text_viewport_ordinary: g(77.0, 11.0, 187.0, 30.45),
+            text_viewport_authored: g(77.0, 11.0, 187.0, 37.0),
+            namebox: g(73.0, 0.0, 47.0, 8.0),
+            read_tag: g(252.0, 0.0, 16.0, 8.0),
+            auto: g(268.0, 0.0, 13.0, 21.0),
+            skip: g(282.0, 0.0, 13.0, 21.0),
+            pause: g(268.0, 22.0, 27.0, 20.0),
+            lock: g(268.0, 43.0, 13.0, 7.0),
+            other: g(282.0, 43.0, 13.0, 7.0),
+            dontsee: g(12.0, 14.0, 9.0, 7.0),
+            quicksave: g(11.0, 27.0, 11.0, 11.0),
+            quickload: g(11.0, 39.0, 11.0, 11.0),
+            save: g(297.0, 14.0, 12.0, 11.0),
+            load: g(297.0, 26.0, 12.0, 11.0),
+            settings: g(297.0, 38.0, 12.0, 12.0),
+            hidden_line: g(11.0, 49.0, 287.0, 1.0),
+            hidden_toggle: g(12.0, 43.0, 9.0, 7.0),
+        }
+    }
 }
 
 /// 计算画中画 `25.5:9` 舞台容器矩形与 `unifiedScale`（1080p 下精确等于 `[75.96, 88.94, 1768.08, 624.03]`）。
@@ -87,55 +152,109 @@ pub fn compute_stage_frame_rect(
     canvas_h: f32,
     has_top_chrome: bool,
 ) -> ([f32; 4], f32) {
-    let base_dialog_scale = 700.0 / 1252.0; // 0.55910543
-    let manual_scale = 1.3 * (274.0 / 262.0) * 1.5; // 2.03931298
-    let canvas_scale = (canvas_w / 1920.0).min(canvas_h / 1080.0).max(0.1);
-    let u_scale = base_dialog_scale * manual_scale * canvas_scale; // 1080p = 1.1401909
+    let full_w = canvas_w.max(1.0);
+    let full_h = canvas_h.max(1.0);
+    let screen_scale_x = (full_w / 1920.0).clamp(0.5, 2.0);
+    let screen_scale_y = (full_h / 1080.0).clamp(0.5, 2.0);
+    let horizontal_padding = 12.0 * screen_scale_x;
+    let bottom_padding = 60.0 * screen_scale_y;
+    let max_available_width = (full_w - horizontal_padding * 2.0).max(1.0);
+    let max_available_height = (full_h - bottom_padding).max(1.0);
 
-    let h_margin = (60.0 * canvas_scale).clamp(0.0, 60.0);
-    let max_avail_w = (canvas_w - h_margin * 2.0).max(160.0);
+    let dialog_base_w = 1252.0_f32;
+    let dialog_base_h = 274.0_f32;
+    let controls_base_w = 226.0_f32; // max(142, max(74+8+80, 70+8+148))
+    let controls_base_h = 316.0_f32; // max(124,130) + 8 + 106 + 8 + max(52,64)
+    let controls_overlap = 22.0_f32;
+    let group_width_base = (dialog_base_w - controls_overlap + controls_base_w).max(dialog_base_w); // 1456.0
 
-    // 精确溢出补偿公式，保证 1080p 下画中画与底部对话框视觉对齐
-    let horizontal_padding = 12.0 * canvas_scale;
-    let max_available_dialog_w = (canvas_w - horizontal_padding * 2.0).max(160.0);
-    let dialog_width = 1252.0 * u_scale;
-    let group_width = 1456.0 * u_scale;
-    let group_left = (max_available_dialog_w - group_width) * 0.5;
+    let desired_scale = (max_available_width * 0.72) / group_width_base;
+    let min_scale_by_dialog_w = 320.0 / dialog_base_w;
+    let max_scale_by_dialog_w = 700.0 / dialog_base_w;
+    let max_scale_by_avail_w = max_available_width / group_width_base;
+    let max_scale_by_dialog_h = (max_available_height * 0.32) / dialog_base_h;
+    let max_scale_by_controls_h = (max_available_height * 0.26) / controls_base_h;
+    let max_allowed_scale = max_scale_by_avail_w.min(max_scale_by_dialog_h.min(max_scale_by_controls_h));
+
+    let mut u_scale = desired_scale.clamp(min_scale_by_dialog_w, max_scale_by_dialog_w);
+    if max_allowed_scale.is_finite() && max_allowed_scale > 0.0 {
+        u_scale = u_scale.min(max_allowed_scale);
+    }
+    if !u_scale.is_finite() || u_scale <= 0.0 {
+        u_scale = 0.001;
+    }
+    let ui_scale_mul = 1.5_f32;
+    let manual_scale = 1.3 * (dialog_base_h / 262.0) * ui_scale_mul; // 2.03931298
+    u_scale *= manual_scale; // 1080p = 1.1401909
+
+    // 精确溢出补偿公式，与原版画中画外挂舞台布局在 16:9 / 16:10 / 5:4 / 超宽屏完全一致
+    let dialog_width = dialog_base_w * u_scale;
+    let group_width = group_width_base * u_scale;
+    let group_left = (max_available_width - group_width) * 0.5;
     let dialog_right = group_left + dialog_width;
     let desired_settings_right = dialog_right + 340.0 * u_scale;
-    let desired_settings_right_limit = (canvas_w - h_margin - horizontal_padding)
-        .clamp(0.0, max_available_dialog_w);
+
+    let inset_width_factor = ((full_w - 960.0) / (1920.0 - 960.0)).clamp(0.0, 1.0);
+    let action_col_right_inset = 60.0 * inset_width_factor;
+    let desired_settings_right_limit =
+        (full_w - action_col_right_inset - horizontal_padding).clamp(0.0, max_available_width);
     let settings_overflow_right = (desired_settings_right - desired_settings_right_limit).max(0.0);
 
     let base_frame_w = 1700.0 * u_scale;
-    let desired_by_scale = base_frame_w - 2.0 * settings_overflow_right;
-    let desired_by_inset = max_avail_w - 2.0 * settings_overflow_right;
-    let frame_w = desired_by_scale.max(desired_by_inset).min(max_avail_w).max(160.0);
+    let scene_frame_h_inset = 60.0 * inset_width_factor;
+    let max_frame_w_by_inset = (full_w - scene_frame_h_inset * 2.0).max(1.0);
+    let desired_by_scale = (base_frame_w - 2.0 * settings_overflow_right).max(1.0);
+    let desired_by_inset = (max_frame_w_by_inset - 2.0 * settings_overflow_right).max(1.0);
+    let frame_w = desired_by_scale
+        .max(desired_by_inset)
+        .min(max_frame_w_by_inset);
     let frame_h = frame_w / (25.5 / 9.0);
-    let frame_left = (canvas_w - frame_w) * 0.5;
+    let frame_left = (full_w - frame_w) * 0.5;
 
-    let top_inset_factor = (canvas_h / 1080.0).clamp(0.0, 1.0);
-    let scene_frame_top_inset = 30.0 * u_scale * top_inset_factor;
     let scene_top_outside = if has_top_chrome {
-        (52.0 - 4.0) * u_scale
+        (52.0 * u_scale).clamp(1.0, frame_h) - 4.0 * u_scale
     } else {
         0.0
     };
-    let bottom_line_outside = (6.0 + 14.0) * u_scale;
+    let bottom_line_h = (14.0 * u_scale).clamp(1.0 * ui_scale_mul, 48.0 * ui_scale_mul);
+    let bottom_line_outside = 6.0 * u_scale + bottom_line_h;
 
-    let mut frame_top = if canvas_w >= canvas_h {
-        scene_frame_top_inset + scene_top_outside
+    let is_portrait = full_h > full_w;
+    let desired_frame_top = if is_portrait {
+        (full_h - frame_h) * 0.5
     } else {
-        (canvas_h - frame_h) * 0.5
+        let top_inset_factor = (full_h / 1080.0).clamp(0.0, 1.0);
+        let scene_frame_top_inset = 30.0 * u_scale * top_inset_factor;
+        scene_frame_top_inset + scene_top_outside
     };
-    frame_top = frame_top
-        .min((canvas_h - frame_h - bottom_line_outside).max(scene_top_outside))
-        .max(scene_top_outside);
+    let min_frame_top = scene_top_outside;
+    let max_frame_top = full_h - frame_h - bottom_line_outside;
+    let mut frame_top = desired_frame_top;
+    if frame_top > max_frame_top {
+        frame_top = max_frame_top;
+    }
+    if frame_top < min_frame_top {
+        frame_top = min_frame_top;
+    }
 
     ([frame_left, frame_top, frame_w, frame_h], u_scale)
 }
 
-/// 返回当前对白正文裁剪视口矩形（普通 3 行模式 `182.7px`，特殊演出模式 `222px`）。
+/// 返回指定逻辑画布尺寸下的对白正文裁剪视口矩形。
+pub fn dialogue_text_viewport_rect_for_canvas(
+    state: &UiState,
+    logical_w: f32,
+    logical_h: f32,
+) -> [f32; 4] {
+    let layout = DialogueLayout1080p::for_canvas(logical_w, logical_h);
+    if is_authored_playback(&state.dialogue.playback_mode) {
+        layout.text_viewport_authored
+    } else {
+        layout.text_viewport_ordinary
+    }
+}
+
+/// 返回 1080p 基准对白正文裁剪视口矩形（普通 3 行模式 `182.7px`，特殊演出模式 `222px`）。
 pub fn dialogue_text_viewport_rect(state: &UiState) -> [f32; 4] {
     if is_authored_playback(&state.dialogue.playback_mode) {
         DialogueLayout1080p::STANDARD.text_viewport_authored
@@ -168,26 +287,32 @@ pub(crate) fn draw_stage_chrome(
 
     // 1. 舞台边框（主渲染路径交由 saki_renderer 绘在舞台背景与破框立绘之间，缩略图等离屏场景可选内嵌绘制）
     if draw_border {
-        let border_w = (2.0 * u_scale).clamp(1.5, 6.0);
-        push_rect_outline(cmds, frame_rect, border_w, pal.stage_border);
+        let bw = (2.0 * u_scale)
+            .clamp(1.5, 6.0)
+            .min(frame_rect[2] * 0.5)
+            .min(frame_rect[3] * 0.5);
+        if bw > 0.0 && pal.stage_border[3] > 0.001 {
+            let [sx, sy, sw, sh] = frame_rect;
+            let inner_h = (sh - 2.0 * bw).max(0.0);
+            let strips = [
+                [sx, sy, sw, bw],
+                [sx, sy + sh - bw, sw, bw],
+                [sx, sy + bw, bw, inner_h],
+                [sx + sw - bw, sy + bw, bw, inner_h],
+            ];
+            for strip in strips {
+                push_solid_rect(cmds, strip, pal.stage_border);
+            }
+        }
     }
 
     let hud_h = 52.0 * u_scale; // 59.29px
     let hud_top = frame_rect[1] - 48.0 * u_scale;
     let hud_font_size = (hud_h * 0.7).clamp(6.0, 54.0); // 41.50px
-    // 放大右上 HUD 数字至匹配 55×30px @ 720p，保持克制发光防紫块
-    let hud_num_font_size = (hud_font_size * 1.48).clamp(8.0, 72.0);
-    let hud_loc_font_size = (hud_h * 0.62).clamp(6.0, 48.0);
-    let hud_text_shadows = [TextShadowSpec::glow(
-        with_alpha(pal.scene_hud_glow, 0.72),
-        5.0,
-        0.0,
-    )];
-    let hud_num_shadows = [TextShadowSpec::glow(
-        with_alpha(pal.scene_hud_glow, 0.28),
-        2.8,
-        0.0,
-    )];
+    let hud_shadows = [
+        TextShadowSpec::glow(pal.scene_hud_glow, 4.0, 0.0),
+        TextShadowSpec::glow(pal.scene_hud_glow, 8.0, 0.0),
+    ];
 
     // 2. 左上角地点徽标（图标 gui/say/pos.png + VM 解析后的 location_display_text）
     let loc_text = state.extended.as_ref().and_then(|ext| {
@@ -204,7 +329,7 @@ pub(crate) fn draw_stage_chrome(
 
     if let Some(loc) = loc_text {
         let pos_left = frame_rect[0] - 3.0 * u_scale;
-        let icon_h = 54.0 * u_scale; // 61.57px（扣除素材留白后 720p 视觉 27×32px）
+        let icon_h = 44.0 * u_scale;
         let icon_w = icon_h * (37.0 / 52.0);
         let icon_y = hud_top + (hud_h - icon_h) * 0.5;
         let pos_tex = rt.resolve_tex("gui/say/pos.png");
@@ -219,7 +344,7 @@ pub(crate) fn draw_stage_chrome(
             0.0,
         );
 
-        let text_left = pos_left + icon_w + 1.0 * u_scale;
+        let text_left = pos_left + icon_w;
         let max_loc_w = frame_rect[2] * 0.44;
         push_pixel_text_styled(
             cmds,
@@ -227,13 +352,13 @@ pub(crate) fn draw_stage_chrome(
             &loc,
             [text_left, hud_top, max_loc_w, hud_h],
             &hud_font,
-            hud_loc_font_size,
+            hud_font_size,
             400,
             1.0,
-            -0.6,
+            0.0,
             "left",
             pal.scene_hud_text,
-            &hud_text_shadows,
+            &hud_shadows,
             true,
             true,
             rt.pixel_scale,
@@ -241,7 +366,7 @@ pub(crate) fn draw_stage_chrome(
         );
     }
 
-    // 3. 右上角状态 HUD（数字与 `%` 单独用 hud_number 字体栈与强调色）
+    // 3. 右上角状态 HUD（数字与 `%`/`％` 单独用 hud_number 字体栈与强调色，与中文同字号）
     let status_text = state
         .extended
         .as_ref()
@@ -260,42 +385,20 @@ pub(crate) fn draw_stage_chrome(
         .unwrap_or_else(|| format_top_right_status(&rt.config.hud, None, None, lang));
 
     if !status_text.is_empty() {
-        let raw_runs = split_status_number_runs(&status_text);
-        let mut runs: Vec<(String, bool, f32)> = Vec::with_capacity(raw_runs.len());
-        for (idx, (seg, is_num)) in raw_runs.into_iter().enumerate() {
-            let prev_is_num = idx > 0 && runs[idx - 1].1;
-            let trimmed = if !is_num && prev_is_num && seg.starts_with(" 天") {
-                seg.trim_start_matches(' ').to_string()
-            } else {
-                seg
-            };
-            let lead_gap = if is_num
-                && idx > 0
-                && !runs[idx - 1].0.ends_with(' ')
-                && !runs[idx - 1].0.ends_with('：')
-            {
-                4.0
-            } else if !is_num && prev_is_num && trimmed.starts_with('天') {
-                3.0
-            } else {
-                0.0
-            };
-            runs.push((trimmed, is_num, lead_gap));
-        }
-
+        let runs = split_status_number_runs(&status_text);
         let mut widths = Vec::with_capacity(runs.len());
         let mut total_w = 0.0f32;
-        for (seg, is_num, lead_gap) in &runs {
-            let (stack, fs) = if *is_num {
-                (num_font.as_str(), hud_num_font_size)
+        for (seg, is_num) in &runs {
+            let stack = if *is_num {
+                num_font.as_str()
             } else {
-                (hud_font.as_str(), hud_font_size)
+                hud_font.as_str()
             };
             let m = rt.text.measure_pixel_text_wrapped(
                 seg,
                 f32::INFINITY,
                 stack,
-                fs,
+                hud_font_size,
                 400,
                 1.0,
                 0.0,
@@ -303,44 +406,31 @@ pub(crate) fn draw_stage_chrome(
                 Some(lang.bcp47()),
             );
             widths.push(m.max_line_width);
-            total_w += *lead_gap + m.max_line_width;
+            total_w += m.max_line_width;
         }
         let max_status_w = frame_rect[2] * 0.52;
         let right_edge = frame_rect[0] + frame_rect[2] + 3.0 * u_scale;
         let mut cur_x = right_edge - total_w.min(max_status_w);
 
-        for ((seg, is_num, lead_gap), seg_w) in runs.iter().zip(widths.iter()) {
-            cur_x += *lead_gap;
-            let (stack, fs, color, shadows, y_off) = if *is_num {
-                (
-                    num_font.as_str(),
-                    hud_num_font_size,
-                    pal.brand_purple_scroll,
-                    &hud_num_shadows[..],
-                    -2.0,
-                )
+        for ((seg, is_num), seg_w) in runs.iter().zip(widths.iter()) {
+            let (stack, color) = if *is_num {
+                (num_font.as_str(), pal.brand_purple_scroll)
             } else {
-                (
-                    hud_font.as_str(),
-                    hud_font_size,
-                    pal.scene_hud_text,
-                    &hud_text_shadows[..],
-                    0.0,
-                )
+                (hud_font.as_str(), pal.scene_hud_text)
             };
             push_pixel_text_styled(
                 cmds,
                 &mut rt.text,
                 seg,
-                [cur_x, hud_top + y_off, *seg_w + 10.0, hud_h],
+                [cur_x, hud_top, *seg_w + 10.0, hud_h],
                 stack,
-                fs,
+                hud_font_size,
                 400,
                 1.0,
                 0.0,
                 "left",
                 color,
-                shadows,
+                &hud_shadows[..],
                 true,
                 true,
                 rt.pixel_scale,
@@ -377,11 +467,11 @@ pub(crate) fn draw_stage_chrome(
     }
 }
 
-/// 将右上角状态文案按数字/`%`与普通文字拆分为渲染段。
+/// 将右上角状态文案按半角/全角数字及 `%`/`％` 与普通文字拆分为渲染段。
 pub fn split_status_number_runs(text: &str) -> Vec<(String, bool)> {
     let mut runs: Vec<(String, bool)> = Vec::new();
     for ch in text.chars() {
-        let is_num = ch.is_ascii_digit() || ch == '%';
+        let is_num = ch.is_ascii_digit() || matches!(ch, '０'..='９' | '%' | '％');
         if let Some((buf, last_is_num)) = runs.last_mut() {
             if *last_is_num == is_num {
                 buf.push(ch);
@@ -568,13 +658,18 @@ pub fn resolve_namebox_for_state(rt: &PixelUiRuntime, state: &UiState) -> (Strin
     (default_asset.to_string(), default_color)
 }
 
-/// 绘制 `320×180 × 6 = 1920×1080` 像素网格对话框（含 18 个元素、3 行滚动视口、CTC 与 11 颗功能键）。
+/// 绘制 `320×180` 动态像素网格对话框（含 18 个元素、3 行滚动视口、CTC 与 11 颗功能键）。
 pub(crate) fn draw_dialogue_box(
     rt: &mut PixelUiRuntime,
     state: &UiState,
     cmds: &mut Vec<UiDrawCommand>,
 ) {
-    let layout = DialogueLayout1080p::STANDARD;
+    let (logical_w, logical_h) = rt.logical_size();
+    let grid_scale = compute_dialogue_grid_scale(logical_w, logical_h);
+    if !grid_scale.is_finite() || grid_scale <= 0.0 {
+        return;
+    }
+    let layout = DialogueLayout1080p::for_canvas(logical_w, logical_h);
     let lang = UiLang::from_script_lang(&state.settings.script_language);
     let pal = rt.palette;
     let dlg_font = rt.dialogue_font_stack(lang);
@@ -640,7 +735,7 @@ pub(crate) fn draw_dialogue_box(
         let nb_tex = rt.resolve_tex(&nb_asset);
         push_pixel_image(cmds, layout.namebox, nb_tex, 1.0);
 
-        let speaker_font_size = 5.6 * DIALOGUE_GRID_SCALE; // 33.6px
+        let speaker_font_size = 5.6 * grid_scale; // 1080p: 33.6px
         let inner_w = layout.namebox[2] * 0.88;
         let inner_x = layout.namebox[0] + (layout.namebox[2] - inner_w) * 0.5;
         let y_nudge = if lang.is_chinese() {
@@ -657,7 +752,7 @@ pub(crate) fn draw_dialogue_box(
             speaker_font_size,
             400,
             1.0,
-            0.016 * DIALOGUE_GRID_SCALE,
+            0.016 * grid_scale,
             "center",
             nb_color,
             &[],
@@ -668,23 +763,17 @@ pub(crate) fn draw_dialogue_box(
         );
     }
 
-    // 5. 已读徽标 read_tag（视觉居中微调 +3px，避免「已读」二字偏左贴框）
+    // 5. 已读徽标 read_tag（严格原框居中）
     if state.dialogue.is_read {
         let rt_tex = rt.resolve_tex("gui/say/read_tag.png");
         push_pixel_image(cmds, layout.read_tag, rt_tex, 1.0);
-        let tag_text_rect = [
-            layout.read_tag[0] + 3.0,
-            layout.read_tag[1],
-            layout.read_tag[2] - 3.0,
-            layout.read_tag[3],
-        ];
         push_pixel_text_styled(
             cmds,
             &mut rt.text,
             read_tag_label(lang),
-            tag_text_rect,
+            layout.read_tag,
             &dlg_font,
-            4.0 * DIALOGUE_GRID_SCALE, // 24px
+            4.0 * grid_scale, // 1080p: 24px
             700,
             1.0,
             0.0,
@@ -699,7 +788,7 @@ pub(crate) fn draw_dialogue_box(
     }
 
     // 6. 正文视口（3 行滚动 / 特殊演出 / 密集二分字号 + 双层光晕 + CTC 闪烁箭头）
-    draw_dialogue_body(rt, state, lang, body_fade, interactive, cmds);
+    draw_dialogue_body(rt, state, lang, layout, grid_scale, body_fade, interactive, cmds);
 
     // 7. 全部 11 颗内置功能按钮（精确坐标 + Hover 发光 + Tooltip + 播控锁）
     let locked = state
@@ -786,18 +875,11 @@ pub(crate) fn draw_dialogue_box(
     } else {
         ("gui/say/unlock.png", TooltipKey::Lock)
     };
-    // P2-3: 挂锁微调 +3px 下移、+4px 高度，对齐原版 720p y=681..699
-    let lock_draw_rect = [
-        layout.lock[0],
-        layout.lock[1] + 3.0,
-        layout.lock[2],
-        layout.lock[3] + 4.0,
-    ];
     draw_dialogue_icon_btn(
         rt,
         cmds,
         "dlg_lock",
-        lock_draw_rect,
+        layout.lock,
         lock_asset,
         HitAction::DialogueToggleLock,
         Some(tooltip(lock_tip, lang)),
@@ -852,6 +934,183 @@ pub(crate) fn draw_dialogue_box(
     );
 }
 
+fn image_dim_cache() -> &'static Mutex<HashMap<String, Option<(u32, u32)>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<(u32, u32)>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + IHDR chunk (width/height at bytes 16..24)
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF: GIF87a / GIF89a
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // WebP: RIFF....WEBP (VP8X / VP8 / VP8L)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" => {
+                let w = 1
+                    + (bytes[24] as u32
+                        | ((bytes[25] as u32) << 8)
+                        | ((bytes[26] as u32) << 16));
+                let h = 1
+                    + (bytes[27] as u32
+                        | ((bytes[28] as u32) << 8)
+                        | ((bytes[29] as u32) << 16));
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            b"VP8 " if bytes[23..26] == [0x9d, 0x01, 0x2a] => {
+                let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+                let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            b"VP8L" if bytes[20] == 0x2f => {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            _ => {}
+        }
+    }
+    // JPEG: scan SOF markers
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) && seg_len >= 7
+            {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+fn read_header_dimensions_from_file(path: &std::path::Path) -> Option<(u32, u32)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let n = file.read(&mut buf).ok()?;
+    if let Some(dims) = parse_image_dimensions(&buf[..n]) {
+        return Some(dims);
+    }
+    // JPEG 等含大头信息格式补充读取前 64KB
+    if n >= 2 && buf[0] == 0xFF && buf[1] == 0xD8 {
+        let mut full = Vec::with_capacity(65536);
+        full.extend_from_slice(&buf[..n]);
+        let mut rest = vec![0u8; 65536usize.saturating_sub(n)];
+        if let Ok(m) = file.read(&mut rest) {
+            full.extend_from_slice(&rest[..m]);
+        }
+        return parse_image_dimensions(&full);
+    }
+    None
+}
+
+pub(crate) fn probe_texture_aspect(rt: &PixelUiRuntime, tex: &TextureKey) -> Option<f32> {
+    let cache_key = match tex {
+        TextureKey::FilePath(p) => format!("file:{p}"),
+        TextureKey::Asset(a) | TextureKey::AssetThumb { path: a, .. } => {
+            format!("asset:{}:{a}", rt.project_root.to_string_lossy())
+        }
+        TextureKey::GlyphAtlas | TextureKey::Named(_) => return None,
+    };
+    if let Ok(guard) = image_dim_cache().lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return cached.map(|(w, h)| w as f32 / (h as f32).max(1.0));
+        }
+    }
+    let dims = match tex {
+        TextureKey::FilePath(path) => read_header_dimensions_from_file(std::path::Path::new(path)),
+        TextureKey::Asset(logical) | TextureKey::AssetThumb { path: logical, .. } => {
+            rt.asset_store.as_ref().and_then(|store| {
+                if let Some(disk_path) = store.resolve_disk_path(logical) {
+                    read_header_dimensions_from_file(&disk_path)
+                } else {
+                    store
+                        .read_bytes(logical)
+                        .ok()
+                        .and_then(|bytes| parse_image_dimensions(&bytes))
+                }
+            })
+        }
+        TextureKey::GlyphAtlas | TextureKey::Named(_) => None,
+    };
+    if let Ok(mut guard) = image_dim_cache().lock() {
+        guard.insert(cache_key, dims);
+    }
+    dims.map(|(w, h)| w as f32 / (h as f32).max(1.0))
+}
+
+/// 按 `BoxFit.cover + Alignment.topCenter` 在已裁剪的 `avatar_rect` 内绘制非 GIF 头像，避免横向压扁。
+fn draw_avatar_cover_top_center(
+    rt: &PixelUiRuntime,
+    avatar_rect: [f32; 4],
+    tex: TextureKey,
+    cmds: &mut Vec<UiDrawCommand>,
+) {
+    let aspect = probe_texture_aspect(rt, &tex).unwrap_or(246.0 / 253.0);
+    let [rx, ry, rw, rh] = avatar_rect;
+    let box_aspect = (rw / rh.max(1.0)).max(0.01);
+    let (draw_w, draw_h) = if aspect >= box_aspect {
+        (rh * aspect, rh)
+    } else {
+        (rw, rw / aspect.max(0.01))
+    };
+    let draw_x = rx + (rw - draw_w) * 0.5;
+    let draw_y = ry;
+    push_pixel_image(cmds, [draw_x, draw_y, draw_w, draw_h], tex, 1.0);
+}
+
 fn draw_dialogue_avatar(
     rt: &mut PixelUiRuntime,
     state: &UiState,
@@ -868,7 +1127,7 @@ fn draw_dialogue_avatar(
     if let Some(preview_id) = rt.overlays.expr_editor_preview.clone() {
         let asset_path = format_protagonist_avatar_path(&rt.config.dialogue_ext, &preview_id);
         let p_tex = rt.resolve_tex(&asset_path);
-        push_pixel_image(cmds, avatar_rect, p_tex, 1.0);
+        draw_avatar_cover_top_center(rt, avatar_rect, p_tex, cmds);
         cmds.push(UiDrawCommand::PopClip);
         return;
     }
@@ -917,8 +1176,10 @@ fn draw_dialogue_avatar(
             let draw_x = avatar_rect[0] + avatar_rect[2] * 0.5 - crop_cx;
             let draw_y = avatar_rect[1] + avatar_rect[3] * 0.5 - crop_cy;
             push_pixel_image(cmds, [draw_x, draw_y, draw_w, draw_h], gif_tex, 1.0);
-        } else {
+        } else if asset.to_ascii_lowercase().ends_with(".gif") {
             push_pixel_image(cmds, avatar_rect, gif_tex, 1.0);
+        } else {
+            draw_avatar_cover_top_center(rt, avatar_rect, gif_tex, cmds);
         }
         cmds.push(UiDrawCommand::PopClip);
         return;
@@ -964,7 +1225,11 @@ fn draw_dialogue_avatar(
         };
         if let Some(path) = asset_path {
             let p_tex = rt.resolve_tex(&path);
-            push_pixel_image(cmds, avatar_rect, p_tex, 1.0);
+            if path.to_ascii_lowercase().ends_with(".gif") {
+                push_pixel_image(cmds, avatar_rect, p_tex, 1.0);
+            } else {
+                draw_avatar_cover_top_center(rt, avatar_rect, p_tex, cmds);
+            }
             cmds.push(UiDrawCommand::PopClip);
             return;
         }
@@ -985,14 +1250,21 @@ fn draw_dialogue_avatar(
         .unwrap_or("gui/player/narrator.png")
         .to_string();
     let narr_tex = rt.resolve_tex(&fallback_avatar);
-    push_pixel_image(cmds, avatar_rect, narr_tex, 1.0);
+    if fallback_avatar.to_ascii_lowercase().ends_with(".gif") {
+        push_pixel_image(cmds, avatar_rect, narr_tex, 1.0);
+    } else {
+        draw_avatar_cover_top_center(rt, avatar_rect, narr_tex, cmds);
+    }
     cmds.push(UiDrawCommand::PopClip);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_dialogue_body(
     rt: &mut PixelUiRuntime,
     state: &UiState,
     lang: UiLang,
+    layout: DialogueLayout1080p,
+    grid_scale: f32,
     fade_alpha: f32,
     interactive: bool,
     cmds: &mut Vec<UiDrawCommand>,
@@ -1014,31 +1286,45 @@ fn draw_dialogue_body(
         },
         fade_alpha,
     );
+    let scale_ratio = (grid_scale / DIALOGUE_GRID_SCALE).max(0.1);
     let body_shadows = [
-        TextShadowSpec::glow(with_alpha(pal.dialogue_glow_inner, 0.22), 2.6, 0.0),
-        TextShadowSpec::glow(with_alpha(pal.dialogue_glow_outer, 0.11), 4.6, 0.0),
+        TextShadowSpec::glow(
+            with_alpha(pal.dialogue_glow_inner, fade_alpha),
+            3.0 * scale_ratio,
+            0.0,
+        ),
+        TextShadowSpec::glow(
+            with_alpha(pal.dialogue_glow_outer, fade_alpha),
+            7.0 * scale_ratio,
+            0.0,
+        ),
     ];
 
-    let vp = dialogue_text_viewport_rect(state);
-    let base_font_size = 7.0 * DIALOGUE_GRID_SCALE; // 42.0px
-    let letter_spacing = 0.65;
-    let ctc_size = 4.6 * DIALOGUE_GRID_SCALE; // 固定基准 CTC 尺寸 27.6px (720p 下 15×16px)
+    let vp = if is_authored_playback(mode) {
+        layout.text_viewport_authored
+    } else {
+        layout.text_viewport_ordinary
+    };
+    let base_font_size = 7.0 * grid_scale; // 1080p: 42.0px
+    let letter_spacing = 0.025 * grid_scale; // 1080p: 0.15px
 
-    // A. cinematic_auto / cinematic_manual：字号 ×1.35，垂直微调 +15px，
-    //    句尾 `▼` 独立按固定基准 ctc_size 绘制，严禁随大字放大 2 倍！
+    // A. cinematic_auto / cinematic_manual：字号 ×1.35，line_height = 1.45，
+    //    cinematic_manual 句尾附加行内静态 ` ▾`（U+25BE，不闪烁）
     if matches!(mode, "cinematic_auto" | "cinematic_manual") {
-        let display = state.dialogue.text.as_str();
-        let text_rect = [vp[0], vp[1] + 15.0, vp[2], (vp[3] - 15.0).max(40.0)];
+        let mut display = state.dialogue.text.clone();
+        if mode == "cinematic_manual" && state.dialogue.typewriter_done && !display.is_empty() {
+            display.push_str(" \u{25BE}");
+        }
         cmds.push(UiDrawCommand::PushClip(vp));
-        let metrics = push_pixel_text_styled(
+        push_pixel_text_styled(
             cmds,
             &mut rt.text,
-            display,
-            text_rect,
+            &display,
+            vp,
             &dlg_font,
             base_font_size * 1.35,
             400,
-            1.35,
+            1.45,
             letter_spacing,
             "left",
             body_color,
@@ -1048,68 +1334,21 @@ fn draw_dialogue_body(
             rt.pixel_scale,
             Some(lang.bcp47()),
         );
-        if mode == "cinematic_manual" && state.dialogue.typewriter_done && !display.is_empty() {
-            if let Some([cx, cy, ch]) = metrics.last_caret {
-                let phase = (rt.clock / 0.62) % 2.0;
-                let ping_pong = if phase <= 1.0 { phase } else { 2.0 - phase };
-                let ctc_alpha = (1.0 - 0.70 * ease_in_out_cubic(ping_pong)) * fade_alpha;
-                let ctc_w = ctc_size * 1.15;
-                let ctc_x = (cx + 1.0 * DIALOGUE_GRID_SCALE).min(vp[0] + vp[2] - ctc_w);
-                let ctc_y = cy + (ch - ctc_size) * 0.5 + 1.0 * DIALOGUE_GRID_SCALE;
-                let ctc_color = with_alpha(
-                    if is_knowledge {
-                        pal.dialogue_knowledge
-                    } else {
-                        pal.dialogue_body
-                    },
-                    ctc_alpha,
-                );
-                let ctc_glow_scale = ctc_alpha * ctc_alpha;
-                let ctc_shadows = [
-                    TextShadowSpec::glow(
-                        with_alpha(pal.dialogue_glow_inner, 0.22 * ctc_glow_scale),
-                        2.6,
-                        0.0,
-                    ),
-                    TextShadowSpec::glow(
-                        with_alpha(pal.dialogue_glow_outer, 0.11 * ctc_glow_scale),
-                        4.6,
-                        0.0,
-                    ),
-                ];
-                push_pixel_text_styled(
-                    cmds,
-                    &mut rt.text,
-                    "▼",
-                    [ctc_x, ctc_y, ctc_w, ctc_size],
-                    &dlg_font,
-                    ctc_size,
-                    400,
-                    1.0,
-                    0.0,
-                    "left",
-                    ctc_color,
-                    &ctc_shadows,
-                    true,
-                    true,
-                    rt.pixel_scale,
-                    Some(lang.bcp47()),
-                );
-            }
-        }
         cmds.push(UiDrawCommand::PopClip);
         rt.dialogue.max_scroll = 0.0;
         return;
     }
 
-    // B. dense_fast*：18 次二分搜索让整段文本+▼ 塞进 1122×222 框
+    // B. dense_fast*：18 次二分搜索让整段文本 + 行内静态 ` ▾` 塞进视口框
     if mode == "dense" || mode.starts_with("dense_fast") {
-        let full_probe = format!("{} ▼", state.dialogue.full_text);
+        let full_probe = format!("{} \u{25BE}", state.dialogue.full_text);
+        let min_fit_size = (10.0 * scale_ratio).max(4.0);
         let fit_size = fit_dense_dialogue_font_size(
             &mut rt.text,
             &full_probe,
             vp[2],
             vp[3],
+            min_fit_size,
             base_font_size,
             &dlg_font,
             letter_spacing,
@@ -1118,7 +1357,7 @@ fn draw_dialogue_body(
         );
         let mut display = state.dialogue.text.clone();
         if state.dialogue.typewriter_done && !display.is_empty() {
-            display.push_str(" ▼");
+            display.push_str(" \u{25BE}");
         }
         cmds.push(UiDrawCommand::PushClip(vp));
         push_pixel_text_styled(
@@ -1144,10 +1383,11 @@ fn draw_dialogue_body(
         return;
     }
 
-    // C. 普通 3 行滚动视口（42px, line_height=1.45 => 60.9px/行, 3 行 = 182.7px）
-    let line_h = base_font_size * 1.45; // 60.9px
-    let scrollbar_w = 1.0 * DIALOGUE_GRID_SCALE; // 6.0px
-    let text_max_w = vp[2] - scrollbar_w - 6.0;
+    // C. 普通 3 行滚动视口（1080p: 42px, line_height=1.45 => 60.9px/行, 3 行 = 182.7px）
+    let line_h = base_font_size * 1.45;
+    let scrollbar_w = 1.0 * grid_scale; // 1080p: 6.0px
+    let scrollbar_gap = 2.0 * grid_scale; // 1080p: 12.0px
+    let text_max_w = (vp[2] - scrollbar_w - scrollbar_gap).max(16.0);
 
     // 超过 3 行时，即使处于瞬间显示模式也按 200 chars/s 渐进显字滚动，防止错过前文
     let full_metrics = rt.text.measure_pixel_text_wrapped(
@@ -1205,7 +1445,7 @@ fn draw_dialogue_body(
     cmds.push(UiDrawCommand::PushClip(vp));
     let text_rect = [
         vp[0],
-        vp[1] + 4.5 - rt.dialogue.scroll_offset,
+        vp[1] - rt.dialogue.scroll_offset,
         text_max_w,
         total_h.max(vp[3]),
     ];
@@ -1228,7 +1468,7 @@ fn draw_dialogue_body(
         Some(lang.bcp47()),
     );
 
-    // 句尾 CTC 闪烁单倒三角 `▼`（620ms 往复 1.0 ↔ 0.30，带二次衰减柔和光晕）
+    // 句尾 CTC 闪烁贴图 gui/say/ctc.png（按 grid_scale 等比缩放：1080p 下 24.5×29.4px，gapX=1.98, offsetY=1.98）
     if state.dialogue.typewriter_done
         && !shown_text.is_empty()
         && shown_text.chars().count() >= state.dialogue.text.chars().count()
@@ -1236,61 +1476,27 @@ fn draw_dialogue_body(
         if let Some([cx, cy, ch]) = metrics.last_caret {
             let phase = (rt.clock / 0.62) % 2.0;
             let ping_pong = if phase <= 1.0 { phase } else { 2.0 - phase };
-            let ctc_alpha = (1.0 - 0.70 * ease_in_out_cubic(ping_pong)) * fade_alpha;
-            let ctc_size = 4.6 * DIALOGUE_GRID_SCALE; // 27.6px
-            let ctc_w = ctc_size * 1.15;
-            let ctc_x = (cx + 0.6 * DIALOGUE_GRID_SCALE).min(vp[0] + text_max_w - ctc_w);
-            let ctc_y = cy + (ch - ctc_size) * 0.5 + 0.35 * DIALOGUE_GRID_SCALE;
-            let ctc_color = with_alpha(
-                if is_knowledge {
-                    pal.dialogue_knowledge
-                } else {
-                    pal.dialogue_body
-                },
-                ctc_alpha,
-            );
-            let ctc_glow_scale = ctc_alpha * ctc_alpha;
-            let ctc_shadows = [
-                TextShadowSpec::glow(
-                    with_alpha(pal.dialogue_glow_inner, 0.22 * ctc_glow_scale),
-                    2.6,
-                    0.0,
-                ),
-                TextShadowSpec::glow(
-                    with_alpha(pal.dialogue_glow_outer, 0.11 * ctc_glow_scale),
-                    4.6,
-                    0.0,
-                ),
-            ];
-            push_pixel_text_styled(
-                cmds,
-                &mut rt.text,
-                "▼",
-                [ctc_x, ctc_y, ctc_w, ctc_size],
-                &dlg_font,
-                ctc_size,
-                400,
-                1.0,
-                0.0,
-                "left",
-                ctc_color,
-                &ctc_shadows,
-                true,
-                true,
-                rt.pixel_scale,
-                Some(lang.bcp47()),
-            );
+            let ctc_alpha = (1.0 - (1.0 - 0.18) * ease_in_out_cubic(ping_pong)) * fade_alpha;
+            let ctc_w = 24.5_f32 * scale_ratio;
+            let ctc_h = 29.4_f32 * scale_ratio;
+            let ctc_gap_x = 1.98_f32 * scale_ratio;
+            let ctc_offset_y = 1.98_f32 * scale_ratio;
+            let ctc_x = (cx + ctc_gap_x).min(vp[0] + text_max_w - ctc_w);
+            let ctc_y = cy + (ch - ctc_h) * 0.5 + ctc_offset_y;
+            let ctc_tex = rt.resolve_tex("gui/say/ctc.png");
+            push_pixel_image(cmds, [ctc_x, ctc_y, ctc_w, ctc_h], ctc_tex, ctc_alpha);
         }
     }
     cmds.push(UiDrawCommand::PopClip);
 
-    // 右侧 1 设计像素（6px）简易像素滚动条
+    // 右侧 1 设计像素（1080p: 6px）简易像素滚动条
     if max_scroll > 0.5 {
         let track_rect = [vp[0] + vp[2] - scrollbar_w, vp[1], scrollbar_w, vp[3]];
         rt.dialogue.scrollbar_track_rect = track_rect;
         push_solid_rect(cmds, track_rect, pal.brand_purple_scroll_bg);
 
-        let thumb_h = ((vp[3] / total_h.max(1.0)) * vp[3]).clamp(24.0, vp[3]);
+        let min_thumb_h = line_h.min(vp[3]);
+        let thumb_h = ((vp[3] / total_h.max(1.0)) * vp[3]).clamp(min_thumb_h, vp[3]);
         let frac = (rt.dialogue.scroll_offset / max_scroll).clamp(0.0, 1.0);
         let thumb_y = track_rect[1] + frac * (vp[3] - thumb_h);
         push_solid_rect(
@@ -1300,12 +1506,13 @@ fn draw_dialogue_body(
         );
 
         if interactive {
+            let hit_pad = 1.0 * grid_scale;
             rt.hit_regions.push(PixelHitRegion {
                 id: "dlg_scrollbar".into(),
                 rect: [
-                    track_rect[0] - 6.0,
+                    track_rect[0] - hit_pad,
                     track_rect[1],
-                    scrollbar_w + 12.0,
+                    scrollbar_w + hit_pad * 2.0,
                     track_rect[3],
                 ],
                 clip: None,
@@ -1333,13 +1540,14 @@ fn fit_dense_dialogue_font_size(
     text: &str,
     max_w: f32,
     max_h: f32,
+    min_font_size: f32,
     max_font_size: f32,
     font_stack: &str,
     letter_spacing: f32,
     pixel_scale: [f32; 2],
     bcp47: &str,
 ) -> f32 {
-    let mut lo = 10.0f32;
+    let mut lo = min_font_size.max(4.0);
     let mut hi = max_font_size.max(lo);
     let mut best = lo;
     for _ in 0..18 {
@@ -1379,21 +1587,22 @@ fn draw_dialogue_icon_btn(
 ) {
     let pal = rt.palette;
     let ht = if enabled { rt.hover_t(id) } else { 0.0 };
-    let alpha = if enabled { 1.0 } else { 0.38 };
     let glow_col = lerp_rgba(pal.brand_purple_loading, pal.menu_glow_hover, ht);
-    let inner_a = 0.25 + ht * 0.20;
-    let outer_a = 0.127 + ht * 0.14;
+    let inner_a = 0.25_f32;
+    let outer_a = 0.1267_f32;
+    let inner_scale = 1.0 + 0.01 * (1.0 + 0.3 * ht) / 3.0;
+    let outer_scale = 1.0 + 0.02 * (1.0 + 0.3 * ht) / 3.0;
     let tex = rt.resolve_tex(asset_rel);
     push_glowing_pixel_icon(
         cmds,
         rect,
         tex,
-        [1.0, 1.0, 1.0, alpha],
+        [1.0, 1.0, 1.0, 1.0],
         glow_col,
         inner_a,
         outer_a,
-        1.0033 + ht * 0.02,
-        1.0067 + ht * 0.04,
+        inner_scale,
+        outer_scale,
         Some(false),
     );
 
@@ -1441,7 +1650,10 @@ pub(crate) fn draw_branch_choices(
         && rt.menu_space.active_tab.is_none()
         && rt.overlays.confirm_dialog.is_none();
 
-    let options_width = (1888.0 * 0.4 * 1.1_f32).clamp(266.0 * 1.1, 1062.0 * 1.1); // 830.72px
+    let avail_w = (logical_w - 32.0).max(266.0);
+    let options_width = (avail_w * 0.4 * 1.1_f32)
+        .clamp(266.0 * 1.1, 1062.0 * 1.1)
+        .min(avail_w); // 1080p: 830.72px
     let btn_gap = options_width / 106.0; // 7.837px
     let font_size = (28.0 * 1.2 * 1.1_f32).clamp(4.0, 42.0); // 36.96px
     let text_max_w = (options_width - 30.8).max(80.0);
@@ -1468,15 +1680,26 @@ pub(crate) fn draw_branch_choices(
         }
     }
 
-    // 垂直先居中，若底边超过屏高 2/3 (720px) 则整体上移避让对话框
-    let bottom_line = logical_h * (2.0 / 3.0); // 720.0
-    let mut start_y = (logical_h - total_h) * 0.5;
-    if start_y + total_h > bottom_line {
-        start_y = (bottom_line - total_h).max(12.0);
+    // 垂直先居中，若底边超过 12 + (logical_h - 24) * 2/3 (716px) 则整体上移避让对话框；超过最大视口高 654.72 时裁剪保护
+    let bottom_line = 12.0 + (logical_h - 24.0) * (2.0 / 3.0); // 716.0
+    let max_viewport_h = 654.72_f32.min((bottom_line - 12.0).max(80.0));
+    let effective_h = total_h.min(max_viewport_h);
+    let mut start_y = (logical_h - effective_h) * 0.5;
+    if start_y + effective_h > bottom_line {
+        start_y = (bottom_line - effective_h).max(12.0);
     }
     let start_x = (logical_w - options_width) * 0.5;
+    let clip_rect = if total_h > max_viewport_h {
+        Some([0.0, start_y, logical_w, max_viewport_h])
+    } else {
+        None
+    };
 
-    let outline_shadows = [TextShadowSpec::outline(pal.choice_outline, 0.7)];
+    if let Some(clip) = clip_rect {
+        cmds.push(UiDrawCommand::PushClip(clip));
+    }
+
+    let outline_shadows = [TextShadowSpec::outline(pal.choice_outline, 0.5)];
     let mut cur_y = start_y;
 
     for (idx, (item, (asset_rel, btn_h))) in state.choices.iter().zip(heights.iter()).enumerate() {
@@ -1490,6 +1713,8 @@ pub(crate) fn draw_branch_choices(
         let glow_col = lerp_rgba(pal.choice_glow_default, pal.menu_glow_hover, ht);
         let btn_rect = [start_x, cur_y, options_width, *btn_h];
         let tex = rt.resolve_tex(asset_rel);
+        let inner_scale = 1.0 + 0.01 * (1.0 + 0.3 * ht) / 3.0;
+        let outer_scale = 1.0 + 0.02 * (1.0 + 0.3 * ht) / 3.0;
 
         push_glowing_pixel_icon(
             cmds,
@@ -1497,10 +1722,10 @@ pub(crate) fn draw_branch_choices(
             tex,
             pal.white,
             glow_col,
-            0.247 + ht * 0.18,
-            0.113 + ht * 0.12,
-            1.003 + ht * 0.008,
-            1.006 + ht * 0.015,
+            0.2467,
+            0.1133,
+            inner_scale,
+            outer_scale,
             Some(false),
         );
 
@@ -1533,7 +1758,7 @@ pub(crate) fn draw_branch_choices(
             rt.hit_regions.push(PixelHitRegion {
                 id: btn_id,
                 rect: btn_rect,
-                clip: None,
+                clip: clip_rect,
                 action: HitAction::BranchChoice(item.index),
                 cursor: PixelCursorKind::Click,
                 tooltip: None,
@@ -1544,6 +1769,10 @@ pub(crate) fn draw_branch_choices(
 
         cur_y += *btn_h + btn_gap;
     }
+
+    if clip_rect.is_some() {
+        cmds.push(UiDrawCommand::PopClip);
+    }
 }
 
 /// 绘制播控状态指示器（严格按优先级与 160ms 波浪点动画绘制）。
@@ -1553,25 +1782,25 @@ pub(crate) fn draw_status_indicator(
     cmds: &mut Vec<UiDrawCommand>,
 ) {
     let active_kind = if rt.dialogue.next_choice_flash_timer > 0.0 {
-        Some(("next_choice", "gui/indicator/next_choice.png"))
+        Some(("next_choice", "gui/indicator/next_choice.png", 32.0_f32 / 36.0))
     } else if rt.dialogue.pause_flash_timer > 0.0 {
-        Some(("pause", "gui/indicator/pause.png"))
+        Some(("pause", "gui/indicator/pause.png", 36.0_f32 / 36.0))
     } else if state.dialogue.skip_mode {
-        Some(("fast_forward", "gui/indicator/fast_forward.png"))
+        Some(("fast_forward", "gui/indicator/fast_forward.png", 32.0_f32 / 36.0))
     } else if state.dialogue.auto_mode {
-        Some(("auto_play", "gui/indicator/auto_play.png"))
+        Some(("auto_play", "gui/indicator/auto_play.png", 28.0_f32 / 36.0))
     } else {
         None
     };
 
-    let Some((kind, icon_asset)) = active_kind else {
+    let Some((kind, icon_asset, icon_aspect)) = active_kind else {
         return;
     };
 
     let (_logical_w, logical_h) = rt.logical_size();
     let lang = UiLang::from_script_lang(&state.settings.script_language);
     let pal = rt.palette;
-    let body_font = rt.settings_body_font_stack(lang);
+    let indicator_font = rt.dialogue_font_stack_cjk();
     // 1080p 渲染尺寸 234×48（468×96 × 0.5），left 对齐舞台左缘，top = 1080*0.1 - 24 = 84
     let scale = 0.5f32;
     let w = 468.0 * scale; // 234.0
@@ -1586,46 +1815,89 @@ pub(crate) fn draw_status_indicator(
     let bg_tex = rt.resolve_tex("gui/indicator/background.png");
     push_pixel_image(cmds, [left, top, w, h], bg_tex, 1.0);
 
-    // 图标：(58, 30, 36, 36) * 0.5 = (29, 15, 18, 18)
+    // 图标：在 (29, 15, 18, 18) 盒内按各贴图真实宽高比 BoxFit.contain 居中绘制
+    let box_x = left + 58.0 * scale;
+    let box_y = top + 30.0 * scale;
+    let box_w = 36.0 * scale; // 18.0
+    let box_h = 36.0 * scale; // 18.0
+    let (icon_w, icon_h) = if icon_aspect >= box_w / box_h {
+        (box_w, box_w / icon_aspect)
+    } else {
+        (box_h * icon_aspect, box_h)
+    };
     let icon_rect = [
-        left + 58.0 * scale,
-        top + 30.0 * scale,
-        36.0 * scale,
-        36.0 * scale,
+        box_x + (box_w - icon_w) * 0.5,
+        box_y + (box_h - icon_h) * 0.5,
+        icon_w,
+        icon_h,
     ];
     let icon_tex = rt.resolve_tex(icon_asset);
     push_pixel_image(cmds, icon_rect, icon_tex, 1.0);
 
-    // 文案 + 160ms 循环 4 帧波浪点
+    // 文案 + 160ms 循环 4 帧波浪点（无中间空格），FittedBox(scaleDown) 限制最大宽 151.0
     let wave_idx = ((rt.clock / 0.16).floor() as usize) % STATUS_WAVE_DOTS.len();
     let label = format!(
-        "{} {}",
+        "{}{}",
         status_indicator_label(kind, lang),
         STATUS_WAVE_DOTS[wave_idx]
     );
-    let text_rect = [
-        left + 118.0 * scale,
-        top,
-        (468.0 - 118.0 - 48.0) * scale,
-        h,
-    ];
+    let max_text_w = (468.0 - 118.0 - 48.0) * scale; // 151.0
+    let text_rect = [left + 118.0 * scale, top, max_text_w, h];
+    let base_font_size = 34.0 * scale; // 17px
+    let measured = rt.text.measure_pixel_text_wrapped(
+        &label,
+        f32::INFINITY,
+        &indicator_font,
+        base_font_size,
+        700,
+        1.0,
+        0.0,
+        rt.pixel_scale,
+        Some(lang.bcp47()),
+    );
+    let font_size = if measured.max_line_width > max_text_w && measured.max_line_width > 1.0 {
+        (base_font_size * (max_text_w / measured.max_line_width)).max(8.0)
+    } else {
+        base_font_size
+    };
+
+    // 阴影顺序：先 4 向 #FFECDFF5 硬描边 0.5px，后 #AAECDFF5 blur=2.5 柔和光晕（spread=0.0）
     let shadows = [
-        TextShadowSpec::glow(pal.indicator_glow, 2.5, 0.8),
-        TextShadowSpec::outline(pal.indicator_outline, 0.6),
+        TextShadowSpec::outline(pal.indicator_outline, 0.5),
+        TextShadowSpec::glow(pal.indicator_glow, 2.5, 0.0),
     ];
     push_pixel_text_styled(
         cmds,
         &mut rt.text,
         &label,
         text_rect,
-        &body_font,
-        34.0 * scale, // 17px
+        &indicator_font,
+        font_size,
         700,
         1.0,
         0.0,
         "left",
         pal.brand_purple_speaker,
         &shadows,
+        true,
+        true,
+        rt.pixel_scale,
+        Some(lang.bcp47()),
+    );
+    // 轻度 0.4px 水平加粗重绘补偿，确保 w700 文案与波浪点清晰锐利不发虚
+    push_pixel_text_styled(
+        cmds,
+        &mut rt.text,
+        &label,
+        [text_rect[0] + 0.4, text_rect[1], text_rect[2], text_rect[3]],
+        &indicator_font,
+        font_size,
+        700,
+        1.0,
+        0.0,
+        "left",
+        pal.brand_purple_speaker,
+        &[],
         true,
         true,
         rt.pixel_scale,

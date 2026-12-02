@@ -242,6 +242,7 @@ impl NativeUiRuntime {
             pressed_uid: None,
             dragging_slider: None,
             last_slider_ratio: -1.0,
+            last_slider_cmd_ratio: -1.0,
             open_dropdown: None,
             pending_sounds: Vec::new(),
             last_hover_sound_clock: None,

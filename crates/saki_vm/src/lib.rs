@@ -99,6 +99,7 @@ pub(crate) enum FlatOp {
 }
 
 const MAX_ROLLBACK: usize = 100;
+const PERSISTENT_DEBOUNCE_SECS: f32 = 0.35;
 
 #[derive(Debug, Clone)]
 struct RollbackSnapshot {
@@ -206,6 +207,8 @@ pub struct GameVm {
     main_menu_bgm_active: bool,
     gallery_media_started: bool,
     extended_rt: extended::ExtendedRuntime,
+    persistent_dirty: bool,
+    persistent_dirty_elapsed: f32,
 }
 
 impl GameVm {
@@ -588,6 +591,8 @@ impl GameVm {
             main_menu_bgm_active: false,
             gallery_media_started: false,
             extended_rt: extended::ExtendedRuntime::default(),
+            persistent_dirty: false,
+            persistent_dirty_elapsed: 0.0,
         };
 
         vm.scene.transition_aliases = vm.project_config.transition_aliases.clone();
@@ -870,13 +875,39 @@ impl GameVm {
         let _ = self.persistent.save(self.save_storage.as_ref());
     }
 
-    /// 持久化保存全部 `SettingsState` 字段并即时落盘。
+    /// 标记持久化设置待防抖落盘（在 `tick` 连续 0.35s 无新修改、或显式刷新/存档/退出/析构时统一写盘）。
+    pub fn mark_persistent_dirty(&mut self) {
+        self.persistent_dirty = true;
+        self.persistent_dirty_elapsed = 0.0;
+    }
+
+    /// 若存在待防抖落盘的设置修改，立即同步写入磁盘并清零脏标志。
+    pub fn flush_persistent_settings(&mut self) {
+        if self.persistent_dirty {
+            self.persist_settings();
+            self.persistent_dirty = false;
+            self.persistent_dirty_elapsed = 0.0;
+        }
+    }
+
+    /// 静默同步真实窗口全屏状态到 `ui.settings.fullscreen`（绝不发射 `UiEvent::ToggleFullscreen` 防止回环）。
+    pub fn sync_window_fullscreen(&mut self, fullscreen: bool) {
+        if self.ui.settings.fullscreen != fullscreen {
+            self.ui.settings.fullscreen = fullscreen;
+            self.mark_persistent_dirty();
+        }
+    }
+
+    /// 持久化保存全部 `SettingsState`（及扩展设置）字段并即时落盘。
     fn persist_settings(&mut self) {
+        self.sync_extended_settings_to_persistent_data();
         self.persistent.settings_saved = Some(self.ui.settings.clone());
         self.persistent.data.insert(
             "script_language".into(),
             Value::Str(self.ui.settings.script_language.clone()),
         );
+        self.persistent_dirty = false;
+        self.persistent_dirty_elapsed = 0.0;
         self.flush_persistent();
     }
 
@@ -3192,7 +3223,11 @@ impl GameVm {
                 });
             }
             UiCommand::QuitGame => {
-                let _ = self.persistent.save(self.save_storage.as_ref());
+                if self.persistent_dirty {
+                    self.flush_persistent_settings();
+                } else {
+                    let _ = self.persistent.save(self.save_storage.as_ref());
+                }
                 self.pending_events.push(UiEvent::QuitRequested);
             }
             UiCommand::ConfirmAccept => {
@@ -3544,7 +3579,7 @@ impl GameVm {
                     _ => {}
                 }
                 self.sync_audio_volumes();
-                self.persist_settings();
+                self.mark_persistent_dirty();
             }
             UiCommand::SetTextCps(v) => {
                 // 对齐原版 10..=200（200 = 瞬间，兼容旧档 0 = 瞬间）
@@ -3554,11 +3589,11 @@ impl GameVm {
                     ((v.clamp(10.0, 200.0) / 5.0).round() * 5.0).clamp(10.0, 200.0)
                 };
                 self.ui.settings.text_cps = stepped;
-                self.persist_settings();
+                self.mark_persistent_dirty();
             }
             UiCommand::SetDialogOpacity(v) => {
                 self.ui.settings.dialog_opacity = v.clamp(0.3, 1.0);
-                self.persist_settings();
+                self.mark_persistent_dirty();
             }
             UiCommand::SetPunctuationPause(enabled) => {
                 self.ui.settings.punctuation_pause = enabled;
@@ -3576,7 +3611,7 @@ impl GameVm {
             }
             UiCommand::SetAutoForwardTime(v) => {
                 self.ui.settings.auto_forward_time = v.clamp(1.0, 30.0).round();
-                self.persist_settings();
+                self.mark_persistent_dirty();
             }
             UiCommand::SetSkipAfterChoices(enabled) => {
                 self.ui.settings.skip_after_choices = enabled;
@@ -3737,7 +3772,7 @@ impl GameVm {
             }
             UiCommand::SetCharVoice { character, value } => {
                 self.ui.settings.set_char_voice_volume(&character, value);
-                self.persist_settings();
+                self.mark_persistent_dirty();
             }
             UiCommand::PreviewCharVoice(character) => {
                 self.preview_character_voice(&character);
@@ -4783,6 +4818,12 @@ impl GameVm {
 
     pub fn tick(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.1);
+        if self.persistent_dirty {
+            self.persistent_dirty_elapsed += dt;
+            if self.persistent_dirty_elapsed >= PERSISTENT_DEBOUNCE_SECS {
+                self.flush_persistent_settings();
+            }
+        }
         self.extended_rt.clock_secs += dt;
         self.tick_studio_splash(dt);
         self.sync_main_menu_bgm();
@@ -6869,7 +6910,11 @@ impl GameVm {
         if !slot_id.starts_with("auto_story_") {
             self.ui.has_continue_save = true;
         }
-        let _ = self.persistent.save(self.save_storage.as_ref());
+        if self.persistent_dirty {
+            self.flush_persistent_settings();
+        } else {
+            let _ = self.persistent.save(self.save_storage.as_ref());
+        }
         self.append_file_log("SAVE", &format!("saved slot {slot_id}"));
         Ok(())
     }
@@ -7114,6 +7159,13 @@ impl GameVm {
     }
 
     fn sync_script_canvas_view(&mut self) {
+        let prev_id = self.ui.script_canvas.as_ref().map(|c| c.id.clone());
+        let next_id = self.scene.active_canvas.as_ref().map(|c| c.id.as_str());
+        if let Some(pid) = prev_id.as_deref() {
+            if next_id != Some(pid) {
+                self.clear_script_canvas_custom_params(Some(pid));
+            }
+        }
         self.ui.script_canvas = self.scene.active_canvas.as_ref().map(|c| {
             let progress = if c.duration > 0.0 {
                 (c.elapsed / c.duration).clamp(0.0, 1.0)
@@ -8061,11 +8113,30 @@ impl GameVm {
 
     /// 剧本热重载（保持当前位置）：
     /// 1. 记录当前 `(file, line, label, node_id)` 与快照；
-    /// 2. 原子重解析全部 `.rpy`（任一文件语法报错则不破坏当前运行态）；
+    /// 2. 原子重解析全部 `.rpy` / `.sks`（任一文件语法报错则不破坏当前运行态）；
     /// 3. 重建 `ops`/`labels`/`catalog`/`characters`/`node_id_to_pc`/`file_line_to_pc`；
     /// 4. 三级回定位：`node_id` 精确匹配 -> 同文件最近 `(file, line)` -> 同 `label` 开头；
     /// 5. 若改动了当前句之前同段 `show`/`scene`，从最近场景锚点静默重放到当前句并原地刷新显示。
     pub fn reload_scripts_preserving_position(&mut self) -> Result<HotReloadReport> {
+        self.reload_scripts_preserving_position_inner(None)
+    }
+
+    /// 剧本实时热重载（内存覆写版）：
+    /// 在解析阶段使用编辑器内存中的 `override_src` 覆盖匹配 `override_rel_path` 的脚本，
+    /// 其余脚本仍从磁盘/资源读取。若任一文件解析失败（例如未闭合双引号或半截指令），
+    /// 提前返回 `Err` 且绝不修改当前 `ops`/`scene`/`ui`/`pc`，完整保留旧预览。
+    pub fn reload_scripts_preserving_position_with_override(
+        &mut self,
+        override_rel_path: &str,
+        override_src: &str,
+    ) -> Result<HotReloadReport> {
+        self.reload_scripts_preserving_position_inner(Some((override_rel_path, override_src)))
+    }
+
+    fn reload_scripts_preserving_position_inner(
+        &mut self,
+        override_file: Option<(&str, &str)>,
+    ) -> Result<HotReloadReport> {
         let was_in_game = self.ui.in_game;
         let old_screen = self.ui.screen;
         let old_snap = self.current_say_snapshot.clone();
@@ -8114,13 +8185,22 @@ impl GameVm {
         script_files.sort();
         script_files.dedup();
 
+        let override_match_idx = override_file
+            .and_then(|(ov_rel, _)| find_override_script_index(&script_files, ov_rel));
+
         let mut parsed_files: Vec<ScriptFile> = Vec::with_capacity(script_files.len());
-        for rel in &script_files {
-            let full = game_dir.join(rel);
-            let src = if full.is_file() {
-                std::fs::read_to_string(&full)?
+        for (idx, rel) in script_files.iter().enumerate() {
+            let src = if Some(idx) == override_match_idx {
+                override_file
+                    .map(|(_, s)| s.to_string())
+                    .unwrap_or_default()
             } else {
-                self.assets.read_text(rel)?
+                let full = game_dir.join(rel);
+                if full.is_file() {
+                    std::fs::read_to_string(&full)?
+                } else {
+                    self.assets.read_text(rel)?
+                }
             };
             parsed_files.push(parse_script_file(rel, &src)?);
         }
@@ -9556,6 +9636,7 @@ impl GameVm {
             ("bg".to_string(), vec![resolved_name], layers, has_var)
         };
 
+        let uses_auto_matrix = self.scene.uses_auto_lighting_matrix();
         let preview_mc = lighting_preview_matrixcolor(eff_lighting);
         let objs = self.scene.layers.entry("master".into()).or_default();
         // 仅替换背景对象并清除旧 CG，完整保留当前在场立绘
@@ -9588,6 +9669,7 @@ impl GameVm {
             sks_expression: None,
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: MatrixColor::default(),
         });
 
         // 同步更新在场角色立绘的时段光照
@@ -9618,11 +9700,18 @@ impl GameVm {
                 o.local_dissolve_duration = 0.16;
                 o.layers = new_layers;
                 o.transform.matrixcolor = MatrixColor::default();
+            } else if uses_auto_matrix {
+                // 自动光照滤镜交由 `auto_lighting_mc` 统一管理，避免覆盖 `transform.matrixcolor` 或双倍叠色
+                o.transform.matrixcolor = MatrixColor::default();
             } else {
                 o.transform.matrixcolor = preview_mc.clone();
             }
         }
         objs.sort_by_key(|o| o.zorder);
+
+        if uses_auto_matrix {
+            self.scene.refresh_auto_lighting_on_layer("master", &self.catalog);
+        }
 
         self.apply_dev_transition(transition);
     }
@@ -9681,6 +9770,7 @@ impl GameVm {
                 &mut ctx,
             );
 
+            let uses_auto_matrix = self.scene.uses_auto_lighting_matrix();
             let preview_mc = lighting_preview_matrixcolor(self.scene.current_scene_lighting.as_deref());
             if let Some(objs) = self.scene.layers.get_mut("master") {
                 if let Some(obj) = objs.iter_mut().find(|o| {
@@ -9715,7 +9805,9 @@ impl GameVm {
                     if let Some(tw) = obj.opacity_tween.take() {
                         obj.transform.alpha = tw.to;
                     }
-                    obj.transform.matrixcolor = preview_mc;
+                    if !uses_auto_matrix {
+                        obj.transform.matrixcolor = preview_mc;
+                    }
                 }
                 relayout_auto_positions(objs);
             }
@@ -9779,7 +9871,7 @@ impl GameVm {
             .layered_images
             .get(tag)
             .is_some_and(|d| d.groups.iter().any(|g| g.name == "lighting"));
-        if !has_lighting_group {
+        if !has_lighting_group && !self.scene.uses_auto_lighting_matrix() {
             let preview_mc =
                 lighting_preview_matrixcolor(self.scene.current_scene_lighting.as_deref());
             if let Some(objs) = self.scene.layers.get_mut("master") {
@@ -10248,6 +10340,49 @@ fn collect_local_script_files(game_dir: &std::path::Path) -> Vec<String> {
     out
 }
 
+fn normalize_script_rel_path(path: &str) -> String {
+    let mut norm = path.trim().replace('\\', "/");
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest.to_string();
+    }
+    while let Some(rest) = norm.strip_prefix('/') {
+        norm = rest.to_string();
+    }
+    norm
+}
+
+fn strip_game_script_prefix(norm: &str) -> &str {
+    norm.strip_prefix("game/").unwrap_or(norm)
+}
+
+fn find_override_script_index(script_files: &[String], override_rel_path: &str) -> Option<usize> {
+    let ov_norm = normalize_script_rel_path(override_rel_path);
+    if ov_norm.is_empty() {
+        return None;
+    }
+    let ov_no_game = strip_game_script_prefix(&ov_norm);
+
+    if let Some(idx) = script_files
+        .iter()
+        .position(|rel| normalize_script_rel_path(rel) == ov_norm)
+    {
+        return Some(idx);
+    }
+    if let Some(idx) = script_files.iter().position(|rel| {
+        let r_norm = normalize_script_rel_path(rel);
+        strip_game_script_prefix(&r_norm) == ov_no_game
+    }) {
+        return Some(idx);
+    }
+    let ov_suffix = format!("/{ov_no_game}");
+    script_files.iter().position(|rel| {
+        let r_norm = normalize_script_rel_path(rel);
+        let r_no_game = strip_game_script_prefix(&r_norm);
+        let r_suffix = format!("/{r_no_game}");
+        r_no_game.ends_with(&ov_suffix) || ov_no_game.ends_with(&r_suffix)
+    })
+}
+
 fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10418,6 +10553,12 @@ fn block_can_fall_through(ops: &[FlatOp], block_start: usize, block_end: usize) 
         }
     }
     false
+}
+
+impl Drop for GameVm {
+    fn drop(&mut self) {
+        self.flush_persistent_settings();
+    }
 }
 
 #[cfg(test)]
@@ -10721,6 +10862,73 @@ label start:
         assert!(vm.list_vars().iter().any(|(k, v)| k == "affinity" && v == "42"));
         assert!(vm.jump_to_label("start"));
         assert_eq!(vm.ui.dialogue.full_text, "第一句热重载后的新对白");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reload_scripts_with_override_keeps_old_preview_on_syntax_error_and_updates_when_fixed() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_live_override_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("GameScript/labels")).unwrap();
+        let start_sks = base.join("GameScript/labels/start.sks");
+        std::fs::write(
+            &start_sks,
+            "label start\n\"初始旧台词\"\n\"第二句台词\"\nreturn\n",
+        )
+        .unwrap();
+
+        let saves = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("load sks project");
+        vm.start_new_game();
+        for _ in 0..20 {
+            vm.tick(0.1);
+        }
+        assert_eq!(vm.ui.dialogue.full_text, "初始旧台词");
+        let prev_pc = vm.pc;
+        let prev_ops_len = vm.ops.len();
+
+        // 1. 内存覆写包含未闭合双引号（语法错误）：返回 Err，旧舞台与旧台词完全不被破坏
+        let broken_src = "label start\n\"正在输入中的未闭合台词\n\"第二句台词\"\nreturn\n";
+        let err = vm
+            .reload_scripts_preserving_position_with_override(
+                "./GameScript\\labels\\start.sks",
+                broken_src,
+            )
+            .expect_err("未闭合引号应触发解析错误");
+        assert!(
+            !err.to_string().is_empty(),
+            "语法错误应返回明确诊断信息"
+        );
+        assert_eq!(
+            vm.ui.dialogue.full_text, "初始旧台词",
+            "语法错误时必须保留旧台词预览不变"
+        );
+        assert_eq!(vm.pc, prev_pc, "语法错误时不得修改当前 pc");
+        assert_eq!(vm.ops.len(), prev_ops_len, "语法错误时不得破坏当前 ops");
+
+        // 2. 补齐闭合双引号并修改台词内容后再次内存热重载：返回 Ok 且舞台台词立刻更新（无需落盘）
+        let fixed_src = "label start\n\"内存实时预览新台词\"\n\"第二句台词\"\nreturn\n";
+        let rep = vm
+            .reload_scripts_preserving_position_with_override(
+                "GameScript/labels/start.sks",
+                fixed_src,
+            )
+            .expect("修复引号后应成功内存热重载");
+        assert_eq!(rep.reloaded_files, 1);
+        assert_eq!(vm.ui.dialogue.full_text, "内存实时预览新台词");
+        assert_eq!(vm.ui.dialogue.text, "内存实时预览新台词");
+
+        // 磁盘原文件仍然未被改动
+        let disk_src = std::fs::read_to_string(&start_sks).unwrap();
+        assert!(disk_src.contains("初始旧台词"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -12965,6 +13173,483 @@ label finish:
         assert!(vm.jump_to_file_line("codes/story.rpy", 12));
         assert_eq!(current_bg_attrs(&vm), None);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_lighting_soranouta_project_config_loads_and_persists_through_save_load() {
+        let real_cfg_path = std::path::Path::new("/Library/Afolder/RustProject/Games/SoraNoUta/saki.config.json");
+        if real_cfg_path.is_file() {
+            let real_cfg = saki_assets::ProjectConfig::load_from_file(real_cfg_path)
+                .expect("load SoraNoUta saki.config.json");
+            real_cfg.validate().expect("validate SoraNoUta saki.config.json");
+            assert!(real_cfg.auto_lighting.as_ref().is_some_and(|a| a.enabled));
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_auto_lighting_save_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(base.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(base.join("Assets/images/backgrounds")).unwrap();
+        std::fs::create_dir_all(base.join("Assets/images/characters/pose")).unwrap();
+        std::fs::create_dir_all(base.join("Assets/images/characters/emoji")).unwrap();
+        std::fs::write(
+            base.join("project.json"),
+            r#"{"name":"AutoLightTest","display_name":"自动光照存档测试","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("saki.config.json"),
+            r##"{
+                "version": 1,
+                "auto_lighting": {
+                    "enabled": true,
+                    "apply_matrix_filter": true,
+                    "exclude_tags": ["bookitem"],
+                    "dusk_keywords": ["yuu", "sunset"],
+                    "night_keywords": ["yoru", "night"],
+                    "exact_backgrounds": { "shiokegate17": "dusk", "bl": "none" },
+                    "filters": {
+                        "dusk": { "hex": "#F9DCD2" },
+                        "night": { "hex": "#C7CFE7" }
+                    }
+                }
+            }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("GameScript/configs/characters.sks"),
+            "xcp2 : \"雏莺\" : hero1\nbookitem : \"书\" : book\n",
+        )
+        .unwrap();
+        std::fs::write(base.join("GameScript/configs/poses.sks"), "").unwrap();
+        std::fs::write(base.join("GameScript/configs/animation.sks"), "").unwrap();
+        std::fs::write(base.join("GameScript/configs/configs.sks"), "").unwrap();
+        std::fs::write(
+            base.join("GameScript/labels/start.sks"),
+            "label start\nscene shiokegate17\nshow xcp2 pose1 neutral\n\"黄昏测试\"\nreturn\n",
+        )
+        .unwrap();
+        for rel in [
+            "Assets/images/backgrounds/shiokegate17.webp",
+            "Assets/images/backgrounds/sky-yoru.webp",
+            "Assets/images/backgrounds/bl.webp",
+            "Assets/images/characters/pose/hero1-pose1.webp",
+            "Assets/images/characters/emoji/hero1-neutral.webp",
+        ] {
+            std::fs::write(base.join(rel), b"dummy").unwrap();
+        }
+
+        let saves = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(LocalSaveStorage::new(saves.clone()).unwrap()),
+        )
+        .expect("load auto lighting test project");
+        vm.start_new_game();
+
+        assert_eq!(vm.scene.current_scene_lighting.as_deref(), Some("dusk"));
+        let ch = vm.scene.layers["master"]
+            .iter()
+            .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "xcp2")
+            .expect("xcp2 should be visible");
+        assert!((ch.auto_lighting_mc.tint[0] - 249.0 / 255.0).abs() < 1e-5);
+        assert_eq!(ch.transform.matrixcolor, saki_scene::MatrixColor::default());
+
+        // Devtools `dev_set_background` 切到夜晚，不应双倍叠写 transform.matrixcolor
+        vm.dev_set_background("sky-yoru", Some("night"), Some("none"));
+        assert_eq!(vm.scene.current_scene_lighting.as_deref(), Some("night"));
+        let ch_night = vm.scene.layers["master"]
+            .iter()
+            .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "xcp2")
+            .unwrap();
+        assert!((ch_night.auto_lighting_mc.tint[2] - 231.0 / 255.0).abs() < 1e-5);
+        assert_eq!(ch_night.transform.matrixcolor, saki_scene::MatrixColor::default());
+
+        // 存档/读档往返保留当前时段与对象 auto_lighting_mc
+        vm.save_to_slot("0", None).expect("save slot 0");
+        vm.dev_set_background("bl", None, Some("none"));
+        assert_eq!(vm.scene.current_scene_lighting, None);
+
+        vm.load_from_slot("0").expect("load slot 0");
+        assert_eq!(vm.scene.current_scene_lighting.as_deref(), Some("night"));
+        let ch_loaded = vm.scene.layers["master"]
+            .iter()
+            .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "xcp2")
+            .unwrap();
+        assert!((ch_loaded.auto_lighting_mc.tint[2] - 231.0 / 255.0).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slider_settings_debounce_and_flush_on_tick_or_drop() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSaveStorage {
+            files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+            persistent_writes: Arc<AtomicUsize>,
+        }
+
+        impl SaveStorage for CountingSaveStorage {
+            fn read_file(&self, name: &str) -> saki_assets::Result<Vec<u8>> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| saki_assets::AssetError::NotFound(name.to_string()))
+            }
+
+            fn write_file(&self, name: &str, data: &[u8]) -> saki_assets::Result<()> {
+                if name.contains("persistent") {
+                    self.persistent_writes.fetch_add(1, Ordering::SeqCst);
+                }
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_string(), data.to_vec());
+                Ok(())
+            }
+
+            fn delete_file(&self, name: &str) -> saki_assets::Result<()> {
+                self.files.lock().unwrap().remove(name);
+                Ok(())
+            }
+
+            fn exists(&self, name: &str) -> bool {
+                self.files.lock().unwrap().contains_key(name)
+            }
+
+            fn list_files(&self) -> saki_assets::Result<Vec<String>> {
+                Ok(self.files.lock().unwrap().keys().cloned().collect())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_debounce_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("game")).unwrap();
+        std::fs::write(
+            base.join("game/saki.config.json"),
+            r#"{"ui_profile": "pixel_pip"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("game/script.rpy"),
+            "label start:\n    \"hi\"\n    return\n",
+        )
+        .unwrap();
+
+        let files = Arc::new(Mutex::new(HashMap::new()));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let storage = CountingSaveStorage {
+            files: Arc::clone(&files),
+            persistent_writes: Arc::clone(&writes),
+        };
+        let mut vm = GameVm::load_project(base.clone(), Box::new(storage)).expect("load vm");
+        vm.ui.screen = ActiveScreen::Settings;
+        writes.store(0, Ordering::SeqCst);
+
+        // 连续拖动高频滑块命令，不得立即写盘
+        for i in 1..=10 {
+            let v = i as f32 * 0.08;
+            vm.dispatch(
+                UiCommand::SetVolume {
+                    channel: "music".into(),
+                    value: v,
+                },
+                None,
+            );
+            vm.dispatch(UiCommand::SetTextCps(30.0 + i as f32 * 5.0), None);
+            vm.dispatch(UiCommand::SetDialogOpacity(0.4 + i as f32 * 0.05), None);
+            vm.dispatch(UiCommand::SetAutoForwardTime(i as f32), None);
+            vm.dispatch(
+                UiCommand::SetCharVoice {
+                    character: "heroine".into(),
+                    value: v,
+                },
+                None,
+            );
+            vm.dispatch(
+                UiCommand::SetExtendedSetting {
+                    key: "crt_level".into(),
+                    value: (i % 10).to_string(),
+                },
+                None,
+            );
+            vm.dispatch(
+                UiCommand::SetExtendedSetting {
+                    key: "crt_animated_level".into(),
+                    value: ((i + 1) % 10).to_string(),
+                },
+                None,
+            );
+        }
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            0,
+            "高频滑块拖动期间必须防抖，禁止立即写盘"
+        );
+
+        // 推进 0.30s（< 0.35s）仍未落盘
+        for _ in 0..3 {
+            vm.tick(0.1);
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+        // 中途再次修改滑块重置防抖计时器
+        vm.dispatch(UiCommand::SetDialogOpacity(0.75), None);
+        for _ in 0..3 {
+            vm.tick(0.1);
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+        // 再推进 0.1s（累计 0.40s >= 0.35s），精确触发一次落盘
+        vm.tick(0.1);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        // 再次推进不重复写盘
+        vm.tick(0.1);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        // 验证 Drop 会在防抖窗口尚未结束前安全兜底落盘
+        vm.dispatch(
+            UiCommand::SetVolume {
+                channel: "master".into(),
+                value: 0.42,
+            },
+            None,
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        drop(vm);
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+
+        // 重新加载确认最后一次值（含 Drop 落盘值与 CRT 值）完整持久化
+        let vm2 = GameVm::load_project(
+            base.clone(),
+            Box::new(CountingSaveStorage {
+                files: Arc::clone(&files),
+                persistent_writes: Arc::clone(&writes),
+            }),
+        )
+        .expect("reload vm");
+        assert!((vm2.ui.settings.master_volume - 0.42).abs() < 1e-4);
+        assert!((vm2.ui.settings.dialog_opacity - 0.75).abs() < 1e-4);
+        assert_eq!(
+            vm2.persistent.data.get(extended::KEY_CRT_STATIC_LEVEL),
+            Some(&Value::Int(0))
+        );
+        assert_eq!(
+            vm2.persistent.data.get(extended::KEY_CRT_ANIMATED_LEVEL),
+            Some(&Value::Int(1))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_window_fullscreen_updates_silently_without_toggle_event() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_sync_fs_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("game")).unwrap();
+        std::fs::write(
+            base.join("game/saki.config.json"),
+            r#"{"ui_profile": "pixel_pip"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("game/script.rpy"),
+            "label start:\n    \"hi\"\n    return\n",
+        )
+        .unwrap();
+        let saves = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("load vm");
+
+        let _ = vm.take_events();
+        vm.sync_window_fullscreen(true);
+        assert!(vm.ui.settings.fullscreen);
+        assert!(vm.persistent_dirty);
+        let evs = vm.take_events();
+        assert!(
+            !evs.iter().any(|e| matches!(e, UiEvent::ToggleFullscreen(_))),
+            "sync_window_fullscreen 绝不能发射 UiEvent::ToggleFullscreen 造成回环"
+        );
+
+        // 相同状态重复同步不标脏
+        vm.flush_persistent_settings();
+        assert!(!vm.persistent_dirty);
+        vm.sync_window_fullscreen(true);
+        assert!(!vm.persistent_dirty);
+
+        // 退出全屏静默回写 false 且仍不发事件
+        vm.sync_window_fullscreen(false);
+        assert!(!vm.ui.settings.fullscreen);
+        assert!(vm.persistent_dirty);
+        let evs2 = vm.take_events();
+        assert!(!evs2.iter().any(|e| matches!(e, UiEvent::ToggleFullscreen(_))));
+
+        drop(vm);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clock_shift_canvas_play_forwards_custom_params_and_clears_on_end() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_clock_shift_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("GameScript/labels")).unwrap();
+        std::fs::write(
+            base.join("GameScript/labels/start.sks"),
+            r#"label start
+api canvas.play id=builtin.clock_shift from=23:59:58 pre=23:59:59 to=00:00:00 duration=3.8 wait=true clear=true
+"零点之后的世界。"
+api canvas.play id=builtin.clock_shift from=01:02:03 to=04:05:06 duration=0 wait=false keep=true
+"手动清理前的对白。"
+api canvas.clear
+"手动清理后的对白。"
+return
+"#,
+        )
+        .unwrap();
+
+        let saves = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("load standard SKS project");
+
+        assert!(
+            !vm.uses_extended_runtime(),
+            "标准 SKS 项目未启用 extended/pixel_ui 时也必须完整支持 api canvas.play"
+        );
+
+        vm.dispatch(UiCommand::StartGame, None);
+        assert!(vm.is_waiting_canvas(), "wait=true 的 clock_shift 必须阻塞 VM");
+        let cv = vm
+            .ui
+            .script_canvas
+            .as_ref()
+            .expect("UiState.script_canvas 应激活 builtin.clock_shift");
+        assert_eq!(cv.id, "builtin.clock_shift");
+        assert!((cv.duration - 3.8).abs() < 1e-4);
+
+        assert_eq!(
+            vm.ui
+                .custom
+                .get("canvas.builtin.clock_shift.from")
+                .map(String::as_str),
+            Some("23:59:58")
+        );
+        assert_eq!(
+            vm.ui
+                .custom
+                .get("canvas.builtin.clock_shift.pre")
+                .map(String::as_str),
+            Some("23:59:59")
+        );
+        assert_eq!(
+            vm.ui
+                .custom
+                .get("canvas.builtin.clock_shift.to")
+                .map(String::as_str),
+            Some("00:00:00")
+        );
+        for ctrl in ["id", "duration", "wait", "clear"] {
+            assert!(
+                !vm.ui
+                    .custom
+                    .contains_key(&format!("canvas.builtin.clock_shift.{ctrl}")),
+                "控制键 {ctrl} 不应写入 ui.custom"
+            );
+        }
+
+        // 推进 1.9s（按 0.1s 帧步进，避免 tick 单帧 dt clamp 截断）
+        for _ in 0..19 {
+            vm.tick(0.1);
+        }
+        assert!(vm.is_waiting_canvas());
+        let p_mid = vm.ui.script_canvas.as_ref().unwrap().progress;
+        assert!(
+            (p_mid - 0.5).abs() < 0.02,
+            "1.9s / 3.8s 进度应约为 0.5，实际={p_mid}"
+        );
+
+        // 推进超过 3.8s 后自动清除画布与自定义参数，并继续执行后续对白
+        for _ in 0..20 {
+            vm.tick(0.1);
+        }
+        assert!(!vm.is_waiting_canvas(), "超过 3.8s 后应自动解除等待");
+        assert!(vm.ui.script_canvas.is_none(), "clear=true 到时后应自动清除画布");
+        assert!(
+            !vm.ui
+                .custom
+                .keys()
+                .any(|k| k.starts_with("canvas.builtin.clock_shift.")),
+            "画布清除后应清理全部 canvas.builtin.clock_shift.* 键"
+        );
+        assert_eq!(vm.ui.dialogue.full_text, "零点之后的世界。");
+
+        // 推进到下一段：非阻塞画布 + 手动 api canvas.clear 清理参数
+        vm.dispatch(UiCommand::Advance, None);
+        if vm.ui.dialogue.full_text == "零点之后的世界。" {
+            vm.dispatch(UiCommand::Advance, None);
+        }
+        assert_eq!(vm.ui.dialogue.full_text, "手动清理前的对白。");
+        assert_eq!(
+            vm.ui
+                .custom
+                .get("canvas.builtin.clock_shift.from")
+                .map(String::as_str),
+            Some("01:02:03")
+        );
+        assert!(
+            !vm.ui
+                .custom
+                .contains_key("canvas.builtin.clock_shift.pre"),
+            "再次播放同画布时应清理上一次残留的 pre 参数"
+        );
+
+        vm.dispatch(UiCommand::Advance, None);
+        if vm.ui.dialogue.full_text == "手动清理前的对白。" {
+            vm.dispatch(UiCommand::Advance, None);
+        }
+        assert_eq!(vm.ui.dialogue.full_text, "手动清理后的对白。");
+        assert!(vm.ui.script_canvas.is_none());
+        assert!(
+            !vm.ui
+                .custom
+                .keys()
+                .any(|k| k.starts_with("canvas.builtin.clock_shift.")),
+            "api canvas.clear 应一并清理 canvas.builtin.clock_shift.* 键"
+        );
+
+        drop(vm);
         let _ = std::fs::remove_dir_all(&base);
     }
 

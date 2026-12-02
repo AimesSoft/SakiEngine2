@@ -30,7 +30,7 @@ use saki_scene::{
     BlendMode, CinematicPresetParams, LayerSource, MatrixColor, ResolvedLayer, SceneObject,
     SceneState, TransitionFrameEffects, VIRTUAL_HEIGHT, VIRTUAL_WIDTH, combine_matrixcolor,
 };
-use saki_video::VideoFrameData;
+use saki_video::{VideoColorInfo, VideoColorMatrix, VideoColorTransfer, VideoFrameData};
 #[cfg(not(target_arch = "wasm32"))]
 use saki_vm::GraphicsBackendChoice;
 
@@ -59,6 +59,14 @@ pub fn asset_thumbnail_key(rel_path: &str, max_dim: u32) -> TextureKey {
         max_dim: max_dim.clamp(32, 1024),
     }
 }
+
+/// 标记已由 CPU 在字形图集中完成精确二维可分离高斯模糊的阴影字形。
+///
+/// 渲染器收到 `blur <= -0.5` 时：
+/// - 选用 `linear_sampler` 平滑采样（支持大半径降采样字形的无阶梯双线性放大与动画缩放）；
+/// - 着色器跳过 9-tap 伪模糊与前景白字 `pow(cov, 0.78)` 提亮，直接按线性高斯 Alpha 混合，
+///   与 Skia `SkMaskFilter::MakeBlur` 1:1 数学等价。
+pub const PREBLURRED_GLYPH_BLUR: f32 = -1.0;
 
 #[derive(Debug, Clone)]
 pub struct GlyphQuad {
@@ -159,6 +167,13 @@ pub enum UiDrawCommand {
         rect: [f32; 4],
         insets: [f32; 4], // top, right, bottom, left (源图逻辑像素)
         color: [f32; 4],
+        texture: TextureKey,
+    },
+    /// 纯色剪影（`BlendMode.srcATop`）+ 真二维高斯模糊外发光（自动外扩防裁边）。
+    IconGlow {
+        rect: [f32; 4],
+        color: [f32; 4],
+        sigma: f32,
         texture: TextureKey,
     },
     StateBlend {
@@ -455,6 +470,29 @@ struct BlurUniform {
     texel_offset: [f32; 4],
 }
 
+#[inline]
+fn video_color_params(info: VideoColorInfo) -> [f32; 4] {
+    [
+        if info.full_range { 1.0 } else { 0.0 },
+        match info.matrix {
+            VideoColorMatrix::Bt601 => 1.0,
+            VideoColorMatrix::Bt709 => 0.0,
+        },
+        match info.transfer {
+            VideoColorTransfer::Bt1886 => 1.0,
+            VideoColorTransfer::Srgb => 0.0,
+        },
+        0.0,
+    ]
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Nv12FullscreenUniform {
+    uv_xform: [f32; 4],
+    color_params: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CinematicUniform {
@@ -463,6 +501,7 @@ struct CinematicUniform {
     params2: [f32; 4],
     params3: [f32; 4],
     params4: [f32; 4],
+    color_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -471,6 +510,7 @@ struct VideoRectUniform {
     rect: [f32; 4],
     uv_rect: [f32; 4],
     alpha: [f32; 4],
+    color_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -501,6 +541,7 @@ struct SceneFilterUniform {
 struct GlitchVideoUniform {
     uv_xform: [f32; 4],
     params: [f32; 4],
+    color_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -510,6 +551,7 @@ struct CrtOverlayUniform {
     dyn_uv_xform: [f32; 4],
     stat_uv_xform: [f32; 4],
     params1: [f32; 4],
+    dyn_color_params: [f32; 4],
 }
 
 fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
@@ -539,6 +581,13 @@ impl VideoSlotGpu {
 
     fn is_rgba(&self) -> bool {
         matches!(self, Self::Rgba(_))
+    }
+
+    fn color_info(&self) -> VideoColorInfo {
+        match self {
+            Self::Nv12(v) => v.color_info,
+            Self::Rgba(_) => VideoColorInfo::default(),
+        }
     }
 }
 
@@ -587,10 +636,12 @@ struct GpuTexture {
 pub struct VideoGpuBuffers {
     pub width: u32,
     pub height: u32,
+    pub color_info: VideoColorInfo,
     y_tex: wgpu::Texture,
     y_view: wgpu::TextureView,
     uv_tex: wgpu::Texture,
     uv_view: wgpu::TextureView,
+    uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
@@ -1157,6 +1208,16 @@ impl SakiRenderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -3309,12 +3370,17 @@ impl SakiRenderer {
         height: u32,
         luma: &[u8],
         chroma: &[u8],
+        color_info: VideoColorInfo,
         label_prefix: &str,
     ) {
         let need_recreate = slot
             .as_ref()
             .map(|v| v.width != width || v.height != height)
             .unwrap_or(true);
+        let init_uniform = Nv12FullscreenUniform {
+            uv_xform: [1.0, 1.0, 0.0, 0.0],
+            color_params: video_color_params(color_info),
+        };
         if need_recreate {
             let y_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(&format!("{label_prefix}_y")),
@@ -3346,6 +3412,12 @@ impl SakiRenderer {
             });
             let y_view = y_tex.create_view(&Default::default());
             let uv_view = uv_tex.create_view(&Default::default());
+            let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("{label_prefix}_uniform")),
+                size: std::mem::size_of::<Nv12FullscreenUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("{label_prefix}_bg")),
                 layout: nv12_bgl,
@@ -3362,19 +3434,27 @@ impl SakiRenderer {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(linear_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
                 ],
             });
             *slot = Some(VideoGpuBuffers {
                 width,
                 height,
+                color_info,
                 y_tex,
                 y_view,
                 uv_tex,
                 uv_view,
+                uniform_buf,
                 bind_group,
             });
         }
-        if let Some(vg) = slot.as_ref() {
+        if let Some(vg) = slot.as_mut() {
+            vg.color_info = color_info;
+            queue.write_buffer(&vg.uniform_buf, 0, bytemuck::bytes_of(&init_uniform));
             queue.write_texture(
                 vg.y_tex.as_image_copy(),
                 luma,
@@ -3416,6 +3496,7 @@ impl SakiRenderer {
                 height,
                 luma,
                 chroma,
+                color_info,
             } => {
                 Self::upload_nv12_into(
                     &self.device,
@@ -3427,6 +3508,7 @@ impl SakiRenderer {
                     *height,
                     luma,
                     chroma,
+                    *color_info,
                     "video",
                 );
             }
@@ -3451,6 +3533,7 @@ impl SakiRenderer {
             height,
             luma,
             chroma,
+            color_info,
         } = frame
         {
             Self::upload_nv12_into(
@@ -3463,6 +3546,7 @@ impl SakiRenderer {
                 *height,
                 luma,
                 chroma,
+                *color_info,
                 "cinematic_video",
             );
         }
@@ -3487,6 +3571,7 @@ impl SakiRenderer {
                 height,
                 luma,
                 chroma,
+                color_info,
             } => {
                 let mut nv12_opt = match slot.take() {
                     Some(VideoSlotGpu::Nv12(v)) => Some(v),
@@ -3502,6 +3587,7 @@ impl SakiRenderer {
                     *height,
                     luma,
                     chroma,
+                    *color_info,
                     label_prefix,
                 );
                 *slot = nv12_opt.map(VideoSlotGpu::Nv12);
@@ -3856,6 +3942,7 @@ impl SakiRenderer {
                     texture: Some(k), ..
                 }
                 | UiDrawCommand::Slice9 { texture: k, .. }
+                | UiDrawCommand::IconGlow { texture: k, .. }
                 | UiDrawCommand::BlurredTexture { texture: k, .. }
                 | UiDrawCommand::MaskedBackdrop {
                     mask_tex: Some(k), ..
@@ -3899,6 +3986,7 @@ impl SakiRenderer {
                         texture: Some(k), ..
                     }
                     | UiDrawCommand::Slice9 { texture: k, .. }
+                    | UiDrawCommand::IconGlow { texture: k, .. }
                     | UiDrawCommand::BlurredTexture { texture: k, .. }
                     | UiDrawCommand::MaskedBackdrop {
                         mask_tex: Some(k), ..
@@ -4066,6 +4154,20 @@ impl SakiRenderer {
         store: Option<&dyn AssetStore>,
         ui_commands: &[UiDrawCommand],
     ) -> Result<Vec<u8>> {
+        self.render_offscreen_png_with_video(width, height, scene, store, false, ui_commands)
+    }
+
+    /// 离屏渲染完整一帧（支持指定 `video_active` 全屏视频通道）并回读为 PNG 字节。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_offscreen_png_with_video(
+        &mut self,
+        width: u32,
+        height: u32,
+        scene: Option<&SceneState>,
+        store: Option<&dyn AssetStore>,
+        video_active: bool,
+        ui_commands: &[UiDrawCommand],
+    ) -> Result<Vec<u8>> {
         let rt = create_rt(
             &self.device,
             width,
@@ -4073,7 +4175,14 @@ impl SakiRenderer {
             self.surface_format,
             "offscreen_capture",
         );
-        self.render_frame(&rt.view, (width, height), scene, store, false, ui_commands);
+        self.render_frame(
+            &rt.view,
+            (width, height),
+            scene,
+            store,
+            video_active,
+            ui_commands,
+        );
 
         let bytes_per_row_unpadded = width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -4855,6 +4964,7 @@ impl SakiRenderer {
             let mask_reveal = obj.transform.mask_reveal.clamp(0.0, 1.0);
             let sil_active = sil_color.is_some() && mask_reveal < 0.9999;
             let sil_rgba = sil_color.unwrap_or([0.0; 4]);
+            let obj_mc = combine_matrixcolor(&obj.transform.matrixcolor, &obj.auto_lighting_mc);
 
             let push_single_quad = |view: &wgpu::TextureView,
                                     has_tex: f32,
@@ -4880,7 +4990,7 @@ impl SakiRenderer {
                 ) else {
                     return;
                 };
-                let mc = combine_matrixcolor(&obj.transform.matrixcolor, layer_mc);
+                let mc = combine_matrixcolor(&obj_mc, layer_mc);
                 let mode = if sil_active { 11.0 } else { 0.0 };
                 let u = QuadUniform {
                     rect,
@@ -5001,7 +5111,7 @@ impl SakiRenderer {
                         compute_layout(obj, fw, fh, fuv, fzoom, ffit, false),
                         compute_layout(obj, tw, th, tuv, tzoom, tfit, false),
                     ) {
-                        let mc = &obj.transform.matrixcolor;
+                        let mc = &obj_mc;
                         let same_rect = (from_rect[0] - to_rect[0]).abs() < 0.5
                             && (from_rect[1] - to_rect[1]).abs() < 0.5
                             && (from_rect[2] - to_rect[2]).abs() < 0.5
@@ -5439,6 +5549,7 @@ impl SakiRenderer {
                         ],
                         params3: [sx, sy, ox, oy],
                         params4: [canvas_w, canvas_h, 0.0, 0.0],
+                        color_params: video_color_params(cv_gpu.color_info),
                     };
                     let buf = create_uniform_buf(&self.device, &u);
                     Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5889,6 +6000,29 @@ impl SakiRenderer {
             }
         }
 
+        // 全屏剧情视频零拉伸等比 Cover UV + 色彩元数据更新（在 begin_render_pass 前写入 uniform）
+        if video_active {
+            if let Some(vg) = &self.video_gpu {
+                let uv_xform = if self.viewport_fit == ViewportFit::Stretch {
+                    [1.0, 1.0, 0.0, 0.0]
+                } else {
+                    compute_cover_uv_xform(
+                        vg.width.max(1) as f32,
+                        vg.height.max(1) as f32,
+                        rt_w,
+                        content_h,
+                        false,
+                    )
+                };
+                let nv12_u = Nv12FullscreenUniform {
+                    uv_xform,
+                    color_params: video_color_params(vg.color_info),
+                };
+                self.queue
+                    .write_buffer(&vg.uniform_buf, 0, bytemuck::bytes_of(&nv12_u));
+            }
+        }
+
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6270,6 +6404,13 @@ impl SakiRenderer {
                 (&self.white_tex.view, [1.0, 1.0, 0.0, 0.0])
             };
 
+        let dyn_color_params = self
+            .crt_video_gpu
+            .as_ref()
+            .map(VideoSlotGpu::color_info)
+            .map(video_color_params)
+            .unwrap_or_else(|| video_color_params(VideoColorInfo::default()));
+
         let u = CrtOverlayUniform {
             params0: [dyn_op, stat_op, dyn_is_rgba, top_inset_uv],
             dyn_uv_xform,
@@ -6280,6 +6421,7 @@ impl SakiRenderer {
                 0.0,
                 0.0,
             ],
+            dyn_color_params,
         };
         let buf = create_uniform_buf(&self.device, &u);
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -6602,6 +6744,7 @@ impl SakiRenderer {
             let u = GlitchVideoUniform {
                 uv_xform,
                 params: [opacity.clamp(0.0, 1.0), if slot.is_rgba() { 1.0 } else { 0.0 }, 0.0, 0.0],
+                color_params: video_color_params(slot.color_info()),
             };
             let buf = create_uniform_buf(&self.device, &u);
             let (y_view, uv_view) = match slot {
@@ -6668,6 +6811,7 @@ impl SakiRenderer {
                         rect: draw_rect,
                         uv_rect,
                         alpha: [alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                        color_params: video_color_params(vg.color_info),
                     };
                     let buf = create_uniform_buf(&self.device, &u);
                     let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -7035,6 +7179,60 @@ impl SakiRenderer {
                         }
                     }
                 }
+                UiDrawCommand::IconGlow {
+                    rect,
+                    color,
+                    sigma,
+                    texture,
+                } => {
+                    if color[3] <= 0.001 || rect[2] <= 0.1 || rect[3] <= 0.1 {
+                        continue;
+                    }
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    let (view, has_tex) = self.resolve_view_at(Some(texture), elapsed_ms);
+                    if has_tex <= 0.5 {
+                        continue;
+                    }
+                    let bg_idx = get_or_create_bg(
+                        &self.device,
+                        &self.quad_inst_bgl,
+                        &self.linear_sampler,
+                        &self.nearest_sampler,
+                        &mut tex_bgs,
+                        &mut tex_bg_map,
+                        view,
+                        &self.white_tex.view,
+                        false,
+                    );
+                    let w = rect[2].max(1.0);
+                    let h = rect[3].max(1.0);
+                    let sig = sigma.max(0.0);
+                    let pad = if sig > 0.01 {
+                        (sig * 3.0).ceil().max(2.0)
+                    } else {
+                        0.0
+                    };
+                    push_inst(
+                        &mut instances,
+                        &mut ops,
+                        0,
+                        bg_idx,
+                        QuadUniform {
+                            rect: [
+                                rect[0] - pad,
+                                rect[1] - pad,
+                                w + 2.0 * pad,
+                                h + 2.0 * pad,
+                            ],
+                            uv_rect: [-pad / w, -pad / h, 1.0 + pad / w, 1.0 + pad / h],
+                            color: *color,
+                            border_color: [0.0; 4],
+                            params: [0.0, 0.0, 12.0, 0.0],
+                            color_adj: [0.0, 1.0, 1.0, 1.0],
+                            aux: [sig / w, sig / h, 0.0, 0.0],
+                        },
+                    );
+                }
                 UiDrawCommand::StateBlend {
                     rect,
                     tex_a,
@@ -7118,7 +7316,7 @@ impl SakiRenderer {
                     let atlas_view = &self.active_glyph_atlas().view;
                     let mut bg_linear: Option<usize> = None;
                     for g in glyphs {
-                        let bg_idx = if g.blur <= 0.01 {
+                        let bg_idx = if g.blur.abs() <= 0.01 {
                             solid_shared_bg
                         } else {
                             *bg_linear.get_or_insert_with(|| {
@@ -7456,6 +7654,7 @@ impl SakiRenderer {
                             rect: [dx, dy, dw, dh],
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             alpha: [*alpha, 0.0, 0.0, 0.0],
+                            color_params: video_color_params(vg.color_info),
                         };
                         let buf = create_uniform_buf(&self.device, &u);
                         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -7880,6 +8079,26 @@ impl SakiRenderer {
             &self.white_tex.view,
             true,
         );
+        let clear_bg_idx = get_or_create_bg(
+            &mut tex_bgs,
+            &mut tex_bg_map,
+            &self.white_tex.view,
+            &self.white_tex.view,
+            true,
+        );
+        // 索引 0 固定为顶栏透明清空四边形（mode=8 + BlendState::REPLACE）：
+        // 仅在 root_scissor ([0, 0, tw, inset_y]) 内将底色重置为 (0,0,0,0)，
+        // 让自定义像素顶栏左右上角透明镂空直透桌面，同时保持下方游戏内容区 100% 不透明。
+        instances.push(QuadUniform {
+            rect: [0.0, 0.0, bw, bh],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            color: [0.0, 0.0, 0.0, 0.0],
+            border_color: [0.0; 4],
+            params: [0.0, 0.0, 8.0, 0.0],
+            color_adj: [0.0, 1.0, 1.0, 0.0],
+            aux: [0.0; 4],
+        });
+
         let mut clip_stack: Vec<[u32; 4]> = vec![root_scissor];
         let mut emitted_scissor = root_scissor;
         let sync_scissor =
@@ -8086,6 +8305,55 @@ impl SakiRenderer {
                         }
                     }
                 }
+                UiDrawCommand::IconGlow {
+                    rect,
+                    color,
+                    sigma,
+                    texture,
+                } => {
+                    if color[3] <= 0.001 || rect[2] <= 0.1 || rect[3] <= 0.1 {
+                        continue;
+                    }
+                    sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
+                    let (view, has_tex) = self.resolve_view_at(Some(texture), elapsed_ms);
+                    if has_tex <= 0.5 {
+                        continue;
+                    }
+                    let bg_idx = get_or_create_bg(
+                        &mut tex_bgs,
+                        &mut tex_bg_map,
+                        view,
+                        &self.white_tex.view,
+                        false,
+                    );
+                    let w = rect[2].max(1.0);
+                    let h = rect[3].max(1.0);
+                    let sig = sigma.max(0.0);
+                    let pad = if sig > 0.01 {
+                        (sig * 3.0).ceil().max(2.0)
+                    } else {
+                        0.0
+                    };
+                    push_inst(
+                        &mut instances,
+                        &mut ops,
+                        bg_idx,
+                        QuadUniform {
+                            rect: [
+                                rect[0] - pad,
+                                rect[1] - pad,
+                                w + 2.0 * pad,
+                                h + 2.0 * pad,
+                            ],
+                            uv_rect: [-pad / w, -pad / h, 1.0 + pad / w, 1.0 + pad / h],
+                            color: *color,
+                            border_color: [0.0; 4],
+                            params: [0.0, 0.0, 12.0, 0.0],
+                            color_adj: [0.0, 1.0, 1.0, 1.0],
+                            aux: [sig / w, sig / h, 0.0, 0.0],
+                        },
+                    );
+                }
                 UiDrawCommand::StateBlend {
                     rect,
                     tex_a,
@@ -8126,7 +8394,7 @@ impl SakiRenderer {
                     let atlas_view = &self.active_glyph_atlas().view;
                     let mut bg_linear: Option<usize> = None;
                     for g in glyphs {
-                        let bg_idx = if g.blur <= 0.01 {
+                        let bg_idx = if g.blur.abs() <= 0.01 {
                             solid_shared_bg
                         } else {
                             *bg_linear.get_or_insert_with(|| {
@@ -8236,7 +8504,7 @@ impl SakiRenderer {
             }
         }
 
-        if instances.is_empty() {
+        if instances.len() <= 1 {
             return;
         }
 
@@ -8265,7 +8533,6 @@ impl SakiRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        rp.set_pipeline(&self.quad_inst_pipeline_alpha);
         rp.set_bind_group(0, &bar_screen_bg, &[]);
         rp.set_vertex_buffer(0, inst_buf.slice(..));
         rp.set_scissor_rect(
@@ -8274,6 +8541,13 @@ impl SakiRenderer {
             root_scissor[2],
             root_scissor[3],
         );
+        // 先用 BlendState::REPLACE 把顶栏物理带清空为完全透明 (0,0,0,0)
+        rp.set_pipeline(&self.quad_inst_pipeline_clear);
+        rp.set_bind_group(1, &tex_bgs[clear_bg_idx], &[]);
+        rp.draw(0..6, 0..1);
+
+        // 再切换回预乘 Alpha 混合管线绘制顶栏素材与控件
+        rp.set_pipeline(&self.quad_inst_pipeline_alpha);
         let mut active_bg: Option<usize> = None;
         for op in &ops {
             match op {
@@ -9719,6 +9993,7 @@ mod tests {
                     sks_expression: None,
                     pose_tween: None,
                     opacity_tween: None,
+                    auto_lighting_mc: MatrixColor::default(),
                 },
                 SceneObject {
                     tag: "x".into(),
@@ -9749,6 +10024,7 @@ mod tests {
                     sks_expression: Some("sad".into()),
                     pose_tween: None,
                     opacity_tween: None,
+                    auto_lighting_mc: MatrixColor::default(),
                 },
             ],
         );
@@ -9846,6 +10122,7 @@ mod tests {
                 sks_expression: None,
                 pose_tween: None,
                 opacity_tween: None,
+                auto_lighting_mc: MatrixColor::default(),
             }],
         );
 
@@ -9956,6 +10233,7 @@ mod tests {
                     sks_expression: None,
                     pose_tween: None,
                     opacity_tween: None,
+                    auto_lighting_mc: MatrixColor::default(),
                 }],
             );
             sc
@@ -10075,6 +10353,7 @@ mod tests {
             sks_expression: None,
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: MatrixColor::default(),
         };
 
         // 1) Pixel 两阶段转场：前半段 (0.25) 保持旧画面纯红，后半段 (0.75) 切换为新画面纯蓝
@@ -10368,10 +10647,10 @@ mod tests {
             [0.0, 30.0, 640.0, 330.0]
         );
 
-        // 顶栏绘制纯浅紫 (233, 212, 233)，游戏内容区从虚拟 y=0 开始绘制纯绿条 (30, 210, 60)
+        // 顶栏绘制纯浅紫 (233, 212, 233) 且左右各留 8px 透明镂空角，游戏内容区从虚拟 y=0 开始绘制纯绿条 (30, 210, 60)
         renderer.set_top_bar_commands(
             vec![UiDrawCommand::Quad {
-                rect: [0.0, 0.0, 640.0, 30.0],
+                rect: [8.0, 0.0, 624.0, 30.0],
                 uv: [0.0, 0.0, 1.0, 1.0],
                 color: [233.0 / 255.0, 212.0 / 255.0, 233.0 / 255.0, 1.0],
                 border_color: [0.0; 4],
@@ -10441,25 +10720,43 @@ mod tests {
             .expect("render top bar + content inset");
         let img = image::load_from_memory(&png).unwrap().to_rgba8();
 
-        // 1) 顶栏中心 (320, 15) 必须保持精确原色 (233, 212, 233)，完全不受 CRT 压暗影响
+        // 1) 顶栏中心 (320, 15) 必须保持精确原色 (233, 212, 233, 255)，完全不受 CRT 压暗影响
         let bar_px = img.get_pixel(320, 15).0;
         assert!(
             (229..=237).contains(&bar_px[0])
                 && (208..=216).contains(&bar_px[1])
-                && (229..=237).contains(&bar_px[2]),
-            "独立顶栏应不受 CRT 影响保持精确浅紫色 (233,212,233)，实际={bar_px:?}"
+                && (229..=237).contains(&bar_px[2])
+                && bar_px[3] == 255,
+            "独立顶栏应不受 CRT 影响保持精确不透明浅紫色 (233,212,233,255)，实际={bar_px:?}"
+        );
+        // 1b) 顶栏左右上角镂空区 (2, 2) 与 (637, 2) 必须保持完全透明 (0,0,0,0)，不得出现黑底
+        let tl_cutout = img.get_pixel(2, 2).0;
+        let tr_cutout = img.get_pixel(637, 2).0;
+        assert_eq!(
+            tl_cutout,
+            [0, 0, 0, 0],
+            "顶栏左上角镂空应保持完全透明，实际={tl_cutout:?}"
+        );
+        assert_eq!(
+            tr_cutout,
+            [0, 0, 0, 0],
+            "顶栏右上角镂空应保持完全透明，实际={tr_cutout:?}"
         );
 
-        // 2) 游戏画布虚拟 y=0 映射到物理 y=30，取 y=45 必须完整呈现顶部绿条（经暗色 CRT 压暗后仍以绿通道主导）
+        // 2) 游戏画布虚拟 y=0 映射到物理 y=30，取 y=45 必须完整呈现顶部绿条（经暗色 CRT 压暗后仍以绿通道主导且 alpha=255）
         let content_top_px = img.get_pixel(320, 45).0;
+        assert_eq!(
+            content_top_px[3], 255,
+            "顶栏下方游戏内容区必须保持完全不透明，实际={content_top_px:?}"
+        );
         assert!(
             content_top_px[1] > content_top_px[0] + 60 && content_top_px[1] > content_top_px[2] + 50,
             "游戏画布顶部区域 (y=45) 应完整下移至顶栏下方且未被裁顶，实际={content_top_px:?}"
         );
-        // 且受暗色 CRT (40/255 @ 0.5) 叠加后，绿通道应明显低于原始 210（约 138）
+        // 且受暗色 CRT (40/255 @ 0.5) 经标准 W3C Overlay 叠加后，绿通道应低于原始 210（约 195），红通道也从 30 压暗至 ~20
         assert!(
-            content_top_px[1] < 175,
-            "内容区应正常受 CRT 压暗叠加，实际={content_top_px:?}"
+            content_top_px[1] < 202 && content_top_px[0] < 26,
+            "内容区应正常受标准 W3C Overlay CRT 压暗叠加，实际={content_top_px:?}"
         );
     }
 
@@ -10529,6 +10826,7 @@ mod tests {
             sks_expression: None,
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: MatrixColor::default(),
         };
         let char_obj = SceneObject {
             tag: "char_a".into(),
@@ -10566,6 +10864,7 @@ mod tests {
             sks_expression: None,
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: MatrixColor::default(),
         };
         scene.layers.insert("master".into(), vec![bg_obj.clone(), char_obj]);
 
@@ -10642,6 +10941,7 @@ mod tests {
             sks_expression: None,
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: MatrixColor::default(),
         };
         scene.layers.insert("master".into(), vec![bg_obj, cg_obj]);
         let png_cg = renderer
@@ -10657,7 +10957,15 @@ mod tests {
 
     #[test]
     fn crt_overlay_srgb_rt_consistency_and_static_raster_strength_offscreen() {
-        let render_with_format = |fmt: wgpu::TextureFormat| -> Option<(u8, u8, i32)> {
+        struct CrtMetrics {
+            base_gray: u8,
+            overlay_lit: u8,
+            midtone_swing: i32,
+            black_after_stat: [u8; 3],
+            highlight_after_dark_dyn: [u8; 3],
+        }
+
+        let render_with_format = |fmt: wgpu::TextureFormat| -> Option<CrtMetrics> {
             let mut renderer = SakiRenderer::new(GraphicsBackendChoice::Auto, fmt).ok()?;
             renderer.set_nearest_sampling(true);
 
@@ -10704,7 +11012,47 @@ mod tests {
             let base_gray = img_dyn.get_pixel(160, 30).0[0];
             let overlay_lit = img_dyn.get_pixel(160, 150).0[0];
 
-            // 2) 静态垂直光栅（模拟 crt1.png：奇偶列 70 与 255 交替）在纯蓝 B=255 高亮底上的光栅对比度
+            // 2) 高光亮粉紫 / 纯白底在暗色动态扫描线（src=40 @ 0.5）下应走标准 W3C Overlay，绝不被 Hard Light 压暗到灰白
+            let mut dark_dyn = vec![0u8; 64 * 32 * 4];
+            for y in 0..32usize {
+                for x in 0..64usize {
+                    let i = (y * 64 + x) * 4;
+                    if x < 32 {
+                        dark_dyn[i..i + 4].copy_from_slice(&[40, 40, 40, 255]);
+                    } else {
+                        dark_dyn[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    }
+                }
+            }
+            renderer.upload_crt_video_frame(&VideoFrameData::Rgba8 {
+                width: 64,
+                height: 32,
+                rgba: dark_dyn,
+            });
+            renderer.set_crt_overlay(CrtOverlayParams {
+                enabled: true,
+                dynamic_opacity: 0.5,
+                static_opacity: 0.0,
+                static_texture: None,
+            });
+            let hi_g = if fmt.is_srgb() { 0.7874 } else { 0.9 };
+            let highlight_cmds = vec![UiDrawCommand::Quad {
+                rect: [0.0, 0.0, 1280.0, 720.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, hi_g, 1.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            }];
+            let png_hi = renderer
+                .render_offscreen_png(320, 180, None, None, &highlight_cmds)
+                .ok()?;
+            let img_hi = image::load_from_memory(&png_hi).ok()?.to_rgba8();
+            let hi_px = img_hi.get_pixel(160, 90).0;
+
+            // 3) 静态垂直光栅（模拟静态扫描线贴图：奇偶列 70 与 255 交替）走标准 W3C Overlay：
+            //    a) 在中灰底上清晰保留光栅对比度；b) 在纯黑底上绝不抬灰
             let stat_key = TextureKey::Named("test_crt1_stripes".into());
             let mut stat_rgba = vec![0u8; 320 * 180 * 4];
             for y in 0..180usize {
@@ -10722,46 +11070,429 @@ mod tests {
                 static_opacity: 0.075,
                 static_texture: Some(stat_key),
             });
-            let blue_cmds = vec![UiDrawCommand::Quad {
-                rect: [0.0, 0.0, 1280.0, 720.0],
-                uv: [0.0, 0.0, 1.0, 1.0],
-                color: [1.0, 0.5, 1.0, 1.0],
-                border_color: [0.0; 4],
-                border_width: 0.0,
-                radius: 0.0,
-                texture: None,
-            }];
+            let stat_cmds = vec![
+                // 上半纯黑，验证 crt1 Overlay 不抬灰
+                UiDrawCommand::Quad {
+                    rect: [0.0, 0.0, 1280.0, 360.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                },
+                // 下半亮粉紫 (R=1.0, G=0.5 中灰, B=1.0)，验证中灰通道光栅对比度
+                UiDrawCommand::Quad {
+                    rect: [0.0, 360.0, 1280.0, 360.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, gray_val, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                },
+            ];
             let png_stat = renderer
-                .render_offscreen_png(320, 180, None, None, &blue_cmds)
+                .render_offscreen_png(320, 180, None, None, &stat_cmds)
                 .ok()?;
             let img_stat = image::load_from_memory(&png_stat).ok()?.to_rgba8();
-            let b_even = img_stat.get_pixel(100, 90).0[2] as i32;
-            let b_odd = img_stat.get_pixel(101, 90).0[2] as i32;
-            Some((base_gray, overlay_lit, (b_odd - b_even).abs()))
+            let blk = img_stat.get_pixel(101, 30).0;
+            let g_even = img_stat.get_pixel(100, 140).0[1] as i32;
+            let g_odd = img_stat.get_pixel(101, 140).0[1] as i32;
+
+            Some(CrtMetrics {
+                base_gray,
+                overlay_lit,
+                midtone_swing: (g_odd - g_even).abs(),
+                black_after_stat: [blk[0], blk[1], blk[2]],
+                highlight_after_dark_dyn: [hi_px[0], hi_px[1], hi_px[2]],
+            })
         };
 
-        let Some((lin_base, lin_lit, lin_swing)) =
-            render_with_format(wgpu::TextureFormat::Rgba8Unorm)
+        let Some(lin) = render_with_format(wgpu::TextureFormat::Rgba8Unorm) else {
+            return;
+        };
+        let Some(srgb) = render_with_format(wgpu::TextureFormat::Rgba8UnormSrgb) else {
+            return;
+        };
+
+        assert!(
+            (184..=198).contains(&lin.overlay_lit),
+            "Rgba8Unorm CRT Overlay@0.5 应提亮至 ~191，实际={} (base={})",
+            lin.overlay_lit,
+            lin.base_gray
+        );
+        assert!(
+            (184..=198).contains(&srgb.overlay_lit)
+                && (lin.overlay_lit as i32 - srgb.overlay_lit as i32).abs() <= 4,
+            "Rgba8UnormSrgb 下 CRT Overlay 必须在 sRGB 空间执行混合以防止对比度缩水：unorm={}, srgb={} (srgb_base={})",
+            lin.overlay_lit,
+            srgb.overlay_lit,
+            srgb.base_gray
+        );
+        // 静态扫描线采用标准 W3C Overlay：纯黑 (0,0,0) 绝不被抬灰
+        assert_eq!(
+            lin.black_after_stat,
+            [0, 0, 0],
+            "纯黑在静态扫描线 Overlay 下不应被抬灰，unorm={:?}",
+            lin.black_after_stat
+        );
+        assert_eq!(
+            srgb.black_after_stat,
+            [0, 0, 0],
+            "纯黑在 sRGB RT 静态扫描线 Overlay 下不应被抬灰，srgb={:?}",
+            srgb.black_after_stat
+        );
+        // 动态扫描线采用标准 W3C Overlay：高光纯白通道 (1.0) 保持 255、亮色通道 (0.9) 不被压暗到灰白
+        assert!(
+            lin.highlight_after_dark_dyn[0] >= 253
+                && lin.highlight_after_dark_dyn[2] >= 253
+                && lin.highlight_after_dark_dyn[1] >= 215,
+            "高光亮粉紫在暗色动态扫描线 Overlay 下不应被压暗到灰白，unorm={:?}",
+            lin.highlight_after_dark_dyn
+        );
+        assert!(
+            srgb.highlight_after_dark_dyn[0] >= 253
+                && srgb.highlight_after_dark_dyn[2] >= 253
+                && srgb.highlight_after_dark_dyn[1] >= 215,
+            "高光亮粉紫在 sRGB RT 暗色动态扫描线 Overlay 下不应被压暗到灰白，srgb={:?}",
+            srgb.highlight_after_dark_dyn
+        );
+        // 中灰区光栅纹理对比度清晰保留（~14 级）
+        assert!(
+            lin.midtone_swing >= 10 && srgb.midtone_swing >= 10,
+            "静态垂直光栅在中灰区 @0.075 应保留 ~14 级光栅对比度，unorm_swing={}, srgb_swing={}",
+            lin.midtone_swing,
+            srgb.midtone_swing
+        );
+    }
+
+    #[test]
+    fn nv12_color_metadata_and_fullscreen_cover_zero_stretch_offscreen() {
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
         else {
             return;
         };
-        let Some((srgb_base, srgb_lit, srgb_swing)) =
-            render_with_format(wgpu::TextureFormat::Rgba8UnormSrgb)
+        renderer.set_nearest_sampling(true);
+
+        // 1) 验证 NV12 色彩元数据（BT.1886 vs sRGB 传递函数、limited vs full range）
+        let w = 160u32;
+        let h = 90u32;
+        let mid_y = vec![126u8; (w * h) as usize];
+        let neutral_uv = [128u8, 128u8].repeat(((w / 2) * (h / 2)) as usize);
+
+        renderer.upload_video_frame(&VideoFrameData::Nv12 {
+            width: w,
+            height: h,
+            luma: mid_y.clone(),
+            chroma: neutral_uv.clone(),
+            color_info: VideoColorInfo {
+                full_range: false,
+                matrix: VideoColorMatrix::Bt709,
+                transfer: VideoColorTransfer::Srgb,
+            },
+        });
+        let png_srgb = renderer
+            .render_offscreen_png_with_video(160, 90, None, None, true, &[])
+            .expect("render nv12 srgb");
+        let srgb_val = image::load_from_memory(&png_srgb)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(80, 45)
+            .0[0];
+
+        renderer.upload_video_frame(&VideoFrameData::Nv12 {
+            width: w,
+            height: h,
+            luma: mid_y.clone(),
+            chroma: neutral_uv.clone(),
+            color_info: VideoColorInfo {
+                full_range: false,
+                matrix: VideoColorMatrix::Bt709,
+                transfer: VideoColorTransfer::Bt1886,
+            },
+        });
+        let png_bt1886 = renderer
+            .render_offscreen_png_with_video(160, 90, None, None, true, &[])
+            .expect("render nv12 bt1886");
+        let bt1886_val = image::load_from_memory(&png_bt1886)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(80, 45)
+            .0[0];
+
+        // Y=126 limited -> ~0.5023 -> sRGB 约 128；经 BT.1886 (pow 2.4 -> pow 1/2.2) 约 120
+        assert!(
+            (125..=131).contains(&srgb_val),
+            "NV12 sRGB limited Y=126 应约为 128，实际={srgb_val}"
+        );
+        assert!(
+            (116..=123).contains(&bt1886_val) && bt1886_val + 4 < srgb_val,
+            "NV12 BT.1886 应精确映射至 ~120（低于 sRGB），bt1886={bt1886_val}, srgb={srgb_val}"
+        );
+
+        // Full-range Y=16 应为深灰 (~16)，Limited-range Y=16 应为纯黑 (0)
+        let dark_y = vec![16u8; (w * h) as usize];
+        renderer.upload_video_frame(&VideoFrameData::Nv12 {
+            width: w,
+            height: h,
+            luma: dark_y.clone(),
+            chroma: neutral_uv.clone(),
+            color_info: VideoColorInfo {
+                full_range: false,
+                matrix: VideoColorMatrix::Bt709,
+                transfer: VideoColorTransfer::Srgb,
+            },
+        });
+        let limited_blk = image::load_from_memory(
+            &renderer
+                .render_offscreen_png_with_video(160, 90, None, None, true, &[])
+                .unwrap(),
+        )
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(80, 45)
+        .0[0];
+        renderer.upload_video_frame(&VideoFrameData::Nv12 {
+            width: w,
+            height: h,
+            luma: dark_y,
+            chroma: neutral_uv,
+            color_info: VideoColorInfo {
+                full_range: true,
+                matrix: VideoColorMatrix::Bt709,
+                transfer: VideoColorTransfer::Srgb,
+            },
+        });
+        let full_blk = image::load_from_memory(
+            &renderer
+                .render_offscreen_png_with_video(160, 90, None, None, true, &[])
+                .unwrap(),
+        )
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(80, 45)
+        .0[0];
+        assert_eq!(limited_blk, 0, "Limited-range Y=16 应映射为 0");
+        assert!(
+            (14..=18).contains(&full_blk),
+            "Full-range Y=16 应保持约 16，实际={full_blk}"
+        );
+
+        // 2) 全屏剧情视频零拉伸 Cover 验证：
+        // 16:9 视频 (320x180) 渲染到 16:10 画布 (320x200) 时：
+        // 水平应居中裁切左右各 5%（x < 16 与 x >= 304 不可见），
+        // 中心 80x80 正方形在 16:10 输出中应保持严格 1:1 宽高比（约 89x89 物理像素，零拉伸）
+        let vw = 320u32;
+        let vh = 180u32;
+        let mut luma = vec![16u8; (vw * vh) as usize];
+        let chroma = [128u8, 128u8].repeat(((vw / 2) * (vh / 2)) as usize);
+        for y in 0..vh {
+            for x in 0..vw {
+                let idx = (y * vw + x) as usize;
+                // 中心 80x80 亮白正方形 (x in 120..200, y in 50..130)
+                if (120..200).contains(&x) && (50..130).contains(&y) {
+                    luma[idx] = 235;
+                } else if x < 12 || x >= vw - 12 {
+                    // 左右边缘 3.75% 标记条：在 16:10 Cover (裁左右各 5%) 下应被裁出屏外
+                    luma[idx] = 235;
+                }
+            }
+        }
+        renderer.upload_video_frame(&VideoFrameData::Nv12 {
+            width: vw,
+            height: vh,
+            luma,
+            chroma,
+            color_info: VideoColorInfo::default(),
+        });
+        let png_16_10 = renderer
+            .render_offscreen_png_with_video(320, 200, None, None, true, &[])
+            .expect("render fullscreen video on 16:10");
+        let img = image::load_from_memory(&png_16_10).unwrap().to_rgba8();
+
+        // 左右边缘标记条应被等比 Cover 裁切掉
+        assert!(
+            img.get_pixel(0, 100).0[0] < 30 && img.get_pixel(319, 100).0[0] < 30,
+            "16:9 视频在 16:10 屏下应执行居中 Cover 裁切左右边缘，实际左右边像素=({},{})",
+            img.get_pixel(0, 100).0[0],
+            img.get_pixel(319, 100).0[0]
+        );
+        // 测量中心白色正方形在输出画面中的实际宽和高，验证 1:1 零拉伸（理论 80 * 200/180 ≈ 88.9 px）
+        let white_w = (0..320u32)
+            .filter(|&x| img.get_pixel(x, 100).0[0] > 200)
+            .count() as i32;
+        let white_h = (0..200u32)
+            .filter(|&y| img.get_pixel(160, y).0[0] > 200)
+            .count() as i32;
+        assert!(
+            (white_w - white_h).abs() <= 2 && (85..=93).contains(&white_w),
+            "16:9 全屏视频在 16:10 屏下中心正方形必须保持 1:1 零拉伸（约 89x89），实际={white_w}x{white_h}"
+        );
+    }
+
+    #[test]
+    fn auto_lighting_mc_tints_character_without_tinting_background_offscreen() {
+        use saki_scene::{PosCoord, TransformState};
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
         else {
             return;
         };
+        renderer.set_nearest_sampling(true);
 
+        let bg_rgba = [200u8, 200, 200, 255].repeat(64 * 36);
+        let ch_rgba = [255u8, 255, 255, 255].repeat(64 * 64);
+        renderer.upload_named_rgba(TextureKey::Asset("al_bg.png".into()), 64, 36, &bg_rgba);
+        renderer.upload_named_rgba(TextureKey::Asset("al_ch.png".into()), 64, 64, &ch_rgba);
+
+        let mut scene = SceneState::default();
+        scene.layers.insert(
+            "master".into(),
+            vec![
+                SceneObject {
+                    tag: "bg".into(),
+                    alias: None,
+                    attributes: vec![],
+                    layers: vec![ResolvedLayer {
+                        source: LayerSource::Image("al_bg.png".into()),
+                        blend: BlendMode::Normal,
+                        zoom: 1.0,
+                        fit_to_viewport: true,
+                        crop: None,
+                        matrixcolor: MatrixColor::default(),
+                    }],
+                    transform: TransformState::scene_default(),
+                    base_transform: None,
+                    atl: None,
+                    zorder: 0,
+                    is_scene_bg: true,
+                    parallax_depth: 0.0,
+                    previous_layers: None,
+                    local_dissolve_elapsed: 0.0,
+                    local_dissolve_duration: 0.0,
+                    hiding: false,
+                    auto_position: false,
+                    is_cg: false,
+                    sks_resource_id: None,
+                    sks_pose: None,
+                    sks_expression: None,
+                    pose_tween: None,
+                    opacity_tween: None,
+                    auto_lighting_mc: MatrixColor::default(),
+                },
+                SceneObject {
+                    tag: "ch".into(),
+                    alias: None,
+                    attributes: vec![],
+                    layers: vec![ResolvedLayer {
+                        source: LayerSource::Image("al_ch.png".into()),
+                        blend: BlendMode::Normal,
+                        zoom: 1.0,
+                        fit_to_viewport: false,
+                        crop: None,
+                        matrixcolor: MatrixColor::default(),
+                    }],
+                    transform: TransformState {
+                        xpos: PosCoord::Pixels(640.0),
+                        ypos: PosCoord::Pixels(360.0),
+                        xanchor: PosCoord::Fraction(0.5),
+                        yanchor: PosCoord::Fraction(0.5),
+                        ..TransformState::default()
+                    },
+                    base_transform: None,
+                    atl: None,
+                    zorder: 1,
+                    is_scene_bg: false,
+                    parallax_depth: 0.0,
+                    previous_layers: None,
+                    local_dissolve_elapsed: 0.0,
+                    local_dissolve_duration: 0.0,
+                    hiding: false,
+                    auto_position: false,
+                    is_cg: false,
+                    sks_resource_id: None,
+                    sks_pose: None,
+                    sks_expression: None,
+                    pose_tween: None,
+                    opacity_tween: None,
+                    // 夜航船黄昏精确正片叠底色 #F9DCD2
+                    auto_lighting_mc: MatrixColor {
+                        brightness: 0.0,
+                        contrast: 1.0,
+                        saturation: 1.0,
+                        tint: [249.0 / 255.0, 220.0 / 255.0, 210.0 / 255.0, 1.0],
+                    },
+                },
+            ],
+        );
+
+        let png = renderer
+            .render_offscreen_png(320, 180, Some(&scene), None, &[])
+            .expect("render auto_lighting_mc offscreen");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        let bg_px = img.get_pixel(20, 90).0;
+        let ch_px = img.get_pixel(160, 90).0;
         assert!(
-            (184..=198).contains(&lin_lit),
-            "Rgba8Unorm CRT Overlay@0.5 应提亮至 ~191，实际={lin_lit} (base={lin_base})"
+            (196..=204).contains(&bg_px[0]) && (196..=204).contains(&bg_px[1]) && (196..=204).contains(&bg_px[2]),
+            "背景不应受角色自动滤镜染色，实际={bg_px:?}"
         );
         assert!(
-            (184..=198).contains(&srgb_lit) && (lin_lit as i32 - srgb_lit as i32).abs() <= 4,
-            "Rgba8UnormSrgb 下 CRT Overlay 必须在 sRGB 空间执行混合以防止对比度缩水：unorm={lin_lit}, srgb={srgb_lit} (srgb_base={srgb_base})"
+            (245..=253).contains(&ch_px[0]) && (216..=224).contains(&ch_px[1]) && (206..=214).contains(&ch_px[2]),
+            "纯白角色立绘经黄昏 #F9DCD2 正片叠底后应为 (249,220,210)，实际={ch_px:?}"
         );
+    }
+
+    #[test]
+    fn icon_glow_uses_src_atop_silhouette_and_gaussian_blur_offscreen() {
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        renderer.set_virtual_canvas_size(128.0, 128.0);
+        renderer.set_viewport_fit(ViewportFit::Stretch);
+        renderer.set_clear_color([0.0, 0.0, 0.0, 1.0]);
+
+        // 深蓝紫色实心图标 (92, 24, 250, 255)，模拟顶栏控制图标素材
+        let icon_key = TextureKey::Asset("__test_dark_blue_icon".into());
+        let mut icon_rgba = vec![0u8; 32 * 32 * 4];
+        for px in icon_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[92, 24, 250, 255]);
+        }
+        renderer.upload_named_rgba(icon_key.clone(), 32, 32, &icon_rgba);
+
+        // 对其应用纯色剪影 #D06AFF (208, 106, 255) + sigma=3.0 的真高斯外发光
+        let ui_cmds = vec![UiDrawCommand::IconGlow {
+            rect: [48.0, 48.0, 32.0, 32.0],
+            color: [208.0 / 255.0, 106.0 / 255.0, 255.0 / 255.0, 1.0],
+            sigma: 3.0,
+            texture: icon_key,
+        }];
+        let png = renderer
+            .render_offscreen_png(128, 128, None, None, &ui_cmds)
+            .expect("render icon_glow offscreen");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+
+        // 1) 图标中心 (64, 64) 必须呈纯亮粉紫 #D06AFF (208, 106, 255)，绝非乘法污染后的暗蓝 (75, 10, 250)
+        let center = img.get_pixel(64, 64).0;
         assert!(
-            lin_swing >= 10 && srgb_swing >= 10,
-            "静态垂直光栅在 B=255 亮区 @0.075 应保留 ~14 级光栅对比度（不再退化为 0），unorm_swing={lin_swing}, srgb_swing={srgb_swing}"
+            (200..=216).contains(&center[0])
+                && (98..=114).contains(&center[1])
+                && (247..=255).contains(&center[2]),
+            "IconGlow 必须执行 srcATop 纯色剪影 (208,106,255)，而非乘法压暗，实际={center:?}"
         );
+
+        // 2) 图标外侧 2px 处 (46, 64) 必须有柔和向外扩散的粉紫光晕（未在 rect 边界硬裁切）
+        let halo = img.get_pixel(46, 64).0;
+        assert!(
+            halo[0] > 25 && halo[1] > 12 && halo[2] > 35 && halo[0] < center[0],
+            "IconGlow 应在图标外侧平滑高斯外扩且强度衰减，实际 halo={halo:?}, center={center:?}"
+        );
+
+        // 3) 远离图标的角落 (4, 4) 保持纯黑
+        let far = img.get_pixel(4, 4).0;
+        assert_eq!(far, [0, 0, 0, 255], "远离图标处不应被污染，实际={far:?}");
     }
 }

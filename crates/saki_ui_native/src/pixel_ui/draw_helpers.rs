@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use saki_renderer::{GlyphQuad, TextureKey, UiDrawCommand};
+use saki_renderer::{TextureKey, UiDrawCommand};
 
 use crate::pixel_ui::ResizeEdge;
-use crate::text::{PixelTextMetrics, TextEngine};
+use crate::text::{PixelTextMetrics, PixelTextShadowLayer, TextEngine};
 
 /// 像素画中画界面默认深紫粉调色板（可通过 `ProjectConfig.pixel_ui.palette` 按语义键覆写）。
 pub mod palette {
@@ -590,7 +590,9 @@ pub fn push_styled_image(
 
 /// 绘制带双层柔光外扩的像素图标（对应 Flutter `ImageFiltered + ColorFiltered + Transform.scale` 发光按钮）。
 #[allow(clippy::too_many_arguments)]
-pub fn push_glowing_pixel_icon(
+/// 带双层纯色剪影高斯外发光的像素图标绘制（严格对齐原版 `ColorFilter.srcATop + ImageFilter.blur`）。
+#[allow(clippy::too_many_arguments)]
+pub fn push_glowing_pixel_icon_with_sigmas(
     cmds: &mut Vec<UiDrawCommand>,
     rect: [f32; 4],
     texture: TextureKey,
@@ -600,6 +602,8 @@ pub fn push_glowing_pixel_icon(
     outer_glow_alpha: f32,
     inner_scale: f32,
     outer_scale: f32,
+    inner_sigma: f32,
+    outer_sigma: f32,
     use_linear: Option<bool>,
 ) {
     let scale_rect = |s: f32| -> [f32; 4] {
@@ -613,34 +617,21 @@ pub fn push_glowing_pixel_icon(
         ]
     };
 
-    if outer_glow_alpha > 0.01 && glow_color[3] > 0.01 {
-        let r_out = scale_rect(outer_scale);
-        let c = with_alpha(glow_color, outer_glow_alpha * tint[3]);
-        for (ox, oy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
-            push_styled_image(
-                cmds,
-                [r_out[0] + ox, r_out[1] + oy, r_out[2], r_out[3]],
-                [0.0, 0.0, 1.0, 1.0],
-                with_alpha(c, 0.45),
-                texture.clone(),
-                Some(true),
-                None,
-                0.0,
-            );
-        }
+    if outer_glow_alpha > 0.005 && glow_color[3] > 0.005 {
+        cmds.push(UiDrawCommand::IconGlow {
+            rect: scale_rect(outer_scale),
+            color: with_alpha(glow_color, outer_glow_alpha),
+            sigma: outer_sigma.max(0.0),
+            texture: texture.clone(),
+        });
     }
-    if inner_glow_alpha > 0.01 && glow_color[3] > 0.01 {
-        let r_in = scale_rect(inner_scale);
-        push_styled_image(
-            cmds,
-            r_in,
-            [0.0, 0.0, 1.0, 1.0],
-            with_alpha(glow_color, inner_glow_alpha * tint[3]),
-            texture.clone(),
-            Some(true),
-            None,
-            0.0,
-        );
+    if inner_glow_alpha > 0.005 && glow_color[3] > 0.005 {
+        cmds.push(UiDrawCommand::IconGlow {
+            rect: scale_rect(inner_scale),
+            color: with_alpha(glow_color, inner_glow_alpha),
+            sigma: inner_sigma.max(0.0),
+            texture: texture.clone(),
+        });
     }
     push_styled_image(
         cmds,
@@ -651,6 +642,37 @@ pub fn push_glowing_pixel_icon(
         use_linear,
         None,
         0.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn push_glowing_pixel_icon(
+    cmds: &mut Vec<UiDrawCommand>,
+    rect: [f32; 4],
+    texture: TextureKey,
+    tint: [f32; 4],
+    glow_color: [f32; 4],
+    inner_glow_alpha: f32,
+    outer_glow_alpha: f32,
+    inner_scale: f32,
+    outer_scale: f32,
+    use_linear: Option<bool>,
+) {
+    let inner_sigma = (rect[3] * 0.06).clamp(1.2, 4.0);
+    let outer_sigma = (rect[3] * 0.14).clamp(2.4, 8.0);
+    push_glowing_pixel_icon_with_sigmas(
+        cmds,
+        rect,
+        texture,
+        tint,
+        glow_color,
+        inner_glow_alpha * tint[3],
+        outer_glow_alpha * tint[3],
+        inner_scale,
+        outer_scale,
+        inner_sigma,
+        outer_sigma,
+        use_linear,
     );
 }
 
@@ -821,7 +843,13 @@ impl TextShadowSpec {
     }
 }
 
-/// 在 `cmds` 中发射带多层光晕/描边的像素文字并返回布局度量。
+/// 在 `cmds` 中发射带真二维可分离高斯模糊阴影 / 锐利像素描边的文字并返回布局度量。
+///
+/// - 每条 `blur > 0.01` 的阴影由 `TextEngine` 在字形图集中执行与 Skia `SkMaskFilter::MakeBlur`
+///   1:1 数学等价的可分离高斯卷积并独立发射 1 条 `UiDrawCommand::GlyphRun`（每字形 1 个 Quad，原样透传颜色与偏移）；
+/// - `blur <= 0.01 && spread > 0.01`：发射 4 向锐利像素硬描边；
+/// - `blur <= 0.01 && spread <= 0.01`：发射锐利单偏移投影；
+/// - 前景正文最后独立发射 1 条锐利 `UiDrawCommand::GlyphRun`（`blur = 0.0`）。
 #[allow(clippy::too_many_arguments)]
 pub fn push_pixel_text_styled(
     cmds: &mut Vec<UiDrawCommand>,
@@ -844,7 +872,38 @@ pub fn push_pixel_text_styled(
     if text.is_empty() || color[3] <= 0.002 {
         return PixelTextMetrics::default();
     }
-    let (fg_quads, metrics) = text_engine.layout_pixel_text(
+    if shadows.is_empty() {
+        let (fg_quads, metrics) = text_engine.layout_pixel_text(
+            text,
+            rect,
+            font_stack,
+            font_size,
+            font_weight,
+            line_height,
+            letter_spacing,
+            text_align,
+            color,
+            v_center,
+            no_wrap,
+            pixel_scale,
+            locale_override,
+        );
+        if !fg_quads.is_empty() {
+            cmds.push(UiDrawCommand::GlyphRun { glyphs: fg_quads });
+        }
+        return metrics;
+    }
+
+    let layers: Vec<PixelTextShadowLayer> = shadows
+        .iter()
+        .map(|sh| PixelTextShadowLayer {
+            color: sh.color,
+            offset: sh.offset,
+            blur: sh.blur,
+            spread: sh.spread,
+        })
+        .collect();
+    let (shadow_runs, fg_quads, metrics) = text_engine.layout_pixel_text_with_shadows(
         text,
         rect,
         font_stack,
@@ -854,161 +913,66 @@ pub fn push_pixel_text_styled(
         letter_spacing,
         text_align,
         color,
+        &layers,
         v_center,
         no_wrap,
         pixel_scale,
         locale_override,
     );
-    if fg_quads.is_empty() {
-        return metrics;
+    for run in shadow_runs {
+        if !run.is_empty() {
+            cmds.push(UiDrawCommand::GlyphRun { glyphs: run });
+        }
     }
-
-    if shadows.is_empty() {
+    if !fg_quads.is_empty() {
         cmds.push(UiDrawCommand::GlyphRun { glyphs: fg_quads });
-        return metrics;
     }
-
-    let mut combined: Vec<GlyphQuad> = Vec::with_capacity(fg_quads.len() * (1 + shadows.len() * 16));
-    // saki_renderer 的 mode=1 字形着色器已升级为「9-tap 各向同性高斯柔光 + 单字形图集 UV 钳制」，
-    // 绝不会串采邻字，因此可安全使用更高 blur 值获得丝滑均匀的霓虹柔光与暗投影托底。
-    const MAX_SOFT_GLOW_BLUR: f32 = 1.15;
-    const RING8: [(f32, f32); 8] = [
-        (1.0, 0.0),
-        (-1.0, 0.0),
-        (0.0, 1.0),
-        (0.0, -1.0),
-        (0.7071, 0.7071),
-        (-0.7071, 0.7071),
-        (0.7071, -0.7071),
-        (-0.7071, -0.7071),
-    ];
-
-    for sh in shadows {
-        // 严格对齐 Flutter `Shadow.color`：阴影透明度独立于前景文字透明度，绝不二次乘 `color[3]`
-        // （否则分页 2–9 / 设置未选中项 / 禁用 `<` 等半透文字背后的深紫暗影会被砍半导致融底或反白）。
-        let eff_alpha = sh.color[3].clamp(0.0, 1.0);
-        if eff_alpha <= 0.005 {
-            continue;
-        }
-        let has_offset = sh.offset[0].abs() > 0.01 || sh.offset[1].abs() > 0.01;
-        if sh.blur <= 0.01 && sh.spread > 0.01 {
-            // Crisp 4-way pixel outline (used by branch choice buttons & status indicator).
-            let d = sh.spread;
-            let dc = [sh.color[0], sh.color[1], sh.color[2], eff_alpha];
-            for &(ox, oy) in &[(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
-                for g in &fg_quads {
-                    combined.push(GlyphQuad {
-                        rect: [
-                            g.rect[0] + sh.offset[0] + ox,
-                            g.rect[1] + sh.offset[1] + oy,
-                            g.rect[2],
-                            g.rect[3],
-                        ],
-                        uv: g.uv,
-                        color: dc,
-                        blur: 0.0,
-                    });
-                }
-            }
-        } else if has_offset || (sh.blur <= 0.01 && sh.spread <= 0.01) {
-            // Directional drop shadow.
-            let safe_blur = (sh.blur * 0.14).clamp(0.0, MAX_SOFT_GLOW_BLUR);
-            let sc = [
-                sh.color[0],
-                sh.color[1],
-                sh.color[2],
-                if sh.blur > 0.01 {
-                    (eff_alpha * 0.78).clamp(0.0, 1.0)
-                } else {
-                    eff_alpha
-                },
-            ];
-            for g in &fg_quads {
-                combined.push(GlyphQuad {
-                    rect: [
-                        g.rect[0] + sh.offset[0],
-                        g.rect[1] + sh.offset[1],
-                        g.rect[2],
-                        g.rect[3],
-                    ],
-                    uv: g.uv,
-                    color: sc,
-                    blur: safe_blur,
-                });
-            }
-        } else {
-            // 9-tap 高斯柔光 + 多圈径向扩撒：兼顾小字锐度（HUD/正文低 alpha 不糊块）与
-            // 大标题 / 选中高亮 / QUIT 蓝紫发光 / 粉底深紫暗投影的饱满对比度。
-            let inner_blur = (sh.blur * 0.11).clamp(0.45, 0.85);
-            let max_inner_r = (font_size * 0.068).clamp(1.1, 3.8);
-            let inner_r = if sh.spread > 0.01 {
-                sh.spread.min(max_inner_r)
-            } else {
-                (sh.blur * 0.24).clamp(0.85, max_inner_r)
-            };
-            let inner_alpha = (eff_alpha * 0.25).clamp(0.0, 0.30);
-            let inner_col = [sh.color[0], sh.color[1], sh.color[2], inner_alpha];
-            for &(dx, dy) in &RING8 {
-                let ox = dx * inner_r;
-                let oy = dy * inner_r;
-                for g in &fg_quads {
-                    combined.push(GlyphQuad {
-                        rect: [g.rect[0] + ox, g.rect[1] + oy, g.rect[2], g.rect[3]],
-                        uv: g.uv,
-                        color: inner_col,
-                        blur: inner_blur,
-                    });
-                }
-            }
-            if sh.blur >= 4.5 {
-                let max_outer_r = (font_size * 0.145).clamp(2.2, 8.0);
-                let outer_r = (sh.blur * 0.50).clamp(inner_r + 1.0, max_outer_r);
-                let outer_alpha = (eff_alpha * 0.115).clamp(0.0, 0.145);
-                let outer_col = [sh.color[0], sh.color[1], sh.color[2], outer_alpha];
-                for &(dx, dy) in &RING8 {
-                    let ox = dx * outer_r;
-                    let oy = dy * outer_r;
-                    for g in &fg_quads {
-                        combined.push(GlyphQuad {
-                            rect: [g.rect[0] + ox, g.rect[1] + oy, g.rect[2], g.rect[3]],
-                            uv: g.uv,
-                            color: outer_col,
-                            blur: MAX_SOFT_GLOW_BLUR,
-                        });
-                    }
-                }
-            }
-            if sh.blur >= 13.0 {
-                let max_far_r = (font_size * 0.22).clamp(4.0, 12.0);
-                let far_r = (sh.blur * 0.72).clamp(inner_r + 2.4, max_far_r);
-                let far_alpha = (eff_alpha * 0.055).clamp(0.0, 0.07);
-                let far_col = [sh.color[0], sh.color[1], sh.color[2], far_alpha];
-                for &(dx, dy) in &RING8 {
-                    let ox = dx * far_r;
-                    let oy = dy * far_r;
-                    for g in &fg_quads {
-                        combined.push(GlyphQuad {
-                            rect: [g.rect[0] + ox, g.rect[1] + oy, g.rect[2], g.rect[3]],
-                            uv: g.uv,
-                            color: far_col,
-                            blur: MAX_SOFT_GLOW_BLUR,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    combined.extend(fg_quads);
-    cmds.push(UiDrawCommand::GlyphRun { glyphs: combined });
     metrics
+}
+
+/// 按源图宽高比与目标矩形尺寸计算居中 `BoxFit.cover` 采样 UV `[u0, v0, u1, v1]`。
+pub fn cover_uv_centered(src_aspect: f32, dst_w: f32, dst_h: f32) -> [f32; 4] {
+    if !src_aspect.is_finite() || src_aspect <= 0.01 || dst_w <= 1.0 || dst_h <= 1.0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let dst_aspect = dst_w / dst_h;
+    if dst_aspect < src_aspect {
+        let frac = (dst_aspect / src_aspect).clamp(0.01, 1.0);
+        let pad = (1.0 - frac) * 0.5;
+        [pad, 0.0, 1.0 - pad, 1.0]
+    } else {
+        let frac = (src_aspect / dst_aspect).clamp(0.01, 1.0);
+        let pad = (1.0 - frac) * 0.5;
+        [0.0, pad, 1.0, 1.0 - pad]
+    }
+}
+
+/// 按源图宽高比与目标矩形尺寸计算左上对齐（`Alignment.topLeft`）`BoxFit.cover` 采样 UV `[u0, v0, u1, v1]`。
+pub fn cover_uv_top_left(src_aspect: f32, dst_w: f32, dst_h: f32) -> [f32; 4] {
+    if !src_aspect.is_finite() || src_aspect <= 0.01 || dst_w <= 1.0 || dst_h <= 1.0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let dst_aspect = dst_w / dst_h;
+    if dst_aspect < src_aspect {
+        let frac = (dst_aspect / src_aspect).clamp(0.01, 1.0);
+        [0.0, 0.0, frac, 1.0]
+    } else {
+        let frac = (src_aspect / dst_aspect).clamp(0.01, 1.0);
+        [0.0, 0.0, 1.0, frac]
+    }
+}
+
+/// 按 16:9 源图与目标矩形做 `BoxFit.cover` 居中 UV 裁剪。
+pub fn cover_uv_for_16x9(dst_w: f32, dst_h: f32) -> [f32; 4] {
+    cover_uv_centered(16.0 / 9.0, dst_w, dst_h)
 }
 
 /// 绘制通用的像素纵向拉伸滚动条（供设置页、日志页、关于页复用）。
 ///
-/// 布局规格：
-/// - 槽图 `gui/scroll_bar_background.png`（`9×807`, `topCap=16, bottomCap=16`）
-/// - 滑块 `gui/scroll_bar.png`（`19×103`, `topCap=50, bottomCap=50`, 最小滑块高 `100`）
-/// - 顶/底装饰头 `gui/scroll_bar_head.png`（`25×22`, 顶头 `top = track_y - 5`, 底头 `flipY`）
+/// 布局规格（1:1 对齐像素拉伸滚动条规范）：
+/// - 槽图 `gui/scroll_bar_background.png`（`9×807`, `topCap=16, bottomCap=16`, 外延 `ext_top = track_y - 8, ext_h = track_h + 16`）
+/// - 滑块 `gui/scroll_bar.png`（`19×103`, `topCap=50, bottomCap=50`, `thumb_h = (ext_h * ratio).clamp(100, ext_h)`）
+/// - 顶/底装饰头 `gui/scroll_bar_head.png`（`25×22`, 顶头 `top = track_y - 13`, 底头 `track_y + track_h - 9` 且 `flipY`）
 /// - 支持点击轨道跳转、拖拽滑块与上下端点微调按钮。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_stretch_scrollbar(
@@ -1030,24 +994,25 @@ pub fn draw_stretch_scrollbar(
     }
 
     let cx = track_rect[0] + track_rect[2] * 0.5;
-    // 槽图宽 9px，上下各外延 8px
-    let bg_rect = [cx - 4.5, track_rect[1] - 8.0, 9.0, track_rect[3] + 16.0];
+    // 外延轨道：上下各外延 8px
+    let ext_top = track_rect[1] - 8.0;
+    let ext_h = track_rect[3] + 16.0;
+    let bg_rect = [cx - 4.5, ext_top, 9.0, ext_h];
     push_vertical_pixel_stretch(cmds, bg_rect, tex_bg, 9.0, 807.0, 16.0, 16.0, 1.0);
 
     // 顶/底装饰头（25×22）作为上下微调按钮
-    let top_head = [cx - 12.5, track_rect[1] - 5.0, 25.0, 22.0];
-    let bot_head = [cx - 12.5, track_rect[1] + track_rect[3] - 17.0, 25.0, 22.0];
+    let top_head = [cx - 12.5, track_rect[1] - 13.0, 25.0, 22.0];
+    let bot_head = [cx - 12.5, track_rect[1] + track_rect[3] - 9.0, 25.0, 22.0];
     push_pixel_image(cmds, top_head, tex_head.clone(), 1.0);
     push_pixel_image_flip_y(cmds, bot_head, tex_head, 1.0);
 
-    // 滑块尺寸与锚点行程
-    let usable_h = (track_rect[3] - 18.0).max(100.0);
+    // 滑块尺寸与外延轨道锚点行程
     let ratio = (viewport_h / content_h.max(1.0)).clamp(0.05, 1.0);
-    let thumb_h = (usable_h * ratio).clamp(100.0, usable_h);
-    let travel = (usable_h - thumb_h).max(0.0);
+    let thumb_h = (ext_h * ratio).clamp(100.0, ext_h);
+    let travel = (ext_h - thumb_h - 2.0).max(0.0);
     let raw_frac = (scroll_offset / max_scroll).clamp(0.0, 1.0);
     let frac = if reverse { 1.0 - raw_frac } else { raw_frac };
-    let thumb_y = track_rect[1] + 9.0 + travel * frac;
+    let thumb_y = ext_top + 1.0 + travel * frac;
     let thumb_rect = [cx - 9.5, thumb_y, 19.0, thumb_h];
     push_vertical_pixel_stretch(cmds, thumb_rect, tex_thumb, 19.0, 103.0, 50.0, 50.0, 1.0);
 
@@ -1082,11 +1047,16 @@ pub fn draw_stretch_scrollbar(
     });
     hits.push(PixelHitRegion {
         id: format!("scrollbar_track_{id}"),
-        rect: [cx - 14.0, track_rect[1] + 17.0, 28.0, (track_rect[3] - 34.0).max(1.0)],
+        rect: [
+            cx - 14.0,
+            track_rect[1] + 9.0,
+            28.0,
+            (track_rect[3] - 18.0).max(1.0),
+        ],
         clip: None,
         action: HitAction::ScrollbarTrack {
             id: id.to_string(),
-            track_rect: [cx - 14.0, track_rect[1] + 9.0, 28.0, usable_h],
+            track_rect: [cx - 14.0, ext_top + 1.0, 28.0, (ext_h - 2.0).max(1.0)],
             thumb_h,
             max_scroll,
             reverse,

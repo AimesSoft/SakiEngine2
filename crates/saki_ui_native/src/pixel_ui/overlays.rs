@@ -11,16 +11,17 @@ use saki_vm::{
 };
 
 use crate::pixel_ui::draw_helpers::{
-    HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, ease_in_cubic, ease_out_cubic,
-    palette, parse_hex_rgba, push_bordered_rect, push_glowing_pixel_icon, push_nine_slice_pixel,
-    push_pixel_image, push_pixel_image_flip_y, push_pixel_text_styled, push_solid_rect,
-    push_styled_image, push_vertical_pixel_stretch, sfx, smoothstep, with_alpha,
+    HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, cover_uv_for_16x9, ease_in_cubic,
+    ease_out_cubic, palette, parse_hex_rgba, push_bordered_rect,
+    push_glowing_pixel_icon_with_sigmas, push_nine_slice_pixel, push_pixel_image,
+    push_pixel_image_flip_y, push_pixel_text_styled, push_solid_rect, push_styled_image,
+    push_vertical_pixel_stretch, sfx, smoothstep, with_alpha,
 };
 use crate::pixel_ui::l10n::{UiLang, format_countdown_content, window_title};
 use crate::pixel_ui::stage_dialogue::format_protagonist_avatar_path;
 use crate::pixel_ui::{
-    ConfirmDialogMode, ConfirmTarget, LoadingKind, PIXEL_TOP_BAR_HEIGHT, PixelConfirmState,
-    PixelHostAction, PixelHostInput, PixelUiRuntime, ResizeEdge,
+    ConfirmDialogMode, ConfirmTarget, LoadingKind, PIXEL_TOP_BAR_HEIGHT, PendingGlitchAction,
+    PixelConfirmState, PixelHostAction, PixelHostInput, PixelUiRuntime, ResizeEdge,
 };
 
 // ============================================================================
@@ -44,29 +45,7 @@ pub(crate) fn draw_top_bar(
     let scale_ratio = (bar_h / PIXEL_TOP_BAR_HEIGHT).clamp(1.0, 2.0);
     let lang = UiLang::from_script_lang(&state.settings.script_language);
 
-    // 1. 窗口外缘 8px 缩放热区（先注册，使顶栏 3 颗按钮优先命中；顶边位于 -bar_h 与顶栏坐标系对齐）
-    register_window_resize_edges(rt, bar_h, logical_w, logical_h);
-
-    // 2. 顶栏像素拉伸背景（gui/windows/bar.png: 1920×39, topCap=20, bottomCap=1）
-    let bar_tex = rt.resolve_tex("gui/windows/bar.png");
-    push_vertical_pixel_stretch(
-        cmds,
-        [0.0, 0.0, logical_w, bar_h],
-        bar_tex,
-        1920.0,
-        39.0,
-        20.0,
-        1.0,
-        1.0,
-    );
-    // 顶栏 y=0 处的 1px 暗顶边线 RGB(191, 174, 191)
-    push_solid_rect(
-        cmds,
-        [0.0, 0.0, logical_w, 1.5],
-        [191.0 / 255.0, 174.0 / 255.0, 191.0 / 255.0, 1.0],
-    );
-
-    // 顶栏空白区域拖拽热区（命中区位于统一坐标系 y ∈ [-bar_h, -0.05]，与内容画布 [0..logical_h] 严格分离）
+    // 1. 顶栏空白区域拖拽热区先注册（位于 8 向缩放边缘与右侧 3 颗按钮下方，保证边缘与按钮优先命中）
     rt.hit_regions.push(PixelHitRegion {
         id: "topbar_drag".into(),
         rect: [0.0, -bar_h, logical_w, (bar_h - 0.05).max(0.5)],
@@ -78,9 +57,25 @@ pub(crate) fn draw_top_bar(
         enabled: true,
     });
 
+    // 2. 窗口外缘 8px 缩放热区（高于顶栏拖拽区、低于顶栏 3 颗按钮；顶边位于 -bar_h 与顶栏坐标系对齐）
+    register_window_resize_edges(rt, bar_h, logical_w, logical_h);
+
+    // 3. 顶栏像素拉伸背景（gui/windows/bar.png: 1920×39, topCap=20, bottomCap=1）
+    let bar_tex = rt.resolve_tex("gui/windows/bar.png");
+    push_vertical_pixel_stretch(
+        cmds,
+        [0.0, 0.0, logical_w, bar_h],
+        bar_tex,
+        1920.0,
+        39.0,
+        20.0,
+        1.0,
+        1.0,
+    );
+
     // 3. 左侧 3 节装饰条 + 标题文本（按 bar_h 等比放大）
-    let item_h = (bar_h * 0.72).clamp(16.0, 44.0);
-    let item_top = ((bar_h - item_h) * 0.5 + 1.5 * scale_ratio).max(2.0);
+    let item_h = (bar_h * 0.72).clamp(16.0, 34.0 * scale_ratio);
+    let item_top = (8.0 * scale_ratio).clamp(2.0, 10.0 * scale_ratio);
     let item_gap = 2.0 * scale_ratio;
     let mut cursor_x = 8.0 * scale_ratio;
 
@@ -105,8 +100,8 @@ pub(crate) fn draw_top_bar(
     // 左侧标题文本（从 config.pixel_ui.window_title 与 font_stacks 解析）
     let title = window_title(&rt.config.pixel_ui, lang);
     let title_font = rt.dialogue_font_stack_cjk();
-    let title_font_size = (16.4 * scale_ratio).clamp(14.5, 28.0);
-    let title_rect = [cursor_x, item_top - 2.0 * scale_ratio, 640.0, item_h];
+    let title_font_size = 15.0 * scale_ratio;
+    let title_rect = [cursor_x, item_top - 3.0 * scale_ratio, 640.0, item_h];
     push_pixel_text_styled(
         cmds,
         &mut rt.text,
@@ -116,7 +111,7 @@ pub(crate) fn draw_top_bar(
         title_font_size,
         700,
         1.0,
-        0.55,
+        0.0,
         "left",
         pal.neon_magenta_top,
         &[],
@@ -126,18 +121,18 @@ pub(crate) fn draw_top_bar(
         Some(lang.bcp47()),
     );
 
-    // 4. 右侧 3 颗像素窗口控制按钮（buttonGap=35, rightPadding=20）
+    // 4. 右侧 3 颗像素窗口控制按钮（buttonGap=35*scale_ratio, rightPadding=20*scale_ratio）
     let btn_h = (bar_h * (27.0 / 39.0)).clamp(18.0, 42.0);
     let btn_w = btn_h * (33.0 / 27.0);
-    let btn_gap = 35.0;
-    let right_pad = 20.0;
+    let btn_gap = 35.0 * scale_ratio;
+    let right_pad = 20.0 * scale_ratio;
     let btn_top = (bar_h - btn_h) * 0.5;
 
     let close_x = logical_w - right_pad - btn_w;
     let full_x = close_x - btn_gap - btn_w;
     let min_x = full_x - btn_gap - btn_w;
 
-    let toggle_icon = if !host.is_fullscreen || host.is_maximized {
+    let toggle_icon = if host.is_fullscreen || host.is_maximized {
         "gui/windows/windows.png"
     } else {
         "gui/windows/fullscreen.png"
@@ -165,37 +160,30 @@ pub(crate) fn draw_top_bar(
     ];
 
     let bg_tex = rt.resolve_tex("gui/windows/backgrounds.png");
+    let glow_sigma_core = (btn_h * 0.06).clamp(0.6 * scale_ratio, 1.6 * scale_ratio);
+    let glow_sigma_soft = (btn_h * 0.12).clamp(1.2 * scale_ratio, 3.2 * scale_ratio);
     for (id, bx, icon_rel, action) in buttons {
         let btn_rect = [bx, btn_top, btn_w, btn_h];
         let hover_t = rt.hover_t(id);
         let bg_alpha = 1.0 - 0.08 * hover_t;
         let icon_alpha = 1.0 - 0.05 * hover_t;
 
-        push_glowing_pixel_icon(
-            cmds,
-            btn_rect,
-            bg_tex.clone(),
-            [1.0, 1.0, 1.0, bg_alpha],
-            pal.topbar_btn_glow,
-            hover_t,
-            hover_t * 0.9,
-            1.07,
-            1.14,
-            Some(false),
-        );
+        push_pixel_image(cmds, btn_rect, bg_tex.clone(), bg_alpha);
 
         let icon_rect = [bx + (btn_w - btn_h) * 0.5, btn_top, btn_h, btn_h];
         let icon_tex = rt.resolve_tex(icon_rel);
-        push_glowing_pixel_icon(
+        push_glowing_pixel_icon_with_sigmas(
             cmds,
             icon_rect,
             icon_tex,
             [1.0, 1.0, 1.0, icon_alpha],
             pal.topbar_btn_glow,
-            hover_t * 0.85,
-            hover_t * 0.6,
+            hover_t,
+            hover_t * 0.9,
             1.07,
             1.14,
+            glow_sigma_core,
+            glow_sigma_soft,
             Some(false),
         );
 
@@ -228,7 +216,7 @@ fn register_window_resize_edges(
     let total_h = h + bar_h;
 
     let strips: [(&str, [f32; 4], ResizeEdge); 8] = [
-        ("win_resize_n", [c, top_y, w - c * 2.0, 4.0], ResizeEdge::North),
+        ("win_resize_n", [c, top_y, w - c * 2.0, e], ResizeEdge::North),
         ("win_resize_s", [c, h - e, w - c * 2.0, e], ResizeEdge::South),
         ("win_resize_w", [0.0, top_y + c, e, total_h - c * 2.0], ResizeEdge::West),
         ("win_resize_e", [w - e, top_y + c, e, total_h - c * 2.0], ResizeEdge::East),
@@ -675,43 +663,23 @@ fn transform_glyphs(
 
 fn emit_glyphs_with_stroke_and_shadow(
     cmds: &mut Vec<UiDrawCommand>,
+    shadow_quads: Vec<GlyphQuad>,
     fg_quads: Vec<GlyphQuad>,
     stroke: Option<([f32; 4], f32)>,
-    drop_shadow: Option<TextShadowSpec>,
 ) {
     if fg_quads.is_empty() {
         return;
     }
-    if stroke.is_none() && drop_shadow.is_none() {
-        cmds.push(UiDrawCommand::GlyphRun { glyphs: fg_quads });
-        return;
-    }
 
-    let extra_mult = if stroke.is_some() { 9 } else { 1 } + usize::from(drop_shadow.is_some());
-    let mut out = Vec::with_capacity(fg_quads.len() * (extra_mult + 1));
-
-    if let Some(sh) = drop_shadow {
-        for g in &fg_quads {
-            let a = (sh.color[3] * g.color[3]).clamp(0.0, 1.0);
-            if a <= 0.004 {
-                continue;
-            }
-            out.push(GlyphQuad {
-                rect: [
-                    g.rect[0] + sh.offset[0],
-                    g.rect[1] + sh.offset[1],
-                    g.rect[2],
-                    g.rect[3],
-                ],
-                uv: g.uv,
-                color: [sh.color[0], sh.color[1], sh.color[2], a],
-                blur: sh.blur,
-            });
-        }
+    if !shadow_quads.is_empty() {
+        cmds.push(UiDrawCommand::GlyphRun {
+            glyphs: shadow_quads,
+        });
     }
 
     if let Some((sc, sw)) = stroke {
         if sw > 0.05 && sc[3] > 0.004 {
+            let mut stroke_out = Vec::with_capacity(fg_quads.len() * 8);
             let diag = sw * 0.7071;
             let offsets = [
                 (-sw, 0.0),
@@ -729,7 +697,7 @@ fn emit_glyphs_with_stroke_and_shadow(
                     if a <= 0.004 {
                         continue;
                     }
-                    out.push(GlyphQuad {
+                    stroke_out.push(GlyphQuad {
                         rect: [g.rect[0] + ox, g.rect[1] + oy, g.rect[2], g.rect[3]],
                         uv: g.uv,
                         color: [sc[0], sc[1], sc[2], a],
@@ -737,11 +705,13 @@ fn emit_glyphs_with_stroke_and_shadow(
                     });
                 }
             }
+            if !stroke_out.is_empty() {
+                cmds.push(UiDrawCommand::GlyphRun { glyphs: stroke_out });
+            }
         }
     }
 
-    out.extend(fg_quads);
-    cmds.push(UiDrawCommand::GlyphRun { glyphs: out });
+    cmds.push(UiDrawCommand::GlyphRun { glyphs: fg_quads });
 }
 
 fn measure_vertical_bbox(text: &str, font_size: f32, plain: bool, avail_h: f32) -> [f32; 2] {
@@ -927,6 +897,37 @@ pub(crate) fn draw_fullscreen_text(
             layout_h,
         ];
 
+        let mut shadow_quads = if let Some(sh) = drop_shadow {
+            let (mut sq, _) = rt.text.layout_vertical_text_with_blur(
+                &display_text,
+                layout_rect,
+                &font_stack,
+                raster_fs,
+                font_weight,
+                col_gap,
+                char_gap,
+                rtl,
+                &ft.align,
+                &ft.valign,
+                sh.color,
+                (sh.blur / extra_scale).max(0.5),
+                rt.pixel_scale,
+                Some(lang.bcp47()),
+            );
+            transform_glyphs(
+                &mut sq,
+                pivot,
+                [
+                    stretch_x * extra_scale * anim_tr.scale_x,
+                    extra_scale * anim_tr.scale_y,
+                ],
+                [anim_tr.offset_x + sh.offset[0], anim_tr.offset_y + sh.offset[1]],
+                anim_tr.text_alpha_mul,
+            );
+            sq
+        } else {
+            Vec::new()
+        };
         let (mut quads, _) = rt.text.layout_vertical_text(
             &display_text,
             layout_rect,
@@ -952,7 +953,10 @@ pub(crate) fn draw_fullscreen_text(
             [anim_tr.offset_x, anim_tr.offset_y],
             anim_tr.text_alpha_mul,
         );
-        emit_glyphs_with_stroke_and_shadow(cmds, quads, stroke_spec, drop_shadow);
+        if quads.is_empty() {
+            shadow_quads.clear();
+        }
+        emit_glyphs_with_stroke_and_shadow(cmds, shadow_quads, quads, stroke_spec);
     } else if !ft.line_widths.is_empty() {
         let full_lines: Vec<&str> = full_text.split('\n').collect();
         let disp_lines: Vec<&str> = display_text.split('\n').collect();
@@ -989,6 +993,7 @@ pub(crate) fn draw_fullscreen_text(
             _ => (logical_h - total_block_h) * 0.5,
         };
 
+        let mut all_shadow_quads: Vec<GlyphQuad> = Vec::new();
         let mut all_quads: Vec<GlyphQuad> = Vec::new();
         for (i, line_str) in disp_lines.iter().enumerate() {
             if line_str.is_empty() {
@@ -1004,9 +1009,33 @@ pub(crate) fn draw_fullscreen_text(
             let target_line_w = logical_w * ratio;
             let line_y = start_y + i as f32 * (line_h + line_gap);
 
+            let line_rect = [0.0, line_y, logical_w * 4.0, line_h / y_scale];
+            let mut lsq = if let Some(sh) = drop_shadow {
+                rt.text
+                    .layout_pixel_text_with_blur(
+                        line_str,
+                        line_rect,
+                        &font_stack,
+                        raster_fs,
+                        font_weight,
+                        line_height_mult,
+                        letter_spacing,
+                        "left",
+                        sh.color,
+                        (sh.blur / y_scale).max(0.5),
+                        [0.0, 0.0],
+                        true,
+                        true,
+                        rt.pixel_scale,
+                        Some(lang.bcp47()),
+                    )
+                    .0
+            } else {
+                Vec::new()
+            };
             let (mut lq, metrics) = rt.text.layout_pixel_text(
                 line_str,
-                [0.0, line_y, logical_w * 4.0, line_h / y_scale],
+                line_rect,
                 &font_stack,
                 raster_fs,
                 font_weight,
@@ -1037,15 +1066,31 @@ pub(crate) fn draw_fullscreen_text(
 
             let line_mid_y = line_y + (line_h / y_scale) * 0.5;
             let dst_mid_y = line_y + line_h * 0.5;
+            for g in &mut lsq {
+                g.rect[0] = target_x + g.rect[0] * x_scale;
+                g.rect[1] = dst_mid_y + (g.rect[1] - line_mid_y) * y_scale;
+                g.rect[2] *= x_scale;
+                g.rect[3] *= y_scale;
+            }
             for g in &mut lq {
                 g.rect[0] = target_x + g.rect[0] * x_scale;
                 g.rect[1] = dst_mid_y + (g.rect[1] - line_mid_y) * y_scale;
                 g.rect[2] *= x_scale;
                 g.rect[3] *= y_scale;
             }
+            all_shadow_quads.extend(lsq);
             all_quads.extend(lq);
         }
 
+        if let Some(sh) = drop_shadow {
+            transform_glyphs(
+                &mut all_shadow_quads,
+                pivot,
+                [anim_tr.scale_x, anim_tr.scale_y],
+                [anim_tr.offset_x + sh.offset[0], anim_tr.offset_y + sh.offset[1]],
+                anim_tr.text_alpha_mul,
+            );
+        }
         transform_glyphs(
             &mut all_quads,
             pivot,
@@ -1053,7 +1098,7 @@ pub(crate) fn draw_fullscreen_text(
             [anim_tr.offset_x, anim_tr.offset_y],
             anim_tr.text_alpha_mul,
         );
-        emit_glyphs_with_stroke_and_shadow(cmds, all_quads, stroke_spec, drop_shadow);
+        emit_glyphs_with_stroke_and_shadow(cmds, all_shadow_quads, all_quads, stroke_spec);
     } else {
         let fit = ft.fit.trim().to_ascii_lowercase();
         let no_wrap = matches!(fit.as_str(), "width" | "cover" | "crop");
@@ -1171,6 +1216,38 @@ pub(crate) fn draw_fullscreen_text(
             _ => (logical_h - box_h) * 0.5,
         };
 
+        let mut shadow_quads = if let Some(sh) = drop_shadow {
+            let (mut sq, _) = rt.text.layout_pixel_text_with_blur(
+                &display_text,
+                [box_x, box_y, box_w, box_h],
+                &font_stack,
+                raster_fs,
+                font_weight,
+                line_height_mult,
+                letter_spacing,
+                &ft.align,
+                sh.color,
+                (sh.blur / extra_scale).max(0.5),
+                [0.0, 0.0],
+                v_center,
+                no_wrap,
+                rt.pixel_scale,
+                Some(lang.bcp47()),
+            );
+            transform_glyphs(
+                &mut sq,
+                pivot,
+                [
+                    stretch_x * extra_scale * anim_tr.scale_x,
+                    extra_scale * anim_tr.scale_y,
+                ],
+                [anim_tr.offset_x + sh.offset[0], anim_tr.offset_y + sh.offset[1]],
+                anim_tr.text_alpha_mul,
+            );
+            sq
+        } else {
+            Vec::new()
+        };
         let (mut quads, _) = rt.text.layout_pixel_text(
             &display_text,
             [box_x, box_y, box_w, box_h],
@@ -1196,7 +1273,10 @@ pub(crate) fn draw_fullscreen_text(
             [anim_tr.offset_x, anim_tr.offset_y],
             anim_tr.text_alpha_mul,
         );
-        emit_glyphs_with_stroke_and_shadow(cmds, quads, stroke_spec, drop_shadow);
+        if quads.is_empty() {
+            shadow_quads.clear();
+        }
+        emit_glyphs_with_stroke_and_shadow(cmds, shadow_quads, quads, stroke_spec);
     }
 
     cmds.push(UiDrawCommand::PopClip);
@@ -1316,7 +1396,7 @@ fn draw_choice_dialog_box(
     let btn_bottom_y = box_y + vis_h - bot_pad;
     let btn_y = btn_bottom_y - btn_h;
 
-    let cutout_inset = 14.0 * VISUAL_SCALE;
+    let cutout_inset = 11.0 * VISUAL_SCALE;
     let cutout_top = (btn_bottom_y - 6.0 * VISUAL_SCALE).clamp(box_y, box_y + vis_h);
     let mut btn_rects: Vec<[f32; 4]> = Vec::with_capacity(btn_specs.len());
     let mut cutouts: Vec<[f32; 2]> = Vec::with_capacity(btn_specs.len());
@@ -1370,8 +1450,7 @@ fn draw_choice_dialog_box(
     for ((variant, btn_id, action_opt), rect) in btn_specs.into_iter().zip(btn_rects) {
         let hovered = interactive && rt.hovered_id.as_deref() == Some(btn_id.as_str());
         let btn_tex = rt.resolve_tex(variant.asset_rel(hovered));
-        let btn_alpha = if hovered { 1.0 } else { 0.92 };
-        push_pixel_image(cmds, rect, btn_tex, btn_alpha);
+        push_pixel_image(cmds, rect, btn_tex, 1.0);
 
         if interactive {
             if let Some(action) = action_opt {
@@ -1734,10 +1813,20 @@ pub(crate) fn draw_confirm_dialog(
 
     let lang = UiLang::from_script_lang(&state.settings.script_language);
 
-    // 1. 半透明遮罩底图 `gui/choice_background.png`（opacity = 0.5）
+    // 1. 半透明遮罩底图 `gui/choice_background.png`（opacity = 0.5, BoxFit.cover UV）
     if dialog.show_overlay_background {
         let bg_tex = rt.resolve_tex("gui/choice_background.png");
-        push_pixel_image(cmds, [0.0, 0.0, logical_w, logical_h], bg_tex, 0.5);
+        let uv = cover_uv_for_16x9(logical_w, logical_h);
+        push_styled_image(
+            cmds,
+            [0.0, 0.0, logical_w, logical_h],
+            uv,
+            [1.0, 1.0, 1.0, 0.5],
+            bg_tex,
+            Some(false),
+            None,
+            0.0,
+        );
     }
 
     // 拦截下层菜单/舞台点击（点击空白遮罩等同取消）
@@ -1777,7 +1866,7 @@ pub(crate) fn draw_confirm_dialog(
 // 6. 自定义 FPS 浮层
 // ============================================================================
 
-/// Layer 10B：满 `>= 10` 帧且距上次提交 `>= 500ms` 刷新 `'FPS XX.X'`，使用 `tooltips.png` 底图。
+/// Layer 10B：基于真实墙钟帧间隔累计窗口耗时并在满足条件时刷新 `'FPS XX.X'`，使用 `tooltips.png` 底图。
 pub(crate) fn draw_fps_overlay(
     rt: &mut PixelUiRuntime,
     state: &UiState,
@@ -1795,17 +1884,23 @@ pub(crate) fn draw_fps_overlay(
         return;
     }
 
-    if host.dt > 0.0001 && host.dt < 1.0 {
-        rt.overlays.fps_samples.push(host.dt);
-        if rt.overlays.fps_samples.len() > 240 {
+    let sample_dt = if host.frame_interval_secs > 0.0 {
+        host.frame_interval_secs
+    } else {
+        host.dt
+    };
+    if sample_dt.is_finite() && sample_dt > 0.0001 && sample_dt <= 2.0 {
+        rt.overlays.fps_samples.push(sample_dt);
+        if rt.overlays.fps_samples.len() > 480 {
             rt.overlays.fps_samples.remove(0);
         }
     }
 
-    if rt.overlays.fps_samples.len() >= 10 && rt.clock - rt.overlays.fps_last_commit >= 0.5 {
-        let sum: f32 = rt.overlays.fps_samples.iter().sum();
+    let sample_count = rt.overlays.fps_samples.len();
+    let sum: f64 = rt.overlays.fps_samples.iter().map(|&v| v as f64).sum();
+    if (sample_count >= 10 && sum >= 0.5) || (sample_count >= 4 && sum >= 0.95) {
         let next_fps = if sum > 0.0001 {
-            rt.overlays.fps_samples.len() as f32 / sum
+            (sample_count as f64 / sum) as f32
         } else {
             host.fps
         };
@@ -1828,10 +1923,29 @@ pub(crate) fn draw_fps_overlay(
     let w = 88.0f32;
     let h = 34.0f32;
     let x = logical_w - 12.0 - w;
-    let y = 12.0;
+    let y = if host.is_fullscreen { 12.0 } else { 8.0 };
 
     let tex = rt.resolve_tex("gui/tooltips.png");
     push_pixel_image(cmds, [x, y, w, h], tex, 1.0);
+
+    let inner_w = w - 16.0;
+    let base_fs = 11.0f32;
+    let measured = rt.text.measure_pixel_text_wrapped(
+        &label,
+        f32::INFINITY,
+        &menu_font,
+        base_fs,
+        700,
+        1.0,
+        0.0,
+        rt.pixel_scale,
+        None,
+    );
+    let font_size = if measured.max_line_width > inner_w && measured.max_line_width > 0.1 {
+        (base_fs * (inner_w / measured.max_line_width)).max(6.0)
+    } else {
+        base_fs
+    };
 
     let shadow = [TextShadowSpec::drop(
         palette::hex_const(0xCCFFFFFF),
@@ -1842,9 +1956,9 @@ pub(crate) fn draw_fps_overlay(
         cmds,
         &mut rt.text,
         &label,
-        [x + 6.0, y, w - 12.0, h],
+        [x + 8.0, y, inner_w, h],
         &menu_font,
-        11.0,
+        font_size,
         700,
         1.0,
         0.0,
@@ -2353,44 +2467,38 @@ pub(crate) fn draw_tooltip_and_cursor(
             .map(str::to_string)
     };
     let show_tooltip = tooltip_text.is_some();
-    let show_click_adornment = !show_tooltip
-        && !is_resize
-        && (cursor_kind == PixelCursorKind::Click || rt.mouse_down);
-    if rt.mouse_down
-        && !matches!(
-            cursor_kind,
-            PixelCursorKind::Click | PixelCursorKind::TooltipOnly
-        )
-    {
-        rt.overlays.cursor_click_gif_elapsed += rt.last_dt;
-    }
+    let show_click_adornment =
+        !show_tooltip && !is_resize && cursor_kind == PixelCursorKind::Click;
 
     let (primary_rel, primary_rot, center_hotspot) = resolve_cursor_sprite(cursor_kind);
     let primary_tex = rt.resolve_tex(primary_rel);
     let click_gif_tex = rt.resolve_tex("gui/mouse_click.gif");
 
-    // 1. 鼠标残影拖尾（非 Tooltip 时绘制，生命周期 180ms）
-    if !show_tooltip {
-        let hotspot = if center_hotspot {
-            CURSOR_SIZE * 0.5
-        } else {
-            0.0
-        };
-        for sample in &rt.overlays.cursor_trail {
+    // 1. 鼠标残影拖尾（非 Tooltip 时绘制，生命周期 180ms；每条残影按采样时的光标形态/热点/旋转绘制）
+    if !show_tooltip && !rt.overlays.cursor_trail.is_empty() {
+        let trail = rt.overlays.cursor_trail.clone();
+        for sample in &trail {
             let alpha = (0.5 * (1.0 - sample.age / TRAIL_LIFETIME)).clamp(0.0, 0.5);
             if alpha <= 0.005 {
                 continue;
             }
+            let (sample_rel, sample_rot, sample_center) = resolve_cursor_sprite(sample.kind);
+            let sample_tex = rt.resolve_tex(sample_rel);
+            let hotspot = if sample_center {
+                CURSOR_SIZE * 0.5
+            } else {
+                0.0
+            };
             let sy = sample.pos[1] - hotspot;
             push_styled_image(
                 cmds,
                 [sample.pos[0] - hotspot, sy, CURSOR_SIZE, CURSOR_SIZE],
                 [0.0, 0.0, 1.0, 1.0],
                 [1.0, 1.0, 1.0, alpha],
-                primary_tex.clone(),
+                sample_tex.clone(),
                 Some(false),
                 None,
-                primary_rot,
+                sample_rot,
             );
             if top_bar_h > 0.5 && sy < 0.0 {
                 push_styled_image(
@@ -2403,10 +2511,10 @@ pub(crate) fn draw_tooltip_and_cursor(
                     ],
                     [0.0, 0.0, 1.0, 1.0],
                     [1.0, 1.0, 1.0, alpha],
-                    primary_tex.clone(),
+                    sample_tex,
                     Some(false),
                     None,
-                    primary_rot,
+                    sample_rot,
                 );
             }
         }
@@ -2466,11 +2574,7 @@ pub(crate) fn draw_tooltip_and_cursor(
             0.0,
             "center",
             pal.neon_magenta_top,
-            &[TextShadowSpec::drop(
-                palette::hex_const(0xCCFFFFFF),
-                [0.5, 0.5],
-                0.0,
-            )],
+            &[],
             true,
             true,
             rt.pixel_scale,
@@ -2619,9 +2723,13 @@ pub(crate) fn handle_overlay_action(
                 Some(SpecialPopupState::Countdown { .. })
             );
             if is_countdown && !state.dialogue.skip_mode {
-                rt.trigger_glitch(state, None);
+                rt.trigger_glitch(
+                    state,
+                    Some(PendingGlitchAction::SubmitVmCommand(UiCommand::PopupConfirm)),
+                );
+            } else {
+                rt.push_vm_cmd(UiCommand::PopupConfirm);
             }
-            rt.push_vm_cmd(UiCommand::PopupConfirm);
             true
         }
         HitAction::FullscreenTextAdvance => {
@@ -2923,8 +3031,24 @@ mod tests {
             UiDrawCommand::StyledQuad {
                 texture: Some(TextureKey::Asset(p)),
                 ..
+            } if p.contains("gui/windows/fullscreen.png")
+        )));
+        // 最大化窗口态显示还原图标 windows.png
+        let host_max = PixelHostInput {
+            is_fullscreen: false,
+            is_maximized: true,
+            ..Default::default()
+        };
+        let out_max = rt.build_frame(&state, &host_max);
+        assert!(out_max.top_bar_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::StyledQuad {
+                texture: Some(TextureKey::Asset(p)),
+                ..
             } if p.contains("gui/windows/windows.png")
         )));
+        // 恢复普通窗口帧供下方热区检查
+        let _ = rt.build_frame(&state, &host);
         assert!(rt.hit_regions.iter().any(|r| r.action == HitAction::TopBarDrag));
         assert!(rt.hit_regions.iter().any(|r| r.action == HitAction::TopBarMinimize));
         assert!(

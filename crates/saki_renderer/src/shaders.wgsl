@@ -121,15 +121,49 @@ fn apply_premul_silhouette(orig_pm: vec4<f32>, sil: vec4<f32>, mask_reveal: f32)
     return mix(sil_pm, orig_pm, reveal);
 }
 
-fn nv12_to_rgb(y_raw: f32, uv_raw: vec2<f32>) -> vec3<f32> {
-    let y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
-    let cb = (uv_raw.x - 0.5) * (255.0 / 224.0);
-    let cr = (uv_raw.y - 0.5) * (255.0 / 224.0);
-    return vec3<f32>(
-        clamp(y + 1.5748 * cr, 0.0, 1.0),
-        clamp(y - 0.187324 * cb - 0.468124 * cr, 0.0, 1.0),
-        clamp(y + 1.8556 * cb, 0.0, 1.0),
-    );
+fn nv12_to_rgb_with_color(y_raw: f32, uv_raw: vec2<f32>, color_params: vec4<f32>) -> vec3<f32> {
+    let full_range = color_params.x > 0.5;
+    let is_bt601 = color_params.y > 0.5;
+    let is_bt1886 = color_params.z > 0.5;
+
+    var y: f32;
+    var cb: f32;
+    var cr: f32;
+    if (full_range) {
+        y = y_raw;
+        cb = uv_raw.x - 0.5;
+        cr = uv_raw.y - 0.5;
+    } else {
+        y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
+        cb = (uv_raw.x - 128.0 / 255.0) * (255.0 / 224.0);
+        cr = (uv_raw.y - 128.0 / 255.0) * (255.0 / 224.0);
+    }
+
+    let kr = select(0.2126, 0.2990, is_bt601);
+    let kg = select(0.7152, 0.5870, is_bt601);
+    let kb = select(0.0722, 0.1140, is_bt601);
+
+    let r_raw = y + 2.0 * (1.0 - kr) * cr;
+    let b_raw = y + 2.0 * (1.0 - kb) * cb;
+    let g_raw = (y - kr * r_raw - kb * b_raw) / kg;
+    var rgb = clamp(vec3<f32>(r_raw, g_raw, b_raw), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    if (is_bt1886) {
+        // 对齐 liberika wgpu_video.wgsl / metal/apple.rs：
+        // BT.1886 源传递函数 (pow 2.4) -> sRGB 目标传递函数 (pow 1/2.2)
+        let linear = select(
+            vec3<f32>(0.0),
+            pow(max(rgb, vec3<f32>(1e-9)), vec3<f32>(2.4)),
+            rgb > vec3<f32>(0.0),
+        );
+        rgb = select(
+            vec3<f32>(0.0),
+            pow(max(linear, vec3<f32>(1e-9)), vec3<f32>(1.0 / 2.2)),
+            linear > vec3<f32>(0.0),
+        );
+        rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return rgb;
 }
 
 fn linear_to_srgb_ch(c: f32) -> f32 {
@@ -176,25 +210,6 @@ fn blend_overlay_rgb(dst: vec3<f32>, src: vec3<f32>, src_a: f32) -> vec3<f32> {
         overlay_channel(dst.r, src.r),
         overlay_channel(dst.g, src.g),
         overlay_channel(dst.b, src.b),
-    );
-    return mix(dst, blended, clamp(src_a, 0.0, 1.0));
-}
-
-// 对齐原版 Flutter Windows DirectComposition (D2D1_BLEND_MODE_OVERLAY) 的动态扫描线叠层语义：
-// 以视频扫描线源亮度为基准判定压暗/提亮（src < 0.5 -> 2*dst*src，否则 1 - 2*(1-dst)*(1-src)），
-// 既保证中灰白光提亮与标准 Overlay 完全一致，也准确还原原版高光区约 9% 的复古 CRT 压暗与对比度层次。
-fn crt_video_overlay_channel(dst: f32, src: f32) -> f32 {
-    if (src < 0.5) {
-        return 2.0 * dst * src;
-    }
-    return 1.0 - 2.0 * (1.0 - dst) * (1.0 - src);
-}
-
-fn blend_crt_video_overlay_rgb(dst: vec3<f32>, src: vec3<f32>, src_a: f32) -> vec3<f32> {
-    let blended = vec3<f32>(
-        crt_video_overlay_channel(dst.r, src.r),
-        crt_video_overlay_channel(dst.g, src.g),
-        crt_video_overlay_channel(dst.b, src.b),
     );
     return mix(dst, blended, clamp(src_a, 0.0, 1.0));
 }
@@ -265,13 +280,14 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
                 sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07 +
                 sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(-diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07
             );
-        } else {
+        } else if (extra >= -0.01) {
             // 非 sRGB Surface 上白字黑底做 CoreText 级伽马提亮，避免细笔画发虚发灰
             let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
             if (luma > 0.45 && cov > 0.001) {
                 cov = pow(cov, 0.78);
             }
         }
+        // extra < -0.01：图集中已预卷积真二维高斯阴影字形，保持原始线性 Alpha 零畸变混合
         let a = col.a * cov;
         out_col = vec4<f32>(col.rgb * a, a);
     } else if (mode == 2) {
@@ -538,7 +554,14 @@ fn fs_gaussian_1d(in: FullscreenOut) -> @location(0) vec4<f32> {
     return acc;
 }
 
-// ==================== 3. liberika NV12 -> BT.709 RGB 视频着色器 ====================
+// ==================== 3. liberika NV12 -> RGB 视频着色器（含色彩元数据与等比 Cover UV） ====================
+
+struct Nv12FullscreenUniform {
+    // uv_xform: (scale_x, scale_y, off_x, off_y)
+    uv_xform: vec4<f32>,
+    // color_params: (full_range, is_bt601, is_bt1886, 0.0)
+    color_params: vec4<f32>,
+};
 
 @group(0) @binding(0)
 var t_y: texture_2d<f32>;
@@ -546,18 +569,20 @@ var t_y: texture_2d<f32>;
 var t_uv: texture_2d<f32>;
 @group(0) @binding(2)
 var s_vid: sampler;
+@group(0) @binding(3)
+var<uniform> u_nv12: Nv12FullscreenUniform;
 
 @fragment
 fn fs_nv12(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let y_raw = textureSample(t_y, s_vid, in.uv).r;
-    let uv_raw = textureSample(t_uv, s_vid, in.uv).rg;
-    let y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
-    let cb = (uv_raw.x - 0.5) * (255.0 / 224.0);
-    let cr = (uv_raw.y - 0.5) * (255.0 / 224.0);
-    let r = clamp(y + 1.5748 * cr, 0.0, 1.0);
-    let g = clamp(y - 0.187324 * cb - 0.468124 * cr, 0.0, 1.0);
-    let b = clamp(y + 1.8556 * cb, 0.0, 1.0);
-    return vec4<f32>(r, g, b, 1.0);
+    let uv = clamp(
+        in.uv * u_nv12.uv_xform.xy + u_nv12.uv_xform.zw,
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let y_raw = textureSample(t_y, s_vid, uv).r;
+    let uv_raw = textureSample(t_uv, s_vid, uv).rg;
+    let rgb = nv12_to_rgb_with_color(y_raw, uv_raw, u_nv12.color_params);
+    return vec4<f32>(rgb, 1.0);
 }
 
 // ==================== 4. 后期 GPU 叠层视频滤镜着色器 ====================
@@ -573,6 +598,8 @@ struct CinematicUniform {
     params3: vec4<f32>,
     // params4: x=virtual_w, y=virtual_h, z=0, w=0
     params4: vec4<f32>,
+    // color_params: (full_range, is_bt601, is_bt1886, 0.0)
+    color_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -589,14 +616,7 @@ fn fs_cinematic_nv12(in: FullscreenOut) -> @location(0) vec4<f32> {
     let uv = clamp(in.uv * u_cin.params3.xy + u_cin.params3.zw, vec2<f32>(0.0), vec2<f32>(1.0));
     let y_raw = textureSample(t_cin_y, s_cin, uv).r;
     let uv_raw = textureSample(t_cin_uv, s_cin, uv).rg;
-    let yv = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
-    let cb = (uv_raw.x - 0.5) * (255.0 / 224.0);
-    let cr = (uv_raw.y - 0.5) * (255.0 / 224.0);
-    var rgb = vec3<f32>(
-        clamp(yv + 1.5748 * cr, 0.0, 1.0),
-        clamp(yv - 0.187324 * cb - 0.468124 * cr, 0.0, 1.0),
-        clamp(yv + 1.8556 * cb, 0.0, 1.0),
-    );
+    var rgb = nv12_to_rgb_with_color(y_raw, uv_raw, u_cin.color_params);
 
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let key_mode = i32(u_cin.params0.x + 0.5);
@@ -664,9 +684,10 @@ fn fs_cinematic_nv12(in: FullscreenOut) -> @location(0) vec4<f32> {
 // ==================== 5. 任意矩形内 NV12 视频渲染（用于鉴赏影片室 / 居中 contain 全屏 OP/ED） ====================
 
 struct VideoRectUniform {
-    rect: vec4<f32>,    // x, y, w, h (虚拟像素)
-    uv_rect: vec4<f32>, // u0, v0, u1, v1
-    alpha: vec4<f32>,   // (alpha, 0, 0, 0)
+    rect: vec4<f32>,         // x, y, w, h (虚拟像素)
+    uv_rect: vec4<f32>,      // u0, v0, u1, v1
+    alpha: vec4<f32>,        // (alpha, 0, 0, 0)
+    color_params: vec4<f32>, // (full_range, is_bt601, is_bt1886, 0.0)
 };
 
 @group(1) @binding(0)
@@ -704,14 +725,9 @@ fn vs_nv12_rect(@builtin(vertex_index) vid: u32) -> FullscreenOut {
 fn fs_nv12_rect(in: FullscreenOut) -> @location(0) vec4<f32> {
     let y_raw = textureSample(t_vr_y, s_vr, in.uv).r;
     let uv_raw = textureSample(t_vr_uv, s_vr, in.uv).rg;
-    let y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
-    let cb = (uv_raw.x - 0.5) * (255.0 / 224.0);
-    let cr = (uv_raw.y - 0.5) * (255.0 / 224.0);
-    let r = clamp(y + 1.5748 * cr, 0.0, 1.0);
-    let g = clamp(y - 0.187324 * cb - 0.468124 * cr, 0.0, 1.0);
-    let b = clamp(y + 1.8556 * cb, 0.0, 1.0);
+    let rgb = nv12_to_rgb_with_color(y_raw, uv_raw, u_vrect.color_params);
     let a = clamp(u_vrect.alpha.x, 0.0, 1.0);
-    return vec4<f32>(r * a, g * a, b * a, a);
+    return vec4<f32>(rgb * a, a);
 }
 
 // ==================== 6. GPU Mipmap 2x 降采样着色器 ====================
@@ -844,7 +860,7 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
                 sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07 +
                 sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(-diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07
             );
-        } else {
+        } else if (extra >= -0.01) {
             let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
             if (luma > 0.45 && cov > 0.001) {
                 cov = pow(cov, 0.78);
@@ -940,9 +956,49 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
             let base_pm = vec4<f32>(col.rgb * col.a, col.a);
             out_col = apply_premul_silhouette(base_pm, in.border_color, in.aux.w);
         }
+    } else if (mode == 12) {
+        // 像素图标纯色剪影（BlendMode.srcATop）+ 真二维高斯模糊外发光（严格对齐 ImageFilter.blur）
+        let sig = max(in.aux.xy, vec2<f32>(0.0));
+        var acc = 0.0;
+        var wsum = 0.0;
+        if (sig.x > 0.0002 || sig.y > 0.0002) {
+            let step_uv = sig * 0.75;
+            for (var dy: i32 = -3; dy <= 3; dy = dy + 1) {
+                let fy = f32(dy) * 0.75;
+                let wy = exp(-0.5 * fy * fy);
+                for (var dx: i32 = -3; dx <= 3; dx = dx + 1) {
+                    let fx = f32(dx) * 0.75;
+                    let w = exp(-0.5 * fx * fx) * wy;
+                    let p = in.uv + vec2<f32>(f32(dx) * step_uv.x, f32(dy) * step_uv.y);
+                    let inside = p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0;
+                    let s = textureSampleGrad(
+                        t_inst_primary,
+                        s_inst,
+                        clamp(p, vec2<f32>(0.0), vec2<f32>(1.0)),
+                        uv_dx,
+                        uv_dy
+                    ).a;
+                    acc += select(0.0, s, inside) * w;
+                    wsum += w;
+                }
+            }
+            acc = acc / max(wsum, 0.0001);
+        } else {
+            let inside = in.uv.x >= 0.0 && in.uv.x <= 1.0 && in.uv.y >= 0.0 && in.uv.y <= 1.0;
+            let s = textureSampleGrad(
+                t_inst_primary,
+                s_inst,
+                clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)),
+                uv_dx,
+                uv_dy
+            ).a;
+            acc = select(0.0, s, inside);
+        }
+        let a = col.a * acc;
+        out_col = vec4<f32>(col.rgb * a, a);
     }
 
-    if (mode != 1 && mode != 3 && mode != 4 && mode != 5 && mode != 6 && mode != 11 && (radius > 0.01 || border_w > 0.01)) {
+    if (mode != 1 && mode != 3 && mode != 4 && mode != 5 && mode != 6 && mode != 11 && mode != 12 && (radius > 0.01 || border_w > 0.01)) {
         let half_size = in.rect_size * 0.5;
         let d = sd_rounded_box(in.local_px - half_size, half_size, radius);
         let aa = 1.0;
@@ -1244,6 +1300,8 @@ struct GlitchVideoUniform {
     uv_xform: vec4<f32>,
     // params: (opacity, is_rgba_mode, 0, 0)
     params: vec4<f32>,
+    // color_params: (full_range, is_bt601, is_bt1886, 0.0)
+    color_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -1265,7 +1323,7 @@ fn fs_glitch_video(in: FullscreenOut) -> @location(0) vec4<f32> {
     if (is_rgba) {
         rgb = select(vec3<f32>(0.0), clamp(tex0.rgb / max(tex0.a, 0.0001), vec3<f32>(0.0), vec3<f32>(1.0)), tex0.a > 0.0001);
     } else {
-        rgb = nv12_to_rgb(tex0.r, tex1.rg);
+        rgb = nv12_to_rgb_with_color(tex0.r, tex1.rg, u_glitch.color_params);
     }
     // 黑底抠像精确公式：A' = clamp(R + G + B - 24/255, 0, 1)
     let a = clamp(rgb.r + rgb.g + rgb.b - (24.0 / 255.0), 0.0, 1.0) * clamp(u_glitch.params.x, 0.0, 1.0);
@@ -1275,17 +1333,19 @@ fn fs_glitch_video(in: FullscreenOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb * a, a);
 }
 
-// ==================== 11. 全局最顶层 CRT 扫描线双层合成着色器（Packed-Alpha-Right + Overlay） ====================
+// ==================== 11. 全局最顶层 CRT 扫描线双层合成着色器（Packed-Alpha-Right + W3C Overlay） ====================
 
 struct CrtOverlayUniform {
     // params0: (dynamic_opacity, static_opacity, dyn_is_rgba, top_inset_uv)
     params0: vec4<f32>,
     // dyn_uv_xform: (scale_x, scale_y, off_x, off_y) 适配逻辑半宽 (W/2 x H) 的 BoxFit.cover
     dyn_uv_xform: vec4<f32>,
-    // stat_uv_xform: (scale_x, scale_y, off_x, off_y) 适配 crt1.png 的 BoxFit.cover
+    // stat_uv_xform: (scale_x, scale_y, off_x, off_y) 适配静态扫描线贴图的 BoxFit.cover
     stat_uv_xform: vec4<f32>,
     // params1: (is_srgb_rt, stat_use_nearest, 0, 0)
     params1: vec4<f32>,
+    // dyn_color_params: (full_range, is_bt601, is_bt1886, 0.0)
+    dyn_color_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -1308,7 +1368,7 @@ fn fs_crt_overlay(in: FullscreenOut) -> @location(0) vec4<f32> {
     let base_uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let base_pm = textureSample(t_crt_base, s_crt_nearest, base_uv);
 
-    // 顶栏下方内容区域归一化坐标（匹配 Flutter Positioned.fill(top: topInset)）
+    // 顶栏下方内容区域归一化坐标（匹配 Positioned.fill(top: topInset)）
     let top_inset_uv = clamp(u_crt.params0.w, 0.0, 0.999);
     let content_uv = vec2<f32>(
         base_uv.x,
@@ -1346,20 +1406,12 @@ fn fs_crt_overlay(in: FullscreenOut) -> @location(0) vec4<f32> {
     let is_srgb_rt = u_crt.params1.x > 0.5;
     let base_a = max(base_pm.a, 0.0001);
     var dst_rgb = clamp(base_pm.rgb / base_a, vec3<f32>(0.0), vec3<f32>(1.0));
-    // 若渲染目标为 sRGB 格式，采样结果已自动线性化；先转回 sRGB 空间执行与 Skia/Direct2D 一致的混合，避免对比度缩水
+    // 若渲染目标为 sRGB 格式，采样结果已自动线性化；先转回 sRGB 空间执行标准 W3C Overlay 混合，避免对比度缩水
     if (is_srgb_rt) {
         dst_rgb = linear_to_srgb(dst_rgb);
     }
 
-    // 第 1 层：静态扫描线纹理 crt1.png（与原版 Flutter RepaintBoundary + _CrtBlendLayer 的 sRGB srcOver + 最近邻采样一致）
-    let stat_op = clamp(u_crt.params0.y, 0.0, 1.0);
-    if (stat_op > 0.001 && stat_pm.a > 0.0001) {
-        let stat_rgb = clamp(stat_pm.rgb / stat_pm.a, vec3<f32>(0.0), vec3<f32>(1.0));
-        let eff_stat_a = clamp(stat_pm.a * stat_op, 0.0, 1.0);
-        dst_rgb = mix(dst_rgb, stat_rgb, eff_stat_a);
-    }
-
-    // 第 2 层：动态扫描线视频 crt2_alpha.mp4（Packed-Alpha-Right + DirectComposition Overlay，严格在 sRGB 空间混合）
+    // 第 1 层：动态扫描线视频（Packed-Alpha-Right + 标准 W3C Overlay，先于静态扫描线合成）
     let dyn_op = clamp(u_crt.params0.x, 0.0, 1.0);
     if (dyn_op > 0.001) {
         let dyn_is_rgba = u_crt.params0.z > 0.5;
@@ -1372,12 +1424,21 @@ fn fs_crt_overlay(in: FullscreenOut) -> @location(0) vec4<f32> {
             let right_rgb = clamp(dyn_y_a.rgb / a_right, vec3<f32>(0.0), vec3<f32>(1.0));
             dyn_mask_a = dot(right_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         } else {
-            dyn_rgb = nv12_to_rgb(dyn_y_rgb.r, dyn_uv_rgb.rg);
-            let right_rgb = nv12_to_rgb(dyn_y_a.r, dyn_uv_a.rg);
+            dyn_rgb = nv12_to_rgb_with_color(dyn_y_rgb.r, dyn_uv_rgb.rg, u_crt.dyn_color_params);
+            let alpha_color_params = vec4<f32>(u_crt.dyn_color_params.xy, 0.0, 0.0);
+            let right_rgb = nv12_to_rgb_with_color(dyn_y_a.r, dyn_uv_a.rg, alpha_color_params);
             dyn_mask_a = dot(right_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         }
         let eff_dyn_a = clamp(dyn_mask_a, 0.0, 1.0) * dyn_op;
-        dst_rgb = blend_crt_video_overlay_rgb(dst_rgb, dyn_rgb, eff_dyn_a);
+        dst_rgb = blend_overlay_rgb(dst_rgb, dyn_rgb, eff_dyn_a);
+    }
+
+    // 第 2 层：静态扫描线纹理（标准 W3C Overlay，彻底消除暗部抬灰与全屏灰白雾）
+    let stat_op = clamp(u_crt.params0.y, 0.0, 1.0);
+    if (stat_op > 0.001 && stat_pm.a > 0.0001) {
+        let stat_rgb = clamp(stat_pm.rgb / stat_pm.a, vec3<f32>(0.0), vec3<f32>(1.0));
+        let eff_stat_a = clamp(stat_pm.a * stat_op, 0.0, 1.0);
+        dst_rgb = blend_overlay_rgb(dst_rgb, stat_rgb, eff_stat_a);
     }
 
     if (is_srgb_rt) {

@@ -4518,3 +4518,269 @@ fn load_from_store_reads_compact_sakiui_and_falls_back_to_json() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn native_ui_cancel_drag_and_slider_threshold_dedup() {
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "slider_cancel_test".into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![CompiledScreen {
+            id: "settings".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "vol_slider".into(),
+                tag: "div".into(),
+                classes: vec!["star-slider".into()],
+                rect: [100.0, 100.0, 230.0, 34.0],
+                style: NodeVisualStyle::default(),
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    widget: Some("slider".into()),
+                    model: Some("settings.master_volume".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            }],
+        }],
+    };
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Settings;
+    let custom = CustomUiData::default();
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+
+    let mut cmds = Vec::new();
+    // 1. 按下滑块推 1 次命令
+    assert!(ui.on_pointer_down(215.0, 117.0, &mut cmds));
+    assert_eq!(cmds.len(), 1);
+    assert!(ui.dragging_slider.is_some());
+
+    // 2. 小于 1e-3 的微移不推重复命令（200px 有效轨宽下 0.05px -> 0.00025 < 1e-3）
+    cmds.clear();
+    ui.on_pointer_move(215.05, 117.0, &mut cmds);
+    assert!(cmds.is_empty(), "小于 1e-3 阈值的微移不应推重复滑块命令");
+
+    // 3. 超过 1e-3 阈值才推命令
+    ui.on_pointer_move(235.0, 117.0, &mut cmds);
+    assert_eq!(cmds.len(), 1);
+
+    // 4. cancel_drag 清空拖拽、按压与 mouse_down，后续移动不再推命令
+    cmds.clear();
+    ui.cancel_drag();
+    assert!(ui.dragging_slider.is_none());
+    assert!(!ui.mouse_down);
+    assert!(ui.pressed_uid.is_none());
+    ui.on_pointer_move(260.0, 117.0, &mut cmds);
+    assert!(cmds.is_empty());
+}
+
+#[test]
+fn builtin_clock_shift_renders_all_phases_without_nan_and_supports_offscreen_png() {
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "clock_shift_test".into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![],
+    };
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = false;
+    state
+        .custom
+        .insert("canvas.builtin.clock_shift.from".into(), "23:59:58".into());
+    state
+        .custom
+        .insert("canvas.builtin.clock_shift.pre".into(), "23:59:59".into());
+    state
+        .custom
+        .insert("canvas.builtin.clock_shift.to".into(), "00:00:00".into());
+
+    let custom = CustomUiData::default();
+    let duration = 3.8f32;
+    let dump_png = std::env::var_os("SAKI_DUMP_CLOCK_SHIFT_PNG").is_some();
+
+    let assert_all_finite = |cmds: &[UiDrawCommand], phase: f32| {
+        for cmd in cmds {
+            match cmd {
+                UiDrawCommand::Quad {
+                    rect,
+                    uv,
+                    color,
+                    border_color,
+                    border_width,
+                    radius,
+                    ..
+                } => {
+                    assert!(
+                        rect.iter()
+                            .chain(uv.iter())
+                            .chain(color.iter())
+                            .chain(border_color.iter())
+                            .all(|v| v.is_finite())
+                            && border_width.is_finite()
+                            && radius.is_finite(),
+                        "p={phase} Quad 包含非有限浮点数"
+                    );
+                }
+                UiDrawCommand::RadialGlow { rect, color, power } => {
+                    assert!(
+                        rect.iter().chain(color.iter()).all(|v| v.is_finite())
+                            && power.is_finite(),
+                        "p={phase} RadialGlow 包含非有限浮点数"
+                    );
+                }
+                UiDrawCommand::VerticalGradient {
+                    rect,
+                    top_color,
+                    bottom_color,
+                } => {
+                    assert!(
+                        rect.iter()
+                            .chain(top_color.iter())
+                            .chain(bottom_color.iter())
+                            .all(|v| v.is_finite()),
+                        "p={phase} VerticalGradient 包含非有限浮点数"
+                    );
+                }
+                UiDrawCommand::Vignette { rect, color } => {
+                    assert!(
+                        rect.iter().chain(color.iter()).all(|v| v.is_finite()),
+                        "p={phase} Vignette 包含非有限浮点数"
+                    );
+                }
+                UiDrawCommand::GlyphRun { glyphs } => {
+                    for g in glyphs {
+                        assert!(
+                            g.rect.iter().chain(g.color.iter()).all(|v| v.is_finite()),
+                            "p={phase} GlyphQuad 包含非有限浮点数"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    for &p in &[0.12f32, 0.30, 0.48, 0.64, 0.76, 0.96] {
+        state.script_canvas = Some(saki_vm::ScriptCanvasView {
+            id: "builtin.clock_shift".into(),
+            elapsed: p * duration,
+            duration,
+            progress: p,
+        });
+        assert!(
+            screens::script_canvas::is_exclusive_script_canvas(&state),
+            "builtin.clock_shift 必须被判定为独占全屏画布"
+        );
+
+        let frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+        assert_all_finite(&frame.draw_commands, p);
+
+        let quad_count = frame
+            .draw_commands
+            .iter()
+            .filter(|c| matches!(c, UiDrawCommand::Quad { .. }))
+            .count();
+        let glyph_run_count = frame
+            .draw_commands
+            .iter()
+            .filter(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty()))
+            .count();
+        assert!(
+            quad_count >= 50,
+            "p={p} 应生成丰富的辉光管/扫描线 Quad 绘制指令，实际={quad_count}"
+        );
+        assert!(
+            glyph_run_count >= 8,
+            "p={p} 应生成至少 8 组灯丝残影与辉光数字 GlyphRun，实际={glyph_run_count}"
+        );
+
+        // 核验暖橙阶段 (0.12) vs 冷白定格阶段 (0.76) 中心氛围光晕色温翻转
+        if (p - 0.12).abs() < 1e-4 {
+            let has_warm_glow = frame.draw_commands.iter().any(|c| {
+                matches!(
+                    c,
+                    UiDrawCommand::RadialGlow { color, .. }
+                        if color[0] > 0.9 && color[2] < 0.25 && color[3] > 0.05
+                )
+            });
+            assert!(has_warm_glow, "p=0.12 应为暖辉光橙氛围光晕");
+        }
+        if (p - 0.76).abs() < 1e-4 {
+            let has_cold_glow = frame.draw_commands.iter().any(|c| {
+                matches!(
+                    c,
+                    UiDrawCommand::RadialGlow { color, .. }
+                        if color[2] > color[0] && color[2] > 0.9 && color[3] > 0.05
+                )
+            });
+            assert!(has_cold_glow, "p=0.76 应已瞬切为冷冽月白/冰青氛围光晕");
+        }
+
+        // 走一遍真实 wgpu 离屏渲染管线验证零报错
+        let png = renderer
+            .render_offscreen_png(1280, 720, None, None, &frame.draw_commands)
+            .expect("wgpu 离屏渲染 builtin.clock_shift 应成功");
+        assert!(png.len() > 2048, "p={p} 离屏渲染 PNG 体积异常偏小: {}", png.len());
+        if dump_png {
+            let label = (p * 100.0).round() as u32;
+            let _ = std::fs::write(format!("/tmp/clock_shift_preview_p{label:02}.png"), &png);
+        }
+    }
+
+    // 16:10 (1440x900) 视口下黑曜石底板应铺满 full_rect [0, -40, 1280, 800] 无黑边
+    state.script_canvas = Some(saki_vm::ScriptCanvasView {
+        id: "builtin.clock_shift".into(),
+        elapsed: 0.48 * duration,
+        duration,
+        progress: 0.48,
+    });
+    let frame_16_10 = ui.build_frame(0.016, (1440, 900), &state, &custom, &mut renderer);
+    assert!(
+        frame_16_10.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if rect[0].abs() < 0.5
+                    && (rect[1] - (-40.0)).abs() < 0.5
+                    && (rect[2] - 1280.0).abs() < 0.5
+                    && (rect[3] - 800.0).abs() < 0.5
+        )),
+        "16:10 视口下 clock_shift 黑曜石底板应铺满 full_rect [0, -40, 1280, 800]"
+    );
+}

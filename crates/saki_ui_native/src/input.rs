@@ -11,6 +11,13 @@ impl NativeUiRuntime {
         self.hovered_uid.is_some() || self.dragging_slider.is_some()
     }
 
+    /// 取消进行中的滑块拖拽与按压态（供窗口失焦、切屏等兜底调用）。
+    pub fn cancel_drag(&mut self) {
+        self.dragging_slider = None;
+        self.mouse_down = false;
+        self.pressed_uid = None;
+    }
+
     pub fn has_open_dropdown(&self) -> bool {
         self.open_dropdown.is_some()
     }
@@ -99,13 +106,20 @@ impl NativeUiRuntime {
     pub fn on_pointer_move(&mut self, x: f32, y: f32, out_cmds: &mut Vec<UiCommand>) {
         self.mouse_pos = [x, y];
         if let Some((_, model, rect)) = self.dragging_slider.clone() {
-            let ratio = slider_ratio_from_x(x, rect);
-            if (ratio - self.last_slider_ratio).abs() > 0.004 {
-                self.last_slider_ratio = ratio;
-                self.emit_slider_sound(false);
-            }
-            if let Some(cmd) = slider_model_to_command(&model, ratio) {
-                out_cmds.push(cmd);
+            if !self.mouse_down {
+                self.cancel_drag();
+            } else {
+                let ratio = slider_ratio_from_x(x, rect);
+                if (ratio - self.last_slider_ratio).abs() > 0.004 {
+                    self.last_slider_ratio = ratio;
+                    self.emit_slider_sound(false);
+                }
+                if (ratio - self.last_slider_cmd_ratio).abs() > 1e-3 {
+                    self.last_slider_cmd_ratio = ratio;
+                    if let Some(cmd) = slider_model_to_command(&model, ratio) {
+                        out_cmds.push(cmd);
+                    }
+                }
             }
         }
         let prev_hovered = self.hovered_uid.clone();
@@ -153,6 +167,7 @@ impl NativeUiRuntime {
                 if let Some(model) = hit.model.clone() {
                     let ratio = slider_ratio_from_x(x, hit.rect);
                     self.last_slider_ratio = ratio;
+                    self.last_slider_cmd_ratio = ratio;
                     self.emit_slider_sound(true);
                     if let Some(cmd) = slider_model_to_command(&model, ratio) {
                         out_cmds.push(cmd);

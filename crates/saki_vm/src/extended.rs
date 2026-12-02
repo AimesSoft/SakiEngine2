@@ -2033,6 +2033,8 @@ impl GameVm {
         self.scene.set_stage_viewport(self.project_config.stage_viewport);
         self.scene
             .set_default_transition(self.project_config.default_scene_transition.clone());
+        self.scene
+            .set_auto_lighting_config(self.project_config.auto_lighting.clone());
         if let Some(ext) = self.ui.extended.as_ref() {
             self.scene
                 .set_transition_speed_multiplier(ext.settings.scene_transition_speed_multiplier());
@@ -2263,7 +2265,8 @@ impl GameVm {
         s
     }
 
-    pub(crate) fn persist_extended_settings(&mut self) {
+    /// 将扩展设置同步到内存中的 `self.persistent.data`（纯内存更新，不触发磁盘 I/O）。
+    pub(crate) fn sync_extended_settings_to_persistent_data(&mut self) {
         let Some(s) = self.ui.extended.as_ref().map(|m| m.settings.clone()) else {
             return;
         };
@@ -2304,6 +2307,12 @@ impl GameVm {
             KEY_EASTER_EGG_STAGE.into(),
             Value::Int(s.developer_alias_stage as i64),
         );
+    }
+
+    pub(crate) fn persist_extended_settings(&mut self) {
+        if self.ui.extended.is_none() {
+            return;
+        }
         self.persist_settings();
     }
 
@@ -2699,13 +2708,29 @@ impl GameVm {
                     || other.ends_with(".canvas.clear")
                     || other.ends_with(".canvas.stop") =>
             {
+                let prev_id = self
+                    .scene
+                    .active_canvas
+                    .as_ref()
+                    .map(|c| c.id.clone())
+                    .or_else(|| self.ui.script_canvas.as_ref().map(|c| c.id.clone()));
                 self.scene.clear_script_canvas();
+                self.clear_script_canvas_custom_params(prev_id.as_deref());
                 self.waiting_canvas = false;
                 self.sync_script_canvas_view();
                 Some(false)
             }
 
             _ => None,
+        }
+    }
+
+    pub(crate) fn clear_script_canvas_custom_params(&mut self, canvas_id: Option<&str>) {
+        if let Some(id) = canvas_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let prefix = format!("canvas.{id}.");
+            self.ui.custom.retain(|k, _| !k.starts_with(&prefix));
+        } else {
+            self.ui.custom.retain(|k, _| !k.starts_with("canvas."));
         }
     }
 
@@ -2716,6 +2741,25 @@ impl GameVm {
                 "true" | "1" | "yes" | "on"
             )
         };
+        let is_control_key = |k_lower: &str| {
+            matches!(
+                k_lower,
+                "id" | "canvas"
+                    | "name"
+                    | "duration"
+                    | "seconds"
+                    | "time"
+                    | "wait"
+                    | "blocking"
+                    | "clear"
+                    | "clear_on_end"
+                    | "auto_clear"
+                    | "keep"
+                    | "loop"
+                    | "looping"
+            )
+        };
+        let mut positional_id = false;
         let id = params
             .iter()
             .find(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "id" | "canvas" | "name"))
@@ -2723,19 +2767,11 @@ impl GameVm {
             .or_else(|| {
                 params
                     .iter()
-                    .find(|(k, v)| {
-                        v == "true"
-                            && !matches!(
-                                k.to_ascii_lowercase().as_str(),
-                                "wait"
-                                    | "blocking"
-                                    | "clear"
-                                    | "clear_on_end"
-                                    | "auto_clear"
-                                    | "keep"
-                            )
+                    .find(|(k, v)| v == "true" && !is_control_key(&k.to_ascii_lowercase()))
+                    .map(|(k, _)| {
+                        positional_id = true;
+                        k.clone()
                     })
-                    .map(|(k, _)| k.clone())
             })
             .unwrap_or_default();
 
@@ -2791,9 +2827,25 @@ impl GameVm {
 
         let clear_on_end = explicit_clear.unwrap_or(duration > 0.0 && !is_looping);
 
+        // 先清理同画布旧前缀残留键，再透传本次自定义参数到 `self.ui.custom["canvas.<id>.<key>"]`
+        self.clear_script_canvas_custom_params(Some(&id));
+        for (k, v) in params {
+            let k_lower = k.trim().to_ascii_lowercase();
+            if k_lower.is_empty() || is_control_key(&k_lower) {
+                continue;
+            }
+            if positional_id && k == &id && v == "true" {
+                continue;
+            }
+            self.ui
+                .custom
+                .insert(format!("canvas.{id}.{k_lower}"), v.clone());
+        }
+
         if self.is_skipping() && wait {
             if clear_on_end {
                 self.scene.clear_script_canvas();
+                self.clear_script_canvas_custom_params(Some(&id));
             } else {
                 self.scene.start_script_canvas(&id, duration, false, false);
                 self.scene.finish_script_canvas();
@@ -3407,6 +3459,7 @@ impl GameVm {
         let max_stage = alias_count.saturating_sub(1).max(2) as i32;
 
         let mut need_persist = false;
+        let mut need_deferred_persist = false;
         let mut need_scene_sync = false;
         let mut need_dev_log_sync = false;
 
@@ -3418,7 +3471,7 @@ impl GameVm {
                 | "saki.crt.staticlevel" => {
                     if let Ok(n) = v.parse::<i32>() {
                         ext.settings.crt_level = n.clamp(0, 10) as u8;
-                        need_persist = true;
+                        need_deferred_persist = true;
                     }
                 }
                 "crt_animated_level"
@@ -3426,7 +3479,7 @@ impl GameVm {
                 | "saki.crt.animatedlevel" => {
                     if let Ok(n) = v.parse::<i32>() {
                         ext.settings.crt_animated_level = n.clamp(0, 10) as u8;
-                        need_persist = true;
+                        need_deferred_persist = true;
                     }
                 }
                 "transition_speed" | "saki.transition.speed" => {
@@ -3527,6 +3580,9 @@ impl GameVm {
         }
         if need_persist {
             self.persist_extended_settings();
+        } else if need_deferred_persist {
+            self.sync_extended_settings_to_persistent_data();
+            self.mark_persistent_dirty();
         }
     }
 
@@ -4653,6 +4709,7 @@ return
                     sks_expression: None,
                     pose_tween: None,
                     opacity_tween: None,
+                    auto_lighting_mc: saki_scene::MatrixColor::default(),
                 },
                 SceneObject {
                     tag: "alice_shadow_1".into(),
@@ -4680,6 +4737,7 @@ return
                     sks_expression: Some("neutral".into()),
                     pose_tween: None,
                     opacity_tween: None,
+                    auto_lighting_mc: saki_scene::MatrixColor::default(),
                 },
             ],
         );

@@ -1418,6 +1418,7 @@ mod tests {
             sks_expression: None,
             pose_tween: None,
             opacity_tween: None,
+            auto_lighting_mc: crate::MatrixColor::default(),
         };
         let mut four = vec![mk_char("a"), mk_char("b"), mk_char("c"), mk_char("d")];
         relayout_auto_positions(&mut four);

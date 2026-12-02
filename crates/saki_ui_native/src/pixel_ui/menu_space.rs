@@ -12,9 +12,10 @@ use saki_renderer::{TextureKey, UiDrawCommand};
 use saki_vm::{SaveSlotInfo, UiCommand, UiState};
 
 use crate::pixel_ui::draw_helpers::{
-    HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, draw_stretch_scrollbar, lerp_rgba,
-    point_in_rect, push_glowing_pixel_icon, push_nine_slice_pixel, push_pixel_image,
-    push_pixel_text_styled, push_solid_rect, push_styled_image, sfx, with_alpha,
+    HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, cover_uv_for_16x9,
+    draw_stretch_scrollbar, lerp_rgba, point_in_rect, push_glowing_pixel_icon,
+    push_nine_slice_pixel, push_pixel_image, push_pixel_text_styled, push_solid_rect,
+    push_styled_image, sfx, with_alpha,
 };
 use crate::pixel_ui::l10n::{
     TooltipKey, UiLang, UiTextKey, format_delete_save_confirm, format_fps_limit,
@@ -113,6 +114,9 @@ pub(crate) fn draw_menu_space(
     } else {
         1.0
     };
+    let screen_ui_scale = (lw / PIXEL_LOGICAL_W)
+        .min(lh / PIXEL_LOGICAL_H)
+        .clamp(0.5, 2.0);
     let titlebar_visual_h = if is_windowed { 9.0f32 } else { 0.0f32 };
 
     // 1. 窗口模式外围投影（顶边对齐 panel_rect[1] + 3.0，避开 menu_titlebar.png 顶部 3 行透明区）
@@ -152,13 +156,18 @@ pub(crate) fn draw_menu_space(
     };
     let bg_tex = rt.resolve_tex(bg_rel);
     let bg_uv = cover_uv_for_16x9(content_rect[2], content_rect[3]);
+    let bg_use_linear = is_windowed
+        || (rt.pixel_scale[0] - 1.0).abs() > 0.01
+        || (rt.pixel_scale[1] - 1.0).abs() > 0.01
+        || (lw - PIXEL_LOGICAL_W).abs() > 0.5
+        || (lh - PIXEL_LOGICAL_H).abs() > 0.5;
     push_styled_image(
         cmds,
         content_rect,
         bg_uv,
         rt.palette.white,
         bg_tex,
-        Some(false),
+        Some(bg_use_linear),
         None,
         0.0,
     );
@@ -177,7 +186,7 @@ pub(crate) fn draw_menu_space(
         );
 
         if interactive {
-            let corner = 20.0;
+            let corner = (20.0 * screen_ui_scale).clamp(14.0, 28.0);
             let drag_h = 72.0;
             rt.hit_regions.push(PixelHitRegion {
                 id: "menu_window_drag".into(),
@@ -222,7 +231,7 @@ pub(crate) fn draw_menu_space(
     };
 
     // 5. 右侧顶部大标题（flex: 1 = 20% 高）+ 主体内容区（flex: 4 = 80% 高）
-    let title_h = (content_rect[3] * 0.20).clamp(64.0, 230.0);
+    let title_h = content_rect[3] * 0.20;
     let title_rect = [
         right_rect[0] + 30.0 * ui_scale,
         right_rect[1] + 8.0 * ui_scale,
@@ -243,8 +252,8 @@ pub(crate) fn draw_menu_space(
         rt.palette.title_glow_blue
     };
     let title_shadows = [
-        TextShadowSpec::glow(with_alpha(title_glow, 0.72), 12.0, 0.0),
-        TextShadowSpec::glow(with_alpha(title_glow, 0.55), 22.0, 0.0),
+        TextShadowSpec::glow(title_glow, 12.0, 0.0),
+        TextShadowSpec::glow(title_glow, 22.0, 0.0),
     ];
     let menu_font = rt.menu_font_stack();
     push_pixel_text_styled(
@@ -347,9 +356,9 @@ pub(crate) fn draw_menu_space(
 
     cmds.push(UiDrawCommand::PopClip);
 
-    // 8. 窗口模式 8 方向边缘缩放热区（最晚注册，紧贴窗口外框 8px / 四角 20px）
+    // 8. 窗口模式 8 方向边缘缩放热区（最晚注册，使用外层 screen_ui_scale 紧贴窗口内侧）
     if is_windowed && interactive {
-        register_window_resize_regions(rt, panel_rect, ui_scale);
+        register_window_resize_regions(rt, panel_rect, screen_ui_scale);
     }
 }
 
@@ -362,11 +371,13 @@ pub(crate) fn handle_menu_space_action(
 
     match action {
         HitAction::MenuClose => {
+            let _ = handle_menu_space_pointer_up(rt);
             rt.push_sound(sfx::BACK);
             rt.trigger_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
             true
         }
         HitAction::MenuTab(target_tab) => {
+            let _ = handle_menu_space_pointer_up(rt);
             if *target_tab == MenuSpaceTab::Save && !state.in_game {
                 return true;
             }
@@ -384,7 +395,7 @@ pub(crate) fn handle_menu_space_action(
             true
         }
         HitAction::MenuReturnToMainMenu => {
-            rt.push_sound(sfx::CLICK);
+            rt.push_sound(sfx::BACK);
             rt.open_confirm_dialog(
                 ui_text(UiTextKey::ConfirmReturnMainMenu, lang).to_string(),
                 ConfirmDialogMode::YesNo,
@@ -412,8 +423,24 @@ pub(crate) fn handle_menu_space_action(
             let slot_opt = state.save_slots.iter().find(|s| s.slot_id == *slot_id);
             if *is_save_mode {
                 let current_tab = current_save_page_tab(state);
-                if current_tab == "auto" || current_tab == "quick" || !state.in_game {
+                if !state.in_game || current_tab == "auto" {
                     rt.push_sound(sfx::BACK);
+                    return true;
+                }
+                if current_tab == "quick" {
+                    let is_slot_zero = state
+                        .save_slots
+                        .first()
+                        .map(|s| s.slot_id == *slot_id)
+                        .unwrap_or(false)
+                        || slot_id == "quick-1"
+                        || slot_id.eq_ignore_ascii_case("quick");
+                    if is_slot_zero {
+                        rt.push_sound(sfx::CLICK);
+                        rt.push_vm_cmd(UiCommand::QuickSave);
+                    } else {
+                        rt.push_sound(sfx::BACK);
+                    }
                     return true;
                 }
                 if slot_opt.is_some_and(|s| s.is_locked) {
@@ -502,15 +529,19 @@ pub(crate) fn handle_menu_space_action(
             max,
             steps,
         } => {
-            rt.push_sound(sfx::ADJUST);
-            let drag = PixelSliderDrag {
+            let mut drag = PixelSliderDrag {
                 key: key.clone(),
                 track_rect: *track_rect,
                 min: *min,
                 max: *max,
                 steps: *steps,
+                last_applied_value: f32::NAN,
             };
-            let val = compute_slider_value(&drag, rt.mouse_pos[0]);
+            let raw = compute_slider_value(&drag, rt.mouse_pos[0]);
+            let val = quantize_slider_value(&drag.key, raw, drag.steps);
+            drag.last_applied_value = val;
+            rt.push_sound(sfx::ADJUST);
+            rt.last_slider_sound_at = rt.clock;
             apply_settings_slider(rt, &drag.key, val);
             rt.menu_space.dragging_slider = Some(drag);
             true
@@ -561,7 +592,30 @@ pub(crate) fn handle_menu_space_action(
     }
 }
 
-pub(crate) fn handle_menu_space_pointer_move(rt: &mut PixelUiRuntime, pos: [f32; 2]) -> bool {
+pub(crate) fn handle_menu_space_pointer_move(
+    rt: &mut PixelUiRuntime,
+    pos: [f32; 2],
+    state: &UiState,
+) -> bool {
+    // 强状态守卫：松手、菜单关闭、存在弹窗或故障转场中立即终止全部菜单拖拽态
+    if !rt.mouse_down
+        || rt.menu_space.active_tab.is_none()
+        || rt.overlays.confirm_dialog.is_some()
+        || state.confirm.is_some()
+        || rt.glitch.active
+    {
+        handle_menu_space_pointer_up(rt);
+        return false;
+    }
+
+    // 设置滑块仅允许在 Settings 标签页激活时拖拽，离开即强制终止
+    if rt.menu_space.dragging_slider.is_some()
+        && rt.menu_space.active_tab != Some(MenuSpaceTab::Settings)
+    {
+        handle_menu_space_pointer_up(rt);
+        return false;
+    }
+
     let (lw, lh) = rt.logical_size();
     // 1. 窗口拖拽位移
     if let Some(off) = rt.menu_space.dragging_window_offset {
@@ -579,13 +633,21 @@ pub(crate) fn handle_menu_space_pointer_move(rt: &mut PixelUiRuntime, pos: [f32;
         return true;
     }
 
-    // 3. 像素滑块实时拖拽
+    // 3. 像素滑块实时拖拽（按步进量化去重 + 独立滑块音效节流）
     if let Some(drag) = rt.menu_space.dragging_slider.clone() {
-        let val = compute_slider_value(&drag, pos[0]);
-        apply_settings_slider(rt, &drag.key, val);
-        if rt.clock - rt.last_hover_sound_at >= 0.09 {
-            rt.push_sound(sfx::ADJUST);
-            rt.last_hover_sound_at = rt.clock;
+        let raw = compute_slider_value(&drag, pos[0]);
+        let val = quantize_slider_value(&drag.key, raw, drag.steps);
+        let changed = drag.last_applied_value.is_nan()
+            || (val - drag.last_applied_value).abs() > 1e-4;
+        if changed {
+            if let Some(active) = rt.menu_space.dragging_slider.as_mut() {
+                active.last_applied_value = val;
+            }
+            apply_settings_slider(rt, &drag.key, val);
+            if rt.clock - rt.last_slider_sound_at >= 0.09 {
+                rt.push_sound(sfx::ADJUST);
+                rt.last_slider_sound_at = rt.clock;
+            }
         }
         return true;
     }
@@ -661,6 +723,7 @@ pub(crate) fn handle_menu_space_key(
         return false;
     };
     if key == "Escape" {
+        let _ = handle_menu_space_pointer_up(rt);
         rt.push_sound(sfx::BACK);
         rt.trigger_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
         return true;
@@ -786,23 +849,11 @@ fn draw_left_tab_rail(
         };
         let alpha = if enabled { 1.0 } else { 0.35 };
         let glow_col = lerp_rgba(rt.palette.menu_glow_default, rt.palette.menu_glow_hover, ht);
-        let text_col = if enabled {
-            lerp_rgba(rt.palette.menu_text, [0.99, 0.94, 0.99, 1.0], ht * 0.65)
-        } else {
-            with_alpha(rt.palette.menu_text, alpha)
-        };
-        let shadows = if ht > 0.05 {
-            vec![
-                TextShadowSpec::glow(with_alpha(glow_col, (0.95 + 0.05 * ht) * alpha), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(glow_col, (0.65 + 0.25 * ht) * alpha), 11.0, 0.0),
-                TextShadowSpec::glow(with_alpha(glow_col, 0.45 * ht * alpha), 15.0, 0.0),
-            ]
-        } else {
-            vec![
-                TextShadowSpec::glow(with_alpha(glow_col, 0.92 * alpha), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(glow_col, 0.55 * alpha), 9.0, 0.0),
-            ]
-        };
+        let text_col = with_alpha(rt.palette.menu_text, alpha);
+        let shadows = [
+            TextShadowSpec::glow(with_alpha(glow_col, alpha), 6.0, 0.0),
+            TextShadowSpec::glow(with_alpha(glow_col, alpha), 6.0, 0.0),
+        ];
         let draw_rect = [btn_left, btn_y, max_text_w, btn_h];
         let metrics = push_pixel_text_styled(
             cmds,
@@ -845,10 +896,10 @@ fn draw_left_tab_rail(
         let id = "ms_tab_main_menu";
         let ht = rt.hover_t(id);
         let glow_col = lerp_rgba(rt.palette.menu_glow_default, rt.palette.menu_glow_hover, ht);
-        let text_col = lerp_rgba(rt.palette.menu_text, [0.99, 0.94, 0.99, 1.0], ht * 0.65);
+        let text_col = rt.palette.menu_text;
         let shadows = [
-            TextShadowSpec::glow(with_alpha(glow_col, 0.92 + 0.08 * ht), 6.0, 0.0),
-            TextShadowSpec::glow(with_alpha(glow_col, 0.55 + 0.30 * ht), 10.0, 0.0),
+            TextShadowSpec::glow(glow_col, 6.0, 0.0),
+            TextShadowSpec::glow(glow_col, 6.0, 0.0),
         ];
         let draw_rect = [btn_left, btn_y, max_text_w, btn_h];
         let metrics = push_pixel_text_styled(
@@ -904,6 +955,16 @@ fn draw_return_button(
     let btn_y = panel_rect[1] + panel_rect[3] - 65.0 * ui_scale - btn_h;
     let rect = [btn_x, btn_y, btn_w, btn_h];
 
+    // return.png 源图 81:50 在 71×40 * ui_scale 框内 BoxFit.contain 居中（64.8×40 * ui_scale）
+    let img_h = btn_h;
+    let img_w = (img_h * (81.0 / 50.0)).min(btn_w);
+    let img_rect = [
+        btn_x + (btn_w - img_w) * 0.5,
+        btn_y + (btn_h - img_h) * 0.5,
+        img_w,
+        img_h,
+    ];
+
     let id = "menu_return_btn";
     let ht = rt.hover_t(id);
     let pressed = rt.pressed_id.as_deref() == Some(id);
@@ -912,7 +973,7 @@ fn draw_return_button(
     let tex = rt.resolve_tex("gui/return.png");
     push_glowing_pixel_icon(
         cmds,
-        rect,
+        img_rect,
         tex,
         rt.palette.white,
         rt.palette.menu_glow_hover,
@@ -926,12 +987,7 @@ fn draw_return_button(
     if interactive {
         rt.hit_regions.push(PixelHitRegion {
             id: id.into(),
-            rect: [
-                rect[0] - 8.0 * ui_scale,
-                rect[1] - 8.0 * ui_scale,
-                rect[2] + 16.0 * ui_scale,
-                rect[3] + 16.0 * ui_scale,
-            ],
+            rect,
             clip: Some(panel_rect),
             action: HitAction::MenuClose,
             cursor: PixelCursorKind::Click,
@@ -945,44 +1001,41 @@ fn draw_return_button(
 fn register_window_resize_regions(
     rt: &mut PixelUiRuntime,
     r: [f32; 4],
-    ui_scale: f32,
+    screen_ui_scale: f32,
 ) {
-    let e = (8.0 * ui_scale).clamp(6.0, 14.0);
-    let c = (20.0 * ui_scale).clamp(14.0, 28.0);
+    let e = (8.0 * screen_ui_scale).clamp(6.0, 14.0);
+    let c = (20.0 * screen_ui_scale).clamp(14.0, 28.0);
     let inner_w = (r[2] - c * 2.0).max(1.0);
     let inner_h = (r[3] - c * 2.0).max(1.0);
 
+    // 严格内贴 panel_rect 内侧 [0, e] / [0, c]
     let edges: &[(&str, [f32; 4], ResizeEdge)] = &[
-        ("ms_resize_n", [r[0] + c, r[1] - e * 0.5, inner_w, e], ResizeEdge::North),
+        ("ms_resize_n", [r[0] + c, r[1], inner_w, e], ResizeEdge::North),
         (
             "ms_resize_s",
-            [r[0] + c, r[1] + r[3] - e * 0.5, inner_w, e],
+            [r[0] + c, r[1] + r[3] - e, inner_w, e],
             ResizeEdge::South,
         ),
-        ("ms_resize_w", [r[0] - e * 0.5, r[1] + c, e, inner_h], ResizeEdge::West),
+        ("ms_resize_w", [r[0], r[1] + c, e, inner_h], ResizeEdge::West),
         (
             "ms_resize_e",
-            [r[0] + r[2] - e * 0.5, r[1] + c, e, inner_h],
+            [r[0] + r[2] - e, r[1] + c, e, inner_h],
             ResizeEdge::East,
         ),
-        (
-            "ms_resize_nw",
-            [r[0] - e * 0.5, r[1] - e * 0.5, c, c],
-            ResizeEdge::NorthWest,
-        ),
+        ("ms_resize_nw", [r[0], r[1], c, c], ResizeEdge::NorthWest),
         (
             "ms_resize_ne",
-            [r[0] + r[2] - c + e * 0.5, r[1] - e * 0.5, c, c],
+            [r[0] + r[2] - c, r[1], c, c],
             ResizeEdge::NorthEast,
         ),
         (
             "ms_resize_sw",
-            [r[0] - e * 0.5, r[1] + r[3] - c + e * 0.5, c, c],
+            [r[0], r[1] + r[3] - c, c, c],
             ResizeEdge::SouthWest,
         ),
         (
             "ms_resize_se",
-            [r[0] + r[2] - c + e * 0.5, r[1] + r[3] - c + e * 0.5, c, c],
+            [r[0] + r[2] - c, r[1] + r[3] - c, c, c],
             ResizeEdge::SouthEast,
         ),
     ];
@@ -1044,7 +1097,7 @@ fn draw_save_load_gallery_page(
         body_rect[0] + margin,
         body_rect[1] + margin,
         (body_rect[2] - margin * 2.0).max(160.0),
-        (body_rect[3] - pager_bottom_pad - pager_h - margin).max(120.0),
+        (body_rect[3] - pager_bottom_pad - pager_h - margin * 2.0).max(120.0),
     ];
 
     let card_aspect = 384.0 / 218.0;
@@ -1076,15 +1129,6 @@ fn draw_save_load_gallery_page(
             item_h,
         ];
 
-        // 背景底图（1..=6）
-        let bg_rel = if is_gallery {
-            format!("gui/gallery/gallery_background{}.png", i + 1)
-        } else {
-            format!("gui/save/save_background{}.png", i + 1)
-        };
-        let card_bg_tex = rt.resolve_tex(&bg_rel);
-        push_pixel_image(cmds, card_rect, card_bg_tex, 1.0);
-
         let slot: Option<&SaveSlotInfo> = if is_gallery {
             None
         } else {
@@ -1100,11 +1144,12 @@ fn draw_save_load_gallery_page(
         let slot_exists = slot.is_some_and(|s| s.exists);
         let slot_locked = slot.is_some_and(|s| s.is_locked);
 
-        // Quick 页仅第 0 格有效，其余 5 格为空占位；Save 模式下 A/Q 页只读
+        // Quick 页仅第 0 格有效（Save 模式允许点击第 0 格触发 QuickSave）；Auto 页只读
         let slot_clickable = if is_gallery {
             false
         } else if is_save {
-            is_numbered_page && state.in_game && !slot_locked
+            state.in_game
+                && ((is_numbered_page && !slot_locked) || (cur_tab == "quick" && i == 0))
         } else {
             slot_exists && (cur_tab != "quick" || i == 0)
         };
@@ -1116,36 +1161,57 @@ fn draw_save_load_gallery_page(
         let icon_w = 76.0 * slot_scale;
         let icon_h = 64.0 * slot_scale;
         let icon_y = card_rect[1] + item_h - 10.0 * slot_scale;
-
-        // 卡片悬停探测覆盖下方外挂锁/删图标延伸区，保证移向锁/删按钮时不闪烁消失
-        let hover_zone = [
-            card_rect[0] - 14.0 * slot_scale,
-            card_rect[1] - 14.0 * slot_scale,
-            409.0 * slot_scale,
-            (icon_y + icon_h - (card_rect[1] - 14.0 * slot_scale)).max(244.0 * slot_scale),
+        let lock_rect = [card_rect[0] + 14.0 * slot_scale, icon_y, icon_w, icon_h];
+        let del_rect = [
+            card_rect[0] + item_w - icon_w - 14.0 * slot_scale,
+            icon_y,
+            icon_w,
+            icon_h,
         ];
-        let in_card_group = interactive
-            && (rt.hovered_id.as_deref() == Some(card_id.as_str())
-                || rt.hovered_id.as_deref() == Some(lock_id.as_str())
-                || rt.hovered_id.as_deref() == Some(del_id.as_str())
-                || point_in_rect(rt.mouse_pos, hover_zone));
-        let ht = if in_card_group {
-            rt.hover_t(&card_id).max(if point_in_rect(rt.mouse_pos, hover_zone) {
-                1.0
-            } else {
-                0.0
-            })
+
+        // 画廊模式禁用 hover；Save/Load 模式收紧 hover 判定为 card_rect 或当前已 hover 卡片的锁/删按钮矩形
+        let can_show_aux = !is_gallery && is_numbered_page && slot_exists;
+        let was_hovered = rt.hovered_id.as_deref() == Some(card_id.as_str())
+            || rt.hovered_id.as_deref() == Some(lock_id.as_str())
+            || rt.hovered_id.as_deref() == Some(del_id.as_str())
+            || rt.hover_t(&card_id) > 0.01;
+        let in_card_rect = interactive && point_in_rect(rt.mouse_pos, card_rect);
+        let in_aux_rect = interactive
+            && can_show_aux
+            && was_hovered
+            && (point_in_rect(rt.mouse_pos, lock_rect)
+                || (!slot_locked && point_in_rect(rt.mouse_pos, del_rect)));
+        let in_card_group = !is_gallery && (in_card_rect || in_aux_rect);
+        let ht = if is_gallery {
+            0.0
+        } else if in_card_group {
+            1.0
         } else {
             rt.hover_t(&card_id)
         };
 
-        // 截图缩略图层（有存档时覆盖卡片）
+        // Hover 白色提亮底层（Colors.white @ 0.06），位于卡片背景与截图下方（画廊模式禁用）
+        if !is_gallery && ht > 0.01 {
+            push_solid_rect(cmds, card_rect, [1.0, 1.0, 1.0, 0.06 * ht]);
+        }
+
+        // 背景底图（1..=6）
+        let bg_rel = if is_gallery {
+            format!("gui/gallery/gallery_background{}.png", i + 1)
+        } else {
+            format!("gui/save/save_background{}.png", i + 1)
+        };
+        let card_bg_tex = rt.resolve_tex(&bg_rel);
+        push_pixel_image(cmds, card_rect, card_bg_tex, 1.0);
+
+        // 截图缩略图层（有存档时覆盖卡片，按 384:218 与 16:9 比例做 BoxFit.cover UV 裁剪）
         if let Some(s) = slot.filter(|s| s.exists) {
             if let Some(thumb_key) = resolve_save_thumbnail_key(s) {
+                let thumb_uv = cover_uv_for_16x9(card_rect[2], card_rect[3]);
                 push_styled_image(
                     cmds,
                     card_rect,
-                    [0.0, 0.0, 1.0, 1.0],
+                    thumb_uv,
                     rt.palette.white,
                     thumb_key,
                     Some(true),
@@ -1189,20 +1255,15 @@ fn draw_save_load_gallery_page(
             }
         }
 
-        // Hover 卡片提亮薄层（Colors.white @ 0.06，画廊与存档页统一生效）
-        if ht > 0.01 && (is_gallery || slot_clickable || slot_exists) {
-            push_solid_rect(cmds, card_rect, [1.0, 1.0, 1.0, 0.06 * ht]);
-        }
-
-        // 外挂层 1：常驻外框线 save_line.png（alpha=0.84）+ Hover 框 save_hover.png
+        // 外挂层 1：常驻外框线 save_line.png（alpha=1.0）+ Hover 框 save_hover.png（Save/Load 全 6 格均支持，画廊禁用）
         let frame_rect = [
             card_rect[0] - 14.0 * slot_scale,
             card_rect[1] - 14.0 * slot_scale,
             409.0 * slot_scale,
             244.0 * slot_scale,
         ];
-        push_pixel_image(cmds, frame_rect, tex_line.clone(), 0.84);
-        if ht > 0.01 && (is_gallery || slot_clickable || (is_numbered_page && slot_exists)) {
+        push_pixel_image(cmds, frame_rect, tex_line.clone(), 1.0);
+        if !is_gallery && ht > 0.01 {
             push_styled_image(
                 cmds,
                 frame_rect,
@@ -1215,22 +1276,18 @@ fn draw_save_load_gallery_page(
             );
         }
 
-        // 外挂层 2：存档日期（位于卡片上方 left+30, top-30，24px w100，纯黑暗投影清晰托底）
+        // 外挂层 2：存档日期（位于卡片上方 left+30, top-30，24px，继承全局主题像素字体 menu_font，单层柔和黑影托底）
         if let Some(s) = slot.filter(|s| s.exists) {
             let date_label = format_pixel_save_date(&s.timestamp);
             if !date_label.is_empty() {
-                let text_alpha = 0.62 + 0.38 * ht;
-                let shadow_alpha = (0.78 * (0.68 + 0.32 * ht)).clamp(0.0, 1.0);
+                let (text_alpha, shadow_spec) = save_slot_date_style(ht);
                 let date_rect = [
                     card_rect[0] + 30.0 * ui_scale,
                     card_rect[1] - 30.0 * ui_scale,
                     item_w,
                     28.0 * ui_scale,
                 ];
-                let shadow = [
-                    TextShadowSpec::glow([0.0, 0.0, 0.0, shadow_alpha], 4.5, 0.0),
-                    TextShadowSpec::drop([0.0, 0.0, 0.0, shadow_alpha * 0.85], [0.0, 1.0], 2.5),
-                ];
+                let shadow = [shadow_spec];
                 push_pixel_text_styled(
                     cmds,
                     &mut rt.text,
@@ -1240,7 +1297,7 @@ fn draw_save_load_gallery_page(
                     24.0 * ui_scale,
                     100,
                     1.0,
-                    0.5 * ui_scale,
+                    0.0,
                     "left",
                     with_alpha(rt.palette.menu_text, text_alpha),
                     &shadow,
@@ -1269,10 +1326,8 @@ fn draw_save_load_gallery_page(
             });
         }
 
-        // 外挂层 3：锁定 & 删除像素图标按钮（仅编号页且有档且 Hover 时出现；已锁定时也轻显锁图标）
-        if is_numbered_page && slot_exists && (in_card_group || slot_locked) {
-            let lock_rect = [card_rect[0] + 14.0 * slot_scale, icon_y, icon_w, icon_h];
-            let lock_alpha = if in_card_group { 1.0 } else { 0.85 };
+        // 外挂层 3：锁定 & 删除像素图标按钮（仅编号页有档且处于 hover 组内显示）
+        if can_show_aux && in_card_group {
             let lock_tex = if slot_locked {
                 tex_locked.clone()
             } else {
@@ -1282,14 +1337,14 @@ fn draw_save_load_gallery_page(
                 cmds,
                 lock_rect,
                 [0.0, 0.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0, lock_alpha],
+                rt.palette.white,
                 lock_tex,
                 Some(true),
                 None,
                 0.0,
             );
 
-            if interactive && in_card_group {
+            if interactive {
                 let lock_tip = tooltip(
                     if slot_locked {
                         TooltipKey::Unlock
@@ -1311,12 +1366,6 @@ fn draw_save_load_gallery_page(
 
                 // 仅未锁定时显示删除按钮
                 if !slot_locked {
-                    let del_rect = [
-                        card_rect[0] + item_w - icon_w - 14.0 * slot_scale,
-                        icon_y,
-                        icon_w,
-                        icon_h,
-                    ];
                     push_styled_image(
                         cmds,
                         del_rect,
@@ -1478,13 +1527,7 @@ fn draw_grid_pagination(
         } else {
             0.0
         };
-        let (fg_alpha, sh_alpha) = if !enabled {
-            (0.22, 0.58)
-        } else if ht > 0.5 {
-            (1.0, 0.95)
-        } else {
-            (0.50 + 0.50 * ht, 0.95)
-        };
+        let (fg_alpha, sh_alpha) = pagination_item_alphas(enabled, ht);
         let shadows = [
             TextShadowSpec::glow(
                 with_alpha(rt.palette.menu_glow_default, sh_alpha),
@@ -1492,8 +1535,8 @@ fn draw_grid_pagination(
                 0.0,
             ),
             TextShadowSpec::glow(
-                with_alpha(rt.palette.menu_glow_default, sh_alpha * 0.65),
-                9.0,
+                with_alpha(rt.palette.menu_glow_default, sh_alpha),
+                6.0,
                 0.0,
             ),
         ];
@@ -1567,9 +1610,9 @@ fn draw_settings_page(
 
     let sb_right = body_rect[2] * 0.05;
     let sb_track = [
-        body_rect[0] + body_rect[2] - sb_right - 14.0,
+        body_rect[0] + body_rect[2] - sb_right - 19.0,
         vp_rect[1] + 12.0 * ui_scale,
-        28.0,
+        19.0,
         (vp_rect[3] - 24.0 * ui_scale).max(40.0),
     ];
 
@@ -1577,11 +1620,7 @@ fn draw_settings_page(
     let content_w = (vp_rect[2] - 32.0 * ui_scale - sb_right - 36.0 * ui_scale).max(200.0);
     let stacked = content_w < 630.0 * ui_scale;
 
-    let label_indent = if stacked {
-        14.0 * ui_scale
-    } else {
-        28.0 * ui_scale
-    };
+    let label_indent = 28.0 * ui_scale;
     let label_col_w = 360.0 * ui_scale;
     let col_gap = 22.0 * ui_scale;
     let ctrl_x = if stacked {
@@ -1616,8 +1655,10 @@ fn draw_settings_page(
     cmds.push(UiDrawCommand::PushClip(vp_rect));
 
     let settings_font = rt.settings_body_font_stack(lang);
+    let menu_font = rt.menu_font_stack();
     let ctx = SettingsLayoutCtx {
         vp_rect,
+        panel_w: panel_rect[2],
         content_x,
         content_w,
         label_indent,
@@ -1630,6 +1671,7 @@ fn draw_settings_page(
         text_scale,
         lang,
         settings_font,
+        menu_font,
         interactive,
     };
 
@@ -1823,7 +1865,7 @@ fn draw_settings_page(
         cmds,
     );
 
-    y += 20.0 * ui_scale;
+    y += 28.0 * ui_scale;
 
     // ---------- 区块 4：音频设置（背景音乐开关、音乐音量、音效音量） ----------
     y = draw_settings_section_title(rt, &ctx, y, ui_text(UiTextKey::SettingsAudio, lang), cmds);
@@ -2017,6 +2059,7 @@ fn draw_settings_page(
 
 struct SettingsLayoutCtx {
     vp_rect: [f32; 4],
+    panel_w: f32,
     content_x: f32,
     content_w: f32,
     label_indent: f32,
@@ -2029,6 +2072,7 @@ struct SettingsLayoutCtx {
     text_scale: f32,
     lang: UiLang,
     settings_font: String,
+    menu_font: String,
     interactive: bool,
 }
 
@@ -2044,16 +2088,21 @@ fn draw_settings_section_title(
     let h = 44.0 * ts;
     let visible = y + h >= ctx.vp_rect[1] - 40.0 && y <= ctx.vp_rect[1] + ctx.vp_rect[3] + 40.0;
     if visible {
+        let title_font = if ctx.lang == UiLang::ZhCn {
+            &ctx.settings_font
+        } else {
+            &ctx.menu_font
+        };
         let shadows = [
-            TextShadowSpec::glow(with_alpha(rt.palette.title_glow_section, 0.95), 6.0, 0.0),
-            TextShadowSpec::glow(with_alpha(rt.palette.title_glow_section, 0.72), 11.0, 0.0),
+            TextShadowSpec::glow(rt.palette.title_glow_section, 6.0, 0.0),
+            TextShadowSpec::glow(rt.palette.title_glow_section, 6.0, 0.0),
         ];
         push_pixel_text_styled(
             cmds,
             &mut rt.text,
             title,
             [ctx.content_x, y, ctx.content_w, h],
-            &ctx.settings_font,
+            title_font,
             40.0 * ts,
             400,
             1.1,
@@ -2067,7 +2116,7 @@ fn draw_settings_section_title(
             Some(ctx.lang.bcp47()),
         );
     }
-    y + h + 18.0 * s
+    y + h + 16.0 * s
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2088,7 +2137,7 @@ fn draw_settings_option_row(
     let opt_font = 32.8 * ts;
     let line_h = 38.0 * ts;
     let spacing = 80.0 * ms;
-    let run_spacing = 14.0 * ms;
+    let run_spacing = 10.0 * ms;
 
     let label_x = ctx.content_x + ctx.label_indent;
     let label_w = if ctx.stacked {
@@ -2128,6 +2177,7 @@ fn draw_settings_option_row(
     } else {
         ctrl_total_h.max(line_h)
     };
+    let label_box_h = if ctx.stacked { line_h } else { row_h };
 
     let visible =
         y + row_h >= ctx.vp_rect[1] - 40.0 && y <= ctx.vp_rect[1] + ctx.vp_rect[3] + 40.0;
@@ -2136,17 +2186,17 @@ fn draw_settings_option_row(
             cmds,
             &mut rt.text,
             label,
-            [label_x, y, label_w, line_h],
+            [label_x, y, label_w, label_box_h],
             &ctx.settings_font,
             label_font,
             400,
             1.1,
             1.2,
             "left",
-            with_alpha(rt.palette.menu_text, 0.78),
+            with_alpha(rt.palette.menu_text, 0.74),
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.92), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.58), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             true,
             true,
@@ -2160,8 +2210,8 @@ fn draw_settings_option_row(
             let ht = if selected { 1.0 } else { rt.hover_t(&id) };
             let alpha = 0.50 + 0.50 * ht;
             let shadows = [
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ];
             let opt_rect = [ctx.ctrl_x + px, ctrl_top + py, ow + 8.0 * s, line_h];
             push_pixel_text_styled(
@@ -2206,7 +2256,7 @@ fn draw_settings_option_row(
         }
     }
 
-    y + row_h + if ctx.stacked { 26.0 * s } else { 22.0 * s }
+    y + row_h + if ctx.stacked { 22.0 * s } else { 18.0 * s }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2239,6 +2289,7 @@ fn draw_settings_slider_row(
     } else {
         slider_h
     };
+    let label_box_h = if ctx.stacked { slider_h } else { row_h };
 
     let visible =
         y + row_h >= ctx.vp_rect[1] - 40.0 && y <= ctx.vp_rect[1] + ctx.vp_rect[3] + 40.0;
@@ -2247,17 +2298,17 @@ fn draw_settings_slider_row(
             cmds,
             &mut rt.text,
             label,
-            [label_x, y, label_w, slider_h],
+            [label_x, y, label_w, label_box_h],
             &ctx.settings_font,
             label_font,
             400,
             1.1,
             1.2,
             "left",
-            with_alpha(rt.palette.menu_text, 0.78),
+            with_alpha(rt.palette.menu_text, 0.74),
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.92), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.58), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             true,
             true,
@@ -2265,14 +2316,17 @@ fn draw_settings_slider_row(
             Some(ctx.lang.bcp47()),
         );
 
-        // 纤细轨道 1.5px、填充条 4px、端点小方块 3.5px、纤细菱形指针 8×16
-        let ideal_w = (ctx.content_w * 0.36).clamp(180.0 * s, 360.0 * s);
-        let sw = ideal_w.min((ctx.ctrl_w - 110.0 * s).max(120.0 * s));
+        // 1:1 复刻像素进度滑块（sizeMultiplier = 2.0, thumbSizeMultiplier = 1.5）：
+        // 两端 6*s 方块 + 三段断轨（4*s 实段 / 4*s 缺口 / 中段 / 4*s 缺口 / 4*s 实段，粗 2*s）
+        // + 6*s 填充条 + 12*s×24*s 指针（止于右侧断轨缺口内侧）+ 36*s 垂直居中热区
+        let sw = (ctx.panel_w * 0.36)
+            .clamp(180.0, 360.0)
+            .min((ctx.ctrl_w - 110.0 * s).max(120.0));
         let sx = ctx.ctrl_x;
         let cy = ctrl_top + slider_h * 0.5;
         let norm = ((value - min) / (max - min).max(1e-5)).clamp(0.0, 1.0);
 
-        let cap = 3.5 * s;
+        let cap = 6.0 * s;
         push_solid_rect(cmds, [sx, cy - cap * 0.5, cap, cap], rt.palette.slider_fill);
         push_solid_rect(
             cmds,
@@ -2280,29 +2334,65 @@ fn draw_settings_slider_row(
             rt.palette.slider_fill,
         );
 
-        let tx = sx + cap + 3.0 * s;
-        let tw = (sw - (cap + 3.0 * s) * 2.0).max(20.0);
-        push_solid_rect(
-            cmds,
-            [tx, cy - 0.75 * s, tw, 1.5 * s],
-            rt.palette.brand_purple_track,
-        );
-        let fill_w = tw * norm;
+        let track_left = sx + cap;
+        let track_right = (sx + sw - cap).max(track_left);
+        let seg_len = 4.0 * s;
+        let gap_len = 4.0 * s;
+        let track_h = 2.0 * s;
+        let track_y = cy - track_h * 0.5;
+
+        // 左实段 4*s
+        let left_seg_w = seg_len.min(track_right - track_left).max(0.0);
+        if left_seg_w > 0.1 {
+            push_solid_rect(
+                cmds,
+                [track_left, track_y, left_seg_w, track_h],
+                rt.palette.brand_purple_track,
+            );
+        }
+        // 右实段 4*s
+        let right_seg_x = (track_right - seg_len).max(track_left);
+        let right_seg_w = (track_right - right_seg_x).max(0.0);
+        if right_seg_w > 0.1 {
+            push_solid_rect(
+                cmds,
+                [right_seg_x, track_y, right_seg_w, track_h],
+                rt.palette.brand_purple_track,
+            );
+        }
+        // 中段（位于左右 4*s 实段 + 4*s 缺口之间）
+        let mid_left = track_left + seg_len + gap_len;
+        let right_breakpoint_x = (track_right - seg_len - gap_len).max(track_left);
+        let mid_w = (right_breakpoint_x - mid_left).max(0.0);
+        if mid_w > 0.1 {
+            push_solid_rect(
+                cmds,
+                [mid_left, track_y, mid_w, track_h],
+                rt.palette.brand_purple_track,
+            );
+        }
+
+        // 指针 12*s × 24*s，行程止于右侧断轨缺口内侧 right_breakpoint_x - thumb_w
+        let thumb_w = 12.0 * s;
+        let thumb_h = 24.0 * s;
+        let max_thumb_left = (right_breakpoint_x - thumb_w).max(track_left);
+        let thumb_travel = (max_thumb_left - track_left).max(0.0);
+        let thumb_left = track_left + thumb_travel * norm;
+
+        // 填充条高 6*s，宽 (thumb_left - track_left).max(0.0)
+        let fill_w = (thumb_left - track_left).max(0.0);
         if fill_w > 0.5 {
             push_solid_rect(
                 cmds,
-                [tx, cy - 2.0 * s, fill_w, 4.0 * s],
+                [track_left, cy - 3.0 * s, fill_w, 6.0 * s],
                 rt.palette.slider_fill,
             );
         }
 
-        let thumb_w = 8.0 * s;
-        let thumb_h = 16.0 * s;
-        let thumb_cx = tx + tw * norm;
         let thumb_tex = rt.resolve_tex("gui/bar_button.png");
         push_pixel_image(
             cmds,
-            [thumb_cx - thumb_w * 0.5, cy - thumb_h * 0.5, thumb_w, thumb_h],
+            [thumb_left, cy - thumb_h * 0.5, thumb_w, thumb_h],
             thumb_tex,
             1.0,
         );
@@ -2318,17 +2408,14 @@ fn draw_settings_slider_row(
             &mut rt.text,
             value_label,
             val_rect,
-            &ctx.settings_font,
-            20.0 * ts,
+            &ctx.menu_font,
+            18.0 * ts,
             400,
             1.0,
-            0.6,
+            0.0,
             "left",
-            with_alpha(rt.palette.menu_text, 0.94),
-            &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.60), 9.0, 0.0),
-            ],
+            with_alpha(rt.palette.menu_text, 0.92),
+            &[TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0)],
             true,
             true,
             rt.pixel_scale,
@@ -2336,13 +2423,20 @@ fn draw_settings_slider_row(
         );
 
         if ctx.interactive {
+            let hit_h = 36.0 * s;
+            let hit_y = cy - hit_h * 0.5;
             rt.hit_regions.push(PixelHitRegion {
                 id: format!("set_slider_{key}"),
-                rect: [sx - 6.0 * s, ctrl_top, sw + 12.0 * s, slider_h],
+                rect: [sx, hit_y, sw, hit_h],
                 clip: Some(ctx.vp_rect),
                 action: HitAction::SettingsSlider {
                     key: key.to_string(),
-                    track_rect: [tx, ctrl_top, tw, slider_h],
+                    track_rect: [
+                        track_left + thumb_w * 0.5,
+                        hit_y,
+                        thumb_travel.max(1.0),
+                        hit_h,
+                    ],
                     min,
                     max,
                     steps,
@@ -2355,7 +2449,7 @@ fn draw_settings_slider_row(
         }
     }
 
-    y + row_h + if ctx.stacked { 26.0 * s } else { 22.0 * s }
+    y + row_h + if ctx.stacked { 22.0 * s } else { 18.0 * s }
 }
 
 fn draw_typewriter_preview_row(
@@ -2367,10 +2461,10 @@ fn draw_typewriter_preview_row(
     let s = ctx.ui_scale;
     let ts = ctx.text_scale;
     let label_font = 28.8 * ts;
-    let preview_font = 28.8 * ts;
-    let line_h = preview_font * 1.42;
-    // 双行固定占位防抖动
-    let preview_box_h = line_h * 2.0 + 8.0 * s;
+    let preview_font = 32.8 * ts;
+    let line_h = preview_font * 1.18;
+    // 双行固定占位防抖动（最多 2 行裁剪）
+    let preview_box_h = line_h * 2.0;
 
     let label_x = ctx.content_x + ctx.label_indent;
     let label_w = if ctx.stacked {
@@ -2384,6 +2478,7 @@ fn draw_typewriter_preview_row(
     } else {
         preview_box_h
     };
+    let label_box_h = if ctx.stacked { 38.0 * ts } else { row_h };
 
     let visible =
         y + row_h >= ctx.vp_rect[1] - 40.0 && y <= ctx.vp_rect[1] + ctx.vp_rect[3] + 40.0;
@@ -2392,17 +2487,17 @@ fn draw_typewriter_preview_row(
             cmds,
             &mut rt.text,
             ui_text(UiTextKey::TypewriterPreviewTitle, ctx.lang),
-            [label_x, y, label_w, 38.0 * ts],
+            [label_x, y, label_w, label_box_h],
             &ctx.settings_font,
             label_font,
             400,
             1.1,
             1.2,
             "left",
-            with_alpha(rt.palette.menu_text, 0.78),
+            with_alpha(rt.palette.menu_text, 0.74),
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.92), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.58), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             true,
             true,
@@ -2420,30 +2515,37 @@ fn draw_typewriter_preview_row(
             .take(rt.menu_space.typewriter_preview_chars)
             .collect();
 
+        cmds.push(UiDrawCommand::PushClip([
+            ctx.ctrl_x - 8.0 * s,
+            ctrl_top - 4.0 * s,
+            ctx.ctrl_w + 16.0 * s,
+            preview_box_h + 4.0 * s,
+        ]));
         push_pixel_text_styled(
             cmds,
             &mut rt.text,
             &shown,
-            [ctx.ctrl_x, ctrl_top + 2.0 * s, ctx.ctrl_w, preview_box_h],
+            [ctx.ctrl_x, ctrl_top, ctx.ctrl_w, preview_box_h],
             &ctx.settings_font,
             preview_font,
             400,
-            1.42,
-            0.8,
+            1.18,
+            1.2,
             "left",
             rt.palette.menu_text,
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.60), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             false,
             false,
             rt.pixel_scale,
             Some(ctx.lang.bcp47()),
         );
+        cmds.push(UiDrawCommand::PopClip);
     }
 
-    y + row_h + if ctx.stacked { 26.0 * s } else { 22.0 * s }
+    y + row_h + if ctx.stacked { 22.0 * s } else { 18.0 * s }
 }
 
 fn tick_typewriter_preview(rt: &mut PixelUiRuntime, state: &UiState, lang: UiLang) {
@@ -2514,32 +2616,28 @@ fn draw_log_page(
     rt: &mut PixelUiRuntime,
     state: &UiState,
     body_rect: [f32; 4],
-    panel_rect: [f32; 4],
-    ui_scale: f32,
+    _panel_rect: [f32; 4],
+    _ui_scale: f32,
     menu_scale: f32,
     text_scale: f32,
     lang: UiLang,
     interactive: bool,
     cmds: &mut Vec<UiDrawCommand>,
 ) {
-    let s = ui_scale;
     let ms = menu_scale;
     let log_font = rt.log_font_stack();
-    // 留出 LOG 标题下方舒适间距，并确保滚动条底端与右下 return.png 零碰撞（>=26*s 安全空隙）
     let vp_x = body_rect[0] + 44.0 * ms;
-    let vp_y = (body_rect[1] - 24.0 * ms).max(panel_rect[1] + 150.0 * s);
+    let vp_y = body_rect[1] - 40.0 * ms;
     let vp_w = (body_rect[2] - (44.0 + 120.0) * ms).max(200.0);
-    let vp_bottom = (panel_rect[1] + panel_rect[3] - 118.0 * s).max(vp_y + 120.0);
+    let vp_bottom = ((body_rect[1] + body_rect[3]) - 130.0 * ms).max(vp_y + 120.0);
     let vp_h = (vp_bottom - vp_y).max(120.0);
     let vp_rect = [vp_x, vp_y, vp_w, vp_h];
 
-    let sb_top = vp_y + 10.0 * s;
-    let sb_bottom = (panel_rect[1] + panel_rect[3] - 142.0 * s).min(vp_y + vp_h - 10.0 * s);
     let sb_track = [
-        vp_x + vp_w + 22.0 * ms,
-        sb_top,
-        28.0,
-        (sb_bottom - sb_top).max(40.0),
+        vp_x + vp_w - 8.0 - 19.0,
+        vp_y + 8.0,
+        19.0,
+        (vp_h - 16.0).max(40.0),
     ];
 
     if state.history.is_empty() {
@@ -2570,9 +2668,8 @@ fn draw_log_page(
     let speaker_w = (210.0 * ms).min(vp_w * 0.28);
     let jump_w = 66.0 * ms;
     let jump_h = 30.0 * ms;
-    let col_gap = 12.0 * ms;
     let list_right_pad = 22.0 * ms;
-    let body_w = (vp_w - speaker_w - jump_w - col_gap * 2.0 - list_right_pad).max(100.0);
+    let body_w = (vp_w - speaker_w - jump_w - list_right_pad).max(100.0);
     let entry_gap = 10.0 * ms;
     let entry_vpad = 4.0 * ms;
 
@@ -2587,7 +2684,7 @@ fn draw_log_page(
             font_size,
             400,
             1.45,
-            0.3 * s,
+            0.0,
             rt.pixel_scale,
             Some(lang.bcp47()),
         );
@@ -2620,10 +2717,13 @@ fn draw_log_page(
         let visible = row_y + row_h >= vp_y - 40.0 && row_y <= vp_y + vp_h + 40.0;
         if visible {
             let row_rect = [vp_x, row_y, vp_w - list_right_pad, row_h];
+            let jump_x = vp_x + speaker_w;
+            let body_x = jump_x + jump_w;
+            let body_col_rect = [body_x, row_y, body_w, row_h];
             let is_selected = rt.menu_space.log_selected_index == Some(idx);
             let jump_id = format!("log_jump_{idx}");
             let jump_hovered = rt.hovered_id.as_deref() == Some(jump_id.as_str());
-            let row_hovered = mouse_in_vp && point_in_rect(rt.mouse_pos, row_rect);
+            let row_hovered = mouse_in_vp && point_in_rect(rt.mouse_pos, body_col_rect);
             let active = is_selected || row_hovered || jump_hovered;
 
             // 键盘选中行底色
@@ -2653,8 +2753,8 @@ fn draw_log_page(
                     (rt.palette.menu_text, rt.palette.log_glow_magenta)
                 };
                 let sp_shadows = [
-                    TextShadowSpec::glow(with_alpha(sp_glow, 0.95), 12.0, 0.0),
-                    TextShadowSpec::glow(with_alpha(sp_glow, 0.72), 20.0, 0.0),
+                    TextShadowSpec::glow(sp_glow, 12.0, 0.0),
+                    TextShadowSpec::glow(sp_glow, 22.0, 0.0),
                 ];
                 let sp_label = format!("{sp}:");
                 push_pixel_text_styled(
@@ -2666,7 +2766,7 @@ fn draw_log_page(
                     font_size,
                     400,
                     1.45,
-                    0.3 * s,
+                    0.0,
                     "right",
                     sp_col,
                     &sp_shadows,
@@ -2677,9 +2777,8 @@ fn draw_log_page(
                 );
             }
 
-            // 列 2：跳转图标按钮（gui/jump.png 66×30 * ms，顶偏移 6*ms）
-            let jump_x = vp_x + speaker_w + col_gap;
-            let jump_y = row_y + entry_vpad + 6.0 * ms;
+            // 列 2：跳转图标按钮（gui/jump.png 66×30 * ms，顶偏移 8*ms，与左右列紧邻）
+            let jump_y = row_y + entry_vpad + 8.0 * ms;
             let jump_rect = [jump_x, jump_y, jump_w, jump_h];
             if entry.can_jump {
                 let jump_alpha =
@@ -2707,10 +2806,8 @@ fn draw_log_page(
                 }
             }
 
-            // 列 3：对白正文（常态 0.70 / Hover 或选中 1.0，配深紫投影防融进底图）
-            let body_x = jump_x + jump_w + col_gap;
-            let text_alpha = if active { 1.0 } else { 0.70 };
-            let log_body_shadow_col = [0.36, 0.08, 0.56, if active { 0.88 } else { 0.72 }];
+            // 列 3：对白正文（严格对齐原版：常态 0.50 / Hover 或选中 1.0，无阴影，letter_spacing = 0.0）
+            let text_alpha = if active { 1.0 } else { 0.50 };
             push_pixel_text_styled(
                 cmds,
                 &mut rt.text,
@@ -2720,13 +2817,10 @@ fn draw_log_page(
                 font_size,
                 400,
                 1.45,
-                0.3 * s,
+                0.0,
                 "left",
                 with_alpha(rt.palette.menu_text, text_alpha),
-                &[
-                    TextShadowSpec::glow(log_body_shadow_col, 5.5, 0.0),
-                    TextShadowSpec::drop([0.16, 0.03, 0.28, 0.55], [0.0, 1.0], 2.0),
-                ],
+                &[],
                 false,
                 false,
                 rt.pixel_scale,
@@ -2904,12 +2998,12 @@ fn draw_about_page(
     let inner_w = (col_w - pad_x * 2.0).max(120.0);
     let muted_about_col = with_alpha(rt.palette.menu_text, 0.74);
     let muted_about_shadows = [
-        TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-        TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
+        TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+        TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
     ];
     let body_about_shadows = [
-        TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-        TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
+        TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+        TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
     ];
 
     let project_title = about
@@ -2972,7 +3066,7 @@ fn draw_about_page(
         64.0 * s
     };
 
-    ry = draw_about_role_entry(
+    ry = draw_about_info_entry(
         rt,
         right_x,
         ry,
@@ -2992,7 +3086,7 @@ fn draw_about_page(
         .filter(|v| !v.is_empty())
         .unwrap_or("SakiEngine2")
         .to_string();
-    ry = draw_about_role_entry(
+    ry = draw_about_info_entry(
         rt,
         right_x,
         ry,
@@ -3005,7 +3099,7 @@ fn draw_about_page(
         cmds,
     );
 
-    // 版权行（18px）
+    // 版权行（18px，上方间距 28*s）
     let copyright_text = about
         .copyright
         .as_deref()
@@ -3020,7 +3114,7 @@ fn draw_about_page(
         })
         .map(str::to_string);
     if let Some(copy) = copyright_text {
-        ry += 16.0 * s;
+        ry += 28.0 * s;
         if ry + 28.0 * s >= vp_rect[1] - 40.0 && ry <= vp_rect[1] + vp_rect[3] + 40.0 {
             push_pixel_text_styled(
                 cmds,
@@ -3052,7 +3146,7 @@ fn draw_about_page(
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| ui_text(UiTextKey::AboutFooter, lang))
         .to_string();
-    let footer_y = ly.max(ry) + 28.0 * s;
+    let footer_y = ly.max(ry) + 52.0 * s;
     let footer_h = 34.0 * s;
     if footer_y + footer_h >= vp_rect[1] - 40.0 && footer_y <= vp_rect[1] + vp_rect[3] + 40.0 {
         push_pixel_text_styled(
@@ -3122,8 +3216,8 @@ fn draw_about_section_header(
             "left",
             rt.palette.menu_text,
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.title_glow_section, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.title_glow_section, 0.72), 11.0, 0.0),
+                TextShadowSpec::glow(rt.palette.title_glow_section, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.title_glow_section, 6.0, 0.0),
             ],
             false,
             true,
@@ -3143,8 +3237,8 @@ fn draw_about_section_header(
             "left",
             muted_about_col,
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             false,
             true,
@@ -3169,11 +3263,45 @@ fn draw_about_role_entry(
     lang: UiLang,
     cmds: &mut Vec<UiDrawCommand>,
 ) -> f32 {
+    draw_about_labeled_entry(rt, x, y, col_w, role, name, 6.0 * s, 24.0 * s, vp_rect, s, lang, cmds)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_about_info_entry(
+    rt: &mut PixelUiRuntime,
+    x: f32,
+    y: f32,
+    col_w: f32,
+    label: &str,
+    value: &str,
+    vp_rect: [f32; 4],
+    s: f32,
+    lang: UiLang,
+    cmds: &mut Vec<UiDrawCommand>,
+) -> f32 {
+    draw_about_labeled_entry(rt, x, y, col_w, label, value, 4.0 * s, 20.0 * s, vp_rect, s, lang, cmds)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_about_labeled_entry(
+    rt: &mut PixelUiRuntime,
+    x: f32,
+    y: f32,
+    col_w: f32,
+    role: &str,
+    name: &str,
+    label_gap: f32,
+    bottom_gap: f32,
+    vp_rect: [f32; 4],
+    s: f32,
+    lang: UiLang,
+    cmds: &mut Vec<UiDrawCommand>,
+) -> f32 {
     let pad_x = 32.0 * s;
     let inner_w = (col_w - pad_x * 2.0).max(120.0);
     let role_h = 34.0 * s;
     let name_h = 40.0 * s;
-    let block_h = role_h + 6.0 * s + name_h + 24.0 * s;
+    let block_h = role_h + label_gap + name_h + bottom_gap;
     let muted_about_col = with_alpha(rt.palette.menu_text, 0.74);
     let settings_font = rt.settings_body_font_stack(lang);
 
@@ -3191,8 +3319,8 @@ fn draw_about_role_entry(
             "left",
             muted_about_col,
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             false,
             true,
@@ -3203,7 +3331,7 @@ fn draw_about_role_entry(
             cmds,
             &mut rt.text,
             name,
-            [x + pad_x, y + role_h + 6.0 * s, inner_w, name_h],
+            [x + pad_x, y + role_h + label_gap, inner_w, name_h],
             &settings_font,
             32.8 * s,
             400,
@@ -3212,8 +3340,8 @@ fn draw_about_role_entry(
             "left",
             rt.palette.menu_text,
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             false,
             true,
@@ -3262,8 +3390,8 @@ fn draw_about_developer_easter_egg(
             "left",
             muted_about_col,
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             false,
             true,
@@ -3279,50 +3407,12 @@ fn draw_about_developer_easter_egg(
             target_name.to_string()
         };
 
-        let jitter_x = if glitching {
-            let f = rt.menu_space.about_glitch_frame as f32;
-            (f * 7.3).sin() * 4.5 * s
-        } else {
-            0.0
-        };
-        let jitter_y = if glitching {
-            let f = rt.menu_space.about_glitch_frame as f32;
-            (f * 11.1).cos() * 1.8 * s
-        } else {
-            0.0
-        };
-
-        let text_col = if glitching && rt.menu_space.about_glitch_frame % 2 == 1 {
-            rt.palette.neon_magenta_top
-        } else {
-            rt.palette.menu_text
-        };
-        let shadows = if glitching {
-            vec![
-                TextShadowSpec::drop(
-                    with_alpha(rt.palette.neon_magenta_top, 0.9),
-                    [-3.0 * s, 0.0],
-                    4.0 * s,
-                ),
-                TextShadowSpec::drop(
-                    with_alpha(rt.palette.title_glow_blue, 0.9),
-                    [3.0 * s, 0.0],
-                    4.0 * s,
-                ),
-            ]
-        } else {
-            vec![
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
-            ]
-        };
-
-        let name_rect = [
-            x + pad_x + jitter_x,
-            y + role_h + 6.0 * s + jitter_y,
-            inner_w,
-            name_h,
+        let shadows = [
+            TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+            TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
         ];
+
+        let name_rect = [x + pad_x, y + role_h + 6.0 * s, inner_w, name_h];
         let metrics = push_pixel_text_styled(
             cmds,
             &mut rt.text,
@@ -3334,7 +3424,7 @@ fn draw_about_developer_easter_egg(
             1.1,
             1.2,
             "left",
-            text_col,
+            rt.palette.menu_text,
             &shadows,
             false,
             true,
@@ -3426,8 +3516,8 @@ fn draw_about_credit_chips(
             "left",
             muted_about_col,
             &[
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.95), 6.0, 0.0),
-                TextShadowSpec::glow(with_alpha(rt.palette.menu_glow_default, 0.65), 9.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
             ],
             false,
             true,
@@ -3450,16 +3540,8 @@ fn draw_about_credit_chips(
                 "left",
                 rt.palette.menu_text,
                 &[
-                    TextShadowSpec::glow(
-                        with_alpha(rt.palette.menu_glow_default, 0.95),
-                        6.0,
-                        0.0,
-                    ),
-                    TextShadowSpec::glow(
-                        with_alpha(rt.palette.menu_glow_default, 0.65),
-                        9.0,
-                        0.0,
-                    ),
+                    TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
+                    TextShadowSpec::glow(rt.palette.menu_glow_default, 6.0, 0.0),
                 ],
                 false,
                 true,
@@ -3497,7 +3579,6 @@ fn handle_about_developer_click(rt: &mut PixelUiRuntime) {
         rt.menu_space.about_click_times.clear();
         rt.menu_space.about_glitch_timer = ABOUT_GLITCH_TOTAL_SECS;
         rt.menu_space.about_glitch_frame = 0;
-        rt.push_sound(sfx::ADJUST);
         rt.push_vm_cmd(UiCommand::SetExtendedSetting {
             key: "developer_alias_stage".into(),
             value: "next".into(),
@@ -3620,6 +3701,40 @@ fn compute_slider_value(drag: &PixelSliderDrag, mouse_x: f32) -> f32 {
     drag.min + (drag.max - drag.min) * stepped
 }
 
+pub(crate) fn quantize_slider_value(key: &str, value: f32, steps: u32) -> f32 {
+    match key {
+        "crt_level" | "crt_animated_level" => value.round().clamp(0.0, 10.0),
+        "music_volume" | "sound_volume" | "master_volume" => {
+            let divs = if steps == 20 { 20.0 } else { 100.0 };
+            (value.clamp(0.0, 1.0) * divs).round() / divs
+        }
+        "text_cps" => ((value / 5.0).round() * 5.0).clamp(10.0, 200.0),
+        "dialog_opacity" => (value.clamp(0.0, 1.0) * 100.0).round() / 100.0,
+        "auto_forward_time" => value.round().clamp(1.0, 30.0),
+        _ => value,
+    }
+}
+
+/// 计算分页条 `< A Q 1..9 >` 条目的 `(前景色透明度, 阴影透明度)`。
+/// 禁用态对齐原版 `(0.35, 0.35)`；常态 `(0.50, 1.0)`；选中/悬停 `(1.0, 1.0)`。
+pub(crate) fn pagination_item_alphas(enabled: bool, ht: f32) -> (f32, f32) {
+    if !enabled {
+        (0.35, 0.35)
+    } else {
+        ((0.50 + 0.50 * ht).clamp(0.0, 1.0), 1.0)
+    }
+}
+
+/// 计算存档卡片顶部日期时间戳的前景透明度与单层柔和黑影参数（常态 0.50、悬停 1.0）。
+pub(crate) fn save_slot_date_style(ht: f32) -> (f32, TextShadowSpec) {
+    let text_alpha = (0.5 + 0.5 * ht).clamp(0.0, 1.0);
+    let shadow_alpha = ((0xAA as f32 / 255.0) * text_alpha).clamp(0.0, 1.0);
+    (
+        text_alpha,
+        TextShadowSpec::glow([0.0, 0.0, 0.0, shadow_alpha], 4.0, 0.0),
+    )
+}
+
 fn apply_settings_slider(rt: &mut PixelUiRuntime, key: &str, value: f32) {
     match key {
         "dialog_opacity" => {
@@ -3686,6 +3801,9 @@ fn apply_scrollbar_delta(rt: &mut PixelUiRuntime, id: &str, delta: f32, max_scro
 }
 
 fn apply_scrollbar_pointer(rt: &mut PixelUiRuntime, drag: &PixelScrollbarDrag, mouse_y: f32) {
+    if drag.track_rect[3] <= drag.thumb_h + 1e-3 {
+        return;
+    }
     let travel = (drag.track_rect[3] - drag.thumb_h).max(1.0);
     let raw = ((mouse_y - (drag.track_rect[1] + drag.thumb_h * 0.5)) / travel).clamp(0.0, 1.0);
     let frac = if drag.reverse { 1.0 - raw } else { raw };
@@ -3788,23 +3906,6 @@ pub(crate) fn apply_window_resize(
         PIXEL_LOGICAL_W,
         PIXEL_LOGICAL_H,
     )
-}
-
-fn cover_uv_for_16x9(dst_w: f32, dst_h: f32) -> [f32; 4] {
-    if dst_w <= 1.0 || dst_h <= 1.0 {
-        return [0.0, 0.0, 1.0, 1.0];
-    }
-    let src_aspect = 16.0 / 9.0;
-    let dst_aspect = dst_w / dst_h;
-    if dst_aspect < src_aspect {
-        let frac = (dst_aspect / src_aspect).clamp(0.05, 1.0);
-        let pad = (1.0 - frac) * 0.5;
-        [pad, 0.0, 1.0 - pad, 1.0]
-    } else {
-        let frac = (src_aspect / dst_aspect).clamp(0.05, 1.0);
-        let pad = (1.0 - frac) * 0.5;
-        [0.0, pad, 1.0, 1.0 - pad]
-    }
 }
 
 fn current_save_page_tab(state: &UiState) -> String {
@@ -3959,6 +4060,8 @@ mod tests {
         state.extended = Some(ext);
 
         // 拖拽测试：拖出左上角被钳制到 [0, top_inset]
+        rt.menu_space.active_tab = Some(MenuSpaceTab::Load);
+        rt.mouse_down = true;
         rt.menu_space.window_rect = [348.0, 81.0, 1224.0, 918.0];
         rt.mouse_pos = [500.0, 100.0];
         assert!(handle_menu_space_action(
@@ -3966,7 +4069,7 @@ mod tests {
             &state,
             &HitAction::MenuWindowDrag
         ));
-        assert!(handle_menu_space_pointer_move(&mut rt, [-200.0, -50.0]));
+        assert!(handle_menu_space_pointer_move(&mut rt, [-200.0, -50.0], &state));
         assert_eq!(rt.menu_space.window_rect[0], 0.0);
         assert_eq!(rt.menu_space.window_rect[1], 0.0);
         assert!(handle_menu_space_pointer_up(&mut rt));
@@ -4111,6 +4214,8 @@ mod tests {
             .contains(&PixelHostAction::SetWindowsFileLog(true)));
 
         // 像素滑块点击与拖拽
+        rt.menu_space.active_tab = Some(MenuSpaceTab::Settings);
+        rt.mouse_down = true;
         rt.mouse_pos = [580.0, 300.0];
         assert!(handle_menu_space_action(
             &mut rt,
@@ -4127,7 +4232,7 @@ mod tests {
             key: "crt_level".into(),
             value: "5".into(),
         }));
-        assert!(handle_menu_space_pointer_move(&mut rt, [760.0, 300.0]));
+        assert!(handle_menu_space_pointer_move(&mut rt, [760.0, 300.0], &state));
         assert!(rt.pending_vm_commands.contains(&UiCommand::SetExtendedSetting {
             key: "crt_level".into(),
             value: "10".into(),

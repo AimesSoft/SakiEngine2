@@ -64,6 +64,7 @@ pub struct NativeUiRuntime {
     pressed_uid: Option<String>,
     dragging_slider: Option<(String, String, [f32; 4])>, // (uid, model, rect)
     last_slider_ratio: f32,
+    last_slider_cmd_ratio: f32,
     open_dropdown: Option<OpenDropdown>,
     pending_sounds: Vec<UiSoundKind>,
     last_hover_sound_clock: Option<f32>,

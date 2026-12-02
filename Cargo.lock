@@ -3932,7 +3932,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saki_app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3952,7 +3952,7 @@ dependencies = [
 
 [[package]]
 name = "saki_assets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "saki_audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "saki_cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "image",
@@ -3997,7 +3997,7 @@ dependencies = [
 
 [[package]]
 name = "saki_code_editor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ropey",
@@ -4009,7 +4009,7 @@ dependencies = [
 
 [[package]]
 name = "saki_devtools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4022,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "saki_launcher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4044,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "saki_legacy_save"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "serde",
@@ -4055,7 +4055,7 @@ dependencies = [
 
 [[package]]
 name = "saki_renderer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "saki_runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "saki_app",
@@ -4090,7 +4090,7 @@ dependencies = [
 
 [[package]]
 name = "saki_scene"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "saki_assets",
@@ -4101,7 +4101,7 @@ dependencies = [
 
 [[package]]
 name = "saki_script"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "hex",
@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "saki_steam"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -4122,7 +4122,7 @@ dependencies = [
 
 [[package]]
 name = "saki_ui_compiler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4141,7 +4141,7 @@ dependencies = [
 
 [[package]]
 name = "saki_ui_native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "fontique",
@@ -4162,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "saki_video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -4172,7 +4172,7 @@ dependencies = [
 
 [[package]]
 name = "saki_vm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4192,7 +4192,7 @@ dependencies = [
 
 [[package]]
 name = "saki_web_packer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -4210,7 +4210,7 @@ dependencies = [
 
 [[package]]
 name = "saki_web_runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

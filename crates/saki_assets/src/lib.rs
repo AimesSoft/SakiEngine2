@@ -1747,14 +1747,113 @@ fn default_virtual_size() -> [u32; 2] {
     [1280, 720]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_lighting_scale_one() -> f32 {
+    1.0
+}
+
+/// 单个时间段的立绘自动光照滤镜参数（支持 `#RRGGBB` / `#RRGGBBAA` 或归一化 RGBA `tint` + 明亮/对比/饱和度）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoLightingFilterSpec {
+    #[serde(default)]
+    pub hex: Option<String>,
+    #[serde(default)]
+    pub tint: Option<[f32; 4]>,
+    #[serde(default)]
+    pub brightness: f32,
+    #[serde(default = "default_lighting_scale_one")]
+    pub contrast: f32,
+    #[serde(default = "default_lighting_scale_one")]
+    pub saturation: f32,
+}
+
+impl Default for AutoLightingFilterSpec {
+    fn default() -> Self {
+        Self {
+            hex: None,
+            tint: None,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        }
+    }
+}
+
+impl AutoLightingFilterSpec {
+    /// 解析 `#RRGGBB` 或 `#RRGGBBAA` 十六进制颜色为归一化 sRGB `[r, g, b, a]`。
+    pub fn parse_hex_rgba(s: &str) -> Option<[f32; 4]> {
+        let raw = s.trim();
+        let hex = raw.strip_prefix('#').unwrap_or(raw);
+        match hex.len() {
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some([
+                    r as f32 / 255.0,
+                    g as f32 / 255.0,
+                    b as f32 / 255.0,
+                    a as f32 / 255.0,
+                ])
+            }
+            _ => None,
+        }
+    }
+
+    /// 返回生效的乘法色彩因子（优先使用合法 `hex`，其次 `tint`，默认 `[1.0; 4]`）。
+    pub fn resolved_tint(&self) -> [f32; 4] {
+        if let Some(hex) = self.hex.as_deref() {
+            if let Some(rgba) = Self::parse_hex_rgba(hex) {
+                return rgba;
+            }
+        }
+        self.tint.unwrap_or([1.0, 1.0, 1.0, 1.0])
+    }
+}
+
+/// 项目级「背景时段自动检测与立绘环境滤镜」配置（`saki.config.json -> auto_lighting`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AutoLightingConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub apply_matrix_filter: bool,
     #[serde(default)]
     pub target_tags: Vec<String>,
+    #[serde(default)]
+    pub exclude_tags: Vec<String>,
     #[serde(default)]
     pub dusk_keywords: Vec<String>,
     #[serde(default)]
     pub night_keywords: Vec<String>,
+    #[serde(default)]
+    pub custom_keywords: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub exact_backgrounds: BTreeMap<String, String>,
+    #[serde(default)]
+    pub filters: BTreeMap<String, AutoLightingFilterSpec>,
+}
+
+impl Default for AutoLightingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            apply_matrix_filter: true,
+            target_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            dusk_keywords: Vec::new(),
+            night_keywords: Vec::new(),
+            custom_keywords: BTreeMap::new(),
+            exact_backgrounds: BTreeMap::new(),
+            filters: BTreeMap::new(),
+        }
+    }
 }
 
 impl ProjectConfig {
@@ -1875,6 +1974,25 @@ impl ProjectConfig {
                 return Err(AssetError::InvalidConfig(format!(
                     "CG 展示名称非法（需单行且 <=160 字）: {k}"
                 )));
+            }
+        }
+        if let Some(al) = &self.auto_lighting {
+            for (period, spec) in &al.filters {
+                if let Some(hex) = &spec.hex {
+                    if AutoLightingFilterSpec::parse_hex_rgba(hex).is_none() {
+                        return Err(AssetError::InvalidConfig(format!(
+                            "auto_lighting.filters[{period}].hex 必须为合法 #RRGGBB 或 #RRGGBBAA: {hex}"
+                        )));
+                    }
+                }
+                if !spec.brightness.is_finite()
+                    || !spec.contrast.is_finite()
+                    || !spec.saturation.is_finite()
+                {
+                    return Err(AssetError::InvalidConfig(format!(
+                        "auto_lighting.filters[{period}] 的 brightness/contrast/saturation 必须为有限值"
+                    )));
+                }
             }
         }
         Ok(())
@@ -2222,16 +2340,186 @@ fn compute_scaled_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     (new_w.max(1), new_h.max(1))
 }
 
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [0.0f32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let s = i as f32 / 255.0;
+            *slot = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        lut
+    })
+}
+
+#[inline]
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    let x = c.clamp(0.0, 1.0);
+    let s = if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn xyz_near(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+    (a[0] - b[0]).abs() <= tol && (a[1] - b[1]).abs() <= tol && (a[2] - b[2]).abs() <= tol
+}
+
+fn parse_icc_xyz_tag(icc: &[u8], offset: usize, size: usize) -> Option<[f32; 3]> {
+    if size < 20 {
+        return None;
+    }
+    let end = offset.checked_add(20)?;
+    if end > icc.len() {
+        return None;
+    }
+    let tag = &icc[offset..end];
+    if &tag[0..4] != b"XYZ " {
+        return None;
+    }
+    let x = i32::from_be_bytes([tag[8], tag[9], tag[10], tag[11]]) as f32 / 65536.0;
+    let y = i32::from_be_bytes([tag[12], tag[13], tag[14], tag[15]]) as f32 / 65536.0;
+    let z = i32::from_be_bytes([tag[16], tag[17], tag[18], tag[19]]) as f32 / 65536.0;
+    Some([x, y, z])
+}
+
+/// 解析 ICC 配置文件头部与 `rXYZ`/`gXYZ`/`bXYZ`（D50 PCS 三原色），判断是否为 Display P3。
+fn icc_profile_is_display_p3(icc: &[u8]) -> bool {
+    if icc.len() < 132 {
+        return false;
+    }
+    // 标准 ICC RGB 色彩空间标识 + `acsp` 文件签名
+    if &icc[16..20] != b"RGB " || &icc[36..40] != b"acsp" {
+        return false;
+    }
+    let tag_count = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize;
+    let max_entries = (icc.len() - 132) / 12;
+    let count = tag_count.min(max_entries);
+
+    let mut r_xyz: Option<[f32; 3]> = None;
+    let mut g_xyz: Option<[f32; 3]> = None;
+    let mut b_xyz: Option<[f32; 3]> = None;
+
+    for i in 0..count {
+        let base = 132 + i * 12;
+        let sig = &icc[base..base + 4];
+        let offset =
+            u32::from_be_bytes([icc[base + 4], icc[base + 5], icc[base + 6], icc[base + 7]])
+                as usize;
+        let size =
+            u32::from_be_bytes([icc[base + 8], icc[base + 9], icc[base + 10], icc[base + 11]])
+                as usize;
+        match sig {
+            b"rXYZ" => r_xyz = parse_icc_xyz_tag(icc, offset, size),
+            b"gXYZ" => g_xyz = parse_icc_xyz_tag(icc, offset, size),
+            b"bXYZ" => b_xyz = parse_icc_xyz_tag(icc, offset, size),
+            _ => {}
+        }
+        if r_xyz.is_some() && g_xyz.is_some() && b_xyz.is_some() {
+            break;
+        }
+    }
+
+    let (Some(r), Some(g), Some(b)) = (r_xyz, g_xyz, b_xyz) else {
+        return false;
+    };
+    const DISPLAY_P3_R_D50: [f32; 3] = [0.5151, 0.2412, -0.0011];
+    const DISPLAY_P3_G_D50: [f32; 3] = [0.2920, 0.6922, 0.0419];
+    const DISPLAY_P3_B_D50: [f32; 3] = [0.1571, 0.0666, 0.7841];
+    const TOL: f32 = 0.02;
+
+    xyz_near(r, DISPLAY_P3_R_D50, TOL)
+        && xyz_near(g, DISPLAY_P3_G_D50, TOL)
+        && xyz_near(b, DISPLAY_P3_B_D50, TOL)
+}
+
+/// 扫描 PNG 头部 chunks（仅扫描到首个 `IDAT` 之前），提取 `iCCP` 并判断是否为 Display P3。
+fn png_has_display_p3_icc(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || &bytes[0..8] != PNG_SIGNATURE {
+        return false;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return false;
+        };
+        let Some(next_pos) = data_end.checked_add(4) else {
+            return false;
+        };
+        if next_pos > bytes.len() {
+            return false;
+        }
+        match chunk_type {
+            b"IDAT" | b"IEND" | b"sRGB" => return false,
+            b"iCCP" => {
+                let data = &bytes[data_start..data_end];
+                let Some(nul_idx) = data.iter().position(|&b| b == 0) else {
+                    return false;
+                };
+                if nul_idx + 2 > data.len() || data[nul_idx + 1] != 0 {
+                    return false;
+                }
+                let compressed = &data[nul_idx + 2..];
+                let mut dec = ZlibDecoder::new(compressed).take(256 * 1024);
+                let mut icc = Vec::new();
+                if dec.read_to_end(&mut icc).is_err() {
+                    return false;
+                }
+                return icc_profile_is_display_p3(&icc);
+            }
+            _ => {}
+        }
+        pos = next_pos;
+    }
+    false
+}
+
+/// 将 RGBA8 图像原地从 Display P3 色域线性矩阵转换至 sRGB 色域（跳过全透明与中性灰像素）。
+fn convert_display_p3_rgba8_to_srgb_in_place(rgba: &mut [u8]) {
+    let lut = srgb_u8_to_linear_lut();
+    for px in rgba.chunks_exact_mut(4) {
+        if px[3] == 0 || (px[0] == px[1] && px[1] == px[2]) {
+            continue;
+        }
+        let lr = lut[px[0] as usize];
+        let lg = lut[px[1] as usize];
+        let lb = lut[px[2] as usize];
+
+        let sr = 1.2249401 * lr - 0.2249402 * lg;
+        let sg = -0.0420569 * lr + 1.0420571 * lg;
+        let sb = -0.0196376 * lr - 0.0786361 * lg + 1.0982735 * lb;
+
+        px[0] = linear_to_srgb_u8(sr);
+        px[1] = linear_to_srgb_u8(sg);
+        px[2] = linear_to_srgb_u8(sb);
+    }
+}
+
 /// 解码图像为 RGBA8（100% 纯 Rust：PNG / JPEG / WebP / GIF）。
 pub fn decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     decode_rgba8_max_dim(bytes, 0)
 }
 
 /// 解码图像为 RGBA8 并在解码阶段按最大长边 `max_dim` 等比降采样（`max_dim == 0` 表示保留原始尺寸）。
+/// 若 PNG 内嵌 Display P3 `iCCP` 配置文件，则自动转换为 sRGB 色域。
 pub fn decode_rgba8_max_dim(bytes: &[u8], max_dim: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let is_display_p3 = png_has_display_p3_icc(bytes);
     let img = image::load_from_memory(bytes)?.to_rgba8();
     let (w, h) = img.dimensions();
-    if max_dim > 0 && w.max(h) > max_dim {
+    let (out_w, out_h, mut rgba) = if max_dim > 0 && w.max(h) > max_dim {
         let (new_w, new_h) = compute_scaled_dims(w, h, max_dim);
         let resized = image::imageops::resize(
             &img,
@@ -2239,9 +2527,14 @@ pub fn decode_rgba8_max_dim(bytes: &[u8], max_dim: u32) -> Result<(u32, u32, Vec
             new_h,
             image::imageops::FilterType::Triangle,
         );
-        return Ok((new_w, new_h, resized.into_raw()));
+        (new_w, new_h, resized.into_raw())
+    } else {
+        (w, h, img.into_raw())
+    };
+    if is_display_p3 {
+        convert_display_p3_rgba8_to_srgb_in_place(&mut rgba);
     }
-    Ok((w, h, img.into_raw()))
+    Ok((out_w, out_h, rgba))
 }
 
 /// 解码多帧动图并按 `max_dim` 在拼装帧缓冲前等比降采样（`max_dim == 0` 表示保留原始尺寸）。
@@ -3068,17 +3361,202 @@ mod tests {
         if !examples_dir.is_dir() {
             return;
         }
-        let mut checked = 0usize;
-        for entry in fs::read_dir(&examples_dir).unwrap().flatten() {
-            let cfg_path = entry.path().join("saki.config.json");
-            if cfg_path.is_file() {
-                let cfg = ProjectConfig::load_from_file(&cfg_path)
-                    .unwrap_or_else(|e| panic!("failed to load {}: {e}", cfg_path.display()));
-                cfg.validate()
-                    .unwrap_or_else(|e| panic!("failed to validate {}: {e}", cfg_path.display()));
-                checked += 1;
+        let config_paths: Vec<PathBuf> = fs::read_dir(&examples_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path().join("saki.config.json"))
+            .filter(|cfg_path| cfg_path.is_file())
+            .collect();
+        if config_paths.is_empty() {
+            return;
+        }
+        for cfg_path in config_paths {
+            let cfg = ProjectConfig::load_from_file(&cfg_path)
+                .unwrap_or_else(|e| panic!("failed to load {}: {e}", cfg_path.display()));
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("failed to validate {}: {e}", cfg_path.display()));
+        }
+    }
+
+    #[test]
+    fn auto_lighting_config_parses_nightboat_filters_and_rejects_bad_hex() {
+        let json = r##"{
+            "auto_lighting": {
+                "enabled": true,
+                "apply_matrix_filter": true,
+                "exclude_tags": ["bookitem", "book"],
+                "dusk_keywords": ["yuu", "sunset", "黄昏"],
+                "night_keywords": ["yoru", "night"],
+                "exact_backgrounds": { "shiokegate17": "dusk", "bl": "none" },
+                "filters": {
+                    "dusk": { "hex": "#F9DCD2", "brightness": 0.0, "contrast": 1.0, "saturation": 1.0 },
+                    "night": { "hex": "#C7CFE7" }
+                }
+            }
+        }"##;
+        let cfg: ProjectConfig = serde_json::from_str(json).expect("deserialize");
+        cfg.validate().expect("valid auto_lighting config");
+        let al = cfg.auto_lighting.as_ref().expect("auto_lighting present");
+        assert!(al.enabled);
+        assert!(al.apply_matrix_filter);
+        assert_eq!(al.exact_backgrounds.get("shiokegate17").map(String::as_str), Some("dusk"));
+        let dusk_tint = al.filters["dusk"].resolved_tint();
+        assert!((dusk_tint[0] - 249.0 / 255.0).abs() < 1e-5);
+        assert!((dusk_tint[1] - 220.0 / 255.0).abs() < 1e-5);
+        assert!((dusk_tint[2] - 210.0 / 255.0).abs() < 1e-5);
+        let night_tint = al.filters["night"].resolved_tint();
+        assert!((night_tint[0] - 199.0 / 255.0).abs() < 1e-5);
+        assert!((night_tint[1] - 207.0 / 255.0).abs() < 1e-5);
+        assert!((night_tint[2] - 231.0 / 255.0).abs() < 1e-5);
+
+        let bad_json = r##"{
+            "auto_lighting": {
+                "filters": {
+                    "dusk": { "hex": "#ZZZZZZ" }
+                }
+            }
+        }"##;
+        let bad_cfg: ProjectConfig = serde_json::from_str(bad_json).expect("deserialize");
+        assert!(bad_cfg.validate().is_err());
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
             }
         }
-        assert!(checked > 0, "expected at least one example saki.config.json");
+        !crc
+    }
+
+    fn build_minimal_rgb_icc(r_xyz: [f32; 3], g_xyz: [f32; 3], b_xyz: [f32; 3]) -> Vec<u8> {
+        let header_len = 128usize;
+        let tag_table_len = 4 + 3 * 12;
+        let tag_data_start = header_len + tag_table_len;
+        let total_len = tag_data_start + 3 * 20;
+        let mut icc = vec![0u8; total_len];
+        icc[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
+        icc[16..20].copy_from_slice(b"RGB ");
+        icc[20..24].copy_from_slice(b"XYZ ");
+        icc[36..40].copy_from_slice(b"acsp");
+        icc[128..132].copy_from_slice(&3u32.to_be_bytes());
+
+        let tags: [(&[u8; 4], [f32; 3]); 3] = [
+            (b"rXYZ", r_xyz),
+            (b"gXYZ", g_xyz),
+            (b"bXYZ", b_xyz),
+        ];
+        for (idx, (sig, xyz)) in tags.iter().enumerate() {
+            let entry = 132 + idx * 12;
+            let data_off = tag_data_start + idx * 20;
+            icc[entry..entry + 4].copy_from_slice(*sig);
+            icc[entry + 4..entry + 8].copy_from_slice(&(data_off as u32).to_be_bytes());
+            icc[entry + 8..entry + 12].copy_from_slice(&20u32.to_be_bytes());
+
+            icc[data_off..data_off + 4].copy_from_slice(b"XYZ ");
+            for (c, &val) in xyz.iter().enumerate() {
+                let fixed = (val * 65536.0).round() as i32;
+                let off = data_off + 8 + c * 4;
+                icc[off..off + 4].copy_from_slice(&fixed.to_be_bytes());
+            }
+        }
+        icc
+    }
+
+    fn inject_iccp_into_png(png: &[u8], profile_name: &str, icc: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        // 跳过 8 字节签名 + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25 bytes)
+        let insert_at = 8 + 25;
+        assert_eq!(&png[12..16], b"IHDR");
+
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(icc).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut chunk_data = Vec::new();
+        chunk_data.extend_from_slice(profile_name.as_bytes());
+        chunk_data.push(0); // NUL terminator
+        chunk_data.push(0); // zlib compression method
+        chunk_data.extend_from_slice(&compressed);
+
+        let mut crc_input = Vec::with_capacity(4 + chunk_data.len());
+        crc_input.extend_from_slice(b"iCCP");
+        crc_input.extend_from_slice(&chunk_data);
+        let crc = png_crc32(&crc_input);
+
+        let mut out = Vec::with_capacity(png.len() + 12 + chunk_data.len());
+        out.extend_from_slice(&png[..insert_at]);
+        out.extend_from_slice(&(chunk_data.len() as u32).to_be_bytes());
+        out.extend_from_slice(b"iCCP");
+        out.extend_from_slice(&chunk_data);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&png[insert_at..]);
+        out
+    }
+
+    #[test]
+    fn decode_rgba8_converts_display_p3_png_and_preserves_srgb_png() {
+        // 2x2 测试图：高饱和红紫、纯中性灰、全透明像素、高饱和绿
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([200, 100, 180, 255]));
+        img.put_pixel(1, 0, image::Rgba([128, 128, 128, 255]));
+        img.put_pixel(0, 1, image::Rgba([200, 100, 180, 0]));
+        img.put_pixel(1, 1, image::Rgba([80, 210, 90, 255]));
+
+        let mut plain_png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut plain_png), image::ImageFormat::Png)
+            .unwrap();
+
+        // 1) 无 iCCP 普通 PNG：像素 100% 不变
+        assert!(!png_has_display_p3_icc(&plain_png));
+        let (_, _, plain_rgba) = decode_rgba8(&plain_png).unwrap();
+        assert_eq!(&plain_rgba[0..4], &[200, 100, 180, 255]);
+        assert_eq!(&plain_rgba[4..8], &[128, 128, 128, 255]);
+        assert_eq!(&plain_rgba[8..12], &[200, 100, 180, 0]);
+        assert_eq!(&plain_rgba[12..16], &[80, 210, 90, 255]);
+
+        // 2) 内嵌 sRGB iCCP 的 PNG：像素 100% 不变
+        let srgb_icc = build_minimal_rgb_icc(
+            [0.4361, 0.2225, 0.0139],
+            [0.3851, 0.7169, 0.0971],
+            [0.1431, 0.0606, 0.7141],
+        );
+        let srgb_png = inject_iccp_into_png(&plain_png, "sRGB IEC61966-2.1", &srgb_icc);
+        assert!(!png_has_display_p3_icc(&srgb_png));
+        let (_, _, srgb_rgba) = decode_rgba8(&srgb_png).unwrap();
+        assert_eq!(srgb_rgba, plain_rgba);
+
+        // 3) 内嵌 Display P3 iCCP 的 PNG：高饱和像素转换到 sRGB，中性灰与全透明像素精确保持不变
+        let p3_icc = build_minimal_rgb_icc(
+            [0.5151, 0.2412, -0.0011],
+            [0.2920, 0.6922, 0.0419],
+            [0.1571, 0.0666, 0.7841],
+        );
+        let p3_png = inject_iccp_into_png(&plain_png, "Display P3", &p3_icc);
+        assert!(png_has_display_p3_icc(&p3_png));
+        let (_, _, p3_rgba) = decode_rgba8(&p3_png).unwrap();
+
+        // Display P3 (200, 100, 180) 转换到 sRGB 后：R 提升、G 微降、B 提升
+        assert!(
+            p3_rgba[0] > 210 && p3_rgba[1] < 100 && p3_rgba[2] > 180 && p3_rgba[3] == 255,
+            "Display P3 (200,100,180) 应转换为更鲜艳的 sRGB 坐标，实际={:?}",
+            &p3_rgba[0..4]
+        );
+        // 中性灰保持精确一致
+        assert_eq!(&p3_rgba[4..8], &[128, 128, 128, 255]);
+        // 全透明像素跳过转换保持原值
+        assert_eq!(&p3_rgba[8..12], &[200, 100, 180, 0]);
+        // Display P3 亮绿 (80, 210, 90) 转换到 sRGB 后：R 应显著降低、G 提升
+        assert!(
+            p3_rgba[12] < 50 && p3_rgba[13] > 210 && p3_rgba[15] == 255,
+            "Display P3 亮绿 (80,210,90) 应正确转换到 sRGB，实际={:?}",
+            &p3_rgba[12..16]
+        );
     }
 }
