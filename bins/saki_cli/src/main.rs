@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use anyhow::{Result, anyhow};
-use export::{ExportOptions, ExportTarget, export_project};
+use export::{
+    ExportOptions, ExportTarget, export_project, format_verify_template_report, verify_template_path,
+};
 use saki_assets::{LocalSaveStorage, MemorySaveStorage, ProjectMeta, SaveStorage};
 use saki_legacy_save::{DiscoveredSaki1SaveDir, Saki1GameIdentity, discover_saki1_save_dirs};
 use saki_script::{
@@ -226,6 +228,7 @@ fn run() -> Result<()> {
             let pack_sakipak = !args.iter().any(|a| a == "--loose");
             let no_bake = args.iter().any(|a| a == "--no-bake");
             let runtime_override = find_flag(&args, "--runtime").map(PathBuf::from);
+            let allow_stale_template = args.iter().any(|a| a == "--allow-stale-template");
             export_project(&ExportOptions {
                 project_dir,
                 target,
@@ -233,7 +236,20 @@ fn run() -> Result<()> {
                 pack_sakipak,
                 no_bake,
                 runtime_override,
+                allow_stale_template,
             })?;
+        }
+        "verify-template" => {
+            let Some(path_s) = args.get(1).filter(|s| !s.starts_with("--")) else {
+                return Err(anyhow!(
+                    "用法: saki_cli verify-template <path_or_dir>"
+                ));
+            };
+            let report = verify_template_path(Path::new(path_s))?;
+            print!("{}", format_verify_template_report(&report));
+            if !report.all_matched() {
+                process::exit(1);
+            }
         }
         "embed-exe-icon" => {
             let (Some(exe_s), Some(icon_s)) = (args.get(1), args.get(2)) else {
@@ -684,7 +700,8 @@ fn print_usage() {
          \tsaki_cli convert <input_file_or_dir> --to sks|rpy [--out <path>] [--lang all|zhs|...] [--dry-run] [--json]\n\
          \tsaki_cli inspect-save <file.save|.sakisav|.sakidata|.sakiread>\n\
          \tsaki_cli migrate-saki1 <project_dir> [--saves-dir DIR] [--from-dir DIR] [--dry-run] [--json]\n\
-         \tsaki_cli export <project_dir> [--target macos-arm64|windows-x64|linux-x64|web] [--out DIR] [--pack|--loose] [--no-bake]\n\
+         \tsaki_cli export <project_dir> [--target macos-arm64|windows-x64|linux-x64|web] [--out DIR] [--pack|--loose] [--no-bake] [--runtime PATH] [--allow-stale-template]\n\
+         \tsaki_cli verify-template <path_or_dir>\n\
          \tsaki_cli embed-exe-icon <exe_path> <png_or_ico_path>",
         brand = default_brand_name(),
     );

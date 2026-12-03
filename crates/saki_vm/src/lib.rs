@@ -224,7 +224,8 @@ impl GameVm {
             roots.push(media_subdir);
         }
         roots.push(content_root.to_path_buf());
-        let assets = LocalAssetStore::with_roots(roots);
+        let mut assets = LocalAssetStore::with_roots(roots);
+        assets.load_virtual_roots_from_project_json();
         Self::meta_from_standalone_store(content_root, &assets)
     }
 
@@ -375,7 +376,9 @@ impl GameVm {
         }
         roots.push(content_root.clone());
 
-        let assets: Arc<dyn AssetStore> = Arc::new(LocalAssetStore::with_roots(roots));
+        let mut store = LocalAssetStore::with_roots(roots);
+        store.load_virtual_roots_from_project_json();
+        let assets: Arc<dyn AssetStore> = Arc::new(store);
         let project_meta = Self::meta_from_standalone_store(&content_root, assets.as_ref());
         let project_config = ProjectConfig::load_from_store(assets.as_ref()).unwrap_or_default();
 

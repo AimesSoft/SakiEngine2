@@ -215,10 +215,10 @@ pub fn pack_web_assets(
             continue;
         }
         if splash_logo.is_none()
-            && (rel == "assets/web_overlay/images/studio_logo.jpg"
-                || rel == "assets/web_overlay/images/studio_logo.png"
-                || rel == "assets/images/studio_logo.jpg"
-                || rel == "assets/images/studio_logo.png")
+            && (rel.eq_ignore_ascii_case("assets/web_overlay/images/studio_logo.jpg")
+                || rel.eq_ignore_ascii_case("assets/web_overlay/images/studio_logo.png")
+                || rel.eq_ignore_ascii_case("assets/images/studio_logo.jpg")
+                || rel.eq_ignore_ascii_case("assets/images/studio_logo.png"))
         {
             splash_logo = Some(rel.to_string());
         }
@@ -1151,6 +1151,44 @@ mod tests {
         assert!(chunk0_store.exists("assets/fonts/CustomTitleFont.ttf"));
         assert!(chunk0_store.exists("assets/fonts/StorySerif.otf"));
         assert!(!chunk0_store.exists("assets/fonts/UnusedHugeFont.otf"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pack_web_assets_matches_splash_logo_case_insensitively() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_web_packer_splash_case_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let out = base.join("web_out");
+
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let sources = vec![
+            WebAssetSource::InMemory {
+                logical_path: "project.json".into(),
+                bytes: br#"{"name":"SplashCase","extra_asset_roots":["Assets"]}"#.to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/images/studio_logo.png".into(),
+                bytes: png_bytes,
+            },
+        ];
+        let opts = WebPackOptions {
+            game_name: "SplashCase".into(),
+            display_name: "启动图标大小写测试".into(),
+            ..Default::default()
+        };
+        let manifest = pack_web_assets(sources, &out, &opts).unwrap();
+        assert_eq!(
+            manifest.splash_logo.as_deref(),
+            Some("Assets/images/studio_logo.png")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

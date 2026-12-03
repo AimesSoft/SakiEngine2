@@ -39,6 +39,16 @@ use saki_ui_native::{CustomUiData, NativeUiRuntime};
 use saki_video::{VideoOpenOptions, VideoPlayer, VideoStatus, create_default_video_player};
 use saki_vm::{ActiveScreen, GameVm, GraphicsBackendChoice, UiCommand, UiEvent};
 
+const SAKI_RUNTIME_STAMP: &str = concat!(
+    "SAKI_RUNTIME_STAMP_V1{ver=",
+    env!("CARGO_PKG_VERSION"),
+    ";src=",
+    env!("SAKI_ENGINE_SRC_HASH"),
+    ";git=",
+    env!("SAKI_ENGINE_GIT_REV"),
+    "}"
+);
+
 fn default_brand_name() -> &'static str {
     option_env!("SAKI_BRAND_NAME")
         .map(str::trim)
@@ -2218,6 +2228,10 @@ fn maybe_auto_migrate_saki1_saves(vm: &mut GameVm) {
 
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--build-fingerprint") {
+        println!("{SAKI_RUNTIME_STAMP}");
+        return Ok(());
+    }
     let mode = detect_launch_mode(&args)?;
     #[cfg(unix)]
     maybe_reexec_with_game_name(&args, &mode);

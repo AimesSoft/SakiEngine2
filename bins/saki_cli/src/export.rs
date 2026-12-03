@@ -14,7 +14,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
 use saki_assets::{
-    ProjectJson, ProjectMeta, SakipakOptions, SakipakStats, SakipakWriter, normalize_asset_path,
+    ProjectJson, ProjectMeta, SakipakOptions, SakipakStats, SakipakWriter,
+    build_fingerprint::{RuntimeBuildStamp, extract_runtime_stamp_from_file},
+    normalize_asset_path,
 };
 use saki_script::{BytecodeOptions, COMPILED_SCRIPTS_ASSET_PATH, ScriptFile, encode_script_bundle};
 use saki_ui_compiler::{
@@ -96,6 +98,28 @@ impl ExportTarget {
     }
 }
 
+pub const EXPECTED_RUNTIME_VER: &str = env!("CARGO_PKG_VERSION");
+pub const EXPECTED_RUNTIME_SRC_HASH: &str = env!("SAKI_ENGINE_SRC_HASH");
+pub const EXPECTED_RUNTIME_GIT_REV: &str = env!("SAKI_ENGINE_GIT_REV");
+
+pub fn expected_runtime_fingerprint_summary() -> String {
+    format!(
+        "ver={EXPECTED_RUNTIME_VER} | src={EXPECTED_RUNTIME_SRC_HASH} | git={EXPECTED_RUNTIME_GIT_REV}"
+    )
+}
+
+pub fn rebuild_template_hint(target: ExportTarget) -> String {
+    match target {
+        ExportTarget::Web => "./scripts/cross_build.sh web".to_string(),
+        ExportTarget::MacosX64 => {
+            "cargo build --release --target x86_64-apple-darwin -p saki_runtime".to_string()
+        }
+        ExportTarget::MacosArm64 | ExportTarget::WindowsX64 | ExportTarget::LinuxX64 => {
+            format!("./scripts/cross_build.sh {} --runtime-only", target.dir_name())
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub project_dir: PathBuf,
@@ -105,6 +129,8 @@ pub struct ExportOptions {
     pub no_bake: bool,
     /// 可选：显式指定预编译运行时二进制路径（主要供自动化测试或自定义模板使用）。
     pub runtime_override: Option<PathBuf>,
+    /// 是否允许使用指纹不匹配或无构建指纹的旧版运行时模板（默认 false，严格门禁）。
+    pub allow_stale_template: bool,
 }
 
 #[allow(dead_code)]
@@ -167,37 +193,49 @@ pub fn export_project(opts: &ExportOptions) -> Result<ExportReport> {
     println!("[export] 2/5 检查纯数据 UI 清单与 2x 烘焙皮肤...");
     ensure_ui_baked_for_export(&project_dir, &meta, opts.no_bake)?;
 
-    // 3. 查找预编译运行时模板（零 cargo/rustc 调用）
-    println!("[export] 3/5 定位预编译运行时模板 ({})...", opts.target.dir_name());
-    let runtime_bin = match &opts.runtime_override {
-        Some(p) if p.is_file() => p.clone(),
+    // 3. 查找并校验预编译运行时模板（零 cargo/rustc 调用）
+    println!("[export] 3/5 定位并校验预编译运行时模板 ({})...", opts.target.dir_name());
+    let selected_runtime = match &opts.runtime_override {
+        Some(p) if p.is_file() => select_runtime_template_from_candidates(
+            std::slice::from_ref(p),
+            opts.target,
+            opts.allow_stale_template,
+        )?,
         Some(p) if opts.target.is_web() && p.is_dir() => {
             let wasm = p.join(opts.target.runtime_binary_name());
-            if wasm.is_file() {
-                wasm
-            } else {
-                p.clone()
+            if !wasm.is_file() {
+                return Err(anyhow!(
+                    "指定的 Web 运行时模板目录缺少 `{}`: {}",
+                    opts.target.runtime_binary_name(),
+                    p.display()
+                ));
             }
+            select_runtime_template_from_candidates(
+                std::slice::from_ref(&wasm),
+                opts.target,
+                opts.allow_stale_template,
+            )?
         }
         Some(p) => {
             return Err(anyhow!("指定的运行时模板不存在: {}", p.display()));
         }
-        None => locate_runtime_template(&project_dir, opts.target)?,
+        None => locate_runtime_template_checked(&project_dir, opts.target, opts.allow_stale_template)?,
     };
+    let runtime_bin = selected_runtime.path;
     let template_dir = if opts.target.is_web() {
-        if runtime_bin.is_dir() {
-            Some(runtime_bin.clone())
-        } else {
-            // runtime_templates/web/pkg/saki_web_runtime_bg.wasm -> runtime_templates/web
-            runtime_bin
-                .parent()
-                .and_then(|p| p.parent())
-                .map(Path::to_path_buf)
-        }
+        // runtime_templates/web/pkg/saki_web_runtime_bg.wasm -> runtime_templates/web
+        runtime_bin
+            .parent()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
     } else {
         runtime_bin.parent().map(Path::to_path_buf)
     };
-    println!("[export]     命中运行时模板: {}", runtime_bin.display());
+    println!(
+        "[export]     命中运行时模板: {} ({})",
+        runtime_bin.display(),
+        format_detected_stamp(selected_runtime.stamp.as_ref())
+    );
 
     // 4. 创建输出结构并打包/拷贝全部资产
     fs::create_dir_all(&opts.out_dir)?;
@@ -405,7 +443,20 @@ fn ensure_ui_baked_for_export(project_dir: &Path, meta: &ProjectMeta, no_bake: b
     Ok(())
 }
 
-pub fn locate_runtime_template(project_dir: &Path, target: ExportTarget) -> Result<PathBuf> {
+#[derive(Debug, Clone)]
+struct SelectedRuntimeTemplate {
+    path: PathBuf,
+    stamp: Option<RuntimeBuildStamp>,
+}
+
+fn format_detected_stamp(stamp: Option<&RuntimeBuildStamp>) -> String {
+    match stamp {
+        Some(s) => s.summary(),
+        None => "<无构建指纹 / 旧版本>".to_string(),
+    }
+}
+
+fn collect_runtime_template_candidates(project_dir: &Path, target: ExportTarget) -> Vec<PathBuf> {
     let bin_name = target.runtime_binary_name();
     let tgt_dir = target.dir_name();
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -451,16 +502,370 @@ pub fn locate_runtime_template(project_dir: &Path, target: ExportTarget) -> Resu
         }
     }
 
+    candidates
+}
+
+fn select_runtime_template_from_candidates(
+    candidates: &[PathBuf],
+    target: ExportTarget,
+    allow_stale_template: bool,
+) -> Result<SelectedRuntimeTemplate> {
+    let bin_name = target.runtime_binary_name();
+    let tgt_dir = target.dir_name();
+    let mut seen_canons: HashSet<PathBuf> = HashSet::new();
+    let mut stale_candidates: Vec<(PathBuf, Option<RuntimeBuildStamp>)> = Vec::new();
+
     for cand in candidates {
-        if cand.is_file() {
-            return Ok(cand.canonicalize().unwrap_or(cand));
+        if !cand.is_file() {
+            continue;
         }
+        let canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
+        if !seen_canons.insert(canon.clone()) {
+            continue;
+        }
+        let stamp = extract_runtime_stamp_from_file(&canon)
+            .with_context(|| format!("读取运行时模板构建指纹失败: {}", canon.display()))?;
+        if let Some(ref s) = stamp {
+            if s.matches(EXPECTED_RUNTIME_VER, EXPECTED_RUNTIME_SRC_HASH) {
+                if !stale_candidates.is_empty() {
+                    println!(
+                        "[export]     已跳过 {} 个过旧/无指纹候选模板，自动择新命中匹配模板。",
+                        stale_candidates.len()
+                    );
+                }
+                return Ok(SelectedRuntimeTemplate {
+                    path: canon,
+                    stamp: Some(s.clone()),
+                });
+            }
+        }
+        stale_candidates.push((canon, stamp));
     }
 
+    if stale_candidates.is_empty() {
+        return Err(anyhow!(
+            "未找到目标平台 `{tgt_dir}` 的预编译运行时模板 `{bin_name}`。\n\
+             建议执行以下命令构建并同步模板：\n  {}\n\
+             或将预编译好的 `{bin_name}` 放入 `runtime_templates/{tgt_dir}/` 目录。",
+            rebuild_template_hint(target)
+        ));
+    }
+
+    let expected_summary = expected_runtime_fingerprint_summary();
+    let rebuild_cmd = rebuild_template_hint(target);
+    let (first_path, first_stamp) = stale_candidates[0].clone();
+
+    if allow_stale_template {
+        eprintln!(
+            "[export] 警告: 已启用 --allow-stale-template，正在放行指纹不匹配或旧版运行时模板！\n\
+             [export]   当前 saki_cli 指纹: {expected_summary}\n\
+             [export]   实际采用模板路径: {}\n\
+             [export]   实际采用模板指纹: {}\n\
+             [export]   建议尽早重编同步: {rebuild_cmd}",
+            first_path.display(),
+            format_detected_stamp(first_stamp.as_ref()),
+        );
+        return Ok(SelectedRuntimeTemplate {
+            path: first_path,
+            stamp: first_stamp,
+        });
+    }
+
+    let mut details = String::new();
+    for (p, st) in &stale_candidates {
+        details.push_str(&format!(
+            "\n  - {} -> {}",
+            p.display(),
+            format_detected_stamp(st.as_ref())
+        ));
+    }
     Err(anyhow!(
-        "未找到目标平台 `{tgt_dir}` 的预编译运行时模板 `{bin_name}`。\n\
-         请先将预编译好的 `{bin_name}` 放入 `runtime_templates/{tgt_dir}/` 目录（或由核心开发者在启动器「依赖与发布」面板点击更新模板）。"
+        "运行时模板（{tgt_dir}）构建指纹与当前 saki_cli 不匹配，已中止导出以防止静默打包过旧运行时。\n\
+         当前 saki_cli 期望指纹: {expected_summary}\n\
+         检测到的候选模板:{details}\n\
+         建议先重编并同步最新模板:\n  {rebuild_cmd}\n\
+         如确需临时使用旧版模板继续导出，请显式传入参数: --allow-stale-template"
     ))
+}
+
+fn locate_runtime_template_checked(
+    project_dir: &Path,
+    target: ExportTarget,
+    allow_stale_template: bool,
+) -> Result<SelectedRuntimeTemplate> {
+    let candidates = collect_runtime_template_candidates(project_dir, target);
+    select_runtime_template_from_candidates(&candidates, target, allow_stale_template)
+}
+
+#[allow(dead_code)]
+pub fn locate_runtime_template(
+    project_dir: &Path,
+    target: ExportTarget,
+    allow_stale_template: bool,
+) -> Result<PathBuf> {
+    locate_runtime_template_checked(project_dir, target, allow_stale_template).map(|s| s.path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateVerifyStatus {
+    Matched(RuntimeBuildStamp),
+    Stale(RuntimeBuildStamp),
+    MissingStamp,
+    MissingBinary(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplateVerifyEntry {
+    pub label: String,
+    pub target: Option<ExportTarget>,
+    pub path: PathBuf,
+    pub status: TemplateVerifyStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplateVerifyReport {
+    pub entries: Vec<TemplateVerifyEntry>,
+}
+
+impl TemplateVerifyReport {
+    pub fn all_matched(&self) -> bool {
+        !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|e| matches!(e.status, TemplateVerifyStatus::Matched(_)))
+    }
+}
+
+fn guess_target_from_dir_name(dir_name: &str) -> Option<ExportTarget> {
+    match dir_name.trim().to_ascii_lowercase().as_str() {
+        "macos-arm64" => Some(ExportTarget::MacosArm64),
+        "macos-x64" => Some(ExportTarget::MacosX64),
+        "windows-x64" => Some(ExportTarget::WindowsX64),
+        "linux-x64" => Some(ExportTarget::LinuxX64),
+        "web" => Some(ExportTarget::Web),
+        _ => None,
+    }
+}
+
+fn guess_target_from_file(path: &Path) -> Option<ExportTarget> {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("wasm") {
+            return Some(ExportTarget::Web);
+        }
+        if ext.eq_ignore_ascii_case("exe") {
+            return Some(ExportTarget::WindowsX64);
+        }
+    }
+    for anc in path.ancestors().skip(1).take(3) {
+        if let Some(name) = anc.file_name().and_then(|n| n.to_str()) {
+            if let Some(t) = guess_target_from_dir_name(name) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn verify_single_binary(
+    label: String,
+    target: Option<ExportTarget>,
+    bin_path: PathBuf,
+) -> Result<TemplateVerifyEntry> {
+    if !bin_path.is_file() {
+        return Ok(TemplateVerifyEntry {
+            label,
+            target,
+            path: bin_path.clone(),
+            status: TemplateVerifyStatus::MissingBinary(bin_path),
+        });
+    }
+    let canon = bin_path.canonicalize().unwrap_or(bin_path);
+    let stamp = extract_runtime_stamp_from_file(&canon)
+        .with_context(|| format!("扫描运行时模板指纹失败: {}", canon.display()))?;
+    let status = match stamp {
+        Some(s) if s.matches(EXPECTED_RUNTIME_VER, EXPECTED_RUNTIME_SRC_HASH) => {
+            TemplateVerifyStatus::Matched(s)
+        }
+        Some(s) => TemplateVerifyStatus::Stale(s),
+        None => TemplateVerifyStatus::MissingStamp,
+    };
+    Ok(TemplateVerifyEntry {
+        label,
+        target,
+        path: canon,
+        status,
+    })
+}
+
+fn locate_binary_in_platform_dir(
+    dir: &Path,
+    known_target: Option<ExportTarget>,
+) -> Option<(Option<ExportTarget>, PathBuf)> {
+    if let Some(t) = known_target {
+        return Some((Some(t), dir.join(t.runtime_binary_name())));
+    }
+    for (t, rel) in [
+        (ExportTarget::Web, "pkg/saki_web_runtime_bg.wasm"),
+        (ExportTarget::WindowsX64, "saki_runtime.exe"),
+        (ExportTarget::host_default(), "saki_runtime"),
+    ] {
+        let cand = dir.join(rel);
+        if cand.is_file() {
+            return Some((Some(t), cand));
+        }
+    }
+    None
+}
+
+pub fn verify_template_path(path: &Path) -> Result<TemplateVerifyReport> {
+    if !path.exists() {
+        return Err(anyhow!("指定的模板路径不存在: {}", path.display()));
+    }
+
+    if path.is_file() {
+        let target = guess_target_from_file(path);
+        let label = target
+            .map(|t| t.dir_name().to_string())
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| path.display().to_string());
+        let entry = verify_single_binary(label, target, path.to_path_buf())?;
+        return Ok(TemplateVerifyReport {
+            entries: vec![entry],
+        });
+    }
+
+    if path.is_dir() {
+        let dir_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let known_target = guess_target_from_dir_name(dir_name);
+        if let Some((resolved_target, bin_path)) = locate_binary_in_platform_dir(path, known_target) {
+            let label = resolved_target
+                .map(|t| t.dir_name().to_string())
+                .unwrap_or_else(|| dir_name.to_string());
+            let entry = verify_single_binary(label, resolved_target, bin_path)?;
+            return Ok(TemplateVerifyReport {
+                entries: vec![entry],
+            });
+        }
+
+        // 否则按总模板目录（如 runtime_templates/）扫描所有平台子目录
+        let mut subdirs: Vec<PathBuf> = fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && !p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .starts_with('.')
+            })
+            .collect();
+        subdirs.sort();
+
+        let mut entries = Vec::new();
+        for sub in subdirs {
+            let sub_name = sub
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let sub_target = guess_target_from_dir_name(&sub_name);
+            let (resolved_target, bin_path) =
+                match locate_binary_in_platform_dir(&sub, sub_target) {
+                    Some(found) => found,
+                    None => (sub_target, sub.join("saki_runtime")),
+                };
+            entries.push(verify_single_binary(sub_name, resolved_target, bin_path)?);
+        }
+
+        if entries.is_empty() {
+            return Err(anyhow!(
+                "目录中未发现任何运行时模板子目录: {}",
+                path.display()
+            ));
+        }
+        return Ok(TemplateVerifyReport { entries });
+    }
+
+    Err(anyhow!("无法识别的模板路径类型: {}", path.display()))
+}
+
+pub fn format_verify_template_report(report: &TemplateVerifyReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "[verify-template] 当前 saki_cli 期望指纹: {}\n",
+        expected_runtime_fingerprint_summary()
+    ));
+    let mut matched = 0usize;
+    let mut failed = 0usize;
+    for entry in &report.entries {
+        match &entry.status {
+            TemplateVerifyStatus::Matched(stamp) => {
+                matched += 1;
+                out.push_str(&format!(
+                    "  [OK]            {:<12} {} ({})\n",
+                    entry.label,
+                    entry.path.display(),
+                    stamp.summary()
+                ));
+            }
+            TemplateVerifyStatus::Stale(stamp) => {
+                failed += 1;
+                out.push_str(&format!(
+                    "  [STALE]         {:<12} {} ({})\n",
+                    entry.label,
+                    entry.path.display(),
+                    stamp.summary()
+                ));
+                if let Some(t) = entry.target {
+                    out.push_str(&format!(
+                        "                  建议重编: {}\n",
+                        rebuild_template_hint(t)
+                    ));
+                }
+            }
+            TemplateVerifyStatus::MissingStamp => {
+                failed += 1;
+                out.push_str(&format!(
+                    "  [MISSING-STAMP] {:<12} {} (<无构建指纹 / 旧版本>)\n",
+                    entry.label,
+                    entry.path.display()
+                ));
+                if let Some(t) = entry.target {
+                    out.push_str(&format!(
+                        "                  建议重编: {}\n",
+                        rebuild_template_hint(t)
+                    ));
+                }
+            }
+            TemplateVerifyStatus::MissingBinary(missing) => {
+                failed += 1;
+                out.push_str(&format!(
+                    "  [MISSING-BIN]   {:<12} {} (未找到模板可执行文件)\n",
+                    entry.label,
+                    missing.display()
+                ));
+                if let Some(t) = entry.target {
+                    out.push_str(&format!(
+                        "                  建议重编: {}\n",
+                        rebuild_template_hint(t)
+                    ));
+                }
+            }
+        }
+    }
+    out.push_str(&format!(
+        "[verify-template] 校验完成：匹配 {matched} 项，异常 {failed} 项。\n"
+    ));
+    out
 }
 
 fn is_video_extension(path: &Path) -> bool {
@@ -553,6 +958,119 @@ fn walk_collect_export_files(
     }
 }
 
+struct CollectedExportAssets {
+    ordered_files: Vec<(String, PathBuf)>,
+    bundled_virtual_roots: Vec<String>,
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn push_unique_virtual_root(out: &mut Vec<String>, rel: &Path) {
+    let raw = rel.to_string_lossy().replace('\\', "/");
+    if let Ok(norm) = normalize_asset_path(&raw) {
+        if !norm.is_empty() && !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+}
+
+fn collect_export_assets(meta: &ProjectMeta) -> CollectedExportAssets {
+    // 按优先级收集全部源文件（项目自身 game/ 优先于外部 extra_asset_roots）
+    let mut ordered_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut bundled_virtual_roots: Vec<String> = Vec::new();
+    walk_collect_export_files(&meta.game_dir, &meta.game_dir, false, &mut ordered_files);
+
+    let game_dir_lex = lexical_normalize_path(&meta.game_dir);
+    let game_dir_canon = fs::canonicalize(&meta.game_dir).ok();
+
+    let mut seen_canons: HashSet<PathBuf> = HashSet::new();
+    if let Some(ref canon) = game_dir_canon {
+        seen_canons.insert(canon.clone());
+    }
+    let mut external_canons: Vec<PathBuf> = Vec::new();
+
+    for extra in &meta.extra_asset_roots {
+        if !extra.is_dir() {
+            continue;
+        }
+        let extra_lex = lexical_normalize_path(extra);
+        let extra_canon = fs::canonicalize(extra).ok();
+
+        // 1. 先以词法规范化路径检查是否位于 game_dir 内部（不解引用末级 symlink，防止 symlink 型 Assets 双份打包）
+        if let Ok(rel_lex) = extra_lex.strip_prefix(&game_dir_lex) {
+            if !rel_lex.as_os_str().is_empty() {
+                push_unique_virtual_root(&mut bundled_virtual_roots, rel_lex);
+            }
+            if let Some(canon) = extra_canon {
+                seen_canons.insert(canon);
+            }
+            continue;
+        }
+
+        // 2. 再以 canonical 路径兜底检查是否位于 game_dir 内部
+        if let (Some(g_canon), Some(e_canon)) = (&game_dir_canon, &extra_canon) {
+            if let Ok(rel_canon) = e_canon.strip_prefix(g_canon) {
+                if !rel_canon.as_os_str().is_empty() {
+                    push_unique_virtual_root(&mut bundled_virtual_roots, rel_canon);
+                }
+                seen_canons.insert(e_canon.clone());
+                continue;
+            }
+        }
+
+        // 3. 位于 game_dir 外部：按 canonical 路径去重；若嵌套在已遍历的外部根内则登记其相对前缀跳过重复遍历
+        if let Some(ref e_canon) = extra_canon {
+            if seen_canons.contains(e_canon) {
+                continue;
+            }
+            let mut nested_rel: Option<PathBuf> = None;
+            for prev_ext in &external_canons {
+                if let Ok(rel_sub) = e_canon.strip_prefix(prev_ext) {
+                    if !rel_sub.as_os_str().is_empty() {
+                        nested_rel = Some(rel_sub.to_path_buf());
+                        break;
+                    }
+                }
+            }
+            if let Some(rel_sub) = nested_rel {
+                push_unique_virtual_root(&mut bundled_virtual_roots, &rel_sub);
+                seen_canons.insert(e_canon.clone());
+                continue;
+            }
+            seen_canons.insert(e_canon.clone());
+            external_canons.push(e_canon.clone());
+        }
+
+        walk_collect_export_files(extra, extra, true, &mut ordered_files);
+    }
+
+    CollectedExportAssets {
+        ordered_files,
+        bundled_virtual_roots,
+    }
+}
+
 fn assemble_game_payload(
     project_dir: &Path,
     meta: &ProjectMeta,
@@ -560,25 +1078,18 @@ fn assemble_game_payload(
     pack_sakipak: bool,
     bytecode_bytes: &[u8],
 ) -> Result<(usize, usize, Option<SakipakStats>)> {
+    let collected = collect_export_assets(meta);
+    let ordered_files = collected.ordered_files;
     let standalone_pj = ProjectJson {
         name: Some(meta.name.clone()),
         display_name: Some(meta.display_name.clone()),
-        extra_asset_roots: Vec::new(),
+        extra_asset_roots: collected.bundled_virtual_roots,
         engine: Some("saki_engine2".into()),
         start_label: meta.start_label.clone(),
         legacy_saki1_names: meta.legacy_saki1_names.clone(),
         legacy_app_ids: meta.legacy_app_ids.clone(),
     };
     let pj_bytes = serde_json::to_vec_pretty(&standalone_pj)?;
-
-    // 按优先级收集全部源文件（项目自身 game/ 优先于 extra_asset_roots）
-    let mut ordered_files: Vec<(String, PathBuf)> = Vec::new();
-    walk_collect_export_files(&meta.game_dir, &meta.game_dir, false, &mut ordered_files);
-    for extra in &meta.extra_asset_roots {
-        if extra.is_dir() {
-            walk_collect_export_files(extra, extra, true, &mut ordered_files);
-        }
-    }
 
     // 确保打包产物内包含项目窗口图标 `icon.png`（即使图标位于项目根目录或共享资产父目录）
     let has_icon_png = ordered_files
@@ -671,24 +1182,18 @@ fn assemble_web_payload(
     out_web_dir: &Path,
     bytecode_bytes: &[u8],
 ) -> Result<(usize, usize, Option<SakipakStats>)> {
+    let collected = collect_export_assets(meta);
+    let ordered_files = collected.ordered_files;
     let standalone_pj = ProjectJson {
         name: Some(meta.name.clone()),
         display_name: Some(meta.display_name.clone()),
-        extra_asset_roots: Vec::new(),
+        extra_asset_roots: collected.bundled_virtual_roots,
         engine: Some("saki_engine2".into()),
         start_label: meta.start_label.clone(),
         legacy_saki1_names: meta.legacy_saki1_names.clone(),
         legacy_app_ids: meta.legacy_app_ids.clone(),
     };
     let pj_bytes = serde_json::to_vec_pretty(&standalone_pj)?;
-
-    let mut ordered_files: Vec<(String, PathBuf)> = Vec::new();
-    walk_collect_export_files(&meta.game_dir, &meta.game_dir, false, &mut ordered_files);
-    for extra in &meta.extra_asset_roots {
-        if extra.is_dir() {
-            walk_collect_export_files(extra, extra, true, &mut ordered_files);
-        }
-    }
 
     let mut sources: Vec<WebAssetSource> = Vec::with_capacity(ordered_files.len() + 2);
     sources.push(WebAssetSource::InMemory {
@@ -1303,6 +1808,7 @@ mod tests {
             pack_sakipak: true,
             no_bake: true,
             runtime_override: Some(dummy_rt),
+            allow_stale_template: true,
         })
         .unwrap();
 
@@ -1446,6 +1952,7 @@ mod tests {
             pack_sakipak: true,
             no_bake: true,
             runtime_override: Some(fake_tpl.clone()),
+            allow_stale_template: true,
         })
         .unwrap();
 
@@ -1570,6 +2077,7 @@ mod tests {
             pack_sakipak: true,
             no_bake: true,
             runtime_override: Some(fake_win),
+            allow_stale_template: true,
         })
         .unwrap();
         let win_exe = rep_win.artifact_path.join("StarShip01.exe");
@@ -1589,6 +2097,7 @@ mod tests {
             pack_sakipak: true,
             no_bake: true,
             runtime_override: Some(fake_linux),
+            allow_stale_template: true,
         })
         .unwrap();
         assert!(rep_linux.artifact_path.join("StarShip01").is_file());
@@ -1609,6 +2118,7 @@ mod tests {
             pack_sakipak: true,
             no_bake: true,
             runtime_override: Some(fake_web_tpl),
+            allow_stale_template: true,
         })
         .unwrap();
         assert!(rep_web.artifact_path.join("favicon.png").is_file());
@@ -1667,6 +2177,7 @@ mod tests {
             pack_sakipak: true,
             no_bake: true,
             runtime_override: Some(fake_rt),
+            allow_stale_template: true,
         })
         .expect("export SKS project");
         assert_eq!(rep.script_count, 3, "应预编译全部 3 个 .sks 文件");
@@ -1692,6 +2203,701 @@ mod tests {
         vm.dispatch(saki_vm::UiCommand::SetScriptLanguage("en".into()), None);
         assert_eq!(vm.ui.dialogue.speaker, "Yuki");
         assert_eq!(vm.ui.dialogue.full_text, "Welcome to SakiEngine2!");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_test_png_bytes(rgba: [u8; 4]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba(rgba))
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn cli_export_sks_assets_deduplicates_pack_loose_and_web_modes() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_sks_dedup_all_modes_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("SksSingleCopy");
+        let fake_rt = base.join("fake_runtime");
+        let fake_web_tpl = base.join("fake_web_tpl");
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("ui_baked")).unwrap();
+        fs::create_dir_all(proj.join("Assets/images/backgrounds")).unwrap();
+        fs::create_dir_all(proj.join("Assets/videos")).unwrap();
+        fs::create_dir_all(fake_web_tpl.join("pkg")).unwrap();
+        fs::write(&fake_rt, b"FAKE_RUNTIME").unwrap();
+        fs::write(fake_web_tpl.join("index.html"), "<title>SakiEngine2 Web</title>").unwrap();
+        fs::write(fake_web_tpl.join("pkg/saki_web_runtime_bg.wasm"), b"\0asm").unwrap();
+
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"SksSingleCopy","display_name":"单份打包测试","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            "label start\n\"Hello SKS\"\nreturn\n",
+        )
+        .unwrap();
+        write_manifest_to_dir(
+            &proj.join("ui_baked"),
+            &UiManifest {
+                version: 1,
+                canvas: [1280, 720],
+                source_hash: "dedup_test".into(),
+                baked_with_chrome: false,
+                fonts: vec![],
+                screens: vec![],
+            },
+        )
+        .unwrap();
+
+        let bg_png = make_test_png_bytes([40, 80, 160, 255]);
+        let logo_png = make_test_png_bytes([220, 180, 60, 255]);
+        fs::write(proj.join("Assets/images/backgrounds/room.png"), &bg_png).unwrap();
+        fs::write(proj.join("Assets/images/studio_logo.png"), &logo_png).unwrap();
+        fs::write(proj.join("Assets/videos/op.webm"), b"SINGLE_OP_WEBM").unwrap();
+
+        // 1. --pack 模式：game.sakipak 与 media/ 均只有 1 份，且 3 种路径写法全命中
+        let out_pack = base.join("out_pack");
+        let rep_pack = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::host_default(),
+            out_dir: out_pack,
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_rt.clone()),
+            allow_stale_template: true,
+        })
+        .expect("pack export");
+        assert_eq!(rep_pack.video_files, 1, "--pack 模式下视频只能复制 1 份");
+        assert!(rep_pack.resources_dir.join("media/Assets/videos/op.webm").is_file());
+        assert!(!rep_pack.resources_dir.join("media/videos/op.webm").exists());
+
+        let pak = saki_assets::SakipakArchive::open(&rep_pack.resources_dir.join("game.sakipak"))
+            .unwrap();
+        assert!(pak.entries.contains_key("Assets/images/backgrounds/room.png"));
+        assert!(
+            !pak.entries.contains_key("images/backgrounds/room.png"),
+            "game.sakipak 中不应重复打包无前缀的 images/backgrounds/room.png"
+        );
+        assert!(pak.entries.contains_key("Assets/images/studio_logo.png"));
+        assert!(!pak.entries.contains_key("images/studio_logo.png"));
+
+        let vm_pack = GameVm::load_standalone(
+            rep_pack.resources_dir.clone(),
+            Box::new(LocalSaveStorage::new(base.join("saves_pack")).unwrap()),
+        )
+        .expect("boot standalone pack");
+        for q in [
+            "Assets/images/backgrounds/room.png",
+            "images/backgrounds/room.png",
+            "assets/images/backgrounds/room.png",
+        ] {
+            assert!(vm_pack.assets.exists(q), "pack exists({q})");
+            assert_eq!(vm_pack.assets.read_bytes(q).unwrap(), bg_png);
+            assert_eq!(vm_pack.assets.byte_len(q), Some(bg_png.len() as u64));
+        }
+        let expected_pack_video =
+            fs::canonicalize(rep_pack.resources_dir.join("media/Assets/videos/op.webm")).unwrap();
+        for q in [
+            "Assets/videos/op.webm",
+            "videos/op.webm",
+            "assets/videos/op.webm",
+        ] {
+            assert!(vm_pack.assets.exists(q), "pack video exists({q})");
+            assert_eq!(vm_pack.assets.read_bytes(q).unwrap(), b"SINGLE_OP_WEBM");
+            assert_eq!(vm_pack.assets.byte_len(q), Some(14));
+            let resolved = vm_pack.assets.resolve_disk_path(q).unwrap();
+            assert_eq!(fs::canonicalize(resolved).unwrap(), expected_pack_video);
+        }
+        let pack_files = vm_pack.assets.list_files();
+        assert!(pack_files.contains(&"Assets/images/backgrounds/room.png".to_string()));
+        assert!(pack_files.contains(&"images/backgrounds/room.png".to_string()));
+
+        // 2. --loose 模式：game/ 与 media/ 均只有 1 份，standalone 加载正常
+        let out_loose = base.join("out_loose");
+        let rep_loose = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::host_default(),
+            out_dir: out_loose,
+            pack_sakipak: false,
+            no_bake: true,
+            runtime_override: Some(fake_rt),
+            allow_stale_template: true,
+        })
+        .expect("loose export");
+        assert_eq!(rep_loose.video_files, 1, "--loose 模式下视频只能复制 1 份");
+        assert!(rep_loose.resources_dir.join("game/Assets/images/backgrounds/room.png").is_file());
+        assert!(!rep_loose.resources_dir.join("game/images/backgrounds/room.png").exists());
+        assert!(rep_loose.resources_dir.join("media/Assets/videos/op.webm").is_file());
+        assert!(!rep_loose.resources_dir.join("media/videos/op.webm").exists());
+
+        let vm_loose = GameVm::load_standalone(
+            rep_loose.resources_dir.clone(),
+            Box::new(LocalSaveStorage::new(base.join("saves_loose")).unwrap()),
+        )
+        .expect("boot standalone loose");
+        let expected_loose_bg =
+            fs::canonicalize(rep_loose.resources_dir.join("game/Assets/images/backgrounds/room.png"))
+                .unwrap();
+        for q in [
+            "Assets/images/backgrounds/room.png",
+            "images/backgrounds/room.png",
+            "assets/images/backgrounds/room.png",
+        ] {
+            assert!(vm_loose.assets.exists(q), "loose exists({q})");
+            assert_eq!(vm_loose.assets.read_bytes(q).unwrap(), bg_png);
+            assert_eq!(vm_loose.assets.byte_len(q), Some(bg_png.len() as u64));
+            let resolved = vm_loose.assets.resolve_disk_path(q).unwrap();
+            assert_eq!(fs::canonicalize(resolved).unwrap(), expected_loose_bg);
+        }
+        let loose_files = vm_loose.assets.list_files();
+        assert!(loose_files.contains(&"Assets/images/backgrounds/room.png".to_string()));
+        assert!(loose_files.contains(&"images/backgrounds/room.png".to_string()));
+
+        // 3. Web 模式：分块包与 media/ 均只有 1 份，MemoryAssetStore 3 种路径写法全命中且 splash_logo 正常匹配
+        let out_web = base.join("out_web");
+        let rep_web = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::Web,
+            out_dir: out_web,
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_web_tpl),
+            allow_stale_template: true,
+        })
+        .expect("web export");
+        assert_eq!(rep_web.video_files, 1, "Web 模式下视频只能复制 1 份");
+        assert!(rep_web.artifact_path.join("media/Assets/videos/op.webm").is_file());
+        assert!(!rep_web.artifact_path.join("media/videos/op.webm").exists());
+
+        let wm: saki_web_packer::WebManifest = serde_json::from_slice(
+            &fs::read(rep_web.artifact_path.join("web_manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            wm.splash_logo.as_deref(),
+            Some("Assets/images/studio_logo.png"),
+            "Web 导出应大小写不敏感匹配 Assets/images/studio_logo.png"
+        );
+        assert_eq!(wm.videos.len(), 1);
+
+        let mut raw_chunk_keys = HashSet::new();
+        let mut mem_store = saki_assets::MemoryAssetStore::new();
+        for ch in &wm.chunks {
+            let chunk_bytes = fs::read(rep_web.artifact_path.join(&ch.file)).unwrap();
+            let raw_arc = saki_assets::SakipakMemArchive::from_bytes(chunk_bytes.clone()).unwrap();
+            for k in raw_arc.entries.keys() {
+                raw_chunk_keys.insert(k.clone());
+            }
+            mem_store.add_sakipak_chunk(chunk_bytes).unwrap();
+        }
+        for v in &wm.videos {
+            mem_store
+                .register_media_uri(&v.logical_path, v.url.clone())
+                .unwrap();
+        }
+        assert!(raw_chunk_keys.contains("Assets/images/backgrounds/room.png"));
+        assert!(
+            !raw_chunk_keys.contains("images/backgrounds/room.png"),
+            "Web 分块包不应重复打包无前缀的 images/backgrounds/room.png"
+        );
+        assert_eq!(mem_store.virtual_roots(), &["Assets"]);
+
+        for q in [
+            "Assets/images/backgrounds/room.png",
+            "images/backgrounds/room.png",
+            "assets/images/backgrounds/room.png",
+        ] {
+            assert!(mem_store.exists(q), "web mem exists({q})");
+            assert!(!mem_store.read_bytes(q).unwrap().is_empty());
+            assert!(mem_store.byte_len(q).unwrap_or(0) > 0);
+        }
+        for q in [
+            "Assets/videos/op.webm",
+            "videos/op.webm",
+            "assets/videos/op.webm",
+        ] {
+            assert_eq!(
+                mem_store.resolve_disk_path(q),
+                Some(PathBuf::from("media/Assets/videos/op.webm"))
+            );
+        }
+        let mem_files = mem_store.list_files();
+        assert!(mem_files.contains(&"Assets/images/backgrounds/room.png".to_string()));
+        assert!(mem_files.contains(&"images/backgrounds/room.png".to_string()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_export_multiple_custom_internal_extra_roots_no_dup_and_priority() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_multi_custom_roots_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("MultiPackProj");
+        let fake_rt = base.join("fake_runtime");
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("ui_baked")).unwrap();
+        fs::create_dir_all(proj.join("PackA/data")).unwrap();
+        fs::create_dir_all(proj.join("PackB/data")).unwrap();
+        fs::create_dir_all(proj.join("data")).unwrap();
+        fs::write(&fake_rt, b"FAKE_RUNTIME").unwrap();
+
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"MultiPackProj","display_name":"多包测试","engine":"saki_engine2","start_label":"start","extra_asset_roots":["PackA","PackB"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            "label start\n\"ok\"\nreturn\n",
+        )
+        .unwrap();
+        write_manifest_to_dir(
+            &proj.join("ui_baked"),
+            &UiManifest {
+                version: 1,
+                canvas: [1280, 720],
+                source_hash: "multi_pack".into(),
+                baked_with_chrome: false,
+                fonts: vec![],
+                screens: vec![],
+            },
+        )
+        .unwrap();
+
+        fs::write(proj.join("data/override.txt"), b"ROOT_WINS").unwrap();
+        fs::write(proj.join("PackA/data/override.txt"), b"PACK_A_OVERRIDE").unwrap();
+        fs::write(proj.join("PackB/data/override.txt"), b"PACK_B_OVERRIDE").unwrap();
+        fs::write(proj.join("PackA/data/ab.txt"), b"PACK_A_WINS").unwrap();
+        fs::write(proj.join("PackB/data/ab.txt"), b"PACK_B_LOSES").unwrap();
+        fs::write(proj.join("PackB/data/only_b.txt"), b"ONLY_IN_B").unwrap();
+
+        let rep = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::host_default(),
+            out_dir: base.join("out"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_rt),
+            allow_stale_template: true,
+        })
+        .expect("export multi pack");
+
+        let pak =
+            saki_assets::SakipakArchive::open(&rep.resources_dir.join("game.sakipak")).unwrap();
+        assert!(pak.entries.contains_key("data/override.txt"));
+        assert!(pak.entries.contains_key("PackA/data/override.txt"));
+        assert!(pak.entries.contains_key("PackB/data/override.txt"));
+        assert!(pak.entries.contains_key("PackA/data/ab.txt"));
+        assert!(pak.entries.contains_key("PackB/data/ab.txt"));
+        assert!(pak.entries.contains_key("PackB/data/only_b.txt"));
+        assert!(
+            !pak.entries.contains_key("data/ab.txt"),
+            "PackA 内部资源不应再展平复制一份到 data/ab.txt"
+        );
+        assert!(
+            !pak.entries.contains_key("data/only_b.txt"),
+            "PackB 内部资源不应再展平复制一份到 data/only_b.txt"
+        );
+
+        let vm = GameVm::load_standalone(
+            rep.resources_dir.clone(),
+            Box::new(LocalSaveStorage::new(base.join("saves")).unwrap()),
+        )
+        .expect("boot standalone multi pack");
+        // 根目录 > PackA > PackB
+        assert_eq!(vm.assets.read_bytes("data/override.txt").unwrap(), b"ROOT_WINS");
+        assert_eq!(vm.assets.read_bytes("PackA/data/override.txt").unwrap(), b"PACK_A_OVERRIDE");
+        assert_eq!(vm.assets.read_bytes("PackB/data/override.txt").unwrap(), b"PACK_B_OVERRIDE");
+        assert_eq!(vm.assets.read_bytes("data/ab.txt").unwrap(), b"PACK_A_WINS");
+        assert_eq!(vm.assets.read_bytes("data/only_b.txt").unwrap(), b"ONLY_IN_B");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_export_symlink_internal_assets_does_not_duplicate() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_symlink_assets_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("SymlinkProj");
+        let external_assets = base.join("ExternalAssetsTarget");
+        let fake_rt = base.join("fake_runtime");
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("ui_baked")).unwrap();
+        fs::create_dir_all(external_assets.join("images")).unwrap();
+        fs::create_dir_all(external_assets.join("videos")).unwrap();
+        fs::write(&fake_rt, b"FAKE_RUNTIME").unwrap();
+
+        symlink(&external_assets, proj.join("Assets")).unwrap();
+
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"SymlinkProj","display_name":"软链测试","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            "label start\n\"symlink ok\"\nreturn\n",
+        )
+        .unwrap();
+        write_manifest_to_dir(
+            &proj.join("ui_baked"),
+            &UiManifest {
+                version: 1,
+                canvas: [1280, 720],
+                source_hash: "symlink_test".into(),
+                baked_with_chrome: false,
+                fonts: vec![],
+                screens: vec![],
+            },
+        )
+        .unwrap();
+        let img = make_test_png_bytes([10, 200, 100, 255]);
+        fs::write(external_assets.join("images/hero.png"), &img).unwrap();
+        fs::write(external_assets.join("videos/pv.webm"), b"SYMLINK_WEBM").unwrap();
+
+        let rep = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::host_default(),
+            out_dir: base.join("out"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_rt),
+            allow_stale_template: true,
+        })
+        .expect("export symlink project");
+
+        assert_eq!(rep.video_files, 1, "软链型 Assets 下的视频只能复制 1 份");
+        assert!(rep.resources_dir.join("media/Assets/videos/pv.webm").is_file());
+        assert!(!rep.resources_dir.join("media/videos/pv.webm").exists());
+
+        let pak =
+            saki_assets::SakipakArchive::open(&rep.resources_dir.join("game.sakipak")).unwrap();
+        assert!(pak.entries.contains_key("Assets/images/hero.png"));
+        assert!(
+            !pak.entries.contains_key("images/hero.png"),
+            "软链型内部 Assets 不应重复打包无前缀副本"
+        );
+
+        let vm = GameVm::load_standalone(
+            rep.resources_dir.clone(),
+            Box::new(LocalSaveStorage::new(base.join("saves")).unwrap()),
+        )
+        .expect("boot standalone symlink");
+        for q in ["Assets/images/hero.png", "images/hero.png", "assets/images/hero.png"] {
+            assert_eq!(vm.assets.read_bytes(q).unwrap(), img);
+        }
+        let expected_symlink_video =
+            fs::canonicalize(rep.resources_dir.join("media/Assets/videos/pv.webm")).unwrap();
+        for q in ["Assets/videos/pv.webm", "videos/pv.webm", "assets/videos/pv.webm"] {
+            let resolved = vm.assets.resolve_disk_path(q).unwrap();
+            assert_eq!(fs::canonicalize(resolved).unwrap(), expected_symlink_video);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn create_minimal_fingerprint_test_project(base: &Path) -> PathBuf {
+        let proj = base.join("FpProj");
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("ui_baked")).unwrap();
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"FpProj","display_name":"指纹测试","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            "label start\n\"hello\"\nreturn\n",
+        )
+        .unwrap();
+        write_manifest_to_dir(
+            &proj.join("ui_baked"),
+            &UiManifest {
+                version: 1,
+                canvas: [1280, 720],
+                source_hash: "fp_test".into(),
+                baked_with_chrome: false,
+                fonts: vec![],
+                screens: vec![],
+            },
+        )
+        .unwrap();
+        proj
+    }
+
+    fn make_stamped_dummy_binary(ver: &str, src: &str, git: &str) -> Vec<u8> {
+        let mut bytes = b"FAKE_RUNTIME_HEADER\x00\xff".to_vec();
+        bytes.extend_from_slice(
+            saki_assets::build_fingerprint::format_runtime_stamp(ver, src, git).as_bytes(),
+        );
+        bytes.extend_from_slice(b"\x00TAIL");
+        bytes
+    }
+
+    #[test]
+    fn cli_export_accepts_matching_fingerprint_template_by_default() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_fp_match_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = create_minimal_fingerprint_test_project(&base);
+
+        // 1. 桌面伪二进制：嵌入当前 ver + src（即使 git 不同也应匹配）
+        let fake_rt = base.join("matched_runtime");
+        fs::write(
+            &fake_rt,
+            make_stamped_dummy_binary(EXPECTED_RUNTIME_VER, EXPECTED_RUNTIME_SRC_HASH, "othergit1234"),
+        )
+        .unwrap();
+        let rep = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::LinuxX64,
+            out_dir: base.join("out_linux"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_rt),
+            allow_stale_template: false,
+        })
+        .expect("matching fingerprint should succeed with default allow_stale_template=false");
+        assert!(rep.artifact_path.join("FpProj").is_file());
+
+        // 2. Web 伪模板：嵌入当前指纹到 pkg/saki_web_runtime_bg.wasm，默认导出成功
+        let fake_web = base.join("matched_web_tpl");
+        fs::create_dir_all(fake_web.join("pkg")).unwrap();
+        fs::write(fake_web.join("index.html"), "<title>SakiEngine2 Web</title>").unwrap();
+        fs::write(
+            fake_web.join("pkg/saki_web_runtime_bg.wasm"),
+            make_stamped_dummy_binary(EXPECTED_RUNTIME_VER, EXPECTED_RUNTIME_SRC_HASH, EXPECTED_RUNTIME_GIT_REV),
+        )
+        .unwrap();
+        let rep_web = export_project(&ExportOptions {
+            project_dir: proj,
+            target: ExportTarget::Web,
+            out_dir: base.join("out_web"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_web),
+            allow_stale_template: false,
+        })
+        .expect("matching web wasm fingerprint should succeed by default");
+        assert!(rep_web.artifact_path.join("pkg/saki_web_runtime_bg.wasm").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_export_rejects_tampered_fingerprint_and_allows_with_flag() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_fp_tampered_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = create_minimal_fingerprint_test_project(&base);
+
+        let stale_src = if EXPECTED_RUNTIME_SRC_HASH == "0000000000000000" {
+            "ffffffffffffffff"
+        } else {
+            "0000000000000000"
+        };
+        let fake_win = base.join("stale_runtime.exe");
+        fs::write(
+            &fake_win,
+            make_stamped_dummy_binary(EXPECTED_RUNTIME_VER, stale_src, "oldcommit123"),
+        )
+        .unwrap();
+
+        let err = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            target: ExportTarget::WindowsX64,
+            out_dir: base.join("out_deny"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_win.clone()),
+            allow_stale_template: false,
+        })
+        .expect_err("tampered src hash must be rejected by default");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(EXPECTED_RUNTIME_SRC_HASH), "报错应含当前 saki_cli 指纹: {msg}");
+        assert!(msg.contains(stale_src), "报错应含检测到的旧模板指纹: {msg}");
+        assert!(
+            msg.contains("./scripts/cross_build.sh windows-x64 --runtime-only"),
+            "报错应含建议重编命令: {msg}"
+        );
+        assert!(
+            msg.contains("--allow-stale-template"),
+            "报错应含显式放行参数提示: {msg}"
+        );
+
+        // 显式 allow_stale_template: true 应放行导出
+        let rep = export_project(&ExportOptions {
+            project_dir: proj,
+            target: ExportTarget::WindowsX64,
+            out_dir: base.join("out_allow"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_win),
+            allow_stale_template: true,
+        })
+        .expect("allow_stale_template=true should allow tampered template");
+        assert!(rep.artifact_path.join("FpProj.exe").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_export_rejects_legacy_template_without_fingerprint() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_fp_legacy_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = create_minimal_fingerprint_test_project(&base);
+
+        let legacy_rt = base.join("legacy_saki_runtime");
+        fs::write(&legacy_rt, b"\x7fELF_OLD_BINARY_WITHOUT_STAMP").unwrap();
+
+        let err = export_project(&ExportOptions {
+            project_dir: proj,
+            target: ExportTarget::LinuxX64,
+            out_dir: base.join("out_legacy"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(legacy_rt),
+            allow_stale_template: false,
+        })
+        .expect_err("legacy binary without stamp must be rejected by default");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("<无构建指纹 / 旧版本>"),
+            "报错应标明无构建指纹/旧版本: {msg}"
+        );
+        assert!(
+            msg.contains("./scripts/cross_build.sh linux-x64 --runtime-only"),
+            "报错应含建议重编命令: {msg}"
+        );
+        assert!(msg.contains("--allow-stale-template"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn select_runtime_template_prefers_matching_candidate_over_earlier_stale_one() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_fp_multi_cand_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("old_dir")).unwrap();
+        fs::create_dir_all(base.join("new_dir")).unwrap();
+
+        let stale_src = if EXPECTED_RUNTIME_SRC_HASH == "1111111111111111" {
+            "2222222222222222"
+        } else {
+            "1111111111111111"
+        };
+        let old_bin = base.join("old_dir/saki_runtime");
+        let new_bin = base.join("new_dir/saki_runtime");
+        fs::write(
+            &old_bin,
+            make_stamped_dummy_binary(EXPECTED_RUNTIME_VER, stale_src, "oldrev"),
+        )
+        .unwrap();
+        fs::write(
+            &new_bin,
+            make_stamped_dummy_binary(EXPECTED_RUNTIME_VER, EXPECTED_RUNTIME_SRC_HASH, EXPECTED_RUNTIME_GIT_REV),
+        )
+        .unwrap();
+
+        let selected = select_runtime_template_from_candidates(
+            &[old_bin, new_bin.clone()],
+            ExportTarget::MacosArm64,
+            false,
+        )
+        .expect("should skip earlier stale candidate and pick later matching candidate");
+        assert_eq!(
+            selected.path,
+            new_bin.canonicalize().unwrap_or(new_bin),
+            "应自动跳过前面的旧模板并命中后面的匹配模板"
+        );
+        assert!(
+            selected
+                .stamp
+                .as_ref()
+                .is_some_and(|s| s.matches(EXPECTED_RUNTIME_VER, EXPECTED_RUNTIME_SRC_HASH))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_template_path_reports_matched_stale_and_missing_stamp() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_verify_tpl_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("runtime_templates");
+        fs::create_dir_all(root.join("macos-arm64")).unwrap();
+        fs::create_dir_all(root.join("windows-x64")).unwrap();
+        fs::create_dir_all(root.join("web/pkg")).unwrap();
+
+        let stale_src = if EXPECTED_RUNTIME_SRC_HASH == "aaaaaaaaaaaaaaaa" {
+            "bbbbbbbbbbbbbbbb"
+        } else {
+            "aaaaaaaaaaaaaaaa"
+        };
+        let mac_bin = root.join("macos-arm64/saki_runtime");
+        let win_bin = root.join("windows-x64/saki_runtime.exe");
+        let web_wasm = root.join("web/pkg/saki_web_runtime_bg.wasm");
+        fs::write(
+            &mac_bin,
+            make_stamped_dummy_binary(EXPECTED_RUNTIME_VER, EXPECTED_RUNTIME_SRC_HASH, EXPECTED_RUNTIME_GIT_REV),
+        )
+        .unwrap();
+        fs::write(
+            &win_bin,
+            make_stamped_dummy_binary(EXPECTED_RUNTIME_VER, stale_src, "stale123"),
+        )
+        .unwrap();
+        fs::write(&web_wasm, b"\0asm_without_stamp").unwrap();
+
+        // 单平台匹配目录 -> all_matched == true
+        let mac_rep = verify_template_path(&root.join("macos-arm64")).unwrap();
+        assert!(mac_rep.all_matched());
+
+        // 单文件过期 -> all_matched == false
+        let win_rep = verify_template_path(&win_bin).unwrap();
+        assert!(!win_rep.all_matched());
+        assert!(matches!(win_rep.entries[0].status, TemplateVerifyStatus::Stale(_)));
+
+        // 总目录含 1 匹配 + 1 过期 + 1 无指纹 -> all_matched == false
+        let all_rep = verify_template_path(&root).unwrap();
+        assert!(!all_rep.all_matched());
+        assert_eq!(all_rep.entries.len(), 3);
+        let formatted = format_verify_template_report(&all_rep);
+        assert!(formatted.contains("[OK]"));
+        assert!(formatted.contains("[STALE]"));
+        assert!(formatted.contains("[MISSING-STAMP]"));
+        assert!(formatted.contains("./scripts/cross_build.sh windows-x64 --runtime-only"));
+        assert!(formatted.contains("./scripts/cross_build.sh web"));
 
         let _ = fs::remove_dir_all(&base);
     }

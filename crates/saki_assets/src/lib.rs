@@ -1,6 +1,7 @@
 //! 跨平台资源存储（`AssetStore`）、存档存储（`SaveStorage`）、项目配置（`saki.config.json`）
 //! 与 `.sakipak` / `.rpa` / `media_parts` 支持。全部采用纯 Rust 实现，便于移植到 WASM 与主机。
 
+pub mod build_fingerprint;
 pub mod sakipak;
 
 use std::collections::{BTreeMap, HashMap};
@@ -53,6 +54,116 @@ pub fn normalize_asset_path(raw: &str) -> Result<String> {
         parts.push(seg);
     }
     Ok(parts.join("/"))
+}
+
+fn strip_prefix_dir_exact<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix)?;
+    rest.strip_prefix('/')
+}
+
+fn strip_prefix_dir_ignore_ascii_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path.len() <= prefix.len() || !path.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if path.as_bytes()[prefix.len()] != b'/' {
+        return None;
+    }
+    if !path[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    Some(&path[prefix.len() + 1..])
+}
+
+/// 过滤并规范化虚拟资源根前缀（剔除绝对路径、空串、`..`，保序去重）。
+pub fn sanitize_virtual_roots(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || Path::new(trimmed).is_absolute()
+            || (trimmed.len() >= 2
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':')
+        {
+            continue;
+        }
+        let Ok(norm) = normalize_asset_path(trimmed) else {
+            continue;
+        };
+        if norm.is_empty() || out.iter().any(|existing| existing == &norm) {
+            continue;
+        }
+        out.push(norm);
+    }
+    out
+}
+
+/// 按优先级展开逻辑路径与 `virtual_roots` 组合候选（保序去重）：
+/// 1. 候选 0 恒为原始 `norm`（根目录资源最高优先级）；
+/// 2. 依次遍历每条 `prefix`：
+///    - 若 `norm` 精确以 `"{prefix}/"` 开头：不重复追加原串，记录剥离前缀后的 `<rel>` 作为末尾最低优先级兜底；
+///    - 若 `norm` 忽略 ASCII 大小写以 `"{prefix}/"` 开头：追加大小写规范化后的 `"{prefix}/{rel}"`，并记录 `<rel>` 兜底；
+///    - 否则追加 `"{prefix}/{norm}"`；
+/// 3. 将所有兜底 `<rel>` 按序去重追加到候选末尾。
+pub fn expand_virtual_root_candidates(norm: &str, virtual_roots: &[String]) -> Vec<String> {
+    let mut candidates = Vec::with_capacity(1 + virtual_roots.len());
+    candidates.push(norm.to_string());
+    if norm.is_empty() || virtual_roots.is_empty() {
+        return candidates;
+    }
+    let mut fallbacks = Vec::new();
+    let push_unique = |list: &mut Vec<String>, val: String| {
+        if !val.is_empty() && !list.iter().any(|existing| existing == &val) {
+            list.push(val);
+        }
+    };
+
+    for prefix in virtual_roots {
+        if prefix.is_empty() {
+            continue;
+        }
+        if let Some(rel) = strip_prefix_dir_exact(norm, prefix) {
+            if !rel.is_empty() {
+                push_unique(&mut fallbacks, rel.to_string());
+            }
+        } else if let Some(rel) = strip_prefix_dir_ignore_ascii_case(norm, prefix) {
+            if !rel.is_empty() {
+                push_unique(&mut candidates, format!("{prefix}/{rel}"));
+                push_unique(&mut fallbacks, rel.to_string());
+            }
+        } else {
+            push_unique(&mut candidates, format!("{prefix}/{norm}"));
+        }
+    }
+    for fb in fallbacks {
+        push_unique(&mut candidates, fb);
+    }
+    candidates
+}
+
+/// 将 `seen` 中位于各虚拟根前缀下的路径投影出无前缀别名（与开发期多根展开的 `list_files()` 视图对齐）。
+pub fn project_virtual_root_aliases(seen: &mut BTreeMap<String, ()>, virtual_roots: &[String]) {
+    if virtual_roots.is_empty() {
+        return;
+    }
+    let mut aliases = Vec::new();
+    for key in seen.keys() {
+        for prefix in virtual_roots {
+            if prefix.is_empty() {
+                continue;
+            }
+            if let Some(rel) = strip_prefix_dir_ignore_ascii_case(key, prefix) {
+                if !rel.is_empty() {
+                    aliases.push(rel.to_string());
+                }
+            }
+        }
+    }
+    for alias in aliases {
+        seen.insert(alias, ());
+    }
 }
 
 /// 跨平台只读资源抽象（桌面读本地目录/`.rpa`/`.sakipak`，WASM 走内存分块 `.sakipak` + `media/` URL，主机走 VFS）。
@@ -115,6 +226,7 @@ pub struct MemoryAssetStore {
     pak_index: HashMap<String, (usize, SakipakEntryMeta)>,
     loose: HashMap<String, Vec<u8>>,
     media_uris: HashMap<String, String>,
+    virtual_roots: Vec<String>,
 }
 
 impl MemoryAssetStore {
@@ -122,23 +234,60 @@ impl MemoryAssetStore {
         Self::default()
     }
 
+    pub fn set_virtual_roots(&mut self, roots: Vec<String>) {
+        self.virtual_roots = sanitize_virtual_roots(&roots);
+    }
+
+    pub fn virtual_roots(&self) -> &[String] {
+        &self.virtual_roots
+    }
+
+    pub fn refresh_virtual_roots_from_project_json(&mut self) {
+        let raw_bytes = if let Some(bytes) = self.loose.get("project.json") {
+            Some(bytes.clone())
+        } else if let Some((chunk_idx, meta)) = self.pak_index.get("project.json") {
+            self.chunks
+                .get(*chunk_idx)
+                .and_then(|chunk| chunk.read_entry_meta(meta).ok())
+        } else {
+            None
+        };
+        if let Some(bytes) = raw_bytes {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Ok(pj) = serde_json::from_str::<ProjectJson>(&text) {
+                self.virtual_roots = sanitize_virtual_roots(&pj.extra_asset_roots);
+            }
+        }
+    }
+
     pub fn add_sakipak_chunk(&mut self, bytes: Vec<u8>) -> Result<usize> {
         let archive = SakipakMemArchive::from_bytes(bytes)?;
         let chunk_idx = self.chunks.len();
         let count = archive.entries.len();
+        let mut saw_project_json = false;
         for (norm, meta) in &archive.entries {
+            if norm == "project.json" {
+                saw_project_json = true;
+            }
             self.pak_index
                 .entry(norm.clone())
                 .or_insert_with(|| (chunk_idx, meta.clone()));
         }
         self.chunks.push(archive);
+        if saw_project_json {
+            self.refresh_virtual_roots_from_project_json();
+        }
         Ok(count)
     }
 
     pub fn insert_bytes(&mut self, logical_path: &str, bytes: Vec<u8>) -> Result<()> {
         let norm = normalize_asset_path(logical_path)?;
         if !norm.is_empty() {
+            let is_project_json = norm == "project.json";
             self.loose.insert(norm, bytes);
+            if is_project_json {
+                self.refresh_virtual_roots_from_project_json();
+            }
         }
         Ok(())
     }
@@ -155,12 +304,14 @@ impl MemoryAssetStore {
 impl AssetStore for MemoryAssetStore {
     fn read_bytes(&self, logical_path: &str) -> Result<Vec<u8>> {
         let norm = normalize_asset_path(logical_path)?;
-        if let Some(bytes) = self.loose.get(&norm) {
-            return Ok(bytes.clone());
-        }
-        if let Some((chunk_idx, meta)) = self.pak_index.get(&norm) {
-            if let Some(chunk) = self.chunks.get(*chunk_idx) {
-                return chunk.read_entry_meta(meta);
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            if let Some(bytes) = self.loose.get(&cand) {
+                return Ok(bytes.clone());
+            }
+            if let Some((chunk_idx, meta)) = self.pak_index.get(&cand) {
+                if let Some(chunk) = self.chunks.get(*chunk_idx) {
+                    return chunk.read_entry_meta(meta);
+                }
             }
         }
         Err(AssetError::NotFound(norm))
@@ -170,7 +321,12 @@ impl AssetStore for MemoryAssetStore {
         let Ok(norm) = normalize_asset_path(logical_path) else {
             return false;
         };
-        self.loose.contains_key(&norm) || self.pak_index.contains_key(&norm)
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            if self.loose.contains_key(&cand) || self.pak_index.contains_key(&cand) {
+                return true;
+            }
+        }
+        false
     }
 
     fn list_files(&self) -> Vec<String> {
@@ -181,24 +337,29 @@ impl AssetStore for MemoryAssetStore {
         for k in self.pak_index.keys() {
             seen.insert(k.clone(), ());
         }
+        project_virtual_root_aliases(&mut seen, &self.virtual_roots);
         seen.into_keys().collect()
     }
 
     fn byte_len(&self, logical_path: &str) -> Option<u64> {
         let norm = normalize_asset_path(logical_path).ok()?;
-        if let Some(bytes) = self.loose.get(&norm) {
-            return Some(bytes.len() as u64);
-        }
-        if let Some((_, meta)) = self.pak_index.get(&norm) {
-            return Some(meta.raw_len);
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            if let Some(bytes) = self.loose.get(&cand) {
+                return Some(bytes.len() as u64);
+            }
+            if let Some((_, meta)) = self.pak_index.get(&cand) {
+                return Some(meta.raw_len);
+            }
         }
         None
     }
 
     fn resolve_disk_path(&self, logical_path: &str) -> Option<PathBuf> {
         let norm = normalize_asset_path(logical_path).ok()?;
-        if let Some(uri) = self.media_uris.get(&norm) {
-            return Some(PathBuf::from(uri));
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            if let Some(uri) = self.media_uris.get(&cand) {
+                return Some(PathBuf::from(uri));
+            }
         }
         let alt = format!("assets/{norm}");
         if let Some(uri) = self.media_uris.get(&alt) {
@@ -356,6 +517,7 @@ pub struct LocalAssetStore {
     roots: Vec<PathBuf>,
     pak_entries: HashMap<String, PakEntry>,
     rpa_entries: HashMap<String, RpaEntry>,
+    virtual_roots: Vec<String>,
 }
 
 impl LocalAssetStore {
@@ -372,6 +534,7 @@ impl LocalAssetStore {
             roots,
             pak_entries: HashMap::new(),
             rpa_entries: HashMap::new(),
+            virtual_roots: Vec::new(),
         };
         store.scan_sakipak_archives();
         for pak in extra_paks {
@@ -381,6 +544,27 @@ impl LocalAssetStore {
         }
         store.scan_rpa_archives();
         store
+    }
+
+    pub fn set_virtual_roots(&mut self, roots: Vec<String>) {
+        self.virtual_roots = sanitize_virtual_roots(&roots);
+    }
+
+    pub fn virtual_roots(&self) -> &[String] {
+        &self.virtual_roots
+    }
+
+    /// 读取当前 store 根目录的 `project.json`，将 `extra_asset_roots` 作为虚拟前缀根加载。
+    /// 若已配置非空 `virtual_roots`、找不到 `project.json` 或解析失败，则静默保持现状。
+    pub fn load_virtual_roots_from_project_json(&mut self) {
+        if !self.virtual_roots.is_empty() {
+            return;
+        }
+        if let Ok(raw) = self.read_text("project.json") {
+            if let Ok(pj) = serde_json::from_str::<ProjectJson>(&raw) {
+                self.virtual_roots = sanitize_virtual_roots(&pj.extra_asset_roots);
+            }
+        }
     }
 
     pub fn roots(&self) -> &[PathBuf] {
@@ -596,29 +780,31 @@ impl LocalAssetStore {
 impl AssetStore for LocalAssetStore {
     fn read_bytes(&self, logical_path: &str) -> Result<Vec<u8>> {
         let norm = normalize_asset_path(logical_path)?;
-        // 散文件最高优先级，方便开发覆盖封包内资源
-        for root in &self.roots {
-            let full = root.join(&norm);
-            if full.is_file() {
-                return Ok(fs::read(full)?);
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            // 散文件最高优先级，方便开发覆盖封包内资源
+            for root in &self.roots {
+                let full = root.join(&cand);
+                if full.is_file() {
+                    return Ok(fs::read(full)?);
+                }
             }
-        }
-        if let Some(entry) = self.pak_entries.get(&norm) {
-            return sakipak::read_sakipak_entry_from_disk(
-                &entry.archive_path,
-                entry.xor_key,
-                &entry.meta,
-            );
-        }
-        if let Some(entry) = self.rpa_entries.get(&norm) {
-            let mut f = fs::File::open(&entry.archive_path)?;
-            f.seek(SeekFrom::Start(entry.offset))?;
-            let mut body = vec![0u8; entry.length as usize];
-            f.read_exact(&mut body)?;
-            let mut out = Vec::with_capacity(entry.prefix.len() + body.len());
-            out.extend_from_slice(&entry.prefix);
-            out.extend_from_slice(&body);
-            return Ok(out);
+            if let Some(entry) = self.pak_entries.get(&cand) {
+                return sakipak::read_sakipak_entry_from_disk(
+                    &entry.archive_path,
+                    entry.xor_key,
+                    &entry.meta,
+                );
+            }
+            if let Some(entry) = self.rpa_entries.get(&cand) {
+                let mut f = fs::File::open(&entry.archive_path)?;
+                f.seek(SeekFrom::Start(entry.offset))?;
+                let mut body = vec![0u8; entry.length as usize];
+                f.read_exact(&mut body)?;
+                let mut out = Vec::with_capacity(entry.prefix.len() + body.len());
+                out.extend_from_slice(&entry.prefix);
+                out.extend_from_slice(&body);
+                return Ok(out);
+            }
         }
         Err(AssetError::NotFound(norm))
     }
@@ -627,12 +813,17 @@ impl AssetStore for LocalAssetStore {
         let Ok(norm) = normalize_asset_path(logical_path) else {
             return false;
         };
-        for root in &self.roots {
-            if root.join(&norm).is_file() {
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            for root in &self.roots {
+                if root.join(&cand).is_file() {
+                    return true;
+                }
+            }
+            if self.pak_entries.contains_key(&cand) || self.rpa_entries.contains_key(&cand) {
                 return true;
             }
         }
-        self.pak_entries.contains_key(&norm) || self.rpa_entries.contains_key(&norm)
+        false
     }
 
     fn list_files(&self) -> Vec<String> {
@@ -646,32 +837,37 @@ impl AssetStore for LocalAssetStore {
         for key in self.rpa_entries.keys() {
             seen.insert(key.clone(), ());
         }
+        project_virtual_root_aliases(&mut seen, &self.virtual_roots);
         seen.into_keys().collect()
     }
 
     fn byte_len(&self, logical_path: &str) -> Option<u64> {
         let norm = normalize_asset_path(logical_path).ok()?;
-        for root in &self.roots {
-            let full = root.join(&norm);
-            if full.is_file() {
-                return fs::metadata(full).ok().map(|m| m.len());
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            for root in &self.roots {
+                let full = root.join(&cand);
+                if full.is_file() {
+                    return fs::metadata(full).ok().map(|m| m.len());
+                }
             }
-        }
-        if let Some(entry) = self.pak_entries.get(&norm) {
-            return Some(entry.meta.raw_len);
-        }
-        if let Some(entry) = self.rpa_entries.get(&norm) {
-            return Some(entry.length.saturating_add(entry.prefix.len() as u64));
+            if let Some(entry) = self.pak_entries.get(&cand) {
+                return Some(entry.meta.raw_len);
+            }
+            if let Some(entry) = self.rpa_entries.get(&cand) {
+                return Some(entry.length.saturating_add(entry.prefix.len() as u64));
+            }
         }
         None
     }
 
     fn resolve_disk_path(&self, logical_path: &str) -> Option<PathBuf> {
         let norm = normalize_asset_path(logical_path).ok()?;
-        for root in &self.roots {
-            let full = root.join(&norm);
-            if full.is_file() {
-                return Some(full);
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            for root in &self.roots {
+                let full = root.join(&cand);
+                if full.is_file() {
+                    return Some(full);
+                }
             }
         }
         None
@@ -3558,5 +3754,174 @@ mod tests {
             "Display P3 亮绿 (80,210,90) 应正确转换到 sRGB，实际={:?}",
             &p3_rgba[12..16]
         );
+    }
+
+    #[test]
+    fn virtual_roots_sanitize_expand_and_project_aliases() {
+        let cleaned = sanitize_virtual_roots(&[
+            "".into(),
+            "  ".into(),
+            "/abs/unix".into(),
+            "\\abs\\win".into(),
+            "C:\\Windows\\Assets".into(),
+            "../SharedAssets".into(),
+            "Assets/".into(),
+            "./PackA/".into(),
+            "Assets".into(),
+            "PackB\\Sub".into(),
+        ]);
+        assert_eq!(cleaned, vec!["Assets", "PackA", "PackB/Sub"]);
+
+        let vroots = vec!["Assets".to_string(), "PackA".to_string(), "PackB".to_string()];
+        // 无前缀：根目录 > Assets > PackA > PackB
+        assert_eq!(
+            expand_virtual_root_candidates("images/bg.png", &vroots),
+            vec![
+                "images/bg.png",
+                "Assets/images/bg.png",
+                "PackA/images/bg.png",
+                "PackB/images/bg.png",
+            ]
+        );
+        // 精确命中前缀：原串优先，剥离前缀作为最低优先级兜底
+        assert_eq!(
+            expand_virtual_root_candidates("Assets/images/bg.png", &vroots),
+            vec![
+                "Assets/images/bg.png",
+                "PackA/Assets/images/bg.png",
+                "PackB/Assets/images/bg.png",
+                "images/bg.png",
+            ]
+        );
+        // 忽略大小写命中前缀：原串 -> 规范化前缀 -> 其他前缀 -> 剥离前缀兜底
+        assert_eq!(
+            expand_virtual_root_candidates("assets/images/bg.png", &vroots),
+            vec![
+                "assets/images/bg.png",
+                "Assets/images/bg.png",
+                "PackA/assets/images/bg.png",
+                "PackB/assets/images/bg.png",
+                "images/bg.png",
+            ]
+        );
+
+        let mut seen = BTreeMap::new();
+        seen.insert("Assets/images/room.png".to_string(), ());
+        seen.insert("PackA/audio/bgm.ogg".to_string(), ());
+        seen.insert("project.json".to_string(), ());
+        project_virtual_root_aliases(&mut seen, &vroots);
+        assert!(seen.contains_key("Assets/images/room.png"));
+        assert!(seen.contains_key("images/room.png"));
+        assert!(seen.contains_key("PackA/audio/bgm.ogg"));
+        assert!(seen.contains_key("audio/bgm.ogg"));
+        assert!(seen.contains_key("project.json"));
+    }
+
+    #[test]
+    fn local_and_memory_asset_store_virtual_roots_resolution_and_priority() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_assets_virtual_roots_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let run = base.join("run");
+        let media = run.join("media");
+        fs::create_dir_all(media.join("Assets/videos")).unwrap();
+        fs::write(media.join("Assets/videos/op.webm"), b"VIDEO_BYTES").unwrap();
+
+        let pak_path = run.join("game.sakipak");
+        let pj = ProjectJson {
+            name: Some("VRootDemo".into()),
+            display_name: Some("虚拟根测试".into()),
+            extra_asset_roots: vec!["Assets".into(), "PackA".into(), "PackB".into()],
+            ..Default::default()
+        };
+        let pj_bytes = serde_json::to_vec(&pj).unwrap();
+        {
+            let mut writer = SakipakWriter::create(&pak_path, SakipakOptions::default()).unwrap();
+            writer.add_bytes("project.json", &pj_bytes).unwrap();
+            writer.add_bytes("Assets/images/hero.png", b"HERO_PNG").unwrap();
+            writer.add_bytes("shared.txt", b"FROM_ROOT").unwrap();
+            writer.add_bytes("PackA/shared.txt", b"FROM_PACK_A").unwrap();
+            writer.add_bytes("PackB/shared.txt", b"FROM_PACK_B").unwrap();
+            writer.add_bytes("PackA/only_ab.txt", b"AB_FROM_PACK_A").unwrap();
+            writer.add_bytes("PackB/only_ab.txt", b"AB_FROM_PACK_B").unwrap();
+            writer.add_bytes("PackB/only_b.txt", b"ONLY_B").unwrap();
+            writer.finish().unwrap();
+        }
+
+        // 1. LocalAssetStore 从 project.json 加载 virtual_roots
+        let mut local = LocalAssetStore::with_roots(vec![media.clone(), run.clone()]);
+        local.load_virtual_roots_from_project_json();
+        assert_eq!(local.virtual_roots(), &["Assets", "PackA", "PackB"]);
+
+        for q in ["Assets/images/hero.png", "images/hero.png", "assets/images/hero.png"] {
+            assert!(local.exists(q), "local exists({q})");
+            assert_eq!(local.read_bytes(q).unwrap(), b"HERO_PNG");
+            assert_eq!(local.byte_len(q), Some(8));
+        }
+        let expected_video_canon = fs::canonicalize(media.join("Assets/videos/op.webm")).unwrap();
+        for q in ["Assets/videos/op.webm", "videos/op.webm", "assets/videos/op.webm"] {
+            assert!(local.exists(q), "local video exists({q})");
+            assert_eq!(local.read_bytes(q).unwrap(), b"VIDEO_BYTES");
+            assert_eq!(local.byte_len(q), Some(11));
+            let resolved = local
+                .resolve_disk_path(q)
+                .unwrap_or_else(|| panic!("resolve_disk_path({q}) should succeed"));
+            assert_eq!(
+                fs::canonicalize(&resolved).unwrap(),
+                expected_video_canon,
+                "resolve_disk_path({q}) should point to Assets/videos/op.webm"
+            );
+        }
+        // 优先级：根目录 > PackA > PackB
+        assert_eq!(local.read_bytes("shared.txt").unwrap(), b"FROM_ROOT");
+        assert_eq!(local.read_bytes("PackA/shared.txt").unwrap(), b"FROM_PACK_A");
+        assert_eq!(local.read_bytes("PackB/shared.txt").unwrap(), b"FROM_PACK_B");
+        assert_eq!(local.read_bytes("only_ab.txt").unwrap(), b"AB_FROM_PACK_A");
+        assert_eq!(local.read_bytes("only_b.txt").unwrap(), b"ONLY_B");
+
+        let local_files = local.list_files();
+        assert!(local_files.contains(&"Assets/images/hero.png".to_string()));
+        assert!(local_files.contains(&"images/hero.png".to_string()));
+        assert!(local_files.contains(&"only_b.txt".to_string()));
+
+        // 2. MemoryAssetStore 自动从 sakipak 中的 project.json 刷新 virtual_roots
+        let mut mem = MemoryAssetStore::new();
+        mem.add_sakipak_chunk(fs::read(&pak_path).unwrap()).unwrap();
+        mem.register_media_uri("Assets/videos/op.webm", "media/Assets/videos/op.webm".into())
+            .unwrap();
+        assert_eq!(mem.virtual_roots(), &["Assets", "PackA", "PackB"]);
+
+        for q in ["Assets/images/hero.png", "images/hero.png", "assets/images/hero.png"] {
+            assert!(mem.exists(q), "mem exists({q})");
+            assert_eq!(mem.read_bytes(q).unwrap(), b"HERO_PNG");
+            assert_eq!(mem.byte_len(q), Some(8));
+        }
+        for q in ["Assets/videos/op.webm", "videos/op.webm", "assets/videos/op.webm"] {
+            assert_eq!(
+                mem.resolve_disk_path(q),
+                Some(PathBuf::from("media/Assets/videos/op.webm"))
+            );
+        }
+        assert_eq!(mem.read_bytes("shared.txt").unwrap(), b"FROM_ROOT");
+        assert_eq!(mem.read_bytes("only_ab.txt").unwrap(), b"AB_FROM_PACK_A");
+        assert_eq!(mem.read_bytes("only_b.txt").unwrap(), b"ONLY_B");
+
+        let mem_files = mem.list_files();
+        assert!(mem_files.contains(&"Assets/images/hero.png".to_string()));
+        assert!(mem_files.contains(&"images/hero.png".to_string()));
+        assert!(mem_files.contains(&"only_b.txt".to_string()));
+
+        // insert_bytes 覆盖 project.json 时自动刷新 virtual_roots
+        mem.insert_bytes(
+            "project.json",
+            br#"{"extra_asset_roots":["PackB"]}"#.to_vec(),
+        )
+        .unwrap();
+        assert_eq!(mem.virtual_roots(), &["PackB"]);
+        assert_eq!(mem.read_bytes("only_ab.txt").unwrap(), b"AB_FROM_PACK_B");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

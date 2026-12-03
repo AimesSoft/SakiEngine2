@@ -27,6 +27,21 @@ mod web_impl {
     use saki_ui_native::{CustomUiData, NativeUiRuntime};
     use saki_vm::{ActiveScreen, GameVm, GraphicsBackendChoice, UiCommand, UiEvent};
 
+    const SAKI_RUNTIME_STAMP: &str = concat!(
+        "SAKI_RUNTIME_STAMP_V1{ver=",
+        env!("CARGO_PKG_VERSION"),
+        ";src=",
+        env!("SAKI_ENGINE_SRC_HASH"),
+        ";git=",
+        env!("SAKI_ENGINE_GIT_REV"),
+        "}"
+    );
+
+    #[wasm_bindgen]
+    pub fn saki_runtime_build_fingerprint() -> String {
+        SAKI_RUNTIME_STAMP.to_string()
+    }
+
     #[derive(Deserialize)]
     struct VideoEntryArg {
         logical_path: String,

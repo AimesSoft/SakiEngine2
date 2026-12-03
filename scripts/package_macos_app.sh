@@ -17,6 +17,7 @@ BRAND_ICNS=""
 STEAM_DIR="${SAKI_STEAM_PREBUILT_DIR:-$ROOT/native_steam/prebuilt}"
 OUT_DIR="$ROOT"
 DO_BUILD=0
+STRICT_TEMPLATES=0
 
 usage() {
   cat << 'EOF'
@@ -33,6 +34,7 @@ usage() {
   --steam-dir <dir>       Steamworks 预编译目录（环境变量: SAKI_STEAM_PREBUILT_DIR，默认: $ROOT/native_steam/prebuilt）
   --out-dir <dir>         输出目录（默认: 仓库根目录，输出 $OUT_DIR/${SAKI_BRAND_NAME}.app）
   --build                 打包前自动携带全部 SAKI_BRAND_* 执行 cargo build --release 并烘焙启动器 UI
+  --strict-templates      严格校验 runtime_templates/*，存在任何过期或无指纹模板时立即中止打包
   -h, --help              显示此帮助信息
 EOF
 }
@@ -88,6 +90,8 @@ while [ "$#" -gt 0 ]; do
       OUT_DIR="${1#*=}"; shift ;;
     --build)
       DO_BUILD=1; shift ;;
+    --strict-templates)
+      STRICT_TEMPLATES=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -243,15 +247,41 @@ cp "$RELEASE_DIR/saki_cli" "$APP/Contents/MacOS/saki_cli"
 cp "$RELEASE_DIR/saki_runtime" "$APP/Contents/Resources/runtime_templates/macos-arm64/saki_runtime"
 chmod +x "$APP/Contents/MacOS/"* "$APP/Contents/Resources/runtime_templates/macos-arm64/saki_runtime"
 
-# 若工作区 runtime_templates/ 下存在跨平台模板（如 windows-x64 / linux-x64 / web），一并打入发布包
+# 同步回写仓库内 macos-arm64 运行时模板，确保与刚编译的 Release 二进制一致
+mkdir -p "$ROOT/runtime_templates/macos-arm64"
+cp "$RELEASE_DIR/saki_runtime" "$ROOT/runtime_templates/macos-arm64/saki_runtime"
+chmod +x "$ROOT/runtime_templates/macos-arm64/saki_runtime"
+echo "[package] 已同步本机运行时模板 -> $ROOT/runtime_templates/macos-arm64/saki_runtime"
+
+# 若工作区 runtime_templates/ 下存在跨平台模板（如 windows-x64 / linux-x64 / web），校验构建指纹并打入发布包
+STALE_TEMPLATES=()
 if [ -d "$ROOT/runtime_templates" ]; then
   for tgt_dir in "$ROOT/runtime_templates"/*; do
     [ -d "$tgt_dir" ] || continue
     tgt_name="$(basename "$tgt_dir")"
     if [ "$tgt_name" != "macos-arm64" ]; then
+      if "$RELEASE_DIR/saki_cli" verify-template "$tgt_dir"; then
+        echo "[package] 运行时模板校验通过: ${tgt_name}"
+      else
+        if [ "$tgt_name" = "web" ]; then
+          rebuild_cmd="./scripts/cross_build.sh web"
+        else
+          rebuild_cmd="./scripts/cross_build.sh ${tgt_name} --runtime-only"
+        fi
+        echo "==================================================================" >&2
+        echo "[package] 警告: 跨平台运行时模板 '${tgt_name}' 已过期或缺少构建指纹！" >&2
+        echo "[package] 建议先执行重编命令同步最新模板: ${rebuild_cmd}" >&2
+        echo "==================================================================" >&2
+        STALE_TEMPLATES+=("$tgt_name")
+      fi
       cp -R "$tgt_dir" "$APP/Contents/Resources/runtime_templates/$tgt_name"
     fi
   done
+fi
+
+if [ "$STRICT_TEMPLATES" -eq 1 ] && [ "${#STALE_TEMPLATES[@]}" -gt 0 ]; then
+  echo "[package] 错误: 已启用 --strict-templates，检测到过期/无指纹模板 (${STALE_TEMPLATES[*]})，已中止打包。" >&2
+  exit 1
 fi
 
 cp -R "$ROOT/launcher_ui_baked" "$APP/Contents/Resources/launcher_ui_baked"
