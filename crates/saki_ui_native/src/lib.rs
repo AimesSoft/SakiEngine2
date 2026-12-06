@@ -41,6 +41,7 @@ use crate::particles::ParticleSystem;
 use crate::text::TextEngine;
 use crate::types::{
     DialogueVisualMode, GalleryLayerTransition, HitTarget, LeavingNvl, LeavingScreen, OpenDropdown,
+    TypewriterFadeTracker,
 };
 
 pub struct NativeUiRuntime {
@@ -142,6 +143,8 @@ pub struct NativeUiRuntime {
     tw_preview_hold_timer: f32,
     tw_preview_last_cps: f32,
     tw_preview_last_lang: String,
+    dialogue_tw_fade: TypewriterFadeTracker,
+    tw_preview_fade: TypewriterFadeTracker,
 
     // 实时 FPS 指数平滑统计
     ema_fps: f32,

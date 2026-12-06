@@ -194,7 +194,6 @@ impl NativeUiRuntime {
             if cur_y + h >= top - 4.0 && cur_y <= top + view_h + 4.0 && !line.is_empty() {
                 let char_blur = if is_last
                     && state.settings.typewriter_blur
-                    && !state.dialogue.typewriter_done
                     && !state.dialogue.skip_mode
                 {
                     let who_prefix_chars = if entries[idx].who.is_empty() {
@@ -202,7 +201,7 @@ impl NativeUiRuntime {
                     } else {
                         entries[idx].who.chars().count() + 2
                     };
-                    Some((who_prefix_chars + entries[idx].visible_chars, self.clock))
+                    self.dialogue_tw_fade.fade_state(self.clock, who_prefix_chars)
                 } else {
                     None
                 };
@@ -429,19 +428,18 @@ impl NativeUiRuntime {
         if subtitle.is_empty() {
             return;
         }
-        let display = if !state.dialogue.speaker.is_empty()
+        let (display, speaker_prefix_chars) = if !state.dialogue.speaker.is_empty()
             && !subtitle.starts_with('「')
             && !subtitle.starts_with('“')
         {
-            format!("{}：{}", state.dialogue.speaker, subtitle)
+            let prefix_len = state.dialogue.speaker.chars().count() + 1;
+            (format!("{}：{}", state.dialogue.speaker, subtitle), prefix_len)
         } else {
-            subtitle
+            (subtitle, 0)
         };
-        let char_blur = if state.settings.typewriter_blur
-            && !state.dialogue.typewriter_done
-            && !state.dialogue.skip_mode
-        {
-            Some((state.dialogue.visible_chars, self.clock))
+        let char_blur = if state.settings.typewriter_blur && !state.dialogue.skip_mode {
+            self.dialogue_tw_fade
+                .fade_state(self.clock, speaker_prefix_chars)
         } else {
             None
         };

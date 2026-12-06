@@ -3986,6 +3986,7 @@ dependencies = [
  "saki_audio",
  "saki_legacy_save",
  "saki_renderer",
+ "saki_scene",
  "saki_script",
  "saki_steam",
  "saki_ui_compiler",

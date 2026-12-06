@@ -1086,9 +1086,11 @@ impl LauncherApp {
                 self.sync_editor_live_preview_baseline(true);
             }
             Err(e) => {
-                eprintln!("[saki_launcher] 加载工作台嵌入式会话失败: {e:#}");
-                self.push_log(&format!("加载工作台嵌入式会话失败: {e}"));
-                self.show_toast("加载工作台工程失败，请查看终端日志");
+                let full_err = format!("{e:#}");
+                eprintln!("[saki_launcher] 加载工作台嵌入式会话失败: {full_err}");
+                self.push_log(&format!("加载工作台嵌入式会话失败: {full_err}"));
+                let summary = embedded_game::summarize_error_for_toast(&full_err, 140);
+                self.show_toast(&format!("加载工作台工程失败：{summary}"));
                 self.game = None;
                 self.game_project_idx = None;
             }

@@ -11,6 +11,7 @@ image.workspace = true
 serde_json.workspace = true
 saki_assets = { path = "../../crates/saki_assets" }
 saki_legacy_save = { path = "../../crates/saki_legacy_save" }
+saki_scene = { path = "../../crates/saki_scene" }
 saki_script = { path = "../../crates/saki_script" }
 saki_steam = { path = "../../crates/saki_steam" }
 saki_ui_compiler = { path = "../../crates/saki_ui_compiler" }

@@ -5,7 +5,6 @@ use crate::NativeUiRuntime;
 impl NativeUiRuntime {
     pub(crate) fn tick_typewriter_preview(&mut self, dt: f32, state: &UiState) {
         let quotes = preview_quotes_for_lang(&state.settings.script_language);
-        let q = quotes[self.tw_preview_quote_idx % quotes.len()];
         if state.settings.script_language != self.tw_preview_last_lang
             || (state.settings.text_cps - self.tw_preview_last_cps).abs() > 0.5
         {
@@ -15,10 +14,15 @@ impl NativeUiRuntime {
             self.tw_preview_char_accum = 0.0;
             self.tw_preview_pause_timer = 0.0;
             self.tw_preview_hold_timer = 0.0;
+            self.tw_preview_fade.reset();
         }
-        let total_chars = q.chars().count();
+        let q_idx = self.tw_preview_quote_idx % quotes.len();
+        let q = quotes[q_idx];
+        let q_chars: Vec<char> = q.chars().collect();
+        let total_chars = q_chars.len();
         let cps = state.settings.text_cps;
-        if cps <= 0.5 || cps >= 200.0 {
+        let instant = cps <= 0.5 || cps >= 200.0;
+        if instant {
             self.tw_preview_chars = total_chars;
             self.tw_preview_hold_timer += dt;
             if self.tw_preview_hold_timer >= 2.2 {
@@ -27,10 +31,9 @@ impl NativeUiRuntime {
                 self.tw_preview_char_accum = 0.0;
                 self.tw_preview_pause_timer = 0.0;
                 self.tw_preview_hold_timer = 0.0;
+                self.tw_preview_fade.reset();
             }
-            return;
-        }
-        if self.tw_preview_chars >= total_chars {
+        } else if self.tw_preview_chars >= total_chars {
             self.tw_preview_hold_timer += dt;
             if self.tw_preview_hold_timer >= 2.2 {
                 self.tw_preview_quote_idx = (self.tw_preview_quote_idx + 1) % quotes.len();
@@ -38,24 +41,45 @@ impl NativeUiRuntime {
                 self.tw_preview_char_accum = 0.0;
                 self.tw_preview_pause_timer = 0.0;
                 self.tw_preview_hold_timer = 0.0;
+                self.tw_preview_fade.reset();
             }
-            return;
-        }
-        if self.tw_preview_pause_timer > 0.0 {
+        } else if self.tw_preview_pause_timer > 0.0 {
             self.tw_preview_pause_timer = (self.tw_preview_pause_timer - dt).max(0.0);
-            return;
-        }
-        self.tw_preview_char_accum += dt * cps.max(10.0);
-        while self.tw_preview_char_accum >= 1.0 && self.tw_preview_chars < total_chars {
-            self.tw_preview_char_accum -= 1.0;
-            let ch = q.chars().nth(self.tw_preview_chars);
-            self.tw_preview_chars += 1;
-            if state.settings.punctuation_pause && ch.is_some_and(is_preview_pause_punct) {
-                self.tw_preview_pause_timer = 0.16;
-                self.tw_preview_char_accum = 0.0;
-                break;
+        } else {
+            self.tw_preview_char_accum += dt * cps.max(10.0);
+            while self.tw_preview_char_accum >= 1.0 && self.tw_preview_chars < total_chars {
+                self.tw_preview_char_accum -= 1.0;
+                self.tw_preview_chars += 1;
+                if state.settings.punctuation_pause {
+                    if let Some(pause_secs) =
+                        saki_vm::punctuation_pause_duration(&q_chars, self.tw_preview_chars)
+                    {
+                        self.tw_preview_pause_timer = pause_secs;
+                        self.tw_preview_char_accum = 0.0;
+                        break;
+                    }
+                }
             }
         }
+
+        let active_idx = self.tw_preview_quote_idx % quotes.len();
+        let active_q = quotes[active_idx];
+        let active_total = active_q.chars().count();
+        let vis = if instant {
+            active_total
+        } else {
+            self.tw_preview_chars.min(active_total)
+        };
+        self.tw_preview_fade.sync(
+            active_q,
+            active_idx,
+            vis,
+            instant || vis >= active_total,
+            instant,
+            state.settings.typewriter_blur,
+            self.clock,
+            dt,
+        );
     }
 
     pub(crate) fn current_tw_preview_text(&self, state: &UiState) -> String {
@@ -138,11 +162,4 @@ fn preview_quotes_for_lang(lang: &str) -> &'static [&'static str; 8] {
         "ko" => &KO,
         _ => &ZHS,
     }
-}
-
-fn is_preview_pause_punct(ch: char) -> bool {
-    matches!(
-        ch,
-        '，' | '。' | '、' | '；' | '：' | '！' | '？' | ',' | '.' | ';' | ':' | '!' | '?' | '…' | '—'
-    )
 }

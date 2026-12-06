@@ -309,6 +309,8 @@ impl NativeUiRuntime {
             tw_preview_hold_timer: 0.0,
             tw_preview_last_cps: -1.0,
             tw_preview_last_lang: String::new(),
+            dialogue_tw_fade: crate::types::TypewriterFadeTracker::default(),
+            tw_preview_fade: crate::types::TypewriterFadeTracker::default(),
             ema_fps: 60.0,
             theme_initialized: false,
             theme_is_light: true,

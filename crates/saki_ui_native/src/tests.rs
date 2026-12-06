@@ -5002,3 +5002,224 @@ fn declarative_dialogue_panel_bound_to_not_hidden_still_hides_when_dialogue_not_
         "dialogue.visible=true 时新台词应正常绘制"
     );
 }
+
+#[test]
+fn typewriter_layout_text_time_driven_fade_sharpens_during_punctuation_pause() {
+    let mut engine = TextEngine::new();
+    let text = "你好，";
+    // 模拟“你”(t=0.02)、“好”(t=0.04)、“，”(t=0.06) 逐字露出，随后 vis_count 冻结进入 160ms 标点停顿
+    let reveal_times = [0.02f32, 0.04, 0.06];
+
+    // 1. 标点刚出现瞬间 (clock = 0.06)：末字 '，' 处于淡入起点（半透明 + 模糊）
+    let glyphs_t0 = engine.layout_text(
+        text,
+        [0.0, 0.0, 400.0, 80.0],
+        [0.0; 4],
+        "PingFang SC",
+        28.0,
+        400,
+        36.0,
+        0.0,
+        "left",
+        [1.0, 1.0, 1.0, 1.0],
+        None,
+        Some(crate::text::TypewriterFadeState {
+            reveal_times: &reveal_times,
+            clock: 0.06,
+            prefix_chars: 0,
+        }),
+        false,
+        false,
+        [1.0, 1.0],
+    );
+    // 最后一个前景字形对应刚露出的 '，'（前面可能带有 char-bloom 辉光层，取最末 fg quad）
+    let punct_t0 = glyphs_t0.last().expect("should rasterize punctuation glyph");
+    assert!(
+        punct_t0.color[3] < 0.30 && punct_t0.blur > 2.0,
+        "刚露出的标点应从柔和淡入模糊态起步，实际 alpha={}, blur={}",
+        punct_t0.color[3],
+        punct_t0.blur
+    );
+
+    // 2. vis_count 保持完全冻结，仅时钟推进 0.10s (clock = 0.16，仍在 160ms 停顿期内)：
+    //    标点必须已顺滑完成锐化（alpha == 1.0, blur == 0.0），绝不卡死在半透明糊字态！
+    let glyphs_t1 = engine.layout_text(
+        text,
+        [0.0, 0.0, 400.0, 80.0],
+        [0.0; 4],
+        "PingFang SC",
+        28.0,
+        400,
+        36.0,
+        0.0,
+        "left",
+        [1.0, 1.0, 1.0, 1.0],
+        None,
+        Some(crate::text::TypewriterFadeState {
+            reveal_times: &reveal_times,
+            clock: 0.16,
+            prefix_chars: 0,
+        }),
+        false,
+        false,
+        [1.0, 1.0],
+    );
+    assert!(
+        !glyphs_t1.is_empty(),
+        "停顿期间应继续完整输出全部清晰字形"
+    );
+    for (idx, q) in glyphs_t1.iter().enumerate() {
+        assert!(
+            (q.color[3] - 1.0).abs() < 1e-4 && q.blur.abs() < 1e-4,
+            "停顿期内经过 0.10s 后第 {idx} 个字形必须 100% 清晰无模糊，实际 alpha={}, blur={}",
+            q.color[3],
+            q.blur
+        );
+    }
+
+    // 3. 验证 prefix_chars（如 NVL "林寒: " 或影院字幕 "林寒："）：前缀字符始终 100% 清晰，不参与淡入
+    let prefixed = "林寒：好";
+    let body_reveal = [1.00f32]; // 仅正文第 0 字 '好' 在 t=1.00 刚露出
+    let glyphs_pref = engine.layout_text(
+        prefixed,
+        [0.0, 0.0, 400.0, 80.0],
+        [0.0; 4],
+        "PingFang SC",
+        28.0,
+        400,
+        36.0,
+        0.0,
+        "left",
+        [1.0, 1.0, 1.0, 1.0],
+        None,
+        Some(crate::text::TypewriterFadeState {
+            reveal_times: &body_reveal,
+            clock: 1.00,
+            prefix_chars: 3, // "林寒："
+        }),
+        false,
+        false,
+        [1.0, 1.0],
+    );
+    // 前景字形中跳过可能插入的 bloom（蓝白辉光 color[0] < 0.9）
+    let fg_pref: Vec<_> = glyphs_pref
+        .iter()
+        .filter(|q| q.color[0] > 0.95)
+        .collect();
+    assert_eq!(fg_pref.len(), 4, "应输出 4 个前景字形");
+    for i in 0..3 {
+        assert!(
+            (fg_pref[i].color[3] - 1.0).abs() < 1e-4 && fg_pref[i].blur.abs() < 1e-4,
+            "前缀字符 {i} 不得被淡入模糊"
+        );
+    }
+    assert!(
+        fg_pref[3].color[3] < 0.30 && fg_pref[3].blur > 2.0,
+        "正文首字 '好' 应正常执行时间驱动淡入"
+    );
+}
+
+#[test]
+fn typewriter_fade_tracker_keeps_tail_fade_and_snaps_on_instant_skip() {
+    let mut tracker = crate::types::TypewriterFadeTracker::default();
+    let line = "测试一下。";
+
+    // 正常逐字推进直到最后一字触发 typewriter_done = true
+    tracker.sync(line, 1, 1, false, false, true, 1.00, 0.016);
+    tracker.sync(line, 1, 2, false, false, true, 1.02, 0.020);
+    tracker.sync(line, 1, 3, false, false, true, 1.04, 0.020);
+    tracker.sync(line, 1, 4, false, false, true, 1.06, 0.020);
+    tracker.sync(line, 1, 5, true, false, true, 1.08, 0.020);
+
+    // 正常打完最后一字进入 typewriter_done == true 时，尾字不应被硬切掉
+    assert!(
+        tracker.has_active_fade(1.08),
+        "正常逐字打完最后一字时必须保留尾动画过渡"
+    );
+    assert!(
+        tracker.fade_state(1.12, 0).is_some(),
+        "40ms 时尾字仍处于平滑淡入中"
+    );
+    assert!(
+        !tracker.has_active_fade(1.18),
+        "经过 100ms (> 95ms) 后所有字符淡入完成"
+    );
+
+    // 中途暴增全显（模拟点击跳过剩余字）：立即全部清晰，不闪糊
+    let long_line = "这是一段很长的对白文本用来测试中途瞬间全显不会闪糊。";
+    tracker.sync(long_line, 1, 2, false, false, true, 2.00, 0.016);
+    assert!(tracker.has_active_fade(2.00));
+    tracker.sync(
+        long_line,
+        1,
+        long_line.chars().count(),
+        true,
+        false,
+        true,
+        2.016,
+        0.016,
+    );
+    assert!(
+        !tracker.has_active_fade(2.016),
+        "中途瞬间全显必须直接置为已完成态，绝不闪糊"
+    );
+
+    // skip_mode 开启时绝不淡入模糊
+    tracker.sync("快进台词", 1, 2, false, true, true, 3.00, 0.016);
+    assert!(!tracker.has_active_fade(3.00));
+}
+
+#[test]
+fn typewriter_preview_combined_punctuation_and_no_end_of_sentence_pause() {
+    let mut ui = NativeUiRuntime::empty(vec![]);
+    let mut state = UiState::default();
+    state.settings.script_language = "zhs".into();
+    state.settings.text_cps = 50.0; // 0.02s / char
+    state.settings.punctuation_pause = true;
+    state.settings.typewriter_blur = true;
+
+    // 默认首句："平凡的天才展现自己的才能，真正的天才让人忘记才能。"
+    // 共 25 字，第 13 字是 '，'，第 25 字是句尾 '。'
+    ui.clock = 0.0;
+    for _ in 0..13 {
+        ui.clock += 0.02;
+        ui.tick_typewriter_preview(0.02, &state);
+    }
+    assert_eq!(ui.tw_preview_chars, 13);
+    assert!(
+        ui.current_tw_preview_text(&state).ends_with('，'),
+        "应在显示完'，'后触发停顿，当前文本：{}",
+        ui.current_tw_preview_text(&state)
+    );
+    assert!(
+        ui.tw_preview_pause_timer > 0.08 && ui.tw_preview_pause_timer <= 0.16,
+        "逗号应触发轻停顿，实际 {}",
+        ui.tw_preview_pause_timer
+    );
+
+    // 停顿期内推进 0.10s：预览字符数冻结在 13，但淡入追踪器已顺滑完成锐化
+    for _ in 0..5 {
+        ui.clock += 0.02;
+        ui.tick_typewriter_preview(0.02, &state);
+    }
+    assert_eq!(ui.tw_preview_chars, 13);
+    assert!(
+        !ui.tw_preview_fade.has_active_fade(ui.clock),
+        "标点停顿期间经过 0.10s 后预览标点必须已完成锐化"
+    );
+
+    // 继续推进至完整句尾 '。'（共 25 字）：到达句尾不得触发额外停顿计时器
+    for _ in 0..40 {
+        ui.clock += 0.02;
+        ui.tick_typewriter_preview(0.02, &state);
+        if ui.tw_preview_chars >= 25 {
+            break;
+        }
+    }
+    assert_eq!(ui.tw_preview_chars, 25);
+    assert!(
+        ui.tw_preview_pause_timer.abs() < 1e-6,
+        "句尾标点绝不应触发额外标点停顿，实际 tw_preview_pause_timer={}",
+        ui.tw_preview_pause_timer
+    );
+}

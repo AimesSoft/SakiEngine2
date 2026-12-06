@@ -109,6 +109,12 @@ impl NativeUiRuntime {
         self.custom_color_remap.as_ref()
     }
 
+    /// 是否仍有打字机逐字淡入/去模糊尾动画在进行中（包括标点停顿期与句尾 95ms 尾动画）。
+    pub fn has_active_typewriter_fade(&self) -> bool {
+        self.dialogue_tw_fade.has_active_fade(self.clock)
+            || self.tw_preview_fade.has_active_fade(self.clock)
+    }
+
     /// 每帧更新进/出转场、分页错峰动效、悬停插值、鼠标追随柔光与粒子，生成全部 `UiDrawCommand`。
     pub fn build_frame(
         &mut self,
@@ -218,6 +224,83 @@ impl NativeUiRuntime {
         }
         if self.theme_icon_elapsed < THEME_ICON_SECS {
             self.theme_icon_elapsed = (self.theme_icon_elapsed + theme_dt).min(THEME_ICON_SECS);
+        }
+
+        self.sync_dialogue_typewriter_fade(dt, state);
+    }
+
+    fn sync_dialogue_typewriter_fade(&mut self, dt: f32, state: &UiState) {
+        if !state.in_game || !state.dialogue.visible {
+            self.dialogue_tw_fade.reset();
+            return;
+        }
+        let enabled = state.settings.typewriter_blur;
+        let skip_mode = state.dialogue.skip_mode;
+        let done = state.dialogue.typewriter_done;
+
+        if let Some(mode) = state.dialogue.nvl_mode.as_deref() {
+            if let Some(last) = state.dialogue.nvl_entries.last() {
+                let key = if !last.text.is_empty() {
+                    last.text.as_str()
+                } else {
+                    state.dialogue.full_text.as_str()
+                };
+                self.dialogue_tw_fade.sync(
+                    key,
+                    10_000 + state.dialogue.nvl_entries.len(),
+                    last.visible_chars,
+                    done,
+                    skip_mode,
+                    enabled,
+                    self.clock,
+                    dt,
+                );
+            } else if mode == "nvlm" {
+                let key = if !state.dialogue.full_text.is_empty() {
+                    state.dialogue.full_text.as_str()
+                } else {
+                    state.dialogue.text.as_str()
+                };
+                let vis = if state.dialogue.visible_chars > 0 || !state.dialogue.full_text.is_empty()
+                {
+                    state.dialogue.visible_chars
+                } else {
+                    state.dialogue.text.chars().count()
+                };
+                self.dialogue_tw_fade.sync(
+                    key,
+                    2,
+                    vis,
+                    done,
+                    skip_mode,
+                    enabled,
+                    self.clock,
+                    dt,
+                );
+            } else {
+                self.dialogue_tw_fade.reset();
+            }
+        } else {
+            let key = if !state.dialogue.full_text.is_empty() {
+                state.dialogue.full_text.as_str()
+            } else {
+                state.dialogue.text.as_str()
+            };
+            let vis = if state.dialogue.visible_chars > 0 || !state.dialogue.full_text.is_empty() {
+                state.dialogue.visible_chars
+            } else {
+                state.dialogue.text.chars().count()
+            };
+            self.dialogue_tw_fade.sync(
+                key,
+                1,
+                vis,
+                done,
+                skip_mode,
+                enabled,
+                self.clock,
+                dt,
+            );
         }
     }
 

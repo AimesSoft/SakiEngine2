@@ -194,12 +194,14 @@ impl NativeUiRuntime {
             .as_deref()
             .is_some_and(|a| a.contains("char-blur"))
             || args.eff_widget_str == Some("typewriter");
-        let char_blur = if is_tw
-            && state.settings.typewriter_blur
-            && !state.dialogue.typewriter_done
-            && !state.dialogue.skip_mode
-        {
-            Some((state.dialogue.visible_chars, self.clock))
+        let char_blur = if is_tw_preview_bind {
+            if state.settings.typewriter_blur {
+                self.tw_preview_fade.fade_state(self.clock, 0)
+            } else {
+                None
+            }
+        } else if is_tw && state.settings.typewriter_blur && !state.dialogue.skip_mode {
+            self.dialogue_tw_fade.fade_state(self.clock, 0)
         } else {
             None
         };

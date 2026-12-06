@@ -13,8 +13,9 @@ use anyhow::{Result, anyhow};
 use export::{
     ExportOptions, ExportTarget, export_project, format_verify_template_report, verify_template_path,
 };
-use saki_assets::{LocalSaveStorage, MemorySaveStorage, ProjectMeta, SaveStorage};
+use saki_assets::{LocalAssetStore, LocalSaveStorage, MemorySaveStorage, ProjectMeta, SaveStorage};
 use saki_legacy_save::{DiscoveredSaki1SaveDir, Saki1GameIdentity, discover_saki1_save_dirs};
+use saki_scene::{DuplicateImageAsset, SksAssetIndex, format_duplicate_image_errors};
 use saki_script::{
     ConvertOptions, ConvertOutput, ConvertSeverity, ConvertTarget, ScriptFormat,
     ScriptFormatFilter, convert_project_dir, convert_project_dir_to_memory, convert_script_text,
@@ -145,16 +146,34 @@ fn run() -> Result<()> {
         }
         "lint" => {
             let project_dir = resolve_project_arg(args.get(1))?;
-            let only_fmt = parse_only_script_format(find_flag(&args, "--only").as_deref())?;
+            let only_raw = find_flag(&args, "--only");
+            let skip_image_check = only_raw
+                .as_deref()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ui"));
+            let only_fmt = parse_only_script_format(only_raw.as_deref())?;
             let meta = ProjectMeta::load_or_default(&project_dir);
             let mut count = 0usize;
             lint_script_dir(&meta.game_dir, &meta.game_dir, only_fmt, &mut count)?;
+            if !skip_image_check {
+                if let Err(dups) = check_project_duplicate_images(&project_dir, &meta) {
+                    for dup in &dups {
+                        eprintln!(
+                            "[ERROR] images/ 重名图片「{}」: {}",
+                            dup.stem,
+                            dup.paths.join(", ")
+                        );
+                    }
+                    return Err(anyhow!("{}", format_duplicate_image_errors(&dups)));
+                }
+            }
             let label = match only_fmt {
                 Some(ScriptFormat::Rpy) => ".rpy",
                 Some(ScriptFormat::Sks) => ".sks",
                 None => ".rpy/.sks",
             };
-            println!("[lint] 成功静态解析 {count} 个剧本文件（{label}），零语法错误。");
+            println!(
+                "[lint] 成功静态解析 {count} 个剧本文件（{label}），images/ 图片命名校验通过，零错误。"
+            );
         }
         "convert" => {
             let Some(input_raw) = args.get(1).filter(|s| !s.starts_with("--")) else {
@@ -439,6 +458,22 @@ fn lint_script_dir(
         *count += 1;
     }
     Ok(())
+}
+
+/// 扫描项目全部资源根（含 `extra_asset_roots`），校验 `images/` 目录下是否存在重名图片。
+pub(crate) fn check_project_duplicate_images(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+) -> std::result::Result<(), Vec<DuplicateImageAsset>> {
+    let mut roots = vec![meta.game_dir.clone(), project_dir.to_path_buf()];
+    for extra in &meta.extra_asset_roots {
+        if extra.exists() && !roots.contains(extra) {
+            roots.push(extra.clone());
+        }
+    }
+    let mut store = LocalAssetStore::with_roots(roots);
+    store.load_virtual_roots_from_project_json();
+    SksAssetIndex::try_build_from_store(&store).map(|_| ())
 }
 
 fn resolve_project_arg(arg: Option<&String>) -> Result<PathBuf> {

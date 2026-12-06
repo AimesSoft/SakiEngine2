@@ -336,6 +336,22 @@ impl Default for TextRenderOptions<'_> {
     }
 }
 
+/// 单个字符从首次露出到 100% 锐利清晰的淡入/去模糊时长（秒）。
+/// 显著短于标点停顿时长（120ms/160ms），确保标点在停顿期间顺滑完成锐化并稳稳落位。
+pub const TYPEWRITER_CHAR_FADE_SECS: f32 = 0.095;
+
+/// 基于每个字符首次露出时间戳的打字机逐字浮现状态。
+#[derive(Debug, Clone, Copy)]
+pub struct TypewriterFadeState<'a> {
+    /// 扣除 `prefix_chars` 之后，每个可见字符首次露出时的 UI 时钟时间戳（秒）。
+    pub reveal_times: &'a [f32],
+    /// 当前 UI 时钟（秒）。
+    pub clock: f32,
+    /// 前置固定字符数（如 NVL 的 `"角色: "` 或影院字幕的 `"角色："`），
+    /// 字符索引 `< prefix_chars` 时不参与逐字淡入。
+    pub prefix_chars: usize,
+}
+
 fn quantize_rich_size_clamp(
     parse_rich: bool,
     rich_size_clamp: Option<(f32, f32)>,
@@ -1662,7 +1678,7 @@ impl TextEngine {
         text_align: &str,
         color: [f32; 4],
         glow_color: Option<[f32; 4]>,
-        typewriter_char_blur: Option<(usize, f32)>,
+        typewriter_char_blur: Option<TypewriterFadeState<'_>>,
         v_center: bool,
         no_wrap: bool,
         pixel_scale: [f32; 2],
@@ -1702,7 +1718,7 @@ impl TextEngine {
         text_align: &str,
         color: [f32; 4],
         glow_color: Option<[f32; 4]>,
-        typewriter_char_blur: Option<(usize, f32)>,
+        typewriter_char_blur: Option<TypewriterFadeState<'_>>,
         v_center: bool,
         no_wrap: bool,
         pixel_scale: [f32; 2],
@@ -1744,7 +1760,7 @@ impl TextEngine {
         text_align: &str,
         color: [f32; 4],
         glow_color: Option<[f32; 4]>,
-        typewriter_char_blur: Option<(usize, f32)>,
+        typewriter_char_blur: Option<TypewriterFadeState<'_>>,
         v_center: bool,
         no_wrap: bool,
         pixel_scale: [f32; 2],
@@ -1784,7 +1800,7 @@ impl TextEngine {
         text_align: &str,
         color: [f32; 4],
         glow_color: Option<[f32; 4]>,
-        typewriter_char_blur: Option<(usize, f32)>,
+        typewriter_char_blur: Option<TypewriterFadeState<'_>>,
         v_center: bool,
         no_wrap: bool,
         pixel_scale: [f32; 2],
@@ -1938,6 +1954,17 @@ impl TextEngine {
                 rel_y_phys: f32,
                 char_index: usize,
             }
+            let mut byte_to_char = vec![0usize; eff_text.len() + 1];
+            let mut char_pos = 0usize;
+            for (b, ch) in eff_text.char_indices() {
+                let end = b + ch.len_utf8();
+                for slot in &mut byte_to_char[b..end] {
+                    *slot = char_pos;
+                }
+                char_pos += 1;
+            }
+            byte_to_char[eff_text.len()] = char_pos;
+
             let mut pending: Vec<PendingGlyph> = Vec::with_capacity(text.chars().count());
             let mut char_counter = 0usize;
             let mut caret_rel = [rel_base_x_phys, rel_base_y_phys, eff_line_h * scale_y];
@@ -1948,13 +1975,42 @@ impl TextEngine {
                 let line_h = (m.ascent + m.descent).max(font_size * scale_y);
                 let mut line_end_x = rel_base_x_phys;
                 let mut has_line_glyph = false;
+                let mut last_run_range: Option<std::ops::Range<usize>> = None;
+                let mut run_glyph_chars: Vec<usize> = Vec::new();
+                let mut run_glyph_cursor: usize = 0;
                 for item in line.items() {
                     if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                         let run = glyph_run.run();
+                        let run_range = run.text_range();
+                        if last_run_range.as_ref() != Some(&run_range) {
+                            run_glyph_chars.clear();
+                            for cluster in run.visual_clusters() {
+                                let tr = cluster.text_range();
+                                let byte_idx = if tr.end > tr.start {
+                                    (tr.end - 1).min(eff_text.len().saturating_sub(1))
+                                } else {
+                                    tr.start.min(eff_text.len())
+                                };
+                                let c_idx = byte_to_char
+                                    .get(byte_idx)
+                                    .copied()
+                                    .unwrap_or(char_counter);
+                                for _ in cluster.glyphs() {
+                                    run_glyph_chars.push(c_idx);
+                                }
+                            }
+                            last_run_range = Some(run_range);
+                            run_glyph_cursor = 0;
+                        }
                         let font = run.font().clone();
                         let run_size = run.font_size();
                         let coords: Vec<i16> = run.normalized_coords().to_vec();
                         for g in glyph_run.positioned_glyphs() {
+                            let glyph_char_idx = run_glyph_chars
+                                .get(run_glyph_cursor)
+                                .copied()
+                                .unwrap_or(char_counter);
+                            run_glyph_cursor += 1;
                             line_end_x = line_end_x.max(rel_base_x_phys + g.x + g.advance);
                             has_line_glyph = true;
                             pending.push(PendingGlyph {
@@ -1964,7 +2020,7 @@ impl TextEngine {
                                 norm_coords: coords.clone(),
                                 rel_x_phys: rel_base_x_phys + g.x,
                                 rel_y_phys: rel_base_y_phys + g.y,
-                                char_index: char_counter,
+                                char_index: glyph_char_idx,
                             });
                             char_counter += 1;
                         }
@@ -2045,15 +2101,19 @@ impl TextEngine {
             let mut char_alpha = color[3];
             let mut char_blur = 0.0f32;
             let mut char_bloom_t = 0.0f32;
-            if let Some((vis_count, _time)) = typewriter_char_blur {
-                if vis_count > 0 && pg.char_index + 6 >= vis_count {
-                    let dist = vis_count.saturating_sub(pg.char_index) as f32;
-                    let t = (dist / 6.0).clamp(0.0, 1.0);
-                    let ease = 1.0 - (1.0 - t).powi(3);
-                    char_alpha *= 0.15 + 0.85 * ease;
-                    char_blur = (1.0 - ease) * 3.2;
-                    char_bloom_t = 1.0 - ease;
-                    gy_phys += (1.0 - ease) * 4.5 * scale_y;
+            if let Some(fade) = typewriter_char_blur {
+                if let Some(body_idx) = pg.char_index.checked_sub(fade.prefix_chars) {
+                    if let Some(&reveal_t) = fade.reveal_times.get(body_idx) {
+                        let elapsed = (fade.clock - reveal_t).max(0.0);
+                        if elapsed < TYPEWRITER_CHAR_FADE_SECS {
+                            let t = (elapsed / TYPEWRITER_CHAR_FADE_SECS).clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - t).powi(3);
+                            char_alpha *= 0.20 + 0.80 * ease;
+                            char_blur = (1.0 - ease) * 2.6;
+                            char_bloom_t = 1.0 - ease;
+                            gy_phys += (1.0 - ease) * 3.5 * scale_y;
+                        }
+                    }
                 }
             }
 

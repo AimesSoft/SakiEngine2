@@ -11,7 +11,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use saki_assets::ProjectMeta;
+use saki_assets::{LocalAssetStore, ProjectMeta};
+use saki_scene::SksAssetIndex;
 use saki_script::convert::{ConvertOptions, ConvertSeverity, ConvertTarget, convert_project_dir};
 use saki_steam::SteamAchievementsReport;
 use saki_ui_compiler::{
@@ -109,7 +110,7 @@ impl BackgroundTaskRunner {
         });
     }
 
-    /// 后台静态检查全部 `.rpy` 与 `.sks` 剧本。
+    /// 后台静态检查全部 `.rpy` 与 `.sks` 剧本以及 `images/` 图片重名冲突。
     pub fn spawn_lint_scripts(&mut self, project: ProjectMeta) -> bool {
         if self.is_busy() {
             return false;
@@ -119,12 +120,13 @@ impl BackgroundTaskRunner {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let _ = tx.send(TaskEvent::Log(format!(
-                "[lint] 开始静态扫描 {} 的 .rpy / .sks 剧本...",
+                "[lint] 开始静态扫描 {} 的 .rpy / .sks 剧本与图片资源...",
                 project.display_name
             )));
             let mut rpy_count = 0usize;
             let mut sks_count = 0usize;
-            let mut err_msg = None;
+            let mut script_errors = 0usize;
+            let mut first_err: Option<String> = None;
             let script_paths = saki_script::discover_script_files(
                 &project.game_dir,
                 saki_script::ScriptFormatFilter::All,
@@ -151,22 +153,68 @@ impl BackgroundTaskRunner {
                     Err(e) => {
                         let msg = format!("[lint] 语法错误 ({rel}): {e}");
                         let _ = tx.send(TaskEvent::Log(msg.clone()));
-                        err_msg = Some(msg);
-                        break;
+                        script_errors += 1;
+                        if first_err.is_none() {
+                            first_err = Some(msg);
+                        }
                     }
                 }
             }
-            if let Some(err) = err_msg {
+
+            // 校验 `images/` 下是否存在重名图片（遵循 project.json 的 extra_asset_roots）
+            let mut asset_roots = vec![project.game_dir.clone(), project.path.clone()];
+            for extra in &project.extra_asset_roots {
+                if extra.exists() && !asset_roots.contains(extra) {
+                    asset_roots.push(extra.clone());
+                }
+            }
+            let mut store = LocalAssetStore::with_roots(asset_roots);
+            store.load_virtual_roots_from_project_json();
+            let mut dup_image_errors = 0usize;
+            if let Err(dups) = SksAssetIndex::try_build_from_store(&store) {
+                dup_image_errors = dups.len();
+                let _ = tx.send(TaskEvent::Log(format!(
+                    "[lint] images/ 目录下存在 {} 处重名图片文件：",
+                    dups.len()
+                )));
+                for dup in &dups {
+                    let msg = format!(
+                        "[lint] [ERROR] 图片重名「{}」: {}",
+                        dup.stem,
+                        dup.paths.join(" | ")
+                    );
+                    let _ = tx.send(TaskEvent::Log(msg.clone()));
+                    if first_err.is_none() {
+                        first_err = Some(msg);
+                    }
+                }
+            }
+
+            let total_errors = script_errors + dup_image_errors;
+            if total_errors > 0 {
+                let summary = if script_errors > 0 && dup_image_errors > 0 {
+                    format!(
+                        "静态校验发现 {total_errors} 处错误（{script_errors} 处剧本语法错误，{dup_image_errors} 处 images/ 图片重名），详见日志"
+                    )
+                } else if dup_image_errors > 0 {
+                    let first = first_err.unwrap_or_default();
+                    format!(
+                        "静态校验失败：images/ 存在 {dup_image_errors} 处重名图片（{first}）"
+                    )
+                } else {
+                    first_err
+                        .unwrap_or_else(|| format!("静态校验发现 {script_errors} 处剧本语法错误"))
+                };
                 let _ = tx.send(TaskEvent::Finished {
                     label,
                     ok: false,
-                    summary: err,
+                    summary,
                     refresh_env: false,
                 });
             } else {
                 let total = rpy_count + sks_count;
                 let summary = format!(
-                    "剧本静态校验通过：共 {total} 个剧本（{rpy_count} .rpy / {sks_count} .sks），0 语法错误"
+                    "剧本与资源静态校验通过：共 {total} 个剧本（{rpy_count} .rpy / {sks_count} .sks），images/ 无重名图片，0 错误"
                 );
                 let _ = tx.send(TaskEvent::Log(format!("[lint] {summary}")));
                 let _ = tx.send(TaskEvent::Finished {

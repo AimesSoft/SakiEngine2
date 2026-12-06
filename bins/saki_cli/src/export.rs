@@ -18,6 +18,7 @@ use saki_assets::{
     build_fingerprint::{RuntimeBuildStamp, extract_runtime_stamp_from_file},
     normalize_asset_path,
 };
+use saki_scene::format_duplicate_image_errors;
 use saki_script::{
     BytecodeOptions, COMPILED_SCRIPTS_ASSET_PATH, ScriptFile, ScriptFormatFilter,
     discover_script_files, encode_script_bundle,
@@ -191,6 +192,13 @@ pub fn export_project(opts: &ExportOptions) -> Result<ExportReport> {
         bc_stats.encoded_bytes as f64 / 1024.0,
         bc_stats.string_pool_count,
     );
+
+    if let Err(dups) = crate::check_project_duplicate_images(&project_dir, &meta) {
+        return Err(anyhow!(
+            "导出前资源命名校验未通过：\n{}",
+            format_duplicate_image_errors(&dups)
+        ));
+    }
 
     // 2. 按需增量检查/复用 ui_baked/（无 Chrome 时若已有 ui_baked/ 直接复用，不阻塞导出）
     println!("[export] 2/5 检查纯数据 UI 清单与 2x 烘焙皮肤...");

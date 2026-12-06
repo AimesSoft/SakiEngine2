@@ -29,8 +29,8 @@ use saki_scene::{
     AtlRunner, BlendMode, CinematicPresetParams, CinematicVideoState, DisplayableCatalog,
     ImageEntry, LayerSource, MatrixColor, OutfitPanelState, PosCoord, ResolvedLayer, SceneObject,
     SceneState, SksAssetIndex, SquintOverlayState, TransformState, TransitionKind,
-    lighting_preview_matrixcolor, natural_token_cmp, parse_hex_color,
-    parse_sks_transition_with_aliases, relayout_auto_positions_for_canvas,
+    format_duplicate_image_errors, lighting_preview_matrixcolor, natural_token_cmp,
+    parse_hex_color, parse_sks_transition_with_aliases, relayout_auto_positions_for_canvas,
     resolve_sks_char_target, sks_animation_to_atl_with_canvas,
 };
 use saki_steam::{LocalPlatformServices, PlatformServices};
@@ -56,6 +56,75 @@ pub struct HotReloadReport {
     pub file: Option<String>,
     pub line: Option<usize>,
     pub label: Option<String>,
+}
+
+#[inline]
+fn pause_duration_for_punct(ch: char) -> Option<f32> {
+    match ch {
+        '，' | ',' | '、' | '；' | ';' | '：' | ':' => Some(0.12),
+        '。' | '.' | '！' | '!' | '？' | '?' | '…' | '—' => Some(0.16),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_pause_punct(ch: char) -> bool {
+    pause_duration_for_punct(ch).is_some()
+}
+
+#[inline]
+fn is_closing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '”' | '’' | '」' | '』' | '）' | '】' | '》' | '〉' | '"' | '\'' | ')' | ']'
+    )
+}
+
+/// 判定打字机推进到 `visible_chars` 个字符后是否应触发标点停顿及停顿时长（秒）。
+///
+/// 规则：
+/// 1. 仅在尚未到达句尾（`0 < visible_chars < full_chars.len()`）时可能停顿；
+/// 2. `.` / `:` 前后紧邻 ASCII 数字（如 `3.14`、`12:30`）不停顿；
+/// 3. 后续字符 `next_ch` 若仍为可停顿标点或跟随型闭符号（如 `？！`、`……！`、`。”`、`！」`），
+///    绝不在中间停顿，必须等整串标点与闭符号全部吐完后再统一停顿一次；
+/// 4. 闭符号完整吐完后，若回溯跳过连续闭符号紧邻一个可停顿标点（如 `"快跑！"他喊道`），
+///    在闭符号后触发一次停顿；
+/// 5. 轻停顿（`，,、；;：:`）为 `0.12s`，句末/重停顿（`。.!！?？…—`）为 `0.16s`。
+pub fn punctuation_pause_duration(full_chars: &[char], visible_chars: usize) -> Option<f32> {
+    if visible_chars == 0 || visible_chars >= full_chars.len() {
+        return None;
+    }
+    let emitted = full_chars[visible_chars - 1];
+    let next_ch = full_chars[visible_chars];
+
+    if is_pause_punct(next_ch) || is_closing_punct(next_ch) {
+        return None;
+    }
+
+    if matches!(emitted, '.' | ':')
+        && visible_chars >= 2
+        && full_chars[visible_chars - 2].is_ascii_digit()
+        && next_ch.is_ascii_digit()
+    {
+        return None;
+    }
+
+    if let Some(dur) = pause_duration_for_punct(emitted) {
+        return Some(dur);
+    }
+
+    if is_closing_punct(emitted) {
+        let mut idx = visible_chars - 1;
+        while idx > 0 && is_closing_punct(full_chars[idx]) {
+            idx -= 1;
+        }
+        let anchor = full_chars[idx];
+        if !is_closing_punct(anchor) {
+            return pause_duration_for_punct(anchor);
+        }
+    }
+
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -532,8 +601,10 @@ impl GameVm {
 
         let mut catalog = DisplayableCatalog::default();
         catalog.register_builtins();
-        catalog.sks_assets = SksAssetIndex::build_from_store(assets.as_ref());
-        catalog.sks_assets.pose_overlays = project_config.character_pose_overlays.clone();
+        let mut sks_assets = SksAssetIndex::try_build_from_store(assets.as_ref())
+            .map_err(|dups| anyhow::anyhow!(format_duplicate_image_errors(&dups)))?;
+        sks_assets.pose_overlays = project_config.character_pose_overlays.clone();
+        catalog.sks_assets = sks_assets;
 
         // 自动扫描 `assets/images/bg` 与 `images/bg` 背景图（等价于原版 `auto_backgrounds.rpy` 的 `xysize=(1280, 720)`）
         for prefix in ["assets/images/bg", "images/bg"] {
@@ -6116,28 +6187,11 @@ impl GameVm {
                             spent = budget;
                             break;
                         }
-                        if allow_punct_pause && self.ui.dialogue.visible_chars < total {
-                            let emitted = full_chars[self.ui.dialogue.visible_chars - 1];
-                            let next_ch = full_chars[self.ui.dialogue.visible_chars];
-                            let is_punct = matches!(
-                                emitted,
-                                '，' | '。'
-                                    | '！'
-                                    | '？'
-                                    | '、'
-                                    | '；'
-                                    | '：'
-                                    | '…'
-                                    | '—'
-                                    | ','
-                                    | '.'
-                                    | '!'
-                                    | '?'
-                                    | ';'
-                                    | ':'
-                            );
-                            if is_punct && next_ch != emitted {
-                                self.typewriter_wait_timer = 0.16;
+                        if allow_punct_pause {
+                            if let Some(pause_secs) =
+                                punctuation_pause_duration(&full_chars, self.ui.dialogue.visible_chars)
+                            {
+                                self.typewriter_wait_timer = pause_secs;
                                 self.typewriter_accum = 0.0;
                                 spent = budget;
                                 break;
@@ -10074,6 +10128,15 @@ impl GameVm {
         self.reload_scripts_preserving_position_inner(Some((override_rel_path, override_src)))
     }
 
+    /// 重新扫描资源索引并校验 `images/` 重名冲突（用于工作台图片增删改热重载）。
+    pub fn refresh_sks_asset_index(&mut self) -> Result<()> {
+        let mut sks_assets = SksAssetIndex::try_build_from_store(self.assets.as_ref())
+            .map_err(|dups| anyhow::anyhow!(format_duplicate_image_errors(&dups)))?;
+        sks_assets.pose_overlays = self.project_config.character_pose_overlays.clone();
+        self.catalog.sks_assets = sks_assets;
+        Ok(())
+    }
+
     fn reload_scripts_preserving_position_inner(
         &mut self,
         override_file: Option<(&str, &str)>,
@@ -10143,7 +10206,10 @@ impl GameVm {
         // 原子切换编译结果与索引
         let mut new_catalog = DisplayableCatalog::default();
         new_catalog.register_builtins();
-        new_catalog.sks_assets = SksAssetIndex::build_from_store(self.assets.as_ref());
+        let mut sks_assets = SksAssetIndex::try_build_from_store(self.assets.as_ref())
+            .map_err(|dups| anyhow::anyhow!(format_duplicate_image_errors(&dups)))?;
+        sks_assets.pose_overlays = self.project_config.character_pose_overlays.clone();
+        new_catalog.sks_assets = sks_assets;
         for prefix in ["assets/images/bg", "images/bg"] {
             for (img_name, rel_path) in self.assets.discover_auto_backgrounds(prefix) {
                 new_catalog.images.entry(img_name).or_insert(ImageEntry {
@@ -17206,5 +17272,178 @@ return
         assert_eq!(vm.ui.chapter_title, "第二章");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sks_load_from_store_rejects_duplicate_images() {
+        let mut store = saki_assets::MemoryAssetStore::new();
+        store
+            .insert_bytes(
+                "GameScript/labels/start.sks",
+                b"label start\n\"hello\"\nreturn\n".to_vec(),
+            )
+            .unwrap();
+        store
+            .insert_bytes("Assets/images/backgrounds/dup.webp", b"fake-webp".to_vec())
+            .unwrap();
+        store
+            .insert_bytes("Assets/images/items/dup.png", b"fake-png".to_vec())
+            .unwrap();
+
+        let save = Box::new(saki_assets::MemorySaveStorage::default());
+        let err = match GameVm::load_from_store(
+            Arc::new(store),
+            save,
+            AudioEngine::new_software(48_000),
+        ) {
+            Ok(_) => panic!("images/ 下存在重名图片时 GameVm::load_from_store 必须返回 Err"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("dup"), "错误信息应包含冲突文件名 dup，实际：{msg}");
+        assert!(
+            msg.contains("Assets/images/backgrounds/dup.webp"),
+            "错误信息应包含第一条冲突路径，实际：{msg}"
+        );
+        assert!(
+            msg.contains("Assets/images/items/dup.png"),
+            "错误信息应包含第二条冲突路径，实际：{msg}"
+        );
+    }
+
+    #[test]
+    fn punctuation_pause_rules_cover_normal_combined_closing_and_numeric() {
+        // 1. 普通标点："你好，世界" -> 仅在显示完 '，' (visible_chars == 3) 之后停顿，绝不在 '，' 之前停顿
+        let normal: Vec<char> = "你好，世界".chars().collect();
+        assert_eq!(punctuation_pause_duration(&normal, 1), None);
+        assert_eq!(punctuation_pause_duration(&normal, 2), None, "绝不在标点之前停顿");
+        assert_eq!(punctuation_pause_duration(&normal, 3), Some(0.12));
+        assert_eq!(punctuation_pause_duration(&normal, 4), None);
+        assert_eq!(punctuation_pause_duration(&normal, 5), None);
+
+        // 2. 组合标点："什么？！真的吗" 与 "等等……！别走" -> 标点组中间不停顿，整组结束停一次
+        let combo1: Vec<char> = "什么？！真的吗".chars().collect();
+        assert_eq!(punctuation_pause_duration(&combo1, 2), None);
+        assert_eq!(punctuation_pause_duration(&combo1, 3), None, "'？'与'！'之间不得停顿");
+        assert_eq!(punctuation_pause_duration(&combo1, 4), Some(0.16), "整组'？！'结束后停顿一次");
+        assert_eq!(punctuation_pause_duration(&combo1, 5), None);
+
+        let combo2: Vec<char> = "等等……！别走".chars().collect();
+        assert_eq!(punctuation_pause_duration(&combo2, 3), None, "第一个'…'后不得停顿");
+        assert_eq!(punctuation_pause_duration(&combo2, 4), None, "'…'与'！'之间不得停顿");
+        assert_eq!(punctuation_pause_duration(&combo2, 5), Some(0.16), "整组'……！'结束后停顿一次");
+
+        // 3. 闭引号组合："“快跑！”他喊道" -> '！'与'”'之间不停顿，显示完'”'后补停一次
+        let quoted: Vec<char> = "“快跑！”他喊道".chars().collect();
+        assert_eq!(punctuation_pause_duration(&quoted, 4), None, "'！'与'”'之间不得停顿");
+        assert_eq!(punctuation_pause_duration(&quoted, 5), Some(0.16), "显示完'”'之后停顿一次");
+        assert_eq!(punctuation_pause_duration(&quoted, 6), None);
+
+        // 句尾闭引号/标点不触发无意义停顿
+        let tail_quoted: Vec<char> = "“快跑！”".chars().collect();
+        assert_eq!(punctuation_pause_duration(&tail_quoted, 4), None);
+        assert_eq!(punctuation_pause_duration(&tail_quoted, 5), None);
+
+        // 4. 数字内符号："温度36.5度，12:30见" -> 36.5 的 '.' 与 12:30 的 ':' 均不停顿，仅 '，' 停顿
+        let numeric: Vec<char> = "温度36.5度，12:30见".chars().collect();
+        assert_eq!(numeric[4], '.');
+        assert_eq!(numeric[7], '，');
+        assert_eq!(numeric[10], ':');
+        assert_eq!(punctuation_pause_duration(&numeric, 5), None, "小数点36.5不得停顿");
+        assert_eq!(punctuation_pause_duration(&numeric, 8), Some(0.12), "逗号正常轻停顿");
+        assert_eq!(punctuation_pause_duration(&numeric, 11), None, "时间冒号12:30不得停顿");
+    }
+
+    #[test]
+    fn vm_typewriter_punctuation_pause_runtime_sequence() {
+        let mut store = saki_assets::MemoryAssetStore::new();
+        store
+            .insert_bytes(
+                "GameScript/labels/start.sks",
+                concat!(
+                    "label start\n",
+                    "\"你好，世界\"\n",
+                    "\"什么？！真的吗\"\n",
+                    "\"等等……！别走\"\n",
+                    "\"“快跑！”他喊道\"\n",
+                    "\"温度36.5度，12:30见\"\n",
+                    "return\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            )
+            .unwrap();
+        let save = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm = GameVm::load_from_store(
+            Arc::new(store),
+            save,
+            AudioEngine::new_software(48_000),
+        )
+        .expect("load punctuation pause vm");
+
+        let advance_next_line = |vm: &mut GameVm| {
+            if !vm.ui.dialogue.typewriter_done {
+                vm.dispatch(UiCommand::Advance, None);
+            }
+            vm.dispatch(UiCommand::Advance, None);
+        };
+
+        vm.dispatch(UiCommand::SetTextCps(50.0), None); // 0.02s/字
+        vm.dispatch(UiCommand::SetPunctuationPause(true), None);
+        vm.dispatch(UiCommand::StartGame, None);
+
+        // 句 1："你好，世界" -> 推进 2 字("你好") 不停顿，第 3 字('，')后停顿 0.12s
+        vm.tick(0.04);
+        assert_eq!(vm.ui.dialogue.visible_chars, 2);
+        assert_eq!(vm.ui.dialogue.text, "你好");
+        vm.tick(0.02);
+        assert_eq!(vm.ui.dialogue.visible_chars, 3);
+        assert_eq!(vm.ui.dialogue.text, "你好，");
+        vm.tick(0.08);
+        assert_eq!(vm.ui.dialogue.visible_chars, 3, "显示完'，'之后应在停顿期内");
+        vm.tick(0.08);
+        assert!(vm.ui.dialogue.visible_chars > 3, "停顿结束后应继续推进后续字");
+
+        // 句 2："什么？！真的吗" -> 4 字("什么？！") 连续吐完不停在 '？' 与 '！' 之间，之后停 0.16s
+        advance_next_line(&mut vm);
+        assert_eq!(vm.ui.dialogue.full_text, "什么？！真的吗");
+        vm.tick(0.08); // 4 字预算：'什''么''？''！'
+        assert_eq!(vm.ui.dialogue.visible_chars, 4);
+        assert_eq!(vm.ui.dialogue.text, "什么？！");
+        vm.tick(0.10);
+        assert_eq!(vm.ui.dialogue.visible_chars, 4, "组合标点'？！'吐完后应统一停顿 0.16s");
+
+        // 句 3："等等……！别走" -> 5 字("等等……！") 连续吐完，不卡在 '…' 与 '！' 之间
+        advance_next_line(&mut vm);
+        assert_eq!(vm.ui.dialogue.full_text, "等等……！别走");
+        vm.tick(0.10); // 5 字预算："等等……！"
+        assert_eq!(vm.ui.dialogue.visible_chars, 5);
+        assert_eq!(vm.ui.dialogue.text, "等等……！");
+        vm.tick(0.10);
+        assert_eq!(vm.ui.dialogue.visible_chars, 5, "组合标点'……！'吐完后应统一停顿 0.16s");
+
+        // 句 4："“快跑！”他喊道" -> 5 字("“快跑！”") 连续吐完，不卡在 '！' 与 '”' 之间
+        advance_next_line(&mut vm);
+        assert_eq!(vm.ui.dialogue.full_text, "“快跑！”他喊道");
+        vm.tick(0.10); // 5 字预算："“快跑！”"
+        assert_eq!(vm.ui.dialogue.visible_chars, 5);
+        assert_eq!(vm.ui.dialogue.text, "“快跑！”");
+        vm.tick(0.10);
+        assert_eq!(vm.ui.dialogue.visible_chars, 5, "闭引号'”'完整出现后应停顿 0.16s");
+
+        // 句 5："温度36.5度，12:30见" -> 连续推进 8 字("温度36.5度，") 不在 36.5 的 '.' 处中断
+        advance_next_line(&mut vm);
+        assert_eq!(vm.ui.dialogue.full_text, "温度36.5度，12:30见");
+        vm.tick(0.08); // 4 字："温度36"
+        vm.tick(0.08); // 再 4 字：".5度，"（跨越小数点 '.' 绝不停顿）
+        assert_eq!(vm.ui.dialogue.visible_chars, 8);
+        assert_eq!(vm.ui.dialogue.text, "温度36.5度，");
+        vm.tick(0.08); // 逗号 0.12s 停顿期内
+        assert_eq!(vm.ui.dialogue.visible_chars, 8, "逗号处应正常停顿");
+        vm.tick(0.04); // 恰好结束逗号 0.12s 停顿
+        vm.tick(0.08); // 4 字："12:3"（跨越时间冒号 ':' 绝不停顿）
+        vm.tick(0.04); // 2 字："0见"
+        assert_eq!(vm.ui.dialogue.text, "温度36.5度，12:30见");
+        assert!(vm.ui.dialogue.typewriter_done);
     }
 }

@@ -222,6 +222,97 @@ impl GalleryLayerTransition {
 pub(crate) const THEME_TRANSITION_SECS: f32 = 0.45;
 pub(crate) const THEME_ICON_SECS: f32 = 0.40;
 
+/// 打字机逐字淡入/去模糊时间追踪器：按字符首次露出时的 UI 时钟时间戳驱动独立平滑锐化，
+/// 避免标点停顿期间因 `visible_chars` 冻结而把标点卡死在半透明糊字状态，
+/// 并在正常打完最后一字进入 `typewriter_done == true` 时让尾字自然完成剩余淡入而不硬切。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TypewriterFadeTracker {
+    source_key: String,
+    source_index: usize,
+    reveal_times: Vec<f32>,
+}
+
+impl TypewriterFadeTracker {
+    pub(crate) fn reset(&mut self) {
+        self.source_key.clear();
+        self.source_index = 0;
+        self.reveal_times.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync(
+        &mut self,
+        source_key: &str,
+        source_index: usize,
+        visible_chars: usize,
+        typewriter_done: bool,
+        skip_mode: bool,
+        enabled: bool,
+        clock: f32,
+        dt: f32,
+    ) {
+        let changed_source = self.source_key != source_key
+            || self.source_index != source_index
+            || visible_chars < self.reveal_times.len();
+        if changed_source {
+            self.source_key.clear();
+            self.source_key.push_str(source_key);
+            self.source_index = source_index;
+            self.reveal_times.clear();
+        }
+
+        let settled_t = clock - crate::text::TYPEWRITER_CHAR_FADE_SECS;
+
+        if !enabled || skip_mode {
+            self.reveal_times.clear();
+            self.reveal_times.resize(visible_chars, settled_t);
+            return;
+        }
+
+        let prev = self.reveal_times.len();
+        if visible_chars > prev {
+            let added = visible_chars - prev;
+            // 快进/瞬显/读档/回滚/中途点击瞬间全显：直接标记为已完成，绝不闪糊
+            let instant_jump = typewriter_done && (changed_source || added > 4);
+            if instant_jump {
+                self.reveal_times.clear();
+                self.reveal_times.resize(visible_chars, settled_t);
+            } else if added == 1 {
+                let min_t = self.reveal_times.last().copied().unwrap_or(f32::NEG_INFINITY);
+                self.reveal_times.push(clock.max(min_t));
+            } else {
+                let min_t = self.reveal_times.last().copied().unwrap_or(f32::NEG_INFINITY);
+                let step = (dt.clamp(0.008, 0.033) / added as f32).min(0.014);
+                for i in 0..added {
+                    let back = (added - 1 - i) as f32 * step;
+                    self.reveal_times.push((clock - back).max(min_t));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn has_active_fade(&self, clock: f32) -> bool {
+        self.reveal_times
+            .last()
+            .is_some_and(|&t| (clock - t) < crate::text::TYPEWRITER_CHAR_FADE_SECS)
+    }
+
+    pub(crate) fn fade_state(
+        &self,
+        clock: f32,
+        prefix_chars: usize,
+    ) -> Option<crate::text::TypewriterFadeState<'_>> {
+        if !self.has_active_fade(clock) {
+            return None;
+        }
+        Some(crate::text::TypewriterFadeState {
+            reveal_times: &self.reveal_times,
+            clock,
+            prefix_chars,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RenderCtx {
     pub(crate) offset: [f32; 2],

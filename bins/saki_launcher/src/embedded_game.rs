@@ -686,10 +686,21 @@ impl EmbeddedGameSession {
                     }
                 }
                 AssetChange::ImageChanged(rel) => {
-                    renderer.invalidate_asset_texture(&rel);
-                    let msg = format!("图片已热重载: {rel}");
-                    dev_state.push_log(msg.clone());
-                    notices.push(msg);
+                    match self.vm.refresh_sks_asset_index() {
+                        Ok(()) => {
+                            renderer.invalidate_asset_texture(&rel);
+                            let msg = format!("图片已热重载: {rel}");
+                            dev_state.push_log(msg.clone());
+                            notices.push(msg);
+                        }
+                        Err(e) => {
+                            let full_err = format!("{e:#}");
+                            eprintln!("[saki_launcher] 图片热重载校验失败 ({rel}): {full_err}");
+                            dev_state.push_log(format!("图片热重载校验失败 ({rel}): {full_err}"));
+                            let brief = summarize_error_for_toast(&full_err, 140);
+                            notices.push(format!("图片资源冲突（{rel}）：{brief}"));
+                        }
+                    }
                 }
                 AssetChange::AudioChanged(rel) => {
                     self.vm.audio.invalidate_cache(&rel);
@@ -1413,5 +1424,29 @@ impl EmbeddedGameSession {
 
     pub fn on_viewport_key(&mut self, key: AppKey, modifiers: AppModifiers) {
         self.on_viewport_key_event(key, true, modifiers);
+    }
+}
+
+/// 提取多行错误的首两行关键信息并安全截断，供 Toast 清晰展示而不溢出。
+pub(crate) fn summarize_error_for_toast(err: &str, max_chars: usize) -> String {
+    let joined = err
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::new();
+    for (idx, ch) in joined.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "未知错误".to_string()
+    } else {
+        out
     }
 }
