@@ -5860,6 +5860,24 @@ impl GameVm {
         }
     }
 
+    /// 清空当前对白显示状态（切景/转场时防止上一场景的残留台词与说话人透出到新场景）。
+    fn clear_dialogue_display(&mut self) {
+        self.ui.dialogue.visible = false;
+        self.ui.dialogue.speaker.clear();
+        self.ui.dialogue.speaker_id.clear();
+        self.ui.dialogue.speaker_color.clear();
+        self.ui.dialogue.text.clear();
+        self.ui.dialogue.full_text.clear();
+        self.ui.dialogue.rich_text.clear();
+        self.ui.dialogue.visible_chars = 0;
+        self.ui.dialogue.typewriter_done = true;
+        self.typewriter_accum = 0.0;
+        self.typewriter_wait_timer = 0.0;
+        self.typewriter_waits.clear();
+        self.typewriter_instant_ranges.clear();
+        self.active_sks_say = None;
+    }
+
     fn exec_stmt(&mut self, node_id: &str, stmt: &Stmt) -> bool {
         let exec_pc = self.pc.saturating_sub(1);
         let mut ctx = self.eval_ctx();
@@ -5881,6 +5899,7 @@ impl GameVm {
                     &self.catalog,
                     &mut ctx,
                 );
+                self.clear_dialogue_display();
                 if let Some(we) = with_expr {
                     self.pending_scene_transition = false;
                     self.pending_hide_transition = false;
@@ -6493,6 +6512,9 @@ impl GameVm {
                     } else {
                         self.scene.clear_pending_transition_snapshot();
                     }
+                }
+                if !is_same_bg || prev_has_cg || wait_trans || timer.is_some() {
+                    self.clear_dialogue_display();
                 }
                 self.sync_extended_ui_state();
                 if let Some(t) = *timer {
@@ -15108,6 +15130,123 @@ label start:
             assert_eq!(obj.sks_pose_id.as_deref(), Some("pose"));
             assert!((obj.transform.viewport_height_scale.unwrap_or(0.0) - 1.35).abs() < 1e-3);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sks_pause_and_scene_fade_clears_stale_dialogue_before_new_scene_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_vm_scene_fade_stale_dialogue_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/backgrounds")).unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"FadeStaleTest","display_name":"FadeStaleTest","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "//chara//\nsys : \"系统\" : sys\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            r#"label start
+scene black
+fx snowmosaic intensity:0.25 animation:fade
+sys "[pass][    5.402718][/pass] powerd: 进入低功耗休眠待机 (S3)......"
+fx clear
+pause 1.0
+scene bg_950_roof_night with fade
+"夜晚的风直往身上灌，冷的不行。"
+return
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Assets/images/backgrounds/bg_950_roof_night.png"),
+            b"png",
+        )
+        .unwrap();
+
+        assert!(
+            UiState::is_valid_bind_path("dialogue.visible"),
+            "dialogue.visible 必须在合法绑定白名单内"
+        );
+
+        let save_dir = dir.join("saves");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(save_dir).unwrap()),
+        )
+        .expect("load project");
+
+        vm.start_new_game();
+        vm.dispatch(UiCommand::Advance, None); // 瞬显第一句
+        assert!(vm.ui.dialogue.visible);
+        assert!(vm.ui.dialogue.text.contains("进入低功耗休眠待机"));
+        assert!(vm.ui.resolve_bool("dialogue.has_speaker"));
+        assert_eq!(vm.ui.resolve_string("dialogue.speaker"), "系统");
+
+        // 点击推进 -> fx clear -> pause 1.0
+        vm.dispatch(UiCommand::Advance, None);
+        assert!(!vm.ui.dialogue.visible, "pause 期间 dialogue.visible 应为 false");
+        assert!(
+            vm.ui.resolve_string("dialogue.text").is_empty(),
+            "dialogue.visible=false 时 resolve_string(dialogue.text) 不得泄漏上一句台词"
+        );
+        assert!(
+            vm.ui.resolve_string("dialogue.rich_text").is_empty(),
+            "dialogue.visible=false 时 resolve_string(dialogue.rich_text) 不得泄漏上一句台词"
+        );
+        assert!(
+            vm.ui.resolve_string("dialogue.speaker").is_empty(),
+            "dialogue.visible=false 时 resolve_string(dialogue.speaker) 不得泄漏上一句说话人"
+        );
+        assert!(
+            !vm.ui.resolve_bool("dialogue.has_speaker"),
+            "dialogue.visible=false 时 dialogue.has_speaker 应为 false"
+        );
+
+        // 推进 1.1s 结束 pause 1.0，进入 scene bg_950_roof_night with fade（0.4s out + 0.4s in）
+        for _ in 0..11 {
+            vm.tick(0.1);
+        }
+        assert!(vm.waiting_transition, "pause 后应进入 scene fade 转场");
+        assert!(!vm.ui.dialogue.visible);
+        assert!(
+            vm.ui.dialogue.text.is_empty()
+                && vm.ui.dialogue.full_text.is_empty()
+                && vm.ui.dialogue.rich_text.is_empty()
+                && vm.ui.dialogue.speaker.is_empty(),
+            "切景进入新场景转场时应立即清空上一场景的对白内容与说话人"
+        );
+
+        // 推进 0.6s 至 fade-in 阶段（新场景正在显现）：仍不可见且无旧台词
+        for _ in 0..6 {
+            vm.tick(0.1);
+        }
+        assert!(vm.waiting_transition);
+        assert!(!vm.ui.dialogue.visible);
+        assert!(vm.ui.dialogue.text.is_empty());
+        assert!(vm.ui.dialogue.full_text.is_empty());
+
+        // 推进 0.3s 完成 fade-in -> 同步进入新场景第一句台词
+        for _ in 0..3 {
+            vm.tick(0.1);
+        }
+        assert!(!vm.waiting_transition);
+        assert!(vm.ui.dialogue.visible);
+        assert_eq!(vm.ui.dialogue.full_text, "夜晚的风直往身上灌，冷的不行。");
+        assert!(
+            !vm.ui.dialogue.text.contains("进入低功耗休眠待机"),
+            "新场景对白开始时不得残留上一句台词"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

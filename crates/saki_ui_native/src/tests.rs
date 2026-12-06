@@ -4792,3 +4792,206 @@ fn builtin_clock_shift_renders_all_phases_without_nan_and_supports_offscreen_png
         "16:10 视口下 clock_shift 背景底板应铺满 full_rect [0, -40, 1280, 800]"
     );
 }
+
+#[test]
+fn declarative_dialogue_panel_bound_to_not_hidden_still_hides_when_dialogue_not_visible() {
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "dialogue_visible_guard_test".into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![CompiledScreen {
+            id: "dialogue".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "scr".into(),
+                tag: "section".into(),
+                classes: vec!["screen-dialogue".into()],
+                rect: [0.0, 0.0, 1280.0, 720.0],
+                style: NodeVisualStyle {
+                    background: [0.0, 0.0, 0.0, 0.0],
+                    opacity: 1.0,
+                    ..Default::default()
+                },
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding::default(),
+                children: vec![
+                    CompiledNode {
+                        id: "dlg_hit".into(),
+                        tag: "div".into(),
+                        classes: vec!["dlg-hit".into()],
+                        rect: [0.0, 0.0, 1280.0, 720.0],
+                        style: NodeVisualStyle {
+                            background: [0.0, 0.0, 0.0, 0.0],
+                            opacity: 1.0,
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            action: Some("advance".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "qm_bar".into(),
+                        tag: "aside".into(),
+                        classes: vec!["qm-bar".into()],
+                        rect: [16.0, 16.0, 44.0, 120.0],
+                        style: NodeVisualStyle {
+                            background: [0.2, 0.3, 0.4, 0.9],
+                            opacity: 1.0,
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding::default(),
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "dlg_wrap".into(),
+                        tag: "div".into(),
+                        classes: vec!["dlg-wrap".into()],
+                        rect: [60.0, 480.0, 1160.0, 210.0],
+                        style: NodeVisualStyle {
+                            background: [0.05, 0.06, 0.10, 0.88],
+                            opacity: 1.0,
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            visible: Some("!dialogue.hidden".into()),
+                            ..Default::default()
+                        },
+                        children: vec![
+                            CompiledNode {
+                                id: "dlg_speaker".into(),
+                                tag: "span".into(),
+                                classes: vec!["dlg-speaker".into()],
+                                rect: [80.0, 486.0, 160.0, 32.0],
+                                style: NodeVisualStyle {
+                                    color: [1.0, 1.0, 1.0, 1.0],
+                                    font_size: 22.0,
+                                    opacity: 1.0,
+                                    ..Default::default()
+                                },
+                                static_text: Some("旁白".into()),
+                                image_src: None,
+                                baked_skin: None,
+                                binding: NodeBinding {
+                                    bind: Some("dialogue.speaker".into()),
+                                    ..Default::default()
+                                },
+                                children: vec![],
+                            },
+                            CompiledNode {
+                                id: "dlg_text".into(),
+                                tag: "p".into(),
+                                classes: vec!["dlg-text".into()],
+                                rect: [88.0, 526.0, 1100.0, 120.0],
+                                style: NodeVisualStyle {
+                                    color: [1.0, 1.0, 1.0, 1.0],
+                                    font_size: 24.0,
+                                    opacity: 1.0,
+                                    ..Default::default()
+                                },
+                                static_text: Some("占位文本".into()),
+                                image_src: None,
+                                baked_skin: None,
+                                binding: NodeBinding {
+                                    bind: Some("dialogue.text".into()),
+                                    widget: Some("typewriter".into()),
+                                    ..Default::default()
+                                },
+                                children: vec![],
+                            },
+                        ],
+                    },
+                ],
+            }],
+        }],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+
+    // 1. 转场/停顿期：dialogue.visible = false，但 dialogue.hidden = false 且残留上一句台词
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = false;
+    state.dialogue.hidden = false;
+    state.dialogue.speaker = "系统".into();
+    state.dialogue.text = "powerd: 进入低功耗休眠待机 (S3)......".into();
+    state.dialogue.full_text = state.dialogue.text.clone();
+    state.dialogue.rich_text = "[size=1.2]powerd: 进入低功耗休眠待机 (S3)......[/size]".into();
+    state.dialogue.visible_chars = 30;
+
+    let f_hidden = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        !f_hidden.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, .. } if (rect[0] - 60.0).abs() < 0.5 && (rect[2] - 1160.0).abs() < 0.5
+        )),
+        "dialogue.visible=false 时，仅绑定 !dialogue.hidden 的对话框面板不应绘制底框"
+    );
+    assert!(
+        !f_hidden
+            .draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty())),
+        "dialogue.visible=false 时不得绘制上一句残留台词或说话人字形"
+    );
+    assert!(
+        f_hidden.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, .. } if (rect[0] - 16.0).abs() < 0.5 && (rect[2] - 44.0).abs() < 0.5
+        )),
+        "非对白内容的同级快捷栏应继续正常绘制"
+    );
+
+    // 2. 新台词进入：dialogue.visible = true -> 对话框与新台词正常绘制
+    state.dialogue.visible = true;
+    state.dialogue.speaker.clear();
+    state.dialogue.text = "夜晚的风直往身上灌，冷的不行。".into();
+    state.dialogue.full_text = state.dialogue.text.clone();
+    state.dialogue.rich_text = state.dialogue.text.clone();
+    state.dialogue.visible_chars = state.dialogue.text.chars().count();
+
+    let f_visible = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        f_visible.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect, .. } if (rect[0] - 60.0).abs() < 0.5 && (rect[2] - 1160.0).abs() < 0.5
+        )),
+        "dialogue.visible=true 时对话框底框应正常绘制"
+    );
+    assert!(
+        f_visible
+            .draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty())),
+        "dialogue.visible=true 时新台词应正常绘制"
+    );
+}

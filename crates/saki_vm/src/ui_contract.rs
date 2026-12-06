@@ -742,6 +742,7 @@ impl UiState {
                 | "main_menu.theme_unlocked"
                 | "main_menu.is_light"
                 | "main_menu.is_dark"
+                | "dialogue.visible"
                 | "dialogue.speaker"
                 | "dialogue.binary_id"
                 | "dialogue.text"
@@ -1113,14 +1114,32 @@ impl UiState {
             "game.title" => self.game_title.clone(),
             "game.chapter" => self.chapter_title.clone(),
             "screen" => self.screen.as_str().to_string(),
-            "dialogue.speaker" => self.dialogue.speaker.clone(),
+            "dialogue.speaker" => {
+                if self.dialogue.visible {
+                    self.dialogue.speaker.clone()
+                } else {
+                    String::new()
+                }
+            }
             "dialogue.binary_id" => compute_dialogue_binary_id_with_styles(
                 &self.dialogue.speaker_id,
                 &self.dialogue.speaker,
                 &self.speaker_styles,
             ),
-            "dialogue.text" => self.dialogue.text.clone(),
-            "dialogue.rich_text" => self.dialogue.rich_text.clone(),
+            "dialogue.text" => {
+                if self.dialogue.visible {
+                    self.dialogue.text.clone()
+                } else {
+                    String::new()
+                }
+            }
+            "dialogue.rich_text" => {
+                if self.dialogue.visible {
+                    self.dialogue.rich_text.clone()
+                } else {
+                    String::new()
+                }
+            }
             "dialogue.nvl_mode" => self.dialogue.nvl_mode.clone().unwrap_or_default(),
             "dialogue.web_text" => self.dialogue.web_text.clone().unwrap_or_default(),
             "confirm.message" => self
@@ -1334,7 +1353,9 @@ impl UiState {
             "dialogue.visible" => self.dialogue.visible,
             "dialogue.is_read" => self.dialogue.is_read,
             "dialogue.is_unread" => !self.dialogue.is_read,
-            "dialogue.has_speaker" => !self.dialogue.speaker.is_empty(),
+            "dialogue.has_speaker" => {
+                self.dialogue.visible && !self.dialogue.speaker.is_empty()
+            }
             "dialogue.is_nvl" => {
                 self.dialogue.visible
                     && self.dialogue.nvl_mode.is_some()

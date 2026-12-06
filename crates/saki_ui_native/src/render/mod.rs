@@ -22,6 +22,37 @@ use crate::types::{
 use crate::widgets::WidgetRenderArgs;
 use crate::NativeUiRuntime;
 
+fn is_dialogue_screen_uid(uid_prefix: &str) -> bool {
+    uid_prefix == "dialogue"
+        || uid_prefix.starts_with("dialogue/")
+        || uid_prefix == "under/dialogue"
+        || uid_prefix.starts_with("under/dialogue/")
+        || uid_prefix == "leave/dialogue"
+        || uid_prefix.starts_with("leave/dialogue/")
+}
+
+fn is_dialogue_content_leaf(node: &CompiledNode) -> bool {
+    matches!(
+        node.binding.bind.as_deref(),
+        Some("dialogue.text" | "dialogue.rich_text" | "dialogue.speaker" | "dialogue.binary_id")
+    ) || node.binding.widget.as_deref() == Some("typewriter")
+}
+
+fn node_contains_dialogue_content(node: &CompiledNode) -> bool {
+    is_dialogue_content_leaf(node) || node.children.iter().any(node_contains_dialogue_content)
+}
+
+fn is_transparent_fullscreen_wrapper(node: &CompiledNode) -> bool {
+    node.tag == "section"
+        || (node.rect[2] >= 1279.0
+            && node.rect[3] >= 719.0
+            && node.style.background[3] < 0.01
+            && node.style.border_width <= 0.01
+            && node.baked_skin.is_none()
+            && node.image_src.is_none()
+            && node.binding.visible.is_none())
+}
+
 impl NativeUiRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_node(
@@ -37,6 +68,20 @@ impl NativeUiRuntime {
         cmds: &mut Vec<UiDrawCommand>,
     ) -> f32 {
         if state.is_sks_project && has_class(node, "dlg-next-arrow") {
+            return 0.0;
+        }
+        // 在对白屏处于停顿/切景转场（`dialogue.visible == false`）期间，兜底隐藏所有承载对白正文或说话人的面板子树
+        // （保留全屏点击区 `advance`、快捷菜单栏与 NVL 离场淡出通道，避免仅绑定 `!dialogue.hidden` 的皮肤透出旧台词或空框）。
+        let is_nvl_vis_node = matches!(
+            node.binding.visible.as_deref().map(str::trim),
+            Some("dialogue.is_nvl_veil" | "dialogue.is_nvl2")
+        );
+        if is_dialogue_screen_uid(uid_prefix)
+            && !state.dialogue.visible
+            && !is_nvl_vis_node
+            && !is_transparent_fullscreen_wrapper(node)
+            && node_contains_dialogue_content(node)
+        {
             return 0.0;
         }
         let mut nvl_enter_alpha_mul = 1.0f32;

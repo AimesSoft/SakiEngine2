@@ -49,6 +49,12 @@ impl NativeUiRuntime {
         } else if let Some(bind_path) = &node.binding.bind {
             if let Some(item_key) = bind_path.strip_prefix("item.") {
                 args.item_ctx.and_then(|it| it.fields.get(item_key).cloned())
+            } else if matches!(
+                bind_path.as_str(),
+                "dialogue.text" | "dialogue.rich_text" | "dialogue.speaker"
+            ) && !state.dialogue.visible
+            {
+                None
             } else if bind_path == "dialogue.text"
                 && text::has_rich_size_tag(&state.dialogue.rich_text)
             {
