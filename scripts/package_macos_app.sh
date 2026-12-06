@@ -7,10 +7,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RELEASE_DIR="$ROOT/target/release"
 
+DEFAULT_VERSION="$(awk '
+  /^\[workspace\.package\]/ { in_section=1; next }
+  /^\[/ { if (in_section) exit }
+  in_section && /^[[:space:]]*version[[:space:]]*=/ {
+    if (match($0, /"[^"]+"/)) {
+      print substr($0, RSTART + 1, RLENGTH - 2)
+      exit
+    }
+  }
+' "$ROOT/Cargo.toml" 2>/dev/null || true)"
+DEFAULT_VERSION="${DEFAULT_VERSION:-0.2.0}"
+
 BRAND_NAME="${SAKI_BRAND_NAME:-SakiEngine2}"
 BRAND_STUDIO_NAME="${SAKI_BRAND_STUDIO_NAME:-}"
 BRAND_BUNDLE_ID="${SAKI_BRAND_BUNDLE_ID:-com.aimessoft.sakiengine2}"
-BRAND_VERSION="${SAKI_BRAND_VERSION:-0.1.0}"
+BRAND_VERSION="${SAKI_BRAND_VERSION:-$DEFAULT_VERSION}"
 BRAND_ABOUT="${SAKI_BRAND_ABOUT:-}"
 BRAND_ICON="${SAKI_BRAND_ICON:-}"
 BRAND_ICNS=""
@@ -28,7 +40,7 @@ usage() {
   --name <name>           应用名称（环境变量: SAKI_BRAND_NAME，默认: SakiEngine2）
   --studio-name <name>    工作台名称（环境变量: SAKI_BRAND_STUDIO_NAME，默认: "${SAKI_BRAND_NAME} Studio"）
   --bundle-id <id>        CFBundleIdentifier（环境变量: SAKI_BRAND_BUNDLE_ID，默认: com.aimessoft.sakiengine2）
-  --version <ver>         CFBundleShortVersionString（环境变量: SAKI_BRAND_VERSION，默认: 0.1.0）
+  --version <ver>         CFBundleShortVersionString（环境变量: SAKI_BRAND_VERSION，默认自动读取 Cargo.toml [workspace.package].version，兜底 0.2.0）
   --about <text>          关于/版权文本（环境变量: SAKI_BRAND_ABOUT，非空时写入 NSHumanReadableCopyright 与 Credits.html）
   --icon <path>           品牌图标 .png、.icns 或 Apple .icon 文档包（环境变量: SAKI_BRAND_ICON；默认自动使用 launcher_ui_src/SakiEngine2.icon 通过 actool 编译深浅色自适应图标）
   --icns <path>           直接指定现成 .icns 文件作为 App 包图标

@@ -8,10 +8,22 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TRIPLE="x86_64-pc-windows-gnu"
 WIN_RELEASE="$ROOT/target/$TRIPLE/release"
 
+DEFAULT_VERSION="$(awk '
+  /^\[workspace\.package\]/ { in_section=1; next }
+  /^\[/ { if (in_section) exit }
+  in_section && /^[[:space:]]*version[[:space:]]*=/ {
+    if (match($0, /"[^"]+"/)) {
+      print substr($0, RSTART + 1, RLENGTH - 2)
+      exit
+    }
+  }
+' "$ROOT/Cargo.toml" 2>/dev/null || true)"
+DEFAULT_VERSION="${DEFAULT_VERSION:-0.2.0}"
+
 BRAND_NAME="${SAKI_BRAND_NAME:-SakiEngine2}"
 BRAND_STUDIO_NAME="${SAKI_BRAND_STUDIO_NAME:-}"
 BRAND_BUNDLE_ID="${SAKI_BRAND_BUNDLE_ID:-com.aimessoft.sakiengine2}"
-BRAND_VERSION="${SAKI_BRAND_VERSION:-0.1.0}"
+BRAND_VERSION="${SAKI_BRAND_VERSION:-$DEFAULT_VERSION}"
 BRAND_ABOUT="${SAKI_BRAND_ABOUT:-}"
 BRAND_ICON="${SAKI_BRAND_ICON:-}"
 BRAND_ICO=""
@@ -31,7 +43,7 @@ usage() {
   --name <name>                 应用名称（环境变量: SAKI_BRAND_NAME，默认: SakiEngine2）
   --studio-name <name>          工作台名称（环境变量: SAKI_BRAND_STUDIO_NAME，默认: "${SAKI_BRAND_NAME} Studio"）
   --bundle-id <id>              Bundle ID（环境变量: SAKI_BRAND_BUNDLE_ID，默认: com.aimessoft.sakiengine2）
-  --version <ver>               版本号（环境变量: SAKI_BRAND_VERSION，默认: 0.1.0）
+  --version <ver>               版本号（环境变量: SAKI_BRAND_VERSION，默认自动读取 Cargo.toml [workspace.package].version，兜底 0.2.0）
   --about <text>                关于/版权文本（环境变量: SAKI_BRAND_ABOUT，默认空）
   --icon <path>                 品牌图标 .png 或 .ico（环境变量: SAKI_BRAND_ICON；.png 会透传给 build.rs 打入窗口图标）
   --ico <path>                  显式指定 .ico 文件用于注入 Windows .exe 图标（优先于 --icon）

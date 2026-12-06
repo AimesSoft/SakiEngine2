@@ -468,8 +468,7 @@ jobs:
                 cp "$APP/Contents/Resources/AppIcon.icns" "$APP/Contents/Resources/icon.icns"
               fi
               ICON_FILE_ENTRY="AppIcon.icns"
-              ICON_NAME_PLIST="            <key>CFBundleIconName</key>
-            <string>AppIcon</string>"
+              ICON_NAME_PLIST="  <key>CFBundleIconName</key>"$'\n'"  <string>AppIcon</string>"
             fi
             rm -rf "$TMP_ICONDOC"
           fi
@@ -510,7 +509,7 @@ jobs:
             <string>saki_launcher</string>
             <key>CFBundleIconFile</key>
             <string>${ICON_FILE_ENTRY}</string>
-${ICON_NAME_PLIST}
+          ${ICON_NAME_PLIST}
             <key>CFBundleIdentifier</key>
             <string>com.aimessoft.sakiengine2</string>
             <key>CFBundleInfoDictionaryVersion</key>
@@ -822,6 +821,8 @@ ${ICON_NAME_PLIST}
             | **Linux (x64, GLIBC ≥ 2.35)** | `SakiEngine2-${{ needs.meta.outputs.version }}-linux-x64.tar.gz` | 兼容 Ubuntu 22.04+ / Debian 12+ / Fedora / Arch / Steam Deck；解压后运行 `./saki_launcher` |
 
             ### 核心亮点 / Highlights
-            - **纯 Rust 渲染与运行时**：基于 `wgpu` 的跨平台硬件渲染管线、`liberika` (FFmpeg 8 LGPL) 硬件视频解码、声明式 HTML/CSS 2x 原生 UI 烘焙与运行时布局引擎。
-            - **像素风画中画 UI 与扩展 VM/渲染能力**：支持像素风画中画（PiP）UI 配置文件、丰富的场景与转场着色器、以及增强的 SKS 脚本虚拟机与存档契约。
-            - **零依赖全四端一键导出**：内建 macOS arm64、Windows x64、Linux x64 与 Web/WASM（含 `liberika-web` 视频运行时）导出模板，无需安装 Rust/VS 工具链即可打包分发。
+            - **流式音频管线与视频后台解码池 / Streaming Audio & Video Decode Pool**：新增无锁环形缓冲、实时重采样与感知音量曲线的流式音频管线，并引入后台视频解码 worker 池以降低帧抖动。
+            - **全新几何品牌 Logo 与 macOS 原生自适应图标 / Adaptive macOS App Icon & New Brand Mark**：启用全新几何品牌视觉，macOS 打包接入 `SakiEngine2.icon` 并经 `actool` 编译 `Assets.car`，原生支持 Light / Dark / Clear / Tinted 深浅色自适应图标。
+            - **启动器自动工程发现与工作台/渲染升级 / Launcher Auto-Discovery & Studio/Renderer Upgrades**：新增基于 `saki_launcher.json` 的顶层工程自动发现与 `saki_launcher` 主题/UI 升级；支持快捷菜单指针高斯软阴影、Windows DPI manifest 并修复 DevTools 缩略图比例。
+            - **VM 流程图、鉴赏系统与场景索引增强 / VM Flowchart, Gallery & Scene Upgrades**：升级多章流程图解析与 `chapter_continuations`、新增 `gallery_characters` 列表绑定与已见筛选、强化切场对白清理与 `dialogue.visible` 原生 UI 约束，并补齐动图/物件目录索引。
+            - **跨平台运行时模板指纹门禁与零依赖全四端一键导出 / Template Fingerprint Gate & Zero-Dependency 4-Platform Export**：导出自动去重 `extra_asset_roots`、新增 `verify-template` 运行时模板构建指纹校验，内建 macOS arm64 / Windows x64 / Linux x64 / Web 全四端模板开箱即用。
