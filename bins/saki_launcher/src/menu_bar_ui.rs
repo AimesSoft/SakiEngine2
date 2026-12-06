@@ -21,12 +21,47 @@ const COL_BAR: [f32; 4] = [0.957, 0.945, 0.910, 1.0]; // #F4F1E8 暖羊皮纸
 const COL_POPUP: [f32; 4] = [0.980, 0.973, 0.949, 1.0]; // #FAF8F2 暖象牙
 const COL_HOVER: [f32; 4] = [0.902, 0.933, 0.929, 1.0]; // #E6EEED
 const COL_CLOSE_HOVER: [f32; 4] = [0.722, 0.290, 0.290, 1.0]; // #B84A4A 沉稳玫瑰红
+const COL_CLOSE_HOVER_FG: [f32; 4] = [0.980, 0.973, 0.949, 1.0]; // #FAF8F2 暖象牙白
 const COL_BORDER: [f32; 4] = [0.835, 0.816, 0.765, 1.0]; // #D5D0C3 暖石框线
 const COL_POPUP_BORDER: [f32; 4] = [0.169, 0.271, 0.247, 1.0]; // #2B453F 深森墨绿
 const COL_TEXT: [f32; 4] = [0.286, 0.369, 0.349, 1.0]; // #495E59
 const COL_TITLE: [f32; 4] = [0.118, 0.208, 0.188, 1.0]; // #1E3530
 const COL_BRIGHT: [f32; 4] = [0.173, 0.447, 0.510, 1.0]; // #2C7282
 const COL_MUTED: [f32; 4] = [0.478, 0.529, 0.510, 1.0]; // #7A8782
+
+/// 无边框标题栏与内嵌下拉菜单动态色板（默认 Classic Light 暖纸 + 矿物青）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuBarPalette {
+    pub bar: [f32; 4],
+    pub popup: [f32; 4],
+    pub hover: [f32; 4],
+    pub close_hover: [f32; 4],
+    pub close_hover_fg: [f32; 4],
+    pub border: [f32; 4],
+    pub popup_border: [f32; 4],
+    pub text: [f32; 4],
+    pub title: [f32; 4],
+    pub bright: [f32; 4],
+    pub muted: [f32; 4],
+}
+
+impl Default for MenuBarPalette {
+    fn default() -> Self {
+        Self {
+            bar: COL_BAR,
+            popup: COL_POPUP,
+            hover: COL_HOVER,
+            close_hover: COL_CLOSE_HOVER,
+            close_hover_fg: COL_CLOSE_HOVER_FG,
+            border: COL_BORDER,
+            popup_border: COL_POPUP_BORDER,
+            text: COL_TEXT,
+            title: COL_TITLE,
+            bright: COL_BRIGHT,
+            muted: COL_MUTED,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TitleBarEvent {
@@ -63,6 +98,7 @@ pub struct CustomMenuBarUi {
     last_bar_click: Option<Instant>,
     last_width: f32,
     last_show_win_controls: bool,
+    palette: MenuBarPalette,
 }
 
 impl Default for CustomMenuBarUi {
@@ -82,7 +118,17 @@ impl CustomMenuBarUi {
             last_bar_click: None,
             last_width: 1280.0,
             last_show_win_controls: !saki_app::USES_NATIVE_SYSTEM_MENU_BAR,
+            palette: MenuBarPalette::default(),
         }
+    }
+
+    pub fn set_palette(&mut self, palette: MenuBarPalette) {
+        self.palette = palette;
+    }
+
+    #[allow(dead_code)]
+    pub fn palette(&self) -> MenuBarPalette {
+        self.palette
     }
 
     pub fn is_open(&self) -> bool {
@@ -215,13 +261,14 @@ impl CustomMenuBarUi {
             self.open_menu_idx = None;
             return Vec::new();
         }
+        let pal = self.palette;
         let mut cmds = Vec::new();
 
         // 1. 统一 32px 顶部无边框标题栏底板 + 底边 1px 分割线
         push_quad(
             &mut cmds,
             [0.0, 0.0, width, TITLE_BAR_HEIGHT],
-            COL_BAR,
+            pal.bar,
             [0.0; 4],
             0.0,
             0.0,
@@ -229,7 +276,7 @@ impl CustomMenuBarUi {
         push_quad(
             &mut cmds,
             [0.0, TITLE_BAR_HEIGHT - 1.0, width, 1.0],
-            COL_BORDER,
+            pal.border,
             [0.0; 4],
             0.0,
             0.0,
@@ -250,7 +297,7 @@ impl CustomMenuBarUi {
                 let active = self.open_menu_idx == Some(i);
                 let hov = point_in_rect(self.pointer[0], self.pointer[1], r);
                 if active || hov {
-                    push_quad(&mut cmds, r, COL_HOVER, [0.0; 4], 0.0, 0.0);
+                    push_quad(&mut cmds, r, pal.hover, [0.0; 4], 0.0, 0.0);
                 }
                 push_text(
                     &mut cmds,
@@ -260,7 +307,7 @@ impl CustomMenuBarUi {
                     11.5,
                     if active { 600 } else { 400 },
                     "center",
-                    if active || hov { COL_BRIGHT } else { COL_TEXT },
+                    if active || hov { pal.bright } else { pal.text },
                     pixel_scale,
                 );
                 self.hits.push(MenuHit {
@@ -300,7 +347,7 @@ impl CustomMenuBarUi {
             11.5,
             500,
             if menu_bar.is_some() { "left" } else { "center" },
-            COL_TITLE,
+            pal.title,
             pixel_scale,
         );
 
@@ -310,15 +357,15 @@ impl CustomMenuBarUi {
             let max_rect = [width - WIN_BTN_W * 2.0, 0.0, WIN_BTN_W, TITLE_BAR_HEIGHT];
             let close_rect = [width - WIN_BTN_W, 0.0, WIN_BTN_W, TITLE_BAR_HEIGHT];
 
-            // 最小化按钮（悬停亮灰 + 10×1 矢量横线）
+            // 最小化按钮（悬停高亮 + 10×1 矢量横线）
             let min_hov = point_in_rect(self.pointer[0], self.pointer[1], min_rect);
             if min_hov {
-                push_quad(&mut cmds, min_rect, COL_HOVER, [0.0; 4], 0.0, 0.0);
+                push_quad(&mut cmds, min_rect, pal.hover, [0.0; 4], 0.0, 0.0);
             }
             push_quad(
                 &mut cmds,
                 [min_rect[0] + 18.0, min_rect[1] + 16.0, 10.0, 1.0],
-                if min_hov { COL_BRIGHT } else { COL_TEXT },
+                if min_hov { pal.bright } else { pal.text },
                 [0.0; 4],
                 0.0,
                 0.0,
@@ -328,12 +375,12 @@ impl CustomMenuBarUi {
                 kind: MenuHitKind::WinMinimize,
             });
 
-            // 最大化 / 还原按钮（悬停亮灰 + 矢量方框/双层还原方框）
+            // 最大化 / 还原按钮（悬停高亮 + 矢量方框/双层还原方框）
             let max_hov = point_in_rect(self.pointer[0], self.pointer[1], max_rect);
             if max_hov {
-                push_quad(&mut cmds, max_rect, COL_HOVER, [0.0; 4], 0.0, 0.0);
+                push_quad(&mut cmds, max_rect, pal.hover, [0.0; 4], 0.0, 0.0);
             }
-            let max_stroke = if max_hov { COL_BRIGHT } else { COL_TEXT };
+            let max_stroke = if max_hov { pal.bright } else { pal.text };
             if self.is_maximized {
                 // 后方偏移小框 + 前方前景框（Windows 11 还原图标）
                 push_quad(
@@ -347,7 +394,7 @@ impl CustomMenuBarUi {
                 push_quad(
                     &mut cmds,
                     [max_rect[0] + 18.0, max_rect[1] + 12.0, 8.0, 8.0],
-                    if max_hov { COL_HOVER } else { COL_BAR },
+                    if max_hov { pal.hover } else { pal.bar },
                     max_stroke,
                     1.0,
                     0.0,
@@ -367,10 +414,10 @@ impl CustomMenuBarUi {
                 kind: MenuHitKind::WinMaximize,
             });
 
-            // 关闭按钮（紧贴右上角，悬停变沉稳玫瑰红 #B84A4A 且文字保持暖象牙白）
+            // 关闭按钮（紧贴右上角，悬停变危险红且文字保持高对比反色）
             let close_hov = point_in_rect(self.pointer[0], self.pointer[1], close_rect);
             if close_hov {
-                push_quad(&mut cmds, close_rect, COL_CLOSE_HOVER, [0.0; 4], 0.0, 0.0);
+                push_quad(&mut cmds, close_rect, pal.close_hover, [0.0; 4], 0.0, 0.0);
             }
             push_text(
                 &mut cmds,
@@ -380,7 +427,7 @@ impl CustomMenuBarUi {
                 15.0,
                 400,
                 "center",
-                if close_hov { [0.980, 0.973, 0.949, 1.0] } else { COL_TEXT },
+                if close_hov { pal.close_hover_fg } else { pal.text },
                 pixel_scale,
             );
             self.hits.push(MenuHit {
@@ -406,7 +453,7 @@ impl CustomMenuBarUi {
                 let py = TITLE_BAR_HEIGHT;
                 let pop_r = [px, py, pop_w, total_h];
                 self.popup_rect = Some(pop_r);
-                push_quad(&mut cmds, pop_r, COL_POPUP, COL_POPUP_BORDER, 1.0, 0.0);
+                push_quad(&mut cmds, pop_r, pal.popup, pal.popup_border, 1.0, 0.0);
 
                 let mut cy = py + 4.0;
                 for e in &menu.entries {
@@ -415,7 +462,7 @@ impl CustomMenuBarUi {
                             push_quad(
                                 &mut cmds,
                                 [px + 8.0, cy + 4.0, pop_w - 16.0, 1.0],
-                                COL_POPUP_BORDER,
+                                pal.popup_border,
                                 [0.0; 4],
                                 0.0,
                                 0.0,
@@ -430,7 +477,7 @@ impl CustomMenuBarUi {
                             let ir = [px + 4.0, cy, pop_w - 8.0, row_h];
                             let hov = point_in_rect(self.pointer[0], self.pointer[1], ir);
                             if hov {
-                                push_quad(&mut cmds, ir, COL_HOVER, [0.0; 4], 0.0, 0.0);
+                                push_quad(&mut cmds, ir, pal.hover, [0.0; 4], 0.0, 0.0);
                             }
                             push_text(
                                 &mut cmds,
@@ -440,7 +487,7 @@ impl CustomMenuBarUi {
                                 11.5,
                                 400,
                                 "left",
-                                if hov { COL_BRIGHT } else { COL_TEXT },
+                                if hov { pal.bright } else { pal.text },
                                 pixel_scale,
                             );
                             if let Some(sc) = shortcut {
@@ -452,7 +499,7 @@ impl CustomMenuBarUi {
                                     10.5,
                                     400,
                                     "right",
-                                    COL_MUTED,
+                                    pal.muted,
                                     pixel_scale,
                                 );
                             }

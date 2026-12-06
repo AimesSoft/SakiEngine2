@@ -9,12 +9,14 @@
 //!   实现 1 图集纹素 == 1 屏幕物理像素，配合渲染器 `Nearest` 采样彻底消除模糊。
 //! - 使用 `parley` 真实字体度量（`ascent` / `descent` / `baseline`）计算视觉墨迹边界，实现 0px 偏差垂直居中。
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fontique::{Blob, FontInfoOverride};
+use fontique::{Blob, Collection, CollectionOptions, FontInfoOverride, SourceCache};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Language, Layout,
     LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
@@ -25,6 +27,18 @@ use swash::FontRef;
 use saki_renderer::{GlyphQuad, PREBLURRED_GLYPH_BLUR};
 
 const ATLAS_SIZE: u32 = 2048;
+/// 像素文本排版结果 LRU 缓存上限（兼顾菜单/日志/对白/HUD 复用与内存有界）。
+const PIXEL_SHAPE_CACHE_CAPACITY: usize = 512;
+
+/// 可复用的 CPU 二维高斯模糊工作缓冲，避免每次光栅化阴影字形分配多个临时 `Vec`。
+#[derive(Default)]
+struct BlurScratch {
+    kernel: Vec<f32>,
+    padded: Vec<f32>,
+    horiz: Vec<f32>,
+    row_acc: Vec<f32>,
+    blurred: Vec<u8>,
+}
 
 /// 将 Flutter / Skia `Shadow(blurRadius)` 精确换算为二维高斯标准差 `sigma`
 ///（与 Flutter `Shadow.convertRadiusToSigma` / Skia `SkMaskFilter::MakeBlur` 逐字节一致）。
@@ -43,6 +57,136 @@ fn quantize_blur_sigma_half_px(sigma_phys: f32) -> u16 {
         0
     } else {
         (sigma_phys.clamp(0.25, 64.0) * 2.0).round().max(1.0) as u16
+    }
+}
+
+/// 内部可分离高斯模糊核心：将卷积结果写入 `scratch.blurred`，返回 `(out_w, out_h, pad_phys)`。
+fn gaussian_blur_alpha_mask_into(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    sigma: f32,
+    ds: usize,
+    scratch: &mut BlurScratch,
+) -> (usize, usize, usize) {
+    let ds = ds.max(1);
+    let sigma_ds = sigma / ds as f32;
+    let radius = (2.5 * sigma_ds).ceil().max(1.0).min(24.0) as usize;
+    let pad_phys = radius * ds;
+
+    // 1. 构造精确归一化 1D 高斯核（长度 2*radius + 1，sum == 1.0）
+    let klen = radius * 2 + 1;
+    scratch.kernel.clear();
+    scratch.kernel.resize(klen, 0.0);
+    let inv_two_sq = 0.5 / (sigma_ds * sigma_ds);
+    let mut ksum = 0.0f32;
+    for (i, slot) in scratch.kernel.iter_mut().enumerate() {
+        let d = i as f32 - radius as f32;
+        let v = (-d * d * inv_two_sq).exp();
+        *slot = v;
+        ksum += v;
+    }
+    let inv_ksum = 1.0 / ksum.max(1e-8);
+    for v in &mut scratch.kernel {
+        *v *= inv_ksum;
+    }
+
+    // 2. 构建四边零填充工作缓冲（ds == 1 零降采样拷贝；ds > 1 能量守恒箱式降采样）
+    let src_ds_w = (w + ds - 1) / ds;
+    let src_ds_h = (h + ds - 1) / ds;
+    let out_w = src_ds_w + radius * 2;
+    let out_h = src_ds_h + radius * 2;
+    let out_len = out_w * out_h;
+    scratch.padded.clear();
+    scratch.padded.resize(out_len, 0.0);
+
+    if ds == 1 {
+        for y in 0..h {
+            let src_row = &src[y * w..(y + 1) * w];
+            let dst_row = &mut scratch.padded[(y + radius) * out_w + radius..(y + radius) * out_w + radius + w];
+            for (dst, &sv) in dst_row.iter_mut().zip(src_row.iter()) {
+                *dst = sv as f32;
+            }
+        }
+    } else {
+        let inv_area = 1.0 / (ds * ds) as f32;
+        for y in 0..h {
+            let dy = radius + y / ds;
+            let src_row = &src[y * w..(y + 1) * w];
+            let dst_row = &mut scratch.padded[dy * out_w..(dy + 1) * out_w];
+            for (x, &sv) in src_row.iter().enumerate() {
+                let dx = radius + x / ds;
+                dst_row[dx] += sv as f32 * inv_area;
+            }
+        }
+    }
+
+    // 3. 水平 1D 高斯卷积（仅遍历非零行区间 [radius, radius + src_ds_h)）
+    scratch.horiz.clear();
+    scratch.horiz.resize(out_len, 0.0);
+    let sx_min = radius;
+    let sx_max = radius + src_ds_w;
+    let kernel = &scratch.kernel;
+    for y in radius..(radius + src_ds_h) {
+        let row_off = y * out_w;
+        let pad_row = &scratch.padded[row_off..row_off + out_w];
+        let horiz_row = &mut scratch.horiz[row_off..row_off + out_w];
+        for (x, slot) in horiz_row.iter_mut().enumerate() {
+            let k_lo = (sx_min + radius).saturating_sub(x);
+            let k_hi = klen.min((sx_max + radius).saturating_sub(x));
+            let mut acc = 0.0f32;
+            for k in k_lo..k_hi {
+                let sx = x + k - radius;
+                acc += pad_row[sx] * kernel[k];
+            }
+            *slot = acc;
+        }
+    }
+
+    // 4. 垂直 1D 高斯卷积（逐行累加，自动向量化）
+    scratch.blurred.clear();
+    scratch.blurred.resize(out_len, 0);
+    scratch.row_acc.clear();
+    scratch.row_acc.resize(out_w, 0.0);
+    let sy_min = radius;
+    let sy_max = radius + src_ds_h;
+    for y in 0..out_h {
+        scratch.row_acc.fill(0.0);
+        let k_lo = (sy_min + radius).saturating_sub(y);
+        let k_hi = klen.min((sy_max + radius).saturating_sub(y));
+        for k in k_lo..k_hi {
+            let sy = y + k - radius;
+            let w_k = kernel[k];
+            let src_row = &scratch.horiz[sy * out_w..(sy + 1) * out_w];
+            for (acc, &sv) in scratch.row_acc.iter_mut().zip(src_row.iter()) {
+                *acc += sv * w_k;
+            }
+        }
+        let dst_row = &mut scratch.blurred[y * out_w..(y + 1) * out_w];
+        for (dst, &acc) in dst_row.iter_mut().zip(scratch.row_acc.iter()) {
+            *dst = acc.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    (out_w, out_h, pad_phys)
+}
+
+/// 为图集预模糊阴影字形选择兼顾平滑质量与图集紧凑度的降采样因子：
+/// - 渲染端对 `PREBLURRED_GLYPH_BLUR` 始终使用 `linear_sampler` 双线性平滑采样，
+///   并在图集四周填充 1px 全透明白保护边；
+/// - 当 `sigma >= 2.0` 且字形足够大（宽或高 >= 8px）时，2×2 能量守恒降采样后的
+///   `sigma_ds >= 1.0` 已完全满足 Nyquist 采样定理，图集面积与 CPU 卷积工作量缩至约 1/4。
+#[inline]
+fn choose_atlas_blur_downsample(w: usize, h: usize, sigma: f32) -> usize {
+    let max_dim = w.max(h);
+    if sigma >= 14.0 && max_dim >= 16 {
+        4
+    } else if sigma >= 8.0 && max_dim >= 12 {
+        3
+    } else if sigma >= 2.0 && max_dim >= 8 {
+        2
+    } else {
+        1
     }
 }
 
@@ -72,96 +216,9 @@ pub fn gaussian_blur_alpha_mask(
     } else {
         1
     };
-    let sigma_ds = sigma / ds as f32;
-    let radius = (2.5 * sigma_ds).ceil().max(1.0).min(24.0) as usize;
-    let pad_phys = radius * ds;
-
-    // 1. 构造精确归一化 1D 高斯核（长度 2*radius + 1，sum == 1.0）
-    let klen = radius * 2 + 1;
-    let mut kernel = vec![0.0f32; klen];
-    let inv_two_sq = 0.5 / (sigma_ds * sigma_ds);
-    let mut ksum = 0.0f32;
-    for (i, slot) in kernel.iter_mut().enumerate() {
-        let d = i as f32 - radius as f32;
-        let v = (-d * d * inv_two_sq).exp();
-        *slot = v;
-        ksum += v;
-    }
-    let inv_ksum = 1.0 / ksum.max(1e-8);
-    for v in &mut kernel {
-        *v *= inv_ksum;
-    }
-
-    // 2. 构建四边零填充工作缓冲（ds == 1 零降采样拷贝；ds > 1 能量守恒箱式降采样）
-    let src_ds_w = (w + ds - 1) / ds;
-    let src_ds_h = (h + ds - 1) / ds;
-    let out_w = src_ds_w + radius * 2;
-    let out_h = src_ds_h + radius * 2;
-    let mut padded = vec![0.0f32; out_w * out_h];
-
-    if ds == 1 {
-        for y in 0..h {
-            let src_row = &src[y * w..(y + 1) * w];
-            let dst_off = (y + radius) * out_w + radius;
-            for x in 0..w {
-                padded[dst_off + x] = src_row[x] as f32;
-            }
-        }
-    } else {
-        let inv_area = 1.0 / (ds * ds) as f32;
-        for y in 0..h {
-            let dy = radius + y / ds;
-            let src_row = &src[y * w..(y + 1) * w];
-            let dst_row = dy * out_w;
-            for x in 0..w {
-                let dx = radius + x / ds;
-                padded[dst_row + dx] += src_row[x] as f32 * inv_area;
-            }
-        }
-    }
-
-    // 3. 水平 1D 高斯卷积（仅遍历非零行区间 [radius, radius + src_ds_h)）
-    let mut horiz = vec![0.0f32; out_w * out_h];
-    let sx_min = radius;
-    let sx_max = radius + src_ds_w;
-    for y in radius..(radius + src_ds_h) {
-        let row_off = y * out_w;
-        for x in 0..out_w {
-            let k_lo = (sx_min + radius).saturating_sub(x);
-            let k_hi = klen.min((sx_max + radius).saturating_sub(x));
-            let mut acc = 0.0f32;
-            for k in k_lo..k_hi {
-                let sx = x + k - radius;
-                acc += padded[row_off + sx] * kernel[k];
-            }
-            horiz[row_off + x] = acc;
-        }
-    }
-
-    // 4. 垂直 1D 高斯卷积（逐行累加，自动向量化）
-    let mut out = vec![0u8; out_w * out_h];
-    let mut row_acc = vec![0.0f32; out_w];
-    let sy_min = radius;
-    let sy_max = radius + src_ds_h;
-    for y in 0..out_h {
-        row_acc.fill(0.0);
-        let k_lo = (sy_min + radius).saturating_sub(y);
-        let k_hi = klen.min((sy_max + radius).saturating_sub(y));
-        for k in k_lo..k_hi {
-            let sy = y + k - radius;
-            let w_k = kernel[k];
-            let src_row = &horiz[sy * out_w..(sy + 1) * out_w];
-            for x in 0..out_w {
-                row_acc[x] += src_row[x] * w_k;
-            }
-        }
-        let dst_row = &mut out[y * out_w..(y + 1) * out_w];
-        for x in 0..out_w {
-            dst_row[x] = row_acc[x].round().clamp(0.0, 255.0) as u8;
-        }
-    }
-
-    (out, out_w, out_h, pad_phys, ds)
+    let mut scratch = BlurScratch::default();
+    let (out_w, out_h, pad_phys) = gaussian_blur_alpha_mask_into(src, w, h, sigma, ds, &mut scratch);
+    (scratch.blurred, out_w, out_h, pad_phys, ds)
 }
 
 /// 像素文本阴影/描边层规格（供 `TextEngine::layout_pixel_text_with_shadows` 单次排版后批量光栅化）。
@@ -182,7 +239,7 @@ pub struct PixelTextMetrics {
     pub last_caret: Option<[f32; 3]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphCacheKey {
     font_id: u64,
     font_index: u32,
@@ -200,6 +257,41 @@ struct CachedGlyph {
     height_phys: f32,
     left_phys: f32,
     top_phys: f32,
+    /// 所属图集货架索引（空白零尺寸字形为 `usize::MAX`）。
+    shelf_idx: usize,
+    /// 最近一次被引用或光栅化的帧号（用于帧感知货架级 LRU 回收）。
+    last_used_frame: u64,
+}
+
+/// 字形图集单条水平货架（按高度分桶，支持帧感知局部 LRU 回收，避免整表清空）。
+struct AtlasShelf {
+    y: u32,
+    height: u32,
+    cursor_x: u32,
+    last_used_frame: u64,
+    keys: Vec<GlyphCacheKey>,
+}
+
+/// 按高度分桶对齐货架高度（减少不同字号/模糊半径混排造成的垂直浪费）。
+#[inline]
+fn quantize_shelf_height(h: u32) -> u32 {
+    if h <= 16 {
+        16
+    } else if h <= 128 {
+        (h + 7) & !7
+    } else {
+        (h + 15) & !15
+    }
+}
+
+#[inline]
+fn hash_norm_coords(norm_coords: &[i16]) -> u64 {
+    let mut chash = 0xcbf2_9ce4_8422_2325u64;
+    for &c in norm_coords {
+        chash ^= (c as u16) as u64;
+        chash = chash.wrapping_mul(0x0100_0000_01b3);
+    }
+    chash
 }
 
 pub struct AtlasUpload {
@@ -309,57 +401,378 @@ struct CachedPositionedGlyph {
     char_index: usize,
 }
 
-struct PendingPixelGlyph {
+/// `shape_pixel_text` 与 `measure_pixel_text_wrapped` 共享的零分配查询键接口。
+trait PixelShapeKeyLike {
+    fn key_parts(
+        &self,
+    ) -> (
+        &str,
+        i32,
+        &str,
+        u32,
+        u16,
+        u32,
+        i32,
+        u8,
+        bool,
+        u16,
+        &str,
+        u64,
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PixelShapeCacheKey {
+    text: String,
+    /// `no_wrap` 时恒为 `0`；折行时为 `(inner_w_phys * 4.0).round() as i32`。
+    max_width_phys_q: i32,
+    font_stack: String,
+    /// 逻辑字号按 `0.01px` 量化（兼容 18 次二分搜索精调字号）。
+    font_size_q: u32,
+    font_weight: u16,
+    /// 有效行高按 `0.01px` 量化。
+    line_height_q: u32,
+    /// 字距按 `0.01px` 量化。
+    letter_spacing_q: i32,
+    /// `no_wrap` 时恒为 `0`（不调用 `layout.align`）；折行时为 `0=Start, 1=Center, 2=End`。
+    align_code: u8,
+    no_wrap: bool,
+    dpr_q: u16,
+    locale_tag: String,
+    font_revision: u64,
+}
+
+impl PixelShapeKeyLike for PixelShapeCacheKey {
+    #[inline]
+    fn key_parts(
+        &self,
+    ) -> (
+        &str,
+        i32,
+        &str,
+        u32,
+        u16,
+        u32,
+        i32,
+        u8,
+        bool,
+        u16,
+        &str,
+        u64,
+    ) {
+        (
+            self.text.as_str(),
+            self.max_width_phys_q,
+            self.font_stack.as_str(),
+            self.font_size_q,
+            self.font_weight,
+            self.line_height_q,
+            self.letter_spacing_q,
+            self.align_code,
+            self.no_wrap,
+            self.dpr_q,
+            self.locale_tag.as_str(),
+            self.font_revision,
+        )
+    }
+}
+
+impl Hash for PixelShapeCacheKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PixelShapeLookup<'a> {
+    text: &'a str,
+    max_width_phys_q: i32,
+    font_stack: &'a str,
+    font_size_q: u32,
+    font_weight: u16,
+    line_height_q: u32,
+    letter_spacing_q: i32,
+    align_code: u8,
+    no_wrap: bool,
+    dpr_q: u16,
+    locale_tag: &'a str,
+    font_revision: u64,
+}
+
+impl<'a> PixelShapeLookup<'a> {
+    fn to_owned_key(self) -> PixelShapeCacheKey {
+        PixelShapeCacheKey {
+            text: self.text.to_string(),
+            max_width_phys_q: self.max_width_phys_q,
+            font_stack: self.font_stack.to_string(),
+            font_size_q: self.font_size_q,
+            font_weight: self.font_weight,
+            line_height_q: self.line_height_q,
+            letter_spacing_q: self.letter_spacing_q,
+            align_code: self.align_code,
+            no_wrap: self.no_wrap,
+            dpr_q: self.dpr_q,
+            locale_tag: self.locale_tag.to_string(),
+            font_revision: self.font_revision,
+        }
+    }
+}
+
+impl PixelShapeKeyLike for PixelShapeLookup<'_> {
+    #[inline]
+    fn key_parts(
+        &self,
+    ) -> (
+        &str,
+        i32,
+        &str,
+        u32,
+        u16,
+        u32,
+        i32,
+        u8,
+        bool,
+        u16,
+        &str,
+        u64,
+    ) {
+        (
+            self.text,
+            self.max_width_phys_q,
+            self.font_stack,
+            self.font_size_q,
+            self.font_weight,
+            self.line_height_q,
+            self.letter_spacing_q,
+            self.align_code,
+            self.no_wrap,
+            self.dpr_q,
+            self.locale_tag,
+            self.font_revision,
+        )
+    }
+}
+
+impl<'a> Borrow<dyn PixelShapeKeyLike + 'a> for PixelShapeCacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn PixelShapeKeyLike + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn PixelShapeKeyLike + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn PixelShapeKeyLike + '_ {}
+
+impl Hash for dyn PixelShapeKeyLike + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+struct CachedPixelRun {
     font: parley::FontData,
+    norm_coords: Box<[i16]>,
+    coords_hash: u64,
+    size_tenths: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingPixelGlyph {
+    run_index: u32,
     glyph_id: u16,
-    font_size: f32,
-    norm_coords: Vec<i16>,
-    rel_x_phys: f32,
-    rel_y_phys: f32,
+    /// 未叠加 `rel_base_x_phys` / `rel_base_y_phys` 的原始物理排版偏移。
+    x_phys: f32,
+    y_phys: f32,
+}
+
+/// 缓存的像素文本 HarfRust/Parley 排版结果（独立于绘制原点与图集 UV，跨帧及同帧测宽/绘制 100% 复用）。
+struct CachedPixelShape {
+    runs: Vec<CachedPixelRun>,
+    glyphs: Vec<PendingPixelGlyph>,
+    layout_width_phys: f32,
+    max_line_width: f32,
+    line_count: usize,
+    total_height: f32,
+    first_visual_top_phys: f32,
+    last_visual_bottom_phys: f32,
+    /// `[raw_line_end_x_phys, raw_line_top_phys, raw_ascent_plus_descent_phys]`。
+    last_caret_raw_phys: Option<[f32; 3]>,
+}
+
+/// 项目字体懒加载源描述：散文件走只读 `mmap`（0 Dirty 堆内存），封包/内存仓按需读取。
+enum LazyFontSource {
+    DiskPath(PathBuf),
+    AssetStore {
+        store: Arc<dyn AssetStore>,
+        logical_path: String,
+    },
+}
+
+struct LazyProjectFont {
+    source: Option<LazyFontSource>,
+    /// 该字体首次物化时需注册的全部去重后别名（共享单份 `Blob`）。
+    register_aliases: Vec<String>,
+    loaded: bool,
+}
+
+/// 优先以只读 `mmap` 将磁盘字体零拷贝包装为 `fontique::Blob`（clean file-backed pages，0 Dirty 堆内存）；
+/// 仅在 WASM 或不支持 `mmap` 的文件系统上优雅回退 `fs::read`。
+fn load_font_blob_from_disk(path: &Path) -> Option<Blob<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // SAFETY: 字体文件仅以只读方式映射给只读切片访问；与系统字体缓存（fontique/CoreText）语义一致。
+        if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
+            if !mmap.is_empty() {
+                return Some(Blob::new(Arc::new(mmap)));
+            }
+        }
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(Blob::new(Arc::new(bytes)))
+}
+
+fn is_generic_css_family(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sans-serif" | "serif" | "monospace" | "system-ui" | "-apple-system" | "blinkmacsystemfont"
+    )
+}
+
+fn layout_has_missing_glyphs(layout: &Layout<[u8; 4]>, text: &str) -> bool {
+    let mut total_glyphs = 0usize;
+    for line in layout.lines() {
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                for g in glyph_run.positioned_glyphs() {
+                    total_glyphs += 1;
+                    if g.id == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    total_glyphs == 0 && text.chars().any(|c| !c.is_whitespace() && !c.is_control())
 }
 
 pub struct TextEngine {
     font_cx: FontContext,
+    system_fonts_loaded: bool,
     layout_cx: LayoutContext<[u8; 4]>,
     scale_ctx: ScaleContext,
     glyphs: HashMap<GlyphCacheKey, CachedGlyph>,
+    shelves: Vec<AtlasShelf>,
+    next_shelf_y: u32,
+    current_frame: u64,
+    atlas_shelf_evictions: u64,
+    atlas_full_resets: u64,
+    blur_alpha_mask: Vec<u8>,
+    blur_scratch: BlurScratch,
     layout_cache: HashMap<LayoutCacheKey, (u64, Vec<CachedPositionedGlyph>, [f32; 3])>,
     measure_cache: HashMap<MeasureCacheKey, (u64, f32)>,
     wrap_height_cache: HashMap<WrapHeightCacheKey, (u64, f32)>,
+    pixel_shape_cache: HashMap<PixelShapeCacheKey, (u64, Arc<CachedPixelShape>)>,
+    pixel_shape_hits: u64,
+    pixel_shape_misses: u64,
     cache_tick: u64,
+    font_revision: u64,
     atlas_gen: u64,
-    cursor_x: u32,
-    cursor_y: u32,
-    row_height: u32,
     pending_uploads: Vec<AtlasUpload>,
     zh_cn_locale: Option<Language>,
     locale_tag: String,
     pixel_font_fallbacks: Vec<String>,
     pixel_font_alias_fallbacks: HashMap<String, Vec<String>>,
     registered_font_aliases: HashSet<String>,
+    lazy_project_fonts: Vec<LazyProjectFont>,
+    lazy_font_by_family: HashMap<String, Vec<usize>>,
 }
 
 impl TextEngine {
     pub fn new() -> Self {
+        // 默认禁用启动期全系统字体扫描，仅在请求系统字体或项目字体缺字回退时懒加载系统字体。
+        let font_cx = FontContext {
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+            source_cache: SourceCache::default(),
+        };
         Self {
-            font_cx: FontContext::new(),
+            font_cx,
+            system_fonts_loaded: false,
             layout_cx: LayoutContext::new(),
             scale_ctx: ScaleContext::new(),
             glyphs: HashMap::new(),
+            shelves: Vec::with_capacity(64),
+            next_shelf_y: 2,
+            current_frame: 1,
+            atlas_shelf_evictions: 0,
+            atlas_full_resets: 0,
+            blur_alpha_mask: Vec::new(),
+            blur_scratch: BlurScratch::default(),
             layout_cache: HashMap::new(),
             measure_cache: HashMap::new(),
             wrap_height_cache: HashMap::new(),
+            pixel_shape_cache: HashMap::with_capacity(64),
+            pixel_shape_hits: 0,
+            pixel_shape_misses: 0,
             cache_tick: 1,
+            font_revision: 0,
             atlas_gen: 0,
-            cursor_x: 2,
-            cursor_y: 2,
-            row_height: 0,
             pending_uploads: Vec::new(),
             zh_cn_locale: Language::parse("zh-Hans-CN").ok(),
             locale_tag: "zh-Hans-CN".into(),
             pixel_font_fallbacks: Vec::new(),
             pixel_font_alias_fallbacks: HashMap::new(),
             registered_font_aliases: HashSet::new(),
+            lazy_project_fonts: Vec::new(),
+            lazy_font_by_family: HashMap::new(),
+        }
+    }
+
+    /// 推进帧边界计数（供帧感知货架级 LRU 回收识别上一帧及更早的冷货架，避免在帧中途覆盖活跃字形）。
+    pub fn begin_frame(&mut self) {
+        self.current_frame = self.current_frame.wrapping_add(1).max(1);
+    }
+
+    /// 返回当前字体注册/回退链版本号（每次新字体注册或回退链变更递增）。
+    #[inline]
+    pub fn font_revision(&self) -> u64 {
+        self.font_revision
+    }
+
+    fn reset_atlas(&mut self) {
+        self.shelves.clear();
+        self.next_shelf_y = 2;
+        self.glyphs.clear();
+        self.layout_cache.clear();
+        self.atlas_gen = self.atlas_gen.wrapping_add(1);
+    }
+
+    fn invalidate_font_caches(&mut self, clear_atlas: bool) {
+        self.font_revision = self.font_revision.wrapping_add(1);
+        self.pixel_shape_cache.clear();
+        self.layout_cache.clear();
+        self.measure_cache.clear();
+        self.wrap_height_cache.clear();
+        if clear_atlas {
+            self.reset_atlas();
         }
     }
 
@@ -377,9 +790,7 @@ impl TextEngine {
         }
         if self.pixel_font_fallbacks != clean {
             self.pixel_font_fallbacks = clean;
-            self.layout_cache.clear();
-            self.measure_cache.clear();
-            self.wrap_height_cache.clear();
+            self.invalidate_font_caches(false);
         }
     }
 
@@ -402,12 +813,7 @@ impl TextEngine {
         self.wrap_height_cache.clear();
     }
 
-    /// 从内存字节直接注册项目自定义字体（供 `AssetStore` / `.sakipak` 纯数据加载使用）。
-    pub fn register_font_bytes(&mut self, css_alias: &str, data: Vec<u8>) -> bool {
-        if data.is_empty() {
-            return false;
-        }
-        let blob = Blob::new(Arc::new(data));
+    fn register_font_blob(&mut self, css_alias: &str, blob: Blob<u8>) -> bool {
         // 1. 先按字体内部名称注册
         self.font_cx.collection.register_fonts(blob.clone(), None);
         // 2. 同时按 CSS 别名注册，确保 CSS font-family 精确命中
@@ -418,25 +824,242 @@ impl TextEngine {
                 ..Default::default()
             };
             self.font_cx.collection.register_fonts(blob, Some(ov));
+            self.registered_font_aliases
+                .insert(clean_alias.to_ascii_lowercase());
         }
-        self.glyphs.clear();
-        self.layout_cache.clear();
-        self.measure_cache.clear();
-        self.wrap_height_cache.clear();
-        self.atlas_gen = self.atlas_gen.wrapping_add(1);
+        self.invalidate_font_caches(true);
         true
     }
 
-    /// 注册项目自定义字体（同时按原始家族名与 CSS 别名注册，支持如 `"FeiHua Song Ti"` / `"Happy Times at the IKOB"`）。
+    /// 从内存字节直接注册项目自定义字体（供 `AssetStore` / `.sakipak` 纯数据加载使用）。
+    pub fn register_font_bytes(&mut self, css_alias: &str, data: Vec<u8>) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        self.register_font_blob(css_alias, Blob::new(Arc::new(data)))
+    }
+
+    /// 注册项目自定义字体（优先只读 `mmap` 零拷贝映射，同时按原始家族名与 CSS 别名注册）。
     pub fn register_font_file(&mut self, css_alias: &str, path: &Path) -> bool {
-        let Ok(data) = fs::read(path) else {
+        let Some(blob) = load_font_blob_from_disk(path) else {
             return false;
         };
-        self.register_font_bytes(css_alias, data)
+        self.register_font_blob(css_alias, blob)
+    }
+
+    fn materialize_lazy_font(&mut self, font_idx: usize) -> bool {
+        let Some(entry) = self.lazy_project_fonts.get_mut(font_idx) else {
+            return false;
+        };
+        if entry.loaded {
+            return false;
+        }
+        entry.loaded = true;
+        let Some(source) = entry.source.take() else {
+            return false;
+        };
+        let aliases = std::mem::take(&mut entry.register_aliases);
+
+        let blob = match source {
+            LazyFontSource::DiskPath(path) => load_font_blob_from_disk(&path),
+            LazyFontSource::AssetStore {
+                store,
+                logical_path,
+            } => store
+                .read_bytes(&logical_path)
+                .ok()
+                .filter(|b| !b.is_empty())
+                .map(|b| Blob::new(Arc::new(b))),
+        };
+        let Some(blob) = blob else {
+            return false;
+        };
+
+        // 同一字体文件仅构造单份 Blob，内部名与全部别名共享同一 Blob ID 与底层映射/缓冲（零拷贝）
+        self.font_cx.collection.register_fonts(blob.clone(), None);
+        for alias in &aliases {
+            let ov = FontInfoOverride {
+                family_name: Some(alias.as_str()),
+                ..Default::default()
+            };
+            self.font_cx
+                .collection
+                .register_fonts(blob.clone(), Some(ov));
+        }
+        true
+    }
+
+    fn ensure_lazy_fonts_for_families(&mut self, css_list: &str) -> bool {
+        let mut loaded_any = false;
+        let mut to_load: Vec<usize> = Vec::new();
+        for raw in css_list.split(',') {
+            let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+            if trimmed.is_empty() || is_generic_css_family(trimmed) {
+                continue;
+            }
+            for cand in [trimmed, crate::canonical_font_alias(trimmed)] {
+                let low = cand.to_ascii_lowercase();
+                if let Some(indices) = self.lazy_font_by_family.get(&low) {
+                    for &idx in indices {
+                        if self
+                            .lazy_project_fonts
+                            .get(idx)
+                            .is_some_and(|f| !f.loaded)
+                            && !to_load.contains(&idx)
+                        {
+                            to_load.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+        for idx in to_load {
+            if self.materialize_lazy_font(idx) {
+                loaded_any = true;
+            }
+        }
+        loaded_any
+    }
+
+    fn materialize_next_lazy_font_in_stack(&mut self, normalized_stack: &str) -> bool {
+        let mut next_idx: Option<usize> = None;
+        'outer: for raw in normalized_stack.split(',') {
+            let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+            if trimmed.is_empty() || is_generic_css_family(trimmed) {
+                continue;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            if let Some(indices) = self.lazy_font_by_family.get(&low) {
+                for &idx in indices {
+                    if self
+                        .lazy_project_fonts
+                        .get(idx)
+                        .is_some_and(|f| !f.loaded)
+                    {
+                        next_idx = Some(idx);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        next_idx.is_some_and(|idx| self.materialize_lazy_font(idx))
+    }
+
+    fn ensure_system_fonts_loaded(&mut self) -> bool {
+        if self.system_fonts_loaded {
+            return false;
+        }
+        self.font_cx.collection.load_system_fonts();
+        self.system_fonts_loaded = true;
+        true
+    }
+
+    fn prepare_initial_fonts_for_stack(&mut self, primary_stack: &str, normalized_stack: &str) {
+        self.ensure_lazy_fonts_for_families(primary_stack);
+        if self.system_fonts_loaded {
+            return;
+        }
+        // 若主请求栈中至少有一个非通用字体已存在于当前 collection（项目字体），先不扫描系统字体；
+        // 仅当主请求字体完全不在项目字体中时，优先尝试首个项目回退字体，若仍无则按需加载系统字体。
+        let mut has_primary_in_collection = false;
+        for raw in primary_stack.split(',') {
+            let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+            if trimmed.is_empty() || is_generic_css_family(trimmed) {
+                continue;
+            }
+            let mapped = crate::canonical_font_alias(trimmed);
+            if self.font_cx.collection.family_id(trimmed).is_some()
+                || (mapped != trimmed && self.font_cx.collection.family_id(mapped).is_some())
+            {
+                has_primary_in_collection = true;
+                break;
+            }
+        }
+        if !has_primary_in_collection {
+            let has_non_generic_primary = primary_stack.split(',').any(|raw| {
+                let t = raw.trim().trim_matches('"').trim_matches('\'');
+                !t.is_empty() && !is_generic_css_family(t)
+            });
+            if has_non_generic_primary {
+                // 显式请求了非项目字体（如系统字体 `"PingFang SC"` / `"JetBrains Mono"`），直接按需加载系统字体
+                self.ensure_system_fonts_loaded();
+            } else if !self.materialize_next_lazy_font_in_stack(normalized_stack) {
+                // 请求为空或通用族（如 `sans-serif`）且无项目懒字体可兜底时，按需加载系统字体
+                let has_any_in_stack = normalized_stack.split(',').any(|raw| {
+                    let t = raw.trim().trim_matches('"').trim_matches('\'');
+                    !t.is_empty()
+                        && !is_generic_css_family(t)
+                        && self.font_cx.collection.family_id(t).is_some()
+                });
+                if !has_any_in_stack {
+                    self.ensure_system_fonts_loaded();
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_layout_with_lazy_fonts(
+        &mut self,
+        primary_stack: &str,
+        normalized_stack: &str,
+        eff_text: &str,
+        dpr: f32,
+        font_size: f32,
+        font_weight: f32,
+        eff_line_h: f32,
+        letter_spacing: f32,
+        eff_locale: Option<Language>,
+        rich_ranges: Option<&[(std::ops::Range<usize>, f32)]>,
+        max_advance: Option<f32>,
+    ) -> Layout<[u8; 4]> {
+        self.prepare_initial_fonts_for_stack(primary_stack, normalized_stack);
+
+        loop {
+            let mut builder = self
+                .layout_cx
+                .ranged_builder(&mut self.font_cx, eff_text, dpr, true);
+            builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
+                std::borrow::Cow::Borrowed(normalized_stack),
+            )));
+            builder.push_default(StyleProperty::FontSize(font_size));
+            builder.push_default(StyleProperty::FontWeight(FontWeight::new(font_weight)));
+            builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(eff_line_h)));
+            if letter_spacing.abs() > 0.001 {
+                builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
+            }
+            if let Some(loc) = eff_locale {
+                builder.push_default(StyleProperty::Locale(Some(loc)));
+            }
+            builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
+            if let Some(ranges) = rich_ranges {
+                for (range, mult) in ranges {
+                    builder.push(StyleProperty::FontSize(font_size * *mult), range.clone());
+                }
+            }
+
+            let mut layout: Layout<[u8; 4]> = builder.build(eff_text);
+            layout.break_all_lines(max_advance);
+
+            if !layout_has_missing_glyphs(&layout, eff_text) {
+                return layout;
+            }
+            // 检测到缺字（.notdef）：先按回退栈顺序懒加载下一个项目字体，仍缺字时再懒加载系统字体
+            if self.materialize_next_lazy_font_in_stack(normalized_stack) {
+                continue;
+            }
+            if self.ensure_system_fonts_loaded() {
+                continue;
+            }
+            return layout;
+        }
     }
 
     pub fn take_uploads(&mut self) -> Vec<AtlasUpload> {
-        std::mem::take(&mut self.pending_uploads)
+        let uploads = std::mem::take(&mut self.pending_uploads);
+        // 宿主取出上传块即意味着当前帧所有文字已完成提交，推进帧号以便后续帧安全回收冷货架
+        self.current_frame = self.current_frame.wrapping_add(1).max(1);
+        uploads
     }
 
     fn resolve_effective_locale(&self, locale_override: Option<&str>) -> Option<Language> {
@@ -504,28 +1127,21 @@ impl TextEngine {
         let eff_text = rich_parsed.as_ref().map(|(p, _)| p.as_str()).unwrap_or(text);
 
         let eff_locale = self.resolve_effective_locale(opts.locale_override);
+        let rich_ranges = rich_parsed.as_ref().map(|(_, r)| r.as_slice());
 
-        let mut builder = self
-            .layout_cx
-            .ranged_builder(&mut self.font_cx, eff_text, dpr, true);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            std::borrow::Cow::Borrowed(&normalized_stack),
-        )));
-        builder.push_default(StyleProperty::FontSize(font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(400.0)));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(font_size * 1.4)));
-        if let Some(loc) = eff_locale {
-            builder.push_default(StyleProperty::Locale(Some(loc)));
-        }
-        builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
-        if let Some((_, ref ranges)) = rich_parsed {
-            for (range, mult) in ranges {
-                builder.push(StyleProperty::FontSize(font_size * *mult), range.clone());
-            }
-        }
-
-        let mut layout: Layout<[u8; 4]> = builder.build(eff_text);
-        layout.break_all_lines(None);
+        let layout = self.build_layout_with_lazy_fonts(
+            font_family,
+            &normalized_stack,
+            eff_text,
+            dpr,
+            font_size,
+            400.0,
+            font_size * 1.4,
+            0.0,
+            eff_locale,
+            rich_ranges,
+            None,
+        );
         // 必须使用 `full_width()` 而非 `width()`，否则前导/尾随空白（例如代码缩进与 token 间空格）会被裁成 0 宽
         let w = layout.full_width() / dpr;
         if self.measure_cache.len() >= 4096 {
@@ -583,33 +1199,25 @@ impl TextEngine {
 
         let rich_parsed = extract_plain_and_size_ranges(text, None);
         let eff_text = rich_parsed.as_ref().map(|(p, _)| p.as_str()).unwrap_or(text);
+        let rich_ranges = rich_parsed.as_ref().map(|(_, r)| r.as_slice());
 
-        let mut builder = self
-            .layout_cx
-            .ranged_builder(&mut self.font_cx, eff_text, dpr, true);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            std::borrow::Cow::Borrowed(&normalized_stack),
-        )));
-        builder.push_default(StyleProperty::FontSize(font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(
+        let layout = self.build_layout_with_lazy_fonts(
+            font_family,
+            &normalized_stack,
+            eff_text,
+            dpr,
+            font_size,
             font_weight.clamp(100, 900) as f32,
-        )));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(eff_line_h)));
-        if letter_spacing.abs() > 0.01 {
-            builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
-        }
-        if let Some(loc) = self.zh_cn_locale {
-            builder.push_default(StyleProperty::Locale(Some(loc)));
-        }
-        builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
-        if let Some((_, ref ranges)) = rich_parsed {
-            for (range, mult) in ranges {
-                builder.push(StyleProperty::FontSize(font_size * *mult), range.clone());
-            }
-        }
-
-        let mut layout: Layout<[u8; 4]> = builder.build(eff_text);
-        layout.break_all_lines(Some(max_width * scale_x));
+            eff_line_h,
+            if letter_spacing.abs() > 0.01 {
+                letter_spacing
+            } else {
+                0.0
+            },
+            self.zh_cn_locale,
+            rich_ranges,
+            Some(max_width * scale_x),
+        );
         let rows = layout.lines().count().max(1);
         let h = rows as f32 * eff_line_h;
         if self.wrap_height_cache.len() >= 4096 {
@@ -623,29 +1231,185 @@ impl TextEngine {
         h
     }
 
-    fn alloc_atlas_rect(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+    /// 分桶货架式分配图集矩形，支持帧感知货架级 LRU 局部回收（绝不在帧中途覆写本帧活跃字形）。
+    /// 返回 `(ax, ay, shelf_idx)`。
+    fn alloc_atlas_rect(
+        &mut self,
+        w: u32,
+        h: u32,
+        key: GlyphCacheKey,
+    ) -> Option<(u32, u32, usize)> {
         if w == 0 || h == 0 || w + 4 >= ATLAS_SIZE || h + 4 >= ATLAS_SIZE {
             return None;
         }
-        // 货架式分配图集（留 2px 保护边）
-        if self.cursor_x + w + 2 >= ATLAS_SIZE {
-            self.cursor_x = 2;
-            self.cursor_y += self.row_height + 2;
-            self.row_height = 0;
+        let now = self.current_frame;
+
+        // 1. 优先在高度紧致匹配的现有货架上继续横排（减少垂直空洞浪费）
+        let tight_max_h = h.saturating_add((h / 3).max(8));
+        let mut best_tight: Option<(usize, u32)> = None;
+        for (idx, shelf) in self.shelves.iter().enumerate() {
+            if shelf.height >= h
+                && shelf.height <= tight_max_h
+                && shelf.cursor_x + w + 2 < ATLAS_SIZE
+            {
+                if best_tight.is_none_or(|(_, bh)| shelf.height < bh) {
+                    best_tight = Some((idx, shelf.height));
+                }
+            }
         }
-        if self.cursor_y + h + 2 >= ATLAS_SIZE {
-            self.cursor_x = 2;
-            self.cursor_y = 2;
-            self.row_height = 0;
-            self.glyphs.clear();
+        if let Some((idx, _)) = best_tight {
+            let shelf = &mut self.shelves[idx];
+            let ax = shelf.cursor_x;
+            let ay = shelf.y;
+            shelf.cursor_x += w + 2;
+            shelf.last_used_frame = now;
+            shelf.keys.push(key);
+            return Some((ax, ay, idx));
+        }
+
+        // 2. 尝试在图集底部开辟新的高度分桶货架
+        let bucket_h = quantize_shelf_height(h).min(ATLAS_SIZE - 4);
+        if self.next_shelf_y + bucket_h + 2 < ATLAS_SIZE {
+            let ay = self.next_shelf_y;
+            self.next_shelf_y += bucket_h + 2;
+            let idx = self.shelves.len();
+            self.shelves.push(AtlasShelf {
+                y: ay,
+                height: bucket_h,
+                cursor_x: 2 + w + 2,
+                last_used_frame: now,
+                keys: vec![key],
+            });
+            return Some((2, ay, idx));
+        }
+
+        // 3. 底部已满时，先放宽高度上限寻找仍有水平空位的现有货架（避免不必要淘汰）
+        let mut best_loose: Option<(usize, u32)> = None;
+        for (idx, shelf) in self.shelves.iter().enumerate() {
+            if shelf.height >= h && shelf.cursor_x + w + 2 < ATLAS_SIZE {
+                if best_loose.is_none_or(|(_, bh)| shelf.height < bh) {
+                    best_loose = Some((idx, shelf.height));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_loose {
+            let shelf = &mut self.shelves[idx];
+            let ax = shelf.cursor_x;
+            let ay = shelf.y;
+            shelf.cursor_x += w + 2;
+            shelf.last_used_frame = now;
+            shelf.keys.push(key);
+            return Some((ax, ay, idx));
+        }
+
+        // 4. 货架级帧感知 LRU 局部回收：仅淘汰 `last_used_frame < current_frame` 的冷货架，
+        //    确保本帧已发射的 `GlyphQuad` UV 100% 有效、热货架零重光栅化。
+        let evict_tight_max_h = h.saturating_add((h / 2).max(16));
+        let mut best_cold_tight: Option<(usize, u64, u32)> = None;
+        let mut best_cold_any: Option<(usize, u64, u32)> = None;
+        for (idx, shelf) in self.shelves.iter().enumerate() {
+            if shelf.last_used_frame >= now || shelf.height < h {
+                continue;
+            }
+            let cand = (idx, shelf.last_used_frame, shelf.height);
+            if shelf.height <= evict_tight_max_h {
+                if best_cold_tight
+                    .is_none_or(|(_, bf, bh)| cand.1 < bf || (cand.1 == bf && cand.2 < bh))
+                {
+                    best_cold_tight = Some(cand);
+                }
+            }
+            if best_cold_any
+                .is_none_or(|(_, bf, bh)| cand.1 < bf || (cand.1 == bf && cand.2 < bh))
+            {
+                best_cold_any = Some(cand);
+            }
+        }
+        if let Some((evict_idx, _, _)) = best_cold_tight.or(best_cold_any) {
+            let old_keys = std::mem::take(&mut self.shelves[evict_idx].keys);
+            for old_key in old_keys {
+                self.glyphs.remove(&old_key);
+            }
             self.layout_cache.clear();
-            self.atlas_gen = self.atlas_gen.wrapping_add(1);
+            self.atlas_shelf_evictions = self.atlas_shelf_evictions.wrapping_add(1);
+            let shelf = &mut self.shelves[evict_idx];
+            let ay = shelf.y;
+            shelf.cursor_x = 2 + w + 2;
+            shelf.last_used_frame = now;
+            shelf.keys.push(key);
+            return Some((2, ay, evict_idx));
         }
-        let ax = self.cursor_x;
-        let ay = self.cursor_y;
-        self.cursor_x += w + 2;
-        self.row_height = self.row_height.max(h);
-        Some((ax, ay))
+
+        // 5. 若所有单条冷货架都矮于 `h`，合并一段连续相邻冷货架为一条更高货架
+        let mut best_merge: Option<(usize, usize, u64, u32)> = None;
+        for start in 0..self.shelves.len() {
+            if self.shelves[start].last_used_frame >= now {
+                continue;
+            }
+            let y0 = self.shelves[start].y;
+            let mut max_frame = self.shelves[start].last_used_frame;
+            for end in start..self.shelves.len() {
+                if self.shelves[end].last_used_frame >= now {
+                    break;
+                }
+                max_frame = max_frame.max(self.shelves[end].last_used_frame);
+                let span_h = (self.shelves[end].y + self.shelves[end].height).saturating_sub(y0);
+                if span_h >= h {
+                    let cand = (start, end, max_frame, span_h);
+                    if best_merge
+                        .is_none_or(|(_, _, bf, bh)| cand.2 < bf || (cand.2 == bf && cand.3 < bh))
+                    {
+                        best_merge = Some(cand);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((start, end, _, merged_h)) = best_merge {
+            for idx in start..=end {
+                let old_keys = std::mem::take(&mut self.shelves[idx].keys);
+                for old_key in old_keys {
+                    self.glyphs.remove(&old_key);
+                }
+            }
+            let merged_y = self.shelves[start].y;
+            if end > start {
+                self.shelves.drain((start + 1)..=end);
+                // 同步更新后续货架内字形的 `shelf_idx`
+                for (new_idx, shelf) in self.shelves.iter().enumerate().skip(start + 1) {
+                    for &k in &shelf.keys {
+                        if let Some(g) = self.glyphs.get_mut(&k) {
+                            g.shelf_idx = new_idx;
+                        }
+                    }
+                }
+            }
+            self.layout_cache.clear();
+            self.atlas_shelf_evictions = self
+                .atlas_shelf_evictions
+                .wrapping_add((end - start + 1) as u64);
+            let shelf = &mut self.shelves[start];
+            shelf.y = merged_y;
+            shelf.height = merged_h;
+            shelf.cursor_x = 2 + w + 2;
+            shelf.last_used_frame = now;
+            shelf.keys.push(key);
+            return Some((2, merged_y, start));
+        }
+
+        // 6. 最终极端兜底：单帧内全部货架都被同时引用且占满整个 2048×2048，回退整表重置
+        self.reset_atlas();
+        self.atlas_full_resets = self.atlas_full_resets.wrapping_add(1);
+        let ay = self.next_shelf_y;
+        self.next_shelf_y += bucket_h + 2;
+        self.shelves.push(AtlasShelf {
+            y: ay,
+            height: bucket_h,
+            cursor_x: 2 + w + 2,
+            last_used_frame: now,
+            keys: vec![key],
+        });
+        Some((2, ay, 0))
     }
 
     fn rasterize_glyph(
@@ -667,22 +1431,43 @@ impl TextEngine {
         blur_sigma_phys: f32,
     ) -> Option<CachedGlyph> {
         let size_tenths = (phys_font_size.clamp(6.0, 256.0) * 10.0).round() as u16;
+        let coords_hash = hash_norm_coords(norm_coords);
         let blur_sigma_half_px = quantize_blur_sigma_half_px(blur_sigma_phys);
-        let mut chash = 0xcbf2_9ce4_8422_2325u64;
-        for &c in norm_coords {
-            chash ^= (c as u16) as u64;
-            chash = chash.wrapping_mul(0x0100_0000_01b3);
-        }
+        self.rasterize_glyph_prehashed(
+            font_data,
+            glyph_id,
+            size_tenths,
+            norm_coords,
+            coords_hash,
+            blur_sigma_half_px,
+        )
+    }
+
+    fn rasterize_glyph_prehashed(
+        &mut self,
+        font_data: &parley::FontData,
+        glyph_id: u16,
+        size_tenths: u16,
+        norm_coords: &[i16],
+        coords_hash: u64,
+        blur_sigma_half_px: u16,
+    ) -> Option<CachedGlyph> {
+        let now = self.current_frame;
         let key = GlyphCacheKey {
             font_id: font_data.data.id(),
             font_index: font_data.index,
             glyph_id,
             size_tenths,
-            coords_hash: chash,
+            coords_hash,
             blur_sigma_half_px,
         };
-        if let Some(&g) = self.glyphs.get(&key) {
-            return Some(g);
+        if let Some(g) = self.glyphs.get_mut(&key) {
+            g.last_used_frame = now;
+            let cached = *g;
+            if cached.shelf_idx < self.shelves.len() {
+                self.shelves[cached.shelf_idx].last_used_frame = now;
+            }
+            return Some(cached);
         }
 
         let fref = FontRef::from_index(font_data.data.as_ref(), font_data.index as usize)?;
@@ -709,6 +1494,8 @@ impl TextEngine {
                 height_phys: 0.0,
                 left_phys: 0.0,
                 top_phys: 0.0,
+                shelf_idx: usize::MAX,
+                last_used_frame: now,
             };
             self.glyphs.insert(key, empty);
             return Some(empty);
@@ -723,6 +1510,8 @@ impl TextEngine {
                 height_phys: 0.0,
                 left_phys: 0.0,
                 top_phys: 0.0,
+                shelf_idx: usize::MAX,
+                last_used_frame: now,
             };
             self.glyphs.insert(key, empty);
             return Some(empty);
@@ -731,7 +1520,7 @@ impl TextEngine {
         let inv = 1.0 / ATLAS_SIZE as f32;
 
         if blur_sigma_half_px == 0 {
-            let (ax, ay) = self.alloc_atlas_rect(gw, gh)?;
+            let (ax, ay, shelf_idx) = self.alloc_atlas_rect(gw, gh, key)?;
             let mut rgba = Vec::with_capacity((gw * gh * 4) as usize);
             match img.content {
                 swash::scale::image::Content::Mask => {
@@ -769,48 +1558,61 @@ impl TextEngine {
                 height_phys: gh as f32,
                 left_phys: img.placement.left as f32,
                 top_phys: img.placement.top as f32,
+                shelf_idx,
+                last_used_frame: now,
             };
             self.glyphs.insert(key, cached);
             return Some(cached);
         }
 
-        // 真二维可分离高斯模糊阴影字形：提取 Alpha 掩码 -> 精确 1D 水平 + 1D 垂直高斯卷积 -> 带 1px 全透明白边打包入图集
+        // 真二维可分离高斯模糊阴影字形：复用内部 scratch 缓冲 + 能量守恒降采样（linear_sampler 无阶梯采样）
+        // + 四周 1px 全透明白保护边打包入图集，彻底消除临时堆分配风暴并缩小图集占用至约 1/4。
         let pixel_count = (gw * gh) as usize;
-        let mut alpha_mask = Vec::with_capacity(pixel_count);
+        self.blur_alpha_mask.clear();
+        self.blur_alpha_mask.reserve(pixel_count);
         match img.content {
             swash::scale::image::Content::Mask => {
-                alpha_mask.extend_from_slice(&img.data[..pixel_count.min(img.data.len())]);
-                alpha_mask.resize(pixel_count, 0);
+                self.blur_alpha_mask
+                    .extend_from_slice(&img.data[..pixel_count.min(img.data.len())]);
+                self.blur_alpha_mask.resize(pixel_count, 0);
             }
             swash::scale::image::Content::Color => {
                 for px in img.data.chunks_exact(4) {
-                    alpha_mask.push(px[3]);
+                    self.blur_alpha_mask.push(px[3]);
                 }
-                alpha_mask.resize(pixel_count, 0);
+                self.blur_alpha_mask.resize(pixel_count, 0);
             }
             swash::scale::image::Content::SubpixelMask => {
                 for px in img.data.chunks_exact(4) {
                     let avg = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
-                    alpha_mask.push(avg);
+                    self.blur_alpha_mask.push(avg);
                 }
-                alpha_mask.resize(pixel_count, 0);
+                self.blur_alpha_mask.resize(pixel_count, 0);
             }
         }
 
         let eff_sigma = blur_sigma_half_px as f32 * 0.5;
-        let (blurred, out_w, out_h, pad_phys, ds) =
-            gaussian_blur_alpha_mask(&alpha_mask, gw as usize, gh as usize, eff_sigma);
+        let ds = choose_atlas_blur_downsample(gw as usize, gh as usize, eff_sigma);
+        let (out_w, out_h, pad_phys) = gaussian_blur_alpha_mask_into(
+            &self.blur_alpha_mask,
+            gw as usize,
+            gh as usize,
+            eff_sigma,
+            ds,
+            &mut self.blur_scratch,
+        );
 
-        // 上传带 1px 透明白保护边，杜绝双线性采样器在图集重置后采到邻字或陈旧纹素
+        // 上传带 1px 透明白保护边，杜绝双线性采样器在货架复用后采到邻字或陈旧纹素
         let upload_w = out_w as u32 + 2;
         let upload_h = out_h as u32 + 2;
-        let (ax, ay) = self.alloc_atlas_rect(upload_w, upload_h)?;
+        let (ax, ay, shelf_idx) = self.alloc_atlas_rect(upload_w, upload_h, key)?;
         let mut rgba = vec![255u8; (upload_w * upload_h * 4) as usize];
         // 将全部像素 Alpha 清零，再写入内部模糊 Alpha 矩阵
         for px in rgba.chunks_exact_mut(4) {
             px[3] = 0;
         }
         let stride = upload_w as usize * 4;
+        let blurred = &self.blur_scratch.blurred;
         for y in 0..out_h {
             let src_row = &blurred[y * out_w..(y + 1) * out_w];
             let dst_off = (y + 1) * stride + 4;
@@ -838,6 +1640,8 @@ impl TextEngine {
             height_phys: (out_h * ds) as f32,
             left_phys: img.placement.left as f32 - pad_phys as f32,
             top_phys: img.placement.top as f32 + pad_phys as f32,
+            shelf_idx,
+            last_used_frame: now,
         };
         self.glyphs.insert(key, cached);
         Some(cached)
@@ -1055,38 +1859,30 @@ impl TextEngine {
             let eff_text = rich_parsed.as_ref().map(|(p, _)| p.as_str()).unwrap_or(text);
 
             let eff_locale = self.resolve_effective_locale(opts.locale_override);
-
-            let mut builder = self
-                .layout_cx
-                .ranged_builder(&mut self.font_cx, eff_text, dpr, true);
-            builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-                std::borrow::Cow::Borrowed(&normalized_stack),
-            )));
-            builder.push_default(StyleProperty::FontSize(font_size));
-            builder.push_default(StyleProperty::FontWeight(FontWeight::new(
-                font_weight.clamp(100, 900) as f32,
-            )));
-            builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(eff_line_h)));
-            if letter_spacing.abs() > 0.01 {
-                builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
-            }
-            if let Some(loc) = eff_locale {
-                builder.push_default(StyleProperty::Locale(Some(loc)));
-            }
-            builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
-            if let Some((_, ref ranges)) = rich_parsed {
-                for (range, mult) in ranges {
-                    builder.push(StyleProperty::FontSize(font_size * *mult), range.clone());
-                }
-            }
-
-            let mut layout: Layout<[u8; 4]> = builder.build(eff_text);
+            let rich_ranges = rich_parsed.as_ref().map(|(_, r)| r.as_slice());
             let max_advance = if forbid_wrap {
                 None
             } else {
                 Some(inner_w_phys)
             };
-            layout.break_all_lines(max_advance);
+
+            let mut layout = self.build_layout_with_lazy_fonts(
+                font_family,
+                &normalized_stack,
+                eff_text,
+                dpr,
+                font_size,
+                font_weight.clamp(100, 900) as f32,
+                eff_line_h,
+                if letter_spacing.abs() > 0.01 {
+                    letter_spacing
+                } else {
+                    0.0
+                },
+                eff_locale,
+                rich_ranges,
+                max_advance,
+            );
 
             let alignment = match align_code {
                 1 => Alignment::Center,
@@ -1322,10 +2118,11 @@ impl TextEngine {
         (quads, Some(caret_virt))
     }
 
-    /// 批量注册项目配置声明的自定义字体（支持 `AssetStore` 与磁盘 `asset_roots` 双路径查找）。
+    /// 批量懒注册项目配置声明的自定义字体（支持 `AssetStore` 与磁盘 `asset_roots` 双路径查找）。
     ///
-    /// 按配置顺序逐条加载 `font.path` 字节并注册到 `aliases`；若声明了 `fallback_for`，
-    /// 当目标主族名未成功注册时自动顶替注册，并始终记录主族名到当前别名的回退链。
+    /// 启动期仅探测字体文件存在性并记录 `family -> 源路径/资产句柄` 映射，**零启动期读盘与零 Dirty 堆占用**；
+    /// 当排版真正请求对应 `font_family`（或发生缺字回退）时才按需物化：磁盘散文件优先走只读 `mmap` 零拷贝
+    /// 包装为单份 `Blob`，同一字体文件的全部 `aliases` 与 `fallback_for` 共享 `Blob::clone()`（共享 `font_id`）。
     pub fn register_project_fonts(
         &mut self,
         asset_roots: &[PathBuf],
@@ -1333,9 +2130,10 @@ impl TextEngine {
         fonts: &[saki_assets::FontAssetConfig],
     ) -> usize {
         let mut loaded_count = 0usize;
+        let mut alias_fallbacks_changed = false;
         let mut registered_paths: HashSet<String> = HashSet::new();
 
-        let read_font = |raw_path: &str| -> Option<Vec<u8>> {
+        let locate_font = |raw_path: &str| -> Option<LazyFontSource> {
             let clean = raw_path.trim().replace('\\', "/");
             let trimmed = clean.trim_start_matches('/');
             if trimmed.is_empty() {
@@ -1358,22 +2156,28 @@ impl TextEngine {
 
             if let Some(store) = asset_store {
                 for cand in &candidates {
-                    if let Ok(bytes) = store.read_bytes(cand) {
-                        if !bytes.is_empty() {
-                            return Some(bytes);
+                    if let Some(full) = store.resolve_disk_path(cand) {
+                        if full.is_file()
+                            && fs::metadata(&full).map(|m| m.len() > 0).unwrap_or(false)
+                        {
+                            return Some(LazyFontSource::DiskPath(full));
                         }
+                    }
+                    if store.exists(cand) && store.byte_len(cand).map(|l| l > 0).unwrap_or(true) {
+                        return Some(LazyFontSource::AssetStore {
+                            store: Arc::clone(store),
+                            logical_path: cand.clone(),
+                        });
                     }
                 }
             }
             for root in asset_roots {
                 for cand in &candidates {
                     let full = root.join(cand);
-                    if full.is_file() {
-                        if let Ok(bytes) = fs::read(&full) {
-                            if !bytes.is_empty() {
-                                return Some(bytes);
-                            }
-                        }
+                    if full.is_file()
+                        && fs::metadata(&full).map(|m| m.len() > 0).unwrap_or(false)
+                    {
+                        return Some(LazyFontSource::DiskPath(full));
                     }
                 }
             }
@@ -1385,23 +2189,21 @@ impl TextEngine {
             if path_key.is_empty() || !registered_paths.insert(path_key.clone()) {
                 continue;
             }
-            let Some(bytes) = read_font(&path_key) else {
+            let Some(source) = locate_font(&path_key) else {
                 continue;
             };
 
-            let mut file_loaded = false;
             let mut clean_aliases: Vec<String> = Vec::new();
+            let mut register_aliases: Vec<String> = Vec::new();
             for alias in &font.aliases {
                 let a = alias.trim().trim_matches('"').trim_matches('\'');
                 if a.is_empty() {
                     continue;
                 }
-                if self.register_font_bytes(a, bytes.clone()) {
-                    file_loaded = true;
-                    self.registered_font_aliases.insert(a.to_ascii_lowercase());
-                }
                 if !clean_aliases.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                    self.registered_font_aliases.insert(a.to_ascii_lowercase());
                     clean_aliases.push(a.to_string());
+                    register_aliases.push(a.to_string());
                 }
             }
             if clean_aliases.is_empty() {
@@ -1409,18 +2211,19 @@ impl TextEngine {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
-                if self.register_font_bytes(stem, bytes.clone()) {
-                    file_loaded = true;
-                    if !stem.is_empty() {
-                        self.registered_font_aliases.insert(stem.to_ascii_lowercase());
-                        clean_aliases.push(stem.to_string());
-                    }
+                if !stem.is_empty() {
+                    self.registered_font_aliases
+                        .insert(stem.to_ascii_lowercase());
+                    clean_aliases.push(stem.to_string());
+                    register_aliases.push(stem.to_string());
                 }
             }
 
-            if file_loaded {
-                loaded_count += 1;
-            }
+            let font_idx = self.lazy_project_fonts.len();
+            let mut mapped_keys: Vec<String> = clean_aliases
+                .iter()
+                .map(|a| a.to_ascii_lowercase())
+                .collect();
 
             for target in &font.fallback_for {
                 let t = target.trim().trim_matches('"').trim_matches('\'');
@@ -1428,10 +2231,10 @@ impl TextEngine {
                     continue;
                 }
                 let t_low = t.to_ascii_lowercase();
-                if !self.registered_font_aliases.contains(&t_low)
-                    && self.register_font_bytes(t, bytes.clone())
-                {
+                if !self.registered_font_aliases.contains(&t_low) {
                     self.registered_font_aliases.insert(t_low.clone());
+                    register_aliases.push(t.to_string());
+                    mapped_keys.push(t_low.clone());
                 }
                 let entry = self
                     .pixel_font_alias_fallbacks
@@ -1440,14 +2243,201 @@ impl TextEngine {
                 for alias in &clean_aliases {
                     if !entry.iter().any(|x| x.eq_ignore_ascii_case(alias)) {
                         entry.push(alias.clone());
+                        alias_fallbacks_changed = true;
                     }
                 }
             }
+
+            self.lazy_project_fonts.push(LazyProjectFont {
+                source: Some(source),
+                register_aliases,
+                loaded: false,
+            });
+            for key in mapped_keys {
+                let bucket = self.lazy_font_by_family.entry(key).or_default();
+                if !bucket.contains(&font_idx) {
+                    bucket.push(font_idx);
+                }
+            }
+
+            loaded_count += 1;
+        }
+
+        if loaded_count > 0 || alias_fallbacks_changed {
+            self.invalidate_font_caches(loaded_count > 0);
         }
         loaded_count
     }
 
-    /// 内部像素文本排版（仅执行 `parley` 折行与定位，不光栅化），供锐利前景与真二维高斯阴影复用。
+    /// 带有限容量 LRU 缓存的像素文本 HarfRust/Parley 核心排版，供 `shape_pixel_text` 与
+    /// `measure_pixel_text_wrapped` 共享，稳态帧与同帧先测后画均 100% 命中零重排。
+    #[allow(clippy::too_many_arguments)]
+    fn shape_pixel_text_cached(
+        &mut self,
+        text: &str,
+        max_width_phys: Option<f32>,
+        font_stack: &str,
+        font_size: f32,
+        font_weight: u16,
+        eff_line_h: f32,
+        letter_spacing: f32,
+        align_code: u8,
+        dpr: f32,
+        locale_override: Option<&str>,
+    ) -> Arc<CachedPixelShape> {
+        let no_wrap = max_width_phys.is_none();
+        let eff_align_code = if no_wrap { 0 } else { align_code };
+        let max_width_phys_q = max_width_phys.map_or(0, |w| (w * 4.0).round() as i32);
+        let font_size_q = (font_size.clamp(1.0, 512.0) * 100.0).round() as u32;
+        let clamped_weight = font_weight.clamp(100, 900);
+        let line_height_q = (eff_line_h.clamp(1.0, 1024.0) * 100.0).round() as u32;
+        let letter_spacing_q = (letter_spacing.clamp(-200.0, 200.0) * 100.0).round() as i32;
+        let dpr_q = (dpr * 100.0).round() as u16;
+        let eff_locale_tag = locale_override.unwrap_or(self.locale_tag.as_str());
+
+        let lookup = PixelShapeLookup {
+            text,
+            max_width_phys_q,
+            font_stack,
+            font_size_q,
+            font_weight: clamped_weight,
+            line_height_q,
+            letter_spacing_q,
+            align_code: eff_align_code,
+            no_wrap,
+            dpr_q,
+            locale_tag: eff_locale_tag,
+            font_revision: self.font_revision,
+        };
+
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        let tick = self.cache_tick;
+        if let Some(entry) = self
+            .pixel_shape_cache
+            .get_mut(&lookup as &dyn PixelShapeKeyLike)
+        {
+            entry.0 = tick;
+            self.pixel_shape_hits = self.pixel_shape_hits.wrapping_add(1);
+            return Arc::clone(&entry.1);
+        }
+
+        self.pixel_shape_misses = self.pixel_shape_misses.wrapping_add(1);
+        let owned_key = lookup.to_owned_key();
+
+        let normalized_stack = build_pixel_font_stack(
+            font_stack,
+            &self.pixel_font_fallbacks,
+            &self.pixel_font_alias_fallbacks,
+        );
+        let eff_locale = self.resolve_effective_locale(locale_override);
+
+        let mut layout = self.build_layout_with_lazy_fonts(
+            font_stack,
+            &normalized_stack,
+            text,
+            dpr,
+            font_size,
+            clamped_weight as f32,
+            eff_line_h,
+            letter_spacing,
+            eff_locale,
+            None,
+            max_width_phys,
+        );
+
+        let alignment = match eff_align_code {
+            1 => Alignment::Center,
+            2 => Alignment::End,
+            _ => Alignment::Start,
+        };
+        if !no_wrap {
+            layout.align(alignment, AlignmentOptions::default());
+        }
+
+        let line_count = layout.lines().count();
+        let layout_width_phys = layout.width();
+        let max_line_width = layout_width_phys / dpr;
+        let total_height = line_count as f32 * eff_line_h;
+
+        let mut first_visual_top_phys = f32::INFINITY;
+        let mut last_visual_bottom_phys = f32::NEG_INFINITY;
+        let mut runs: Vec<CachedPixelRun> = Vec::with_capacity(4);
+        let mut glyphs: Vec<PendingPixelGlyph> = Vec::with_capacity(text.chars().count());
+        let mut last_caret_raw_phys: Option<[f32; 3]> = None;
+
+        for line in layout.lines() {
+            let m = line.metrics();
+            let raw_line_top = m.baseline - m.ascent;
+            let raw_line_bot = m.baseline + m.descent;
+            if raw_line_top < first_visual_top_phys {
+                first_visual_top_phys = raw_line_top;
+            }
+            if raw_line_bot > last_visual_bottom_phys {
+                last_visual_bottom_phys = raw_line_bot;
+            }
+            let raw_line_h = m.ascent + m.descent;
+            let mut raw_line_end_x = 0.0f32;
+            let mut has_glyph = false;
+
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                    let run = glyph_run.run();
+                    let run_size = run.font_size();
+                    let norm_coords: Box<[i16]> = run.normalized_coords().into();
+                    let coords_hash = hash_norm_coords(&norm_coords);
+                    let size_tenths = (run_size.clamp(6.0, 256.0) * 10.0).round() as u16;
+                    let run_index = runs.len() as u32;
+                    runs.push(CachedPixelRun {
+                        font: run.font().clone(),
+                        norm_coords,
+                        coords_hash,
+                        size_tenths,
+                    });
+                    for g in glyph_run.positioned_glyphs() {
+                        raw_line_end_x = raw_line_end_x.max(g.x + g.advance);
+                        has_glyph = true;
+                        glyphs.push(PendingPixelGlyph {
+                            run_index,
+                            glyph_id: g.id as u16,
+                            x_phys: g.x,
+                            y_phys: g.y,
+                        });
+                    }
+                }
+            }
+            if has_glyph {
+                last_caret_raw_phys = Some([raw_line_end_x, raw_line_top, raw_line_h]);
+            }
+        }
+
+        let shape = Arc::new(CachedPixelShape {
+            runs,
+            glyphs,
+            layout_width_phys,
+            max_line_width,
+            line_count,
+            total_height,
+            first_visual_top_phys,
+            last_visual_bottom_phys,
+            last_caret_raw_phys,
+        });
+
+        if self.pixel_shape_cache.len() >= PIXEL_SHAPE_CACHE_CAPACITY {
+            if let Some(oldest_key) = self
+                .pixel_shape_cache
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.pixel_shape_cache.remove(&oldest_key);
+            }
+        }
+        self.pixel_shape_cache
+            .insert(owned_key, (tick, Arc::clone(&shape)));
+        shape
+    }
+
+    /// 内部像素文本排版（命中 `pixel_shape_cache` 时零 HarfRust 排版），供锐利前景与真二维高斯阴影复用。
     #[allow(clippy::too_many_arguments)]
     fn shape_pixel_text(
         &mut self,
@@ -1463,7 +2453,15 @@ impl TextEngine {
         no_wrap: bool,
         pixel_scale: [f32; 2],
         locale_override: Option<&str>,
-    ) -> (Vec<PendingPixelGlyph>, PixelTextMetrics, f32, f32, f32, f32, f32) {
+    ) -> (
+        Option<Arc<CachedPixelShape>>,
+        PixelTextMetrics,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+    ) {
         let eff_line_h = if line_height > 4.0 {
             line_height
         } else {
@@ -1477,7 +2475,7 @@ impl TextEngine {
 
         if text.is_empty() || rect[2] <= 1.0 || rect[3] <= 1.0 {
             return (
-                Vec::new(),
+                None,
                 PixelTextMetrics::default(),
                 inner_x_phys,
                 inner_y_phys,
@@ -1489,140 +2487,69 @@ impl TextEngine {
 
         let inner_w_phys = rect[2].max(4.0) * scale_x;
         let inner_h_phys = rect[3].max(font_size) * scale_y;
-
         let align_code = match text_align {
             "center" => 1u8,
             "right" | "end" => 2u8,
             _ => 0u8,
         };
-        let normalized_stack = build_pixel_font_stack(
+        let max_width_phys = if no_wrap { None } else { Some(inner_w_phys) };
+
+        let shape = self.shape_pixel_text_cached(
+            text,
+            max_width_phys,
             font_stack,
-            &self.pixel_font_fallbacks,
-            &self.pixel_font_alias_fallbacks,
+            font_size,
+            font_weight,
+            eff_line_h,
+            letter_spacing,
+            align_code,
+            dpr,
+            locale_override,
         );
-        let eff_locale = self.resolve_effective_locale(locale_override);
-
-        let mut builder = self
-            .layout_cx
-            .ranged_builder(&mut self.font_cx, text, dpr, true);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            std::borrow::Cow::Borrowed(&normalized_stack),
-        )));
-        builder.push_default(StyleProperty::FontSize(font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(
-            font_weight.clamp(100, 900) as f32,
-        )));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(eff_line_h)));
-        if letter_spacing.abs() > 0.001 {
-            builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
-        }
-        if let Some(loc) = eff_locale {
-            builder.push_default(StyleProperty::Locale(Some(loc)));
-        }
-        builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
-
-        let mut layout: Layout<[u8; 4]> = builder.build(text);
-        let max_advance = if no_wrap { None } else { Some(inner_w_phys) };
-        layout.break_all_lines(max_advance);
-
-        let alignment = match align_code {
-            1 => Alignment::Center,
-            2 => Alignment::End,
-            _ => Alignment::Start,
-        };
-        if !no_wrap {
-            layout.align(alignment, AlignmentOptions::default());
-        }
-
-        let line_count = layout.lines().count();
-        let max_line_width = layout.width() / dpr;
-        let total_height = line_count as f32 * eff_line_h;
 
         let rel_base_x_phys = if no_wrap {
             match align_code {
-                1 => (inner_w_phys - layout.width()) * 0.5,
-                2 => inner_w_phys - layout.width(),
+                1 => (inner_w_phys - shape.layout_width_phys) * 0.5,
+                2 => inner_w_phys - shape.layout_width_phys,
                 _ => 0.0,
             }
         } else {
             0.0
         };
 
-        let mut first_visual_top = f32::INFINITY;
-        let mut last_visual_bottom = f32::NEG_INFINITY;
-        for line in layout.lines() {
-            let m = line.metrics();
-            let top = m.baseline - m.ascent;
-            let bot = m.baseline + m.descent;
-            if top < first_visual_top {
-                first_visual_top = top;
-            }
-            if bot > last_visual_bottom {
-                last_visual_bottom = bot;
-            }
-        }
         let rel_base_y_phys = if v_center
-            && first_visual_top.is_finite()
-            && last_visual_bottom.is_finite()
+            && shape.first_visual_top_phys.is_finite()
+            && shape.last_visual_bottom_phys.is_finite()
         {
-            let visual_h = (last_visual_bottom - first_visual_top).max(1.0);
-            (inner_h_phys - visual_h) * 0.5 - first_visual_top
+            let visual_h = (shape.last_visual_bottom_phys - shape.first_visual_top_phys).max(1.0);
+            (inner_h_phys - visual_h) * 0.5 - shape.first_visual_top_phys
         } else {
             0.0
         };
 
-        let mut pending: Vec<PendingPixelGlyph> = Vec::with_capacity(text.chars().count());
-        let mut last_caret_phys: Option<[f32; 3]> = None;
-
-        for line in layout.lines() {
-            let m = line.metrics();
-            let line_top = rel_base_y_phys + (m.baseline - m.ascent);
-            let line_h = (m.ascent + m.descent).max(font_size * scale_y);
-            let mut line_end_x = rel_base_x_phys;
-            let mut has_glyph = false;
-            for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                    let run = glyph_run.run();
-                    let font = run.font().clone();
-                    let run_size = run.font_size();
-                    let coords: Vec<i16> = run.normalized_coords().to_vec();
-                    for g in glyph_run.positioned_glyphs() {
-                        line_end_x = line_end_x.max(rel_base_x_phys + g.x + g.advance);
-                        has_glyph = true;
-                        pending.push(PendingPixelGlyph {
-                            font: font.clone(),
-                            glyph_id: g.id as u16,
-                            font_size: run_size,
-                            norm_coords: coords.clone(),
-                            rel_x_phys: rel_base_x_phys + g.x,
-                            rel_y_phys: rel_base_y_phys + g.y,
-                        });
-                    }
-                }
-            }
-            if has_glyph {
-                last_caret_phys = Some([line_end_x, line_top, line_h]);
-            }
-        }
-
-        let last_caret = last_caret_phys.map(|c| {
+        let origin_x_phys = inner_x_phys + rel_base_x_phys;
+        let origin_y_phys = inner_y_phys + rel_base_y_phys;
+        let last_caret = shape.last_caret_raw_phys.map(|c| {
+            let line_h_phys = c[2].max(font_size * scale_y);
             [
-                (inner_x_phys + c[0]) / scale_x,
-                (inner_y_phys + c[1]) / scale_y,
-                c[2] / scale_y,
+                (origin_x_phys + c[0]) / scale_x,
+                (origin_y_phys + c[1]) / scale_y,
+                line_h_phys / scale_y,
             ]
         });
 
+        let metrics = PixelTextMetrics {
+            total_height: shape.total_height,
+            max_line_width: shape.max_line_width,
+            line_count: shape.line_count,
+            last_caret,
+        };
+
         (
-            pending,
-            PixelTextMetrics {
-                total_height,
-                max_line_width,
-                line_count,
-                last_caret,
-            },
-            inner_x_phys,
-            inner_y_phys,
+            Some(shape),
+            metrics,
+            origin_x_phys,
+            origin_y_phys,
             scale_x,
             scale_y,
             dpr,
@@ -1688,7 +2615,7 @@ impl TextEngine {
         pixel_scale: [f32; 2],
         locale_override: Option<&str>,
     ) -> (Vec<GlyphQuad>, PixelTextMetrics) {
-        let (pending, metrics, inner_x_phys, inner_y_phys, scale_x, scale_y, dpr) = self
+        let (shape_opt, metrics, origin_x_phys, origin_y_phys, scale_x, scale_y, dpr) = self
             .shape_pixel_text(
                 text,
                 rect,
@@ -1703,37 +2630,42 @@ impl TextEngine {
                 pixel_scale,
                 locale_override,
             );
-        if pending.is_empty() {
+        let Some(shape) = shape_opt else {
+            return (Vec::new(), metrics);
+        };
+        if shape.glyphs.is_empty() {
             return (Vec::new(), metrics);
         }
 
         let is_blurred = blur_radius > 0.01;
-        let sigma_phys = if is_blurred {
-            skia_blur_radius_to_sigma(blur_radius) * dpr
+        let blur_sigma_half_px = if is_blurred {
+            quantize_blur_sigma_half_px(skia_blur_radius_to_sigma(blur_radius) * dpr)
         } else {
-            0.0
+            0
         };
         let quad_blur = if is_blurred { PREBLURRED_GLYPH_BLUR } else { 0.0 };
 
-        let mut quads: Vec<GlyphQuad> = Vec::with_capacity(pending.len());
+        let mut quads: Vec<GlyphQuad> = Vec::with_capacity(shape.glyphs.len());
         for _attempt in 0..2 {
             let gen_before = self.atlas_gen;
             quads.clear();
-            for pg in &pending {
-                let Some(cg) = self.rasterize_glyph_with_blur(
-                    &pg.font,
+            for pg in &shape.glyphs {
+                let run = &shape.runs[pg.run_index as usize];
+                let Some(cg) = self.rasterize_glyph_prehashed(
+                    &run.font,
                     pg.glyph_id,
-                    pg.font_size,
-                    &pg.norm_coords,
-                    sigma_phys,
+                    run.size_tenths,
+                    &run.norm_coords,
+                    run.coords_hash,
+                    blur_sigma_half_px,
                 ) else {
                     continue;
                 };
                 if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
                     continue;
                 }
-                let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
-                let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
+                let gx_phys = (origin_x_phys + pg.x_phys).round() + cg.left_phys;
+                let gy_phys = (origin_y_phys + pg.y_phys).round() - cg.top_phys;
                 quads.push(GlyphQuad {
                     rect: [
                         gx_phys / scale_x + offset[0],
@@ -1779,7 +2711,7 @@ impl TextEngine {
         pixel_scale: [f32; 2],
         locale_override: Option<&str>,
     ) -> (Vec<Vec<GlyphQuad>>, Vec<GlyphQuad>, PixelTextMetrics) {
-        let (pending, metrics, inner_x_phys, inner_y_phys, scale_x, scale_y, dpr) = self
+        let (shape_opt, metrics, origin_x_phys, origin_y_phys, scale_x, scale_y, dpr) = self
             .shape_pixel_text(
                 text,
                 rect,
@@ -1794,12 +2726,15 @@ impl TextEngine {
                 pixel_scale,
                 locale_override,
             );
-        if pending.is_empty() {
+        let Some(shape) = shape_opt else {
+            return (Vec::new(), Vec::new(), metrics);
+        };
+        if shape.glyphs.is_empty() {
             return (Vec::new(), Vec::new(), metrics);
         }
 
         let mut shadow_runs: Vec<Vec<GlyphQuad>> = Vec::with_capacity(shadows.len());
-        let mut fg_quads: Vec<GlyphQuad> = Vec::with_capacity(pending.len());
+        let mut fg_quads: Vec<GlyphQuad> = Vec::with_capacity(shape.glyphs.len());
 
         for _attempt in 0..2 {
             let gen_before = self.atlas_gen;
@@ -1811,24 +2746,27 @@ impl TextEngine {
                     continue;
                 }
                 if sh.blur > 0.01 {
-                    let sigma_phys = skia_blur_radius_to_sigma(sh.blur) * dpr;
-                    let mut run = Vec::with_capacity(pending.len());
-                    for pg in &pending {
-                        let Some(cg) = self.rasterize_glyph_with_blur(
-                            &pg.font,
+                    let blur_sigma_half_px =
+                        quantize_blur_sigma_half_px(skia_blur_radius_to_sigma(sh.blur) * dpr);
+                    let mut run_quads = Vec::with_capacity(shape.glyphs.len());
+                    for pg in &shape.glyphs {
+                        let run = &shape.runs[pg.run_index as usize];
+                        let Some(cg) = self.rasterize_glyph_prehashed(
+                            &run.font,
                             pg.glyph_id,
-                            pg.font_size,
-                            &pg.norm_coords,
-                            sigma_phys,
+                            run.size_tenths,
+                            &run.norm_coords,
+                            run.coords_hash,
+                            blur_sigma_half_px,
                         ) else {
                             continue;
                         };
                         if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
                             continue;
                         }
-                        let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
-                        let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
-                        run.push(GlyphQuad {
+                        let gx_phys = (origin_x_phys + pg.x_phys).round() + cg.left_phys;
+                        let gy_phys = (origin_y_phys + pg.y_phys).round() - cg.top_phys;
+                        run_quads.push(GlyphQuad {
                             rect: [
                                 gx_phys / scale_x + sh.offset[0],
                                 gy_phys / scale_y + sh.offset[1],
@@ -1840,30 +2778,32 @@ impl TextEngine {
                             blur: PREBLURRED_GLYPH_BLUR,
                         });
                     }
-                    if !run.is_empty() {
-                        shadow_runs.push(run);
+                    if !run_quads.is_empty() {
+                        shadow_runs.push(run_quads);
                     }
                 } else if sh.spread > 0.01 {
                     let d = sh.spread;
-                    let mut run = Vec::with_capacity(pending.len() * 4);
+                    let mut run_quads = Vec::with_capacity(shape.glyphs.len() * 4);
                     let dirs = [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)];
                     for &(ox, oy) in &dirs {
-                        for pg in &pending {
-                            let Some(cg) = self.rasterize_glyph_with_blur(
-                                &pg.font,
+                        for pg in &shape.glyphs {
+                            let run = &shape.runs[pg.run_index as usize];
+                            let Some(cg) = self.rasterize_glyph_prehashed(
+                                &run.font,
                                 pg.glyph_id,
-                                pg.font_size,
-                                &pg.norm_coords,
-                                0.0,
+                                run.size_tenths,
+                                &run.norm_coords,
+                                run.coords_hash,
+                                0,
                             ) else {
                                 continue;
                             };
                             if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
                                 continue;
                             }
-                            let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
-                            let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
-                            run.push(GlyphQuad {
+                            let gx_phys = (origin_x_phys + pg.x_phys).round() + cg.left_phys;
+                            let gy_phys = (origin_y_phys + pg.y_phys).round() - cg.top_phys;
+                            run_quads.push(GlyphQuad {
                                 rect: [
                                     gx_phys / scale_x + sh.offset[0] + ox,
                                     gy_phys / scale_y + sh.offset[1] + oy,
@@ -1876,27 +2816,29 @@ impl TextEngine {
                             });
                         }
                     }
-                    if !run.is_empty() {
-                        shadow_runs.push(run);
+                    if !run_quads.is_empty() {
+                        shadow_runs.push(run_quads);
                     }
                 } else {
-                    let mut run = Vec::with_capacity(pending.len());
-                    for pg in &pending {
-                        let Some(cg) = self.rasterize_glyph_with_blur(
-                            &pg.font,
+                    let mut run_quads = Vec::with_capacity(shape.glyphs.len());
+                    for pg in &shape.glyphs {
+                        let run = &shape.runs[pg.run_index as usize];
+                        let Some(cg) = self.rasterize_glyph_prehashed(
+                            &run.font,
                             pg.glyph_id,
-                            pg.font_size,
-                            &pg.norm_coords,
-                            0.0,
+                            run.size_tenths,
+                            &run.norm_coords,
+                            run.coords_hash,
+                            0,
                         ) else {
                             continue;
                         };
                         if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
                             continue;
                         }
-                        let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
-                        let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
-                        run.push(GlyphQuad {
+                        let gx_phys = (origin_x_phys + pg.x_phys).round() + cg.left_phys;
+                        let gy_phys = (origin_y_phys + pg.y_phys).round() - cg.top_phys;
+                        run_quads.push(GlyphQuad {
                             rect: [
                                 gx_phys / scale_x + sh.offset[0],
                                 gy_phys / scale_y + sh.offset[1],
@@ -1908,27 +2850,29 @@ impl TextEngine {
                             blur: 0.0,
                         });
                     }
-                    if !run.is_empty() {
-                        shadow_runs.push(run);
+                    if !run_quads.is_empty() {
+                        shadow_runs.push(run_quads);
                     }
                 }
             }
 
-            for pg in &pending {
-                let Some(cg) = self.rasterize_glyph_with_blur(
-                    &pg.font,
+            for pg in &shape.glyphs {
+                let run = &shape.runs[pg.run_index as usize];
+                let Some(cg) = self.rasterize_glyph_prehashed(
+                    &run.font,
                     pg.glyph_id,
-                    pg.font_size,
-                    &pg.norm_coords,
-                    0.0,
+                    run.size_tenths,
+                    &run.norm_coords,
+                    run.coords_hash,
+                    0,
                 ) else {
                     continue;
                 };
                 if cg.width_phys <= 0.0 || cg.height_phys <= 0.0 {
                     continue;
                 }
-                let gx_phys = (inner_x_phys + pg.rel_x_phys).round() + cg.left_phys;
-                let gy_phys = (inner_y_phys + pg.rel_y_phys).round() - cg.top_phys;
+                let gx_phys = (origin_x_phys + pg.x_phys).round() + cg.left_phys;
+                let gy_phys = (origin_y_phys + pg.y_phys).round() - cg.top_phys;
                 fg_quads.push(GlyphQuad {
                     rect: [
                         gx_phys / scale_x,
@@ -1950,7 +2894,8 @@ impl TextEngine {
         (shadow_runs, fg_quads, metrics)
     }
 
-    /// 轻量测量像素文本在给定宽度下折行后的行数、最大行宽与总高度（不光栅化字形）。
+    /// 轻量测量像素文本在给定宽度下折行后的行数、最大行宽与总高度（不光栅化字形；
+    /// 直接复用 `pixel_shape_cache`，避免同帧先测后画重复执行 HarfRust 排版）。
     #[allow(clippy::too_many_arguments)]
     pub fn measure_pixel_text_wrapped(
         &mut self,
@@ -1980,43 +2925,28 @@ impl TextEngine {
         let scale_x = pixel_scale[0].max(0.5);
         let scale_y = pixel_scale[1].max(0.5);
         let dpr = ((scale_x + scale_y) * 0.5).clamp(0.5, 4.0);
-        let normalized_stack = build_pixel_font_stack(
-            font_stack,
-            &self.pixel_font_fallbacks,
-            &self.pixel_font_alias_fallbacks,
-        );
-        let eff_locale = self.resolve_effective_locale(locale_override);
-
-        let mut builder = self
-            .layout_cx
-            .ranged_builder(&mut self.font_cx, text, dpr, true);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            std::borrow::Cow::Borrowed(&normalized_stack),
-        )));
-        builder.push_default(StyleProperty::FontSize(font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(
-            font_weight.clamp(100, 900) as f32,
-        )));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(eff_line_h)));
-        if letter_spacing.abs() > 0.001 {
-            builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
-        }
-        if let Some(loc) = eff_locale {
-            builder.push_default(StyleProperty::Locale(Some(loc)));
-        }
-        builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
-
-        let mut layout: Layout<[u8; 4]> = builder.build(text);
-        let max_adv = if max_width.is_finite() && max_width > 4.0 {
+        let max_width_phys = if max_width.is_finite() && max_width > 4.0 {
             Some(max_width * scale_x)
         } else {
             None
         };
-        layout.break_all_lines(max_adv);
-        let line_count = layout.lines().count().max(1);
+
+        let shape = self.shape_pixel_text_cached(
+            text,
+            max_width_phys,
+            font_stack,
+            font_size,
+            font_weight,
+            eff_line_h,
+            letter_spacing,
+            0,
+            dpr,
+            locale_override,
+        );
+        let line_count = shape.line_count.max(1);
         PixelTextMetrics {
             total_height: line_count as f32 * eff_line_h,
-            max_line_width: layout.width() / dpr,
+            max_line_width: shape.max_line_width,
             line_count,
             last_caret: None,
         }
@@ -2654,5 +3584,634 @@ mod tests {
             let b_edge = b_out[(boh / 2) * bow] as f32 / 255.0;
             assert!(b_center > b_edge && b_edge < 0.03);
         }
+    }
+
+    struct InMemoryFontStore {
+        files: HashMap<String, Vec<u8>>,
+    }
+
+    impl AssetStore for InMemoryFontStore {
+        fn read_bytes(&self, logical_path: &str) -> saki_assets::Result<Vec<u8>> {
+            self.files
+                .get(logical_path)
+                .cloned()
+                .ok_or_else(|| saki_assets::AssetError::NotFound(logical_path.to_string()))
+        }
+
+        fn exists(&self, logical_path: &str) -> bool {
+            self.files.contains_key(logical_path)
+        }
+
+        fn list_files(&self) -> Vec<String> {
+            self.files.keys().cloned().collect()
+        }
+    }
+
+    fn extract_system_font_bytes_for_test() -> Vec<u8> {
+        let mut probe = TextEngine::new();
+        let shape = probe.shape_pixel_text_cached(
+            "ABC012",
+            None,
+            "PingFang SC",
+            24.0,
+            400,
+            24.0,
+            0.0,
+            0,
+            1.0,
+            None,
+        );
+        assert!(!shape.runs.is_empty(), "system font should shape ASCII");
+        shape.runs[0].font.data.as_ref().to_vec()
+    }
+
+    #[test]
+    fn register_project_fonts_shares_single_blob_across_aliases_and_fallbacks() {
+        let font_bytes = extract_system_font_bytes_for_test();
+        assert!(!font_bytes.is_empty());
+
+        let mut files = HashMap::new();
+        files.insert("Assets/fonts/TestSharedFont.ttf".to_string(), font_bytes);
+        let store: Arc<dyn AssetStore> = Arc::new(InMemoryFontStore { files });
+
+        let mut engine = TextEngine::new();
+        let rev_before = engine.font_revision();
+        let cfg = saki_assets::FontAssetConfig {
+            path: "fonts/TestSharedFont.ttf".to_string(),
+            aliases: vec![
+                "SharedAliasAlpha".to_string(),
+                "SharedAliasBeta".to_string(),
+                "SharedAliasGamma".to_string(),
+            ],
+            fallback_for: vec!["SharedFallbackTarget".to_string()],
+        };
+        let loaded = engine.register_project_fonts(&[], Some(&store), &[cfg]);
+        assert_eq!(loaded, 1);
+        assert!(engine.font_revision() > rev_before);
+
+        let s_alpha = engine.shape_pixel_text_cached(
+            "ABC",
+            None,
+            "SharedAliasAlpha",
+            24.0,
+            400,
+            24.0,
+            0.0,
+            0,
+            1.0,
+            None,
+        );
+        let s_beta = engine.shape_pixel_text_cached(
+            "ABC",
+            None,
+            "SharedAliasBeta",
+            24.0,
+            400,
+            24.0,
+            0.0,
+            0,
+            1.0,
+            None,
+        );
+        let s_gamma = engine.shape_pixel_text_cached(
+            "ABC",
+            None,
+            "SharedAliasGamma",
+            24.0,
+            400,
+            24.0,
+            0.0,
+            0,
+            1.0,
+            None,
+        );
+        let s_fallback = engine.shape_pixel_text_cached(
+            "ABC",
+            None,
+            "SharedFallbackTarget",
+            24.0,
+            400,
+            24.0,
+            0.0,
+            0,
+            1.0,
+            None,
+        );
+
+        let id_alpha = s_alpha.runs[0].font.data.id();
+        let ptr_alpha = s_alpha.runs[0].font.data.data().as_ptr();
+        for (name, shape) in [
+            ("SharedAliasBeta", &s_beta),
+            ("SharedAliasGamma", &s_gamma),
+            ("SharedFallbackTarget", &s_fallback),
+        ] {
+            assert_eq!(
+                shape.runs[0].font.data.id(),
+                id_alpha,
+                "别名 {name} 必须共享同一个 fontique Blob ID（避免图集重复光栅化）"
+            );
+            assert_eq!(
+                shape.runs[0].font.data.data().as_ptr(),
+                ptr_alpha,
+                "别名 {name} 必须共享同一份底层字节缓冲区（零字节重复拷贝）"
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_shape_cache_hits_across_measure_layout_scroll_and_invalidates_on_font_revision() {
+        let mut engine = TextEngine::new();
+        let line = "这是一段用于验证像素排版缓存复用与滚动偏移平移精度的中文对白。";
+
+        // 1. 不换行模式：先 measure(INFINITY)，再不同原点/对齐/v_center 的 layout -> 100% 共享同一条目
+        let m_hud = engine.measure_pixel_text_wrapped(
+            "剩余 12 天 85%",
+            f32::INFINITY,
+            "PingFang SC",
+            36.0,
+            400,
+            1.0,
+            0.0,
+            [1.0, 1.0],
+            Some("zh-Hans-CN"),
+        );
+        assert_eq!(engine.pixel_shape_misses, 1);
+        assert_eq!(engine.pixel_shape_hits, 0);
+
+        let (quads_hud, m_hud_draw) = engine.layout_pixel_text(
+            "剩余 12 天 85%",
+            [120.0, 40.0, 400.0, 60.0],
+            "PingFang SC",
+            36.0,
+            400,
+            1.0,
+            0.0,
+            "center",
+            [1.0; 4],
+            true,
+            true,
+            [1.0, 1.0],
+            Some("zh-Hans-CN"),
+        );
+        assert!(!quads_hud.is_empty());
+        assert!((m_hud.max_line_width - m_hud_draw.max_line_width).abs() < 1e-3);
+        assert_eq!(engine.pixel_shape_misses, 1);
+        assert_eq!(engine.pixel_shape_hits, 1);
+
+        // 2. 自动折行模式：measure_pixel_text_wrapped -> layout_pixel_text_with_shadows -> 滚动平移，仅首次 miss
+        let m_wrap = engine.measure_pixel_text_wrapped(
+            line,
+            320.0,
+            "PingFang SC",
+            32.0,
+            400,
+            48.0,
+            0.15,
+            [1.0, 1.0],
+            Some("zh-Hans-CN"),
+        );
+        assert!(m_wrap.line_count >= 2);
+        assert_eq!(engine.pixel_shape_misses, 2);
+
+        let shadows = [PixelTextShadowLayer {
+            color: [0.3, 0.2, 0.6, 0.8],
+            offset: [0.0, 0.0],
+            blur: 3.0,
+            spread: 0.0,
+        }];
+        let (_, fg_a, m_a) = engine.layout_pixel_text_with_shadows(
+            line,
+            [100.0, 200.0, 320.0, 180.0],
+            "PingFang SC",
+            32.0,
+            400,
+            48.0,
+            0.15,
+            "left",
+            [1.0; 4],
+            &shadows,
+            false,
+            false,
+            [1.0, 1.0],
+            Some("zh-Hans-CN"),
+        );
+        assert_eq!(engine.pixel_shape_misses, 2);
+        assert_eq!(engine.pixel_shape_hits, 2);
+
+        // 模拟 3 行视口向上滚动 42px：应 100% 命中缓存且坐标精确平移 -42.0
+        let (_, fg_b, m_b) = engine.layout_pixel_text_with_shadows(
+            line,
+            [100.0, 158.0, 320.0, 180.0],
+            "PingFang SC",
+            32.0,
+            400,
+            48.0,
+            0.15,
+            "left",
+            [1.0; 4],
+            &shadows,
+            false,
+            false,
+            [1.0, 1.0],
+            Some("zh-Hans-CN"),
+        );
+        assert_eq!(engine.pixel_shape_misses, 2);
+        assert_eq!(engine.pixel_shape_hits, 3);
+        assert_eq!(fg_a.len(), fg_b.len());
+        assert!((fg_a[0].rect[1] - fg_b[0].rect[1] - 42.0).abs() < 0.01);
+        let ca = m_a.last_caret.expect("caret a");
+        let cb = m_b.last_caret.expect("caret b");
+        assert!((ca[1] - cb[1] - 42.0).abs() < 0.01);
+
+        // 3. 修改字体回退链或注册新字体 -> font_revision 递增，自动失效缓存触发重新排版
+        let rev0 = engine.font_revision();
+        engine.set_pixel_font_fallbacks(vec!["PingFang SC".to_string()]);
+        assert_eq!(engine.font_revision(), rev0 + 1);
+        let _ = engine.measure_pixel_text_wrapped(
+            line,
+            320.0,
+            "PingFang SC",
+            32.0,
+            400,
+            48.0,
+            0.15,
+            [1.0, 1.0],
+            Some("zh-Hans-CN"),
+        );
+        assert_eq!(engine.pixel_shape_misses, 3);
+
+        let font_bytes = extract_system_font_bytes_for_test();
+        assert!(engine.register_font_bytes("CustomRevFont", font_bytes));
+        assert_eq!(engine.font_revision(), rev0 + 2);
+        let _ = engine.measure_pixel_text_wrapped(
+            line,
+            320.0,
+            "PingFang SC",
+            32.0,
+            400,
+            48.0,
+            0.15,
+            [1.0, 1.0],
+            Some("zh-Hans-CN"),
+        );
+        assert_eq!(engine.pixel_shape_misses, 4);
+    }
+
+    #[test]
+    fn pixel_shape_cache_enforces_capacity_and_lru_eviction() {
+        let mut engine = TextEngine::new();
+
+        // 先填满容量上限 PIXEL_SHAPE_CACHE_CAPACITY (512)
+        for i in 0..PIXEL_SHAPE_CACHE_CAPACITY {
+            let s = format!("line-{i}");
+            let _ = engine.measure_pixel_text_wrapped(
+                &s,
+                f32::INFINITY,
+                "PingFang SC",
+                20.0,
+                400,
+                1.0,
+                0.0,
+                [1.0, 1.0],
+                None,
+            );
+        }
+        assert_eq!(engine.pixel_shape_cache.len(), PIXEL_SHAPE_CACHE_CAPACITY);
+        let misses_full = engine.pixel_shape_misses;
+
+        // 刷新第 0 条使其成为最近使用，最久未使用的是第 1 条
+        let _ = engine.measure_pixel_text_wrapped(
+            "line-0",
+            f32::INFINITY,
+            "PingFang SC",
+            20.0,
+            400,
+            1.0,
+            0.0,
+            [1.0, 1.0],
+            None,
+        );
+        assert_eq!(engine.pixel_shape_misses, misses_full);
+
+        // 再插入 10 条新文本，容量保持严格不超过上限，且 line-1 被淘汰、line-0 仍保留
+        for i in PIXEL_SHAPE_CACHE_CAPACITY..(PIXEL_SHAPE_CACHE_CAPACITY + 10) {
+            let s = format!("line-{i}");
+            let _ = engine.measure_pixel_text_wrapped(
+                &s,
+                f32::INFINITY,
+                "PingFang SC",
+                20.0,
+                400,
+                1.0,
+                0.0,
+                [1.0, 1.0],
+                None,
+            );
+            assert!(engine.pixel_shape_cache.len() <= PIXEL_SHAPE_CACHE_CAPACITY);
+        }
+        assert_eq!(engine.pixel_shape_cache.len(), PIXEL_SHAPE_CACHE_CAPACITY);
+
+        let misses_before_probe = engine.pixel_shape_misses;
+        // line-0 应仍然命中
+        let _ = engine.measure_pixel_text_wrapped(
+            "line-0",
+            f32::INFINITY,
+            "PingFang SC",
+            20.0,
+            400,
+            1.0,
+            0.0,
+            [1.0, 1.0],
+            None,
+        );
+        assert_eq!(
+            engine.pixel_shape_misses, misses_before_probe,
+            "刚访问过的 line-0 不应被 LRU 淘汰"
+        );
+
+        // line-1 应已被淘汰（miss + 1）
+        let _ = engine.measure_pixel_text_wrapped(
+            "line-1",
+            f32::INFINITY,
+            "PingFang SC",
+            20.0,
+            400,
+            1.0,
+            0.0,
+            [1.0, 1.0],
+            None,
+        );
+        assert_eq!(
+            engine.pixel_shape_misses,
+            misses_before_probe + 1,
+            "最久未访问的 line-1 应已被精准淘汰"
+        );
+    }
+
+    #[test]
+    fn atlas_blur_downsampling_guard_border_and_frame_aware_shelf_lru_eviction() {
+        let mut engine = TextEngine::new();
+        let shadows = [
+            PixelTextShadowLayer {
+                color: [0.4, 0.2, 0.8, 0.6],
+                offset: [0.0, 0.0],
+                blur: 3.0,
+                spread: 0.0,
+            },
+            PixelTextShadowLayer {
+                color: [0.4, 0.2, 0.8, 0.35],
+                offset: [0.0, 0.0],
+                blur: 7.0,
+                spread: 0.0,
+            },
+        ];
+
+        // 1. 验证常规对白 42px 汉字的双层发光在图集中启用 0.5x 降采样并带 1px 透明白保护边
+        let (shadow_runs, fg_quads, _) = engine.layout_pixel_text_with_shadows(
+            "永国",
+            [0.0, 0.0, 400.0, 100.0],
+            "PingFang SC",
+            42.0,
+            400,
+            1.45,
+            0.0,
+            "left",
+            [1.0; 4],
+            &shadows,
+            false,
+            true,
+            [1.0, 1.0],
+            Some("zh-Hans-CN"),
+        );
+        assert_eq!(shadow_runs.len(), 2);
+        assert_eq!(fg_quads.len(), 2);
+        assert!(engine.blur_scratch.padded.capacity() > 0);
+        for run in &shadow_runs {
+            for q in run {
+                assert_eq!(q.blur, PREBLURRED_GLYPH_BLUR);
+                assert!(q.uv[0] > 0.0 && q.uv[1] > 0.0 && q.uv[2] < 1.0 && q.uv[3] < 1.0);
+                // 物理尺寸应比锐利字形向外柔和扩展
+                assert!(q.rect[2] > fg_quads[0].rect[2]);
+            }
+        }
+
+        let uploads = engine.take_uploads();
+        // 前 2 个为 blur=3.0 阴影、中间 2 个为 blur=7.0 阴影、最后 2 个为锐利前景
+        assert_eq!(uploads.len(), 6);
+        let fg_upload_w = uploads[4].w;
+        for blurred_up in &uploads[0..4] {
+            // 图集边界安全
+            assert!(blurred_up.x + blurred_up.w <= ATLAS_SIZE);
+            assert!(blurred_up.y + blurred_up.h <= ATLAS_SIZE);
+            // 启用 ds=2 后，图集上传边长远小于无降采样 (fg_w + 2*12 + 2 ≈ 66px)
+            assert!(
+                blurred_up.w < fg_upload_w + 18,
+                "ds=2 模糊字形图集宽度 ({}) 应显著紧凑于无降采样 (fg_w={fg_upload_w})",
+                blurred_up.w
+            );
+            // 验证四周 1px 保护边 Alpha 全部为 0，杜绝 linear_sampler 邻字渗色
+            let uw = blurred_up.w as usize;
+            let uh = blurred_up.h as usize;
+            for x in 0..uw {
+                assert_eq!(blurred_up.rgba[x * 4 + 3], 0, "top guard border alpha != 0");
+                assert_eq!(
+                    blurred_up.rgba[((uh - 1) * uw + x) * 4 + 3],
+                    0,
+                    "bottom guard border alpha != 0"
+                );
+            }
+            for y in 0..uh {
+                assert_eq!(
+                    blurred_up.rgba[(y * uw) * 4 + 3],
+                    0,
+                    "left guard border alpha != 0"
+                );
+                assert_eq!(
+                    blurred_up.rgba[(y * uw + (uw - 1)) * 4 + 3],
+                    0,
+                    "right guard border alpha != 0"
+                );
+            }
+        }
+
+        // 2. 验证多帧推进填满 2048×2048 图集时，优先进行货架级 LRU 局部回收而非整表清空，
+        //    且当前帧引用的热字形（如 HUD）保持完好且 atlas_gen 不递增
+        let mut engine2 = TextEngine::new();
+        engine2.begin_frame();
+        // 写入并锁定一批在每帧都会复用的热字形
+        let _ = engine2.layout_pixel_text(
+            "HUD240",
+            [0.0, 0.0, 300.0, 50.0],
+            "PingFang SC",
+            24.0,
+            400,
+            1.0,
+            0.0,
+            "left",
+            [1.0; 4],
+            false,
+            true,
+            [1.0, 1.0],
+            None,
+        );
+        let hot_keys: Vec<GlyphCacheKey> = engine2.glyphs.keys().copied().collect();
+        assert!(!hot_keys.is_empty());
+        let _ = engine2.take_uploads();
+
+        // 跨多个帧不断塞入大量不同大字号的汉字，撑满整个 2048×2048 图集高度
+        let sample_chars = "天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏闰余成岁律吕调阳云腾致雨露结为霜金生丽水玉出昆冈剑号巨阙珠称夜光果珍李柰菜重芥姜海咸河淡鳞潜羽翔龙师火帝鸟官人皇始制文字乃服衣裳推位让国有虞陶唐吊民伐罪周发殷汤坐朝问道垂拱平章爱育黎首臣伏戎羌遐迩一体率宾归王鸣凤在竹白驹食场化被草木赖及万方盖此身发四大五常恭惟鞠养岂敢毁伤女慕贞洁男效才良知过必改得能莫忘罔谈彼短靡恃己长信使可覆器欲难量墨悲丝染诗赞羔羊景行维贤克念作圣德建名立形端表正空谷传声虚堂习听祸因恶积福缘善庆尺璧非宝寸阴是竞资父事君曰严与敬孝当竭力忠则尽命临深履薄夙兴温清似兰斯馨如松之盛川流不息渊澄取映容止若思言辞安定笃初诚美慎终宜令荣业所基籍甚无竟学优登仕摄职从政存以甘棠去而益咏乐殊贵贱礼别尊卑上和下睦夫唱妇随外受傅训入奉母仪诸姑伯叔犹子比儿孔怀兄弟同气连枝交友投分切磨箴规仁慈隐恻造次弗离节义廉退颠沛匪亏性静情逸心动神疲守真志满逐物意移坚持雅操好爵自縻";
+        let gen_before = engine2.atlas_gen;
+        let mut frame = 0usize;
+        while engine2.atlas_shelf_evictions == 0 && frame < 40 {
+            engine2.begin_frame();
+            // 每帧刷新热字形，标记其所属货架为当前帧活跃
+            let _ = engine2.layout_pixel_text(
+                "HUD240",
+                [0.0, 0.0, 300.0, 50.0],
+                "PingFang SC",
+                24.0,
+                400,
+                1.0,
+                0.0,
+                "left",
+                [1.0; 4],
+                false,
+                true,
+                [1.0, 1.0],
+                None,
+            );
+            // 每帧引入一批新大字号字形，推动图集达到上限并触发冷货架回收
+            let size = 72.0 + (frame as f32) * 3.0;
+            let _ = engine2.layout_pixel_text(
+                sample_chars,
+                [0.0, 0.0, 1800.0, 1200.0],
+                "PingFang SC",
+                size,
+                400,
+                1.2,
+                0.0,
+                "left",
+                [1.0; 4],
+                false,
+                false,
+                [1.0, 1.0],
+                None,
+            );
+            let ups = engine2.take_uploads();
+            for u in &ups {
+                assert!(u.x + u.w <= ATLAS_SIZE && u.y + u.h <= ATLAS_SIZE);
+            }
+            frame += 1;
+        }
+
+        assert!(
+            engine2.atlas_shelf_evictions > 0,
+            "填满图集后应触发货架级 LRU 局部回收"
+        );
+        assert_eq!(
+            engine2.atlas_full_resets, 0,
+            "跨帧填满图集应通过冷货架回收完成，不得触发整表清空"
+        );
+        assert_eq!(
+            engine2.atlas_gen, gen_before,
+            "局部冷货架回收不应破坏活跃帧 UV（atlas_gen 保持不变）"
+        );
+        for k in &hot_keys {
+            assert!(
+                engine2.glyphs.contains_key(k),
+                "当前帧持续活跃的 HUD 热字形必须保留在图集中"
+            );
+        }
+    }
+
+    #[test]
+    fn project_fonts_load_lazily_via_mmap_and_defer_system_font_scan() {
+        let font_bytes = extract_system_font_bytes_for_test();
+        assert!(!font_bytes.is_empty());
+
+        let dir = std::env::temp_dir().join(format!(
+            "saki_text_lazy_font_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("fonts")).unwrap();
+        fs::write(dir.join("fonts/FontAlpha.ttf"), &font_bytes).unwrap();
+        fs::write(dir.join("fonts/FontBeta.ttf"), &font_bytes).unwrap();
+
+        let mut engine = TextEngine::new();
+        assert!(
+            !engine.system_fonts_loaded,
+            "TextEngine::new() 默认不应立即扫描全系统字体"
+        );
+
+        let cfgs = vec![
+            saki_assets::FontAssetConfig {
+                path: "fonts/FontAlpha.ttf".into(),
+                aliases: vec!["LazyAlpha".into()],
+                fallback_for: vec![],
+            },
+            saki_assets::FontAssetConfig {
+                path: "fonts/FontBeta.ttf".into(),
+                aliases: vec!["LazyBeta".into()],
+                fallback_for: vec![],
+            },
+        ];
+        let count = engine.register_project_fonts(&[dir.clone()], None, &cfgs);
+        assert_eq!(count, 2);
+        assert_eq!(
+            engine.lazy_project_fonts.iter().filter(|f| f.loaded).count(),
+            0,
+            "register_project_fonts 启动期不得立即读盘加载字体"
+        );
+        assert!(
+            !engine.system_fonts_loaded,
+            "仅登记项目字体不应触发系统字体扫描"
+        );
+
+        // 1. 仅排版 LazyAlpha：应只物化 FontAlpha（经 mmap），FontBeta 仍为未加载，且未扫描系统字体
+        let shape_alpha = engine.shape_pixel_text_cached(
+            "ABC",
+            None,
+            "LazyAlpha",
+            24.0,
+            400,
+            24.0,
+            0.0,
+            0,
+            1.0,
+            None,
+        );
+        assert!(!shape_alpha.glyphs.is_empty());
+        assert!(shape_alpha.glyphs.iter().all(|g| g.glyph_id != 0));
+        assert!(engine.lazy_project_fonts[0].loaded, "请求的 LazyAlpha 应已物化");
+        assert!(
+            !engine.lazy_project_fonts[1].loaded,
+            "未使用的 LazyBeta 必须保持 0 内存未加载"
+        );
+        assert!(
+            !engine.system_fonts_loaded,
+            "项目字体已覆盖全部字形时不应扫描系统字体"
+        );
+
+        // 2. 请求中文且若当前拉丁项目字体缺字（或显式请求系统字体），应自动懒加载系统字体并零缺字
+        let shape_cn = engine.shape_pixel_text_cached(
+            "中文测试",
+            None,
+            "LazyAlpha",
+            24.0,
+            400,
+            24.0,
+            0.0,
+            0,
+            1.0,
+            None,
+        );
+        assert!(!shape_cn.glyphs.is_empty());
+        assert!(
+            shape_cn.glyphs.iter().all(|g| g.glyph_id != 0),
+            "中文字形必须完整无 .notdef 缺字"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

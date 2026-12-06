@@ -11,8 +11,8 @@ use crate::pixel_ui::draw_helpers::{
 };
 use crate::pixel_ui::stage_dialogue::probe_texture_aspect;
 use crate::pixel_ui::{
-    LoadingKind, LoadingOverlayState, MenuSpaceTab, PixelHostAction, PixelHostInput,
-    PixelUiRuntime,
+    LoadingKind, LoadingOverlayState, MenuSpaceTab, PendingGlitchAction, PixelHostAction,
+    PixelHostInput, PixelUiRuntime,
 };
 
 /// 加载条高亮拖尾节数。
@@ -220,6 +220,19 @@ pub(crate) fn tick_loading(
     }
     if should_clear {
         rt.loading = None;
+        rt.push_evict_texture_rel("gui/loading_background.png");
+        if let Some(logo_path) = rt
+            .config
+            .pixel_ui
+            .loading
+            .logo_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            rt.push_evict_texture_rel(&logo_path);
+        }
     }
 }
 
@@ -388,13 +401,15 @@ pub(crate) fn try_skip_main_menu_intro(rt: &mut PixelUiRuntime) -> bool {
 }
 
 /// 绘制主菜单（背景视频 + 双击跳过 + 配置时间轴渐显菜单按钮 + 可选版权图）。
-/// 返回本帧是否请求宿主对背景视频执行 `seek`（用于双击跳过或播到尾部循环到 `loop_start_secs`）。
+/// 返回 `(want_bg_video_seek, want_bg_video_restart)`：
+/// - `want_bg_video_seek`：本帧是否请求宿主对背景视频执行 `seek`（用于返回主菜单重播到 `0.0s`、双击跳过或播到尾部循环到 `loop_start_secs`）；
+/// - `want_bg_video_restart`：本帧是否请求宿主将主菜单背景视频从 `0.0s` 重新起播（用于从局内返回主菜单或启动加载页释放瞬间与开场动画 100% 同步）。
 pub(crate) fn draw_main_menu(
     rt: &mut PixelUiRuntime,
     state: &UiState,
     host: &PixelHostInput,
     cmds: &mut Vec<UiDrawCommand>,
-) -> Option<f32> {
+) -> (Option<f32>, bool) {
     let mm_cfg = rt.config.pixel_ui.main_menu.clone();
     let loop_start = mm_cfg.loop_start_secs.max(0.0);
     let loop_end = mm_cfg.loop_end_secs.max(0.0);
@@ -402,18 +417,53 @@ pub(crate) fn draw_main_menu(
     let pal = rt.palette;
     let menu_font = rt.menu_font_stack();
 
-    let pos = host.bg_video_pos_secs.max(0.0);
+    let is_loading_covering = rt
+        .loading
+        .as_ref()
+        .is_some_and(|l| l.fade_out_elapsed.is_none());
+    let is_startup_releasing = rt
+        .loading
+        .as_ref()
+        .is_some_and(|l| l.kind == LoadingKind::Startup && l.fade_out_elapsed.is_some());
+
+    let raw_pos = host.bg_video_pos_secs.max(0.0);
+    let mut want_restart = std::mem::take(&mut rt.main_menu.pending_video_restart);
+    let mut seek_req = rt.main_menu.pending_video_seek.take();
+
+    // 启动加载页刚进入淡出释放的瞬间：只要未跳过开场，无条件通知宿主将背景视频从 0.0s 恢复起播并清零旧 PTS，
+    // 确保左侧按钮享有完整入场延迟与淡入动画。
+    if is_startup_releasing && !rt.main_menu.loading_released_restarted {
+        rt.main_menu.loading_released_restarted = true;
+        if !rt.main_menu.intro_skipped {
+            want_restart = true;
+            if seek_req.is_none() {
+                seek_req = Some(0.0);
+            }
+        }
+    }
+
+    let pos = if is_loading_covering || want_restart || seek_req == Some(0.0) {
+        0.0
+    } else {
+        raw_pos
+    };
     rt.main_menu.last_video_pos = pos;
 
-    // 播过循环起点后解除首帧垫图，并标记已过开场（循环后按钮保持常亮）
-    if loop_start > 0.0 && pos >= loop_start {
+    // 仅在加载页未全屏遮盖、且本帧未发起重播/跳帧时，才允许按播放进度翻转为已过开场（防止返回主菜单首帧残留旧 pos 误标 intro_skipped）
+    if !is_loading_covering
+        && !want_restart
+        && seek_req.is_none()
+        && loop_start > 0.0
+        && pos >= loop_start
+    {
         rt.main_menu.show_first_frame_fallback = false;
         rt.main_menu.intro_skipped = true;
     }
 
     // 视频接近尾部无缝循环回 loop_start
-    let mut seek_req = rt.main_menu.pending_video_seek.take();
-    if seek_req.is_none()
+    if !is_loading_covering
+        && !want_restart
+        && seek_req.is_none()
         && host.bg_video_ready
         && loop_end > loop_start
         && pos >= loop_end
@@ -439,6 +489,7 @@ pub(crate) fn draw_main_menu(
 
     // 双击跳帧瞬间垫图防闪烁（来自 config.pixel_ui.main_menu.first_frame_image，
     // 按 Alignment.topLeft + BoxFit.cover 裁剪，与背景视频零拉伸无缝衔接）
+    let mut drew_first_frame = false;
     if rt.main_menu.show_first_frame_fallback && (loop_start <= 0.0 || pos < loop_start) {
         if let Some(fb_path) = mm_cfg
             .first_frame_image
@@ -459,16 +510,28 @@ pub(crate) fn draw_main_menu(
                 None,
                 0.0,
             );
+            drew_first_frame = true;
+            rt.main_menu.first_frame_evicted = false;
         }
     }
 
-    // 启动加载页覆盖期间不提前渲染按钮与版权图（仅后台预热主菜单视频）
-    if rt
-        .loading
-        .as_ref()
-        .is_some_and(|l| l.fade_out_elapsed.is_none())
+    // 主菜单背景视频已正常就绪播放且当前无需首帧垫图后，一次性驱逐首帧垫图纹理（若后续跳帧再用到可按需重载）
+    if !drew_first_frame
+        && !rt.main_menu.first_frame_evicted
+        && host.bg_video_ready
+        && rt.loading.is_none()
+        && !rt.main_menu.show_first_frame_fallback
+        && seek_req.is_none()
     {
-        return seek_req;
+        if let Some(fb_path) = rt.main_menu_first_frame_image() {
+            rt.push_evict_texture_rel(&fb_path);
+        }
+        rt.main_menu.first_frame_evicted = true;
+    }
+
+    // 启动加载页覆盖期间不提前渲染按钮与版权图（仅后台预热主菜单视频）
+    if is_loading_covering {
+        return (seek_req, want_restart);
     }
 
     // 注册底层双击跳过命中区（位于所有菜单按钮下方）
@@ -521,13 +584,12 @@ pub(crate) fn draw_main_menu(
         ),
     ];
 
-    let menu_display_mode = state
-        .extended
-        .as_ref()
-        .map(|ext| ext.settings.menu_display_mode.as_str())
-        .unwrap_or(state.settings.menu_display_mode.as_str());
-    let is_windowed_menu_open = rt.menu_space.active_tab.is_some()
-        && menu_display_mode.eq_ignore_ascii_case("windowed");
+    let pending_open_tab = match rt.glitch.pending_action {
+        Some(PendingGlitchAction::OpenMenuTab(tab)) if rt.glitch.active => Some(tab),
+        _ => None,
+    };
+    let effective_menu_tab = rt.menu_space.active_tab.or(pending_open_tab);
+    let is_windowed_menu_open = effective_menu_tab.is_some() && rt.is_menu_windowed(state);
 
     let btn_left = logical_w * 0.035; // 67.2
     let mut btn_y = logical_h * 0.40; // 432.0
@@ -536,8 +598,8 @@ pub(crate) fn draw_main_menu(
 
     if main_alpha > 0.002 {
         for (id, label, action, tab_opt) in items {
-            let is_active_tab = is_windowed_menu_open
-                && tab_opt.is_some_and(|tab| rt.menu_space.active_tab == Some(tab));
+            let is_active_tab =
+                is_windowed_menu_open && tab_opt.is_some_and(|tab| effective_menu_tab == Some(tab));
             let ht = if is_active_tab { 1.0 } else { rt.hover_t(id) };
             let glow_col = lerp_rgba(pal.menu_glow_default, pal.menu_glow_hover, ht);
             let text_col = with_alpha(pal.menu_text, main_alpha);
@@ -653,5 +715,5 @@ pub(crate) fn draw_main_menu(
         push_pixel_image(cmds, copy_rect, copy_tex, 1.0);
     }
 
-    seek_req
+    (seek_req, want_restart)
 }

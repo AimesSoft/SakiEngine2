@@ -4,7 +4,7 @@ use saki_vm::UiState;
 use crate::NativeUiRuntime;
 use crate::text::TextEngine;
 
-/// 判断当前是否处于独占全屏的脚本演出画布（如开场共鸣等待画布、辉光管世界线时钟），
+/// 判断当前是否处于独占全屏的脚本演出画布（如开场共鸣等待画布、零点时钟切换演出），
 /// 独占模式下不叠画常规 ADV 对话框与 QuickMenu。
 pub(crate) fn is_exclusive_script_canvas(state: &UiState) -> bool {
     state.script_canvas.as_ref().is_some_and(|cv| {
@@ -182,13 +182,12 @@ impl NativeUiRuntime {
         );
     }
 
-    /// `builtin.clock_shift` 通用辉光管世界线时钟演出（纯 Rust 程序化绘制，零外部素材）：
-    /// 1. `0.00..0.22` 平静走秒 `from`（默认 `23:59:58`），暖辉光橙 + 极轻微电源呼吸颤动；
-    /// 2. `0.22..0.40` 临门一秒 `pre`（默认 `23:59:59`），变化管位爆发微光脉冲与轻微抖动；
-    /// 3. `0.40..0.72` 世界线变动式高速乱跳（28Hz 确定性哈希 + 红青 RGB 色散 + 故障撕裂光条 + 画面微震），
-    ///    随后在 `0.55..0.72` 从左至右逐管“咔哒”咬合锁死为 `to`（末位在 `0.70` 处略停一拍狠狠锁死）；
-    /// 4. `0.72..0.88` 凌厉冷白闪光 + 瞬间翻转为冷冽月白/冰青辉光死寂定格 `to`（默认 `00:00:00`）；
-    /// 5. `0.88..1.00` 余晖熄灭并平滑淡入纯黑，无缝衔接下一场景。
+    /// `builtin.clock_shift` 极简全屏零点切换演出（纯 Rust + wgpu 实时排版动效，零外部素材）：
+    /// 1. `0.00..0.28` 纯黑静默淡入，居中呈现等宽冷白 `from`（默认 `23:59:58`）与极细水平标尺线；
+    /// 2. `0.28..0.52` 变动位利落纵滑步进至 `pre`（默认 `23:59:59`），随后静默停驻蓄势；
+    /// 3. `0.52..0.64` 零点黑白反相瞬切（两拍极简黑白明暗翻转 + 水平横切线与微位移残影），切换为 `to`（默认 `00:00:00`）；
+    /// 4. `0.64..0.86` 绝对静止的纯黑背景与冷白 `00:00:00` 留白定格；
+    /// 5. `0.86..1.00` 平滑隐没至纯黑，衔接下一幕。
     fn render_clock_shift_canvas(
         &mut self,
         cv: &saki_vm::ScriptCanvasView,
@@ -205,30 +204,9 @@ impl NativeUiRuntime {
             t * t * (3.0 - 2.0 * t)
         }
 
-        fn hash_u32(mut x: u32) -> u32 {
-            x ^= x >> 16;
-            x = x.wrapping_mul(0x7feb_352d);
-            x ^= x >> 15;
-            x = x.wrapping_mul(0x846c_a68b);
-            x ^= x >> 16;
-            x
-        }
-
-        fn hash01(seed: u32) -> f32 {
-            (hash_u32(seed) & 0x00ff_ffff) as f32 / 16_777_216.0
-        }
-
-        fn lerp(a: f32, b: f32, t: f32) -> f32 {
-            a + (b - a) * t.clamp(0.0, 1.0)
-        }
-
-        fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-            let k = t.clamp(0.0, 1.0);
-            [
-                lerp(a[0], b[0], k),
-                lerp(a[1], b[1], k),
-                lerp(a[2], b[2], k),
-            ]
+        fn ease_out_cubic(t: f32) -> f32 {
+            let x = 1.0 - t.clamp(0.0, 1.0);
+            1.0 - x * x * x
         }
 
         fn lookup_param<'a>(
@@ -247,27 +225,17 @@ impl NativeUiRuntime {
                 .unwrap_or(default)
         }
 
-        fn push_quad(
-            cmds: &mut Vec<UiDrawCommand>,
-            rect: [f32; 4],
-            color: [f32; 4],
-            border_color: [f32; 4],
-            border_width: f32,
-            radius: f32,
-        ) {
-            if rect[2] <= 0.0 || rect[3] <= 0.0 {
-                return;
-            }
-            if color[3] <= 0.0005 && border_color[3] <= 0.0005 {
+        fn push_quad(cmds: &mut Vec<UiDrawCommand>, rect: [f32; 4], color: [f32; 4]) {
+            if rect[2] <= 0.0 || rect[3] <= 0.0 || color[3] <= 0.0005 {
                 return;
             }
             cmds.push(UiDrawCommand::Quad {
                 rect,
                 uv: [0.0, 0.0, 1.0, 1.0],
                 color,
-                border_color,
-                border_width,
-                radius,
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
                 texture: None,
             });
         }
@@ -277,8 +245,6 @@ impl NativeUiRuntime {
             return;
         }
 
-        let w = 1280.0f32;
-        let h = 720.0f32;
         let p = if cv.progress.is_finite() {
             cv.progress.clamp(0.0, 1.0)
         } else {
@@ -298,6 +264,12 @@ impl NativeUiRuntime {
         let from_str = lookup_param(state, &cv.id, "from", "23:59:58");
         let pre_str = lookup_param(state, &cv.id, "pre", "23:59:59");
         let to_str = lookup_param(state, &cv.id, "to", "00:00:00");
+        let font_family = lookup_param(
+            state,
+            &cv.id,
+            "font",
+            "SF Mono, Menlo, JetBrains Mono, Consolas, Courier New",
+        );
 
         let from_chars: Vec<char> = from_str.chars().collect();
         let pre_chars: Vec<char> = pre_str.chars().collect();
@@ -311,844 +283,304 @@ impl NativeUiRuntime {
         let char_at = |chars: &[char], idx: usize, fallback: char| -> char {
             chars.get(idx).copied().unwrap_or(fallback)
         };
-
         let is_separator = |ch: char| matches!(ch, ':' | '.' | '-' | '/' | ' ');
 
-        // 确定数字槽位（用于逐位锁死排程）与 pre 阶段变化位
-        let mut digit_slots: Vec<usize> = Vec::with_capacity(slot_count);
-        let mut changed_on_pre: Vec<bool> = vec![false; slot_count];
-        let mut any_changed_on_pre = false;
+        // 1. 阶段时序与黑白反相极性切换
+        let enter_alpha = smooth_step(0.0, 0.11, p);
+        let exit_alpha = 1.0 - smooth_step(0.86, 0.99, p);
+        let master_alpha = (enter_alpha * exit_alpha).clamp(0.0, 1.0);
+
+        let invert_beat1 = (0.520..0.558).contains(&p);
+        let invert_beat2 = (0.592..0.616).contains(&p);
+        let is_inverted = invert_beat1 || invert_beat2;
+
+        // 反相期间的背景/前景高对比纯色
+        let bg_rgb = if invert_beat1 {
+            [244.0 / 255.0, 246.0 / 255.0, 249.0 / 255.0]
+        } else if invert_beat2 {
+            [232.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0]
+        } else {
+            [5.0 / 255.0, 6.0 / 255.0, 8.0 / 255.0]
+        };
+        let fg_rgb = if is_inverted {
+            [7.0 / 255.0, 8.0 / 255.0, 11.0 / 255.0]
+        } else if p >= 0.520 {
+            // 00:00:00 之后略微更清冷纯净的白
+            [242.0 / 255.0, 246.0 / 255.0, 252.0 / 255.0]
+        } else {
+            [232.0 / 255.0, 235.0 / 255.0, 240.0 / 255.0]
+        };
+
+        // 铺满 full_rect 的极简纯色底板（16:10 / 超宽视口无黑边）
+        push_quad(cmds, full_rect, [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0]);
+
+        // 非反相状态下极克制的中心漫射微光，避免纯死灰但绝无复古光晕感
+        if !is_inverted && master_alpha > 0.01 {
+            cmds.push(UiDrawCommand::RadialGlow {
+                rect: [640.0 - 460.0, 360.0 - 220.0, 920.0, 440.0],
+                color: [
+                    210.0 / 255.0,
+                    220.0 / 255.0,
+                    236.0 / 255.0,
+                    (0.038 * master_alpha).clamp(0.0, 0.05),
+                ],
+                power: 2.6,
+            });
+        }
+
+        // 2. 等宽居中槽位排版（数字切换时零横向晃动）
+        let cx = 640.0f32;
+        let cy = 360.0f32;
+        let mut raw_widths: Vec<f32> = Vec::with_capacity(slot_count);
+        let mut raw_total = 0.0f32;
+        let raw_gap = 6.0f32;
         for i in 0..slot_count {
+            let tc = char_at(&to_chars, i, '0');
+            let fc = char_at(&from_chars, i, tc);
+            let slot_w = if is_separator(tc) && is_separator(fc) {
+                44.0
+            } else {
+                84.0
+            };
+            raw_widths.push(slot_w);
+            raw_total += slot_w;
+            if i + 1 < slot_count {
+                raw_total += raw_gap;
+            }
+        }
+        let max_total_w = 960.0f32;
+        let layout_scale = if raw_total > max_total_w {
+            max_total_w / raw_total
+        } else {
+            1.0
+        };
+        let total_w = raw_total * layout_scale;
+        let slot_gap = raw_gap * layout_scale;
+        let start_x = cx - total_w * 0.5;
+
+        let digit_size = (112.0 * layout_scale).clamp(48.0, 120.0);
+        let sep_size = (96.0 * layout_scale).clamp(40.0, 104.0);
+        let slot_h = (136.0 * layout_scale).clamp(64.0, 148.0);
+        let slot_y = cy - slot_h * 0.5;
+
+        // 3. 零点瞬切阶段的极简横切线与单色微位移
+        let cut_shear_x = if invert_beat1 {
+            let k = 1.0 - ((p - 0.520) / 0.038).clamp(0.0, 1.0);
+            -11.0 * k
+        } else if invert_beat2 {
+            let k = 1.0 - ((p - 0.592) / 0.024).clamp(0.0, 1.0);
+            5.5 * k
+        } else if (0.558..0.592).contains(&p) {
+            let k = 1.0 - ((p - 0.558) / 0.034).clamp(0.0, 1.0);
+            4.0 * k
+        } else {
+            0.0
+        };
+
+        // 3a. 底部极细水平标尺线（进场轻描，定格后悄然隐去）
+        let rule_draw = smooth_step(0.04, 0.19, p);
+        let rule_fade = 1.0 - smooth_step(0.72, 0.84, p);
+        let rule_alpha = (rule_draw * rule_fade * master_alpha * 0.24).clamp(0.0, 0.30);
+        if rule_alpha > 0.004 && !is_inverted {
+            let rule_w = (total_w * 0.88) * ease_out_cubic(rule_draw);
+            push_quad(
+                cmds,
+                [cx - rule_w * 0.5, cy + slot_h * 0.56, rule_w, 1.0],
+                [fg_rgb[0], fg_rgb[1], fg_rgb[2], rule_alpha],
+            );
+        }
+
+        // 3b. 00:00:00 瞬切时的极简单色横切脉冲线（在 0.520..0.635 期间出现，绝无花哨彩条）
+        if (0.520..0.635).contains(&p) {
+            if is_inverted {
+                // 反相帧：两条极细黑色横切线
+                let line_a = if invert_beat1 { 0.34 } else { 0.22 };
+                push_quad(
+                    cmds,
+                    [fx, cy - slot_h * 0.52, fw, 1.0],
+                    [fg_rgb[0], fg_rgb[1], fg_rgb[2], line_a],
+                );
+                push_quad(
+                    cmds,
+                    [fx, cy + slot_h * 0.52, fw, 1.0],
+                    [fg_rgb[0], fg_rgb[1], fg_rgb[2], line_a],
+                );
+            } else if (0.558..0.592).contains(&p) {
+                // 回到黑底瞬间：中心一道极细白线向两侧全宽展开并衰减
+                let t = ((p - 0.558) / 0.034).clamp(0.0, 1.0);
+                let sweep_w = fw * ease_out_cubic(t);
+                let sweep_a = ((1.0 - t) * 0.72 * master_alpha).clamp(0.0, 0.78);
+                push_quad(
+                    cmds,
+                    [cx - sweep_w * 0.5, cy, sweep_w, 1.5],
+                    [1.0, 1.0, 1.0, sweep_a],
+                );
+            }
+        }
+
+        // 4. 逐槽位排版渲染（含 23:59:58 -> 23:59:59 变动位利落纵滑 + 零点单色微残影）
+        let pre_tick_t = ((p - 0.280) / 0.045).clamp(0.0, 1.0);
+        let in_pre_tick = (0.280..0.325).contains(&p);
+        let ghost_alpha_scale = if invert_beat1 {
+            0.22 * (1.0 - ((p - 0.520) / 0.038).clamp(0.0, 1.0))
+        } else if (0.558..0.592).contains(&p) {
+            0.18 * (1.0 - ((p - 0.558) / 0.034).clamp(0.0, 1.0))
+        } else if invert_beat2 {
+            0.14 * (1.0 - ((p - 0.592) / 0.024).clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+
+        let mut cur_x = start_x;
+        let mut char_buf = [0u8; 4];
+
+        for i in 0..slot_count {
+            let slot_w = raw_widths[i] * layout_scale;
             let fc = char_at(&from_chars, i, '0');
             let pc = char_at(&pre_chars, i, fc);
             let tc = char_at(&to_chars, i, pc);
-            if !is_separator(tc) && !is_separator(fc) {
-                digit_slots.push(i);
-            }
-            if fc != pc {
-                changed_on_pre[i] = true;
-                any_changed_on_pre = true;
-            }
-        }
-        if !any_changed_on_pre {
-            if let Some(&last_digit) = digit_slots.last() {
-                changed_on_pre[last_digit] = true;
-            }
-        }
+            let is_sep = is_separator(tc) && is_separator(fc);
 
-        // 为每个槽位分配阶段 3B (0.55..0.72) 的锁死时间点：
-        // 前 N-1 个数字位从左到右均匀咬合在 0.55..0.665，最后一位刻意停顿一拍至 0.700 狠狠锁死。
-        let mut lock_times = vec![0.700f32; slot_count];
-        let digit_n = digit_slots.len();
-        for (order, &slot_idx) in digit_slots.iter().enumerate() {
-            lock_times[slot_idx] = if digit_n <= 1 {
-                0.700
-            } else if order + 1 == digit_n {
-                0.700
+            let font_size = if is_sep { sep_size } else { digit_size };
+            let line_h = font_size * 1.1;
+
+            // 冒号在切换前轻微呼吸，00:00:00 定格后绝对静止
+            let sep_dim = if is_sep && p < 0.520 {
+                0.78 + 0.22 * (elapsed * std::f32::consts::TAU * 0.5).cos().abs()
+            } else if is_sep {
+                0.86
             } else {
-                let frac = order as f32 / (digit_n - 1) as f32;
-                0.550 + frac * 0.115
-            };
-        }
-        for i in 0..slot_count {
-            let tc = char_at(&to_chars, i, '0');
-            if is_separator(tc) {
-                let left_lock = (0..i)
-                    .rev()
-                    .find(|&j| !is_separator(char_at(&to_chars, j, '0')))
-                    .map(|j| lock_times[j])
-                    .unwrap_or(0.60);
-                lock_times[i] = (left_lock + 0.015).min(0.685);
-            }
-        }
-
-        // 五段式包络与色温状态
-        let enter = smooth_step(0.0, 0.055, p);
-        let exit_glow = 1.0 - smooth_step(0.88, 0.992, p);
-        let exit_body = 1.0 - smooth_step(0.90, 0.998, p);
-        let master_glow = (enter * exit_glow).clamp(0.0, 1.0);
-        let master_body = (enter * exit_body).clamp(0.0, 1.0);
-
-        let is_locked_cold = p >= 0.72;
-        let in_chaos = p >= 0.40 && p < 0.72;
-
-        // 电源微颤（仅在 0.00..0.72 有效；0.72 冷白定格后绝对死寂）
-        let power_flicker = if is_locked_cold {
-            1.0
-        } else {
-            1.0 + 0.022 * (elapsed * 19.0).sin() + 0.012 * (elapsed * 47.0 + 1.1).sin()
-        };
-
-        // 28Hz 确定性乱跳节拍
-        let chaos_tick = (elapsed * 28.0).floor().max(0.0) as u32;
-        let unlocked_digit_count = if in_chaos {
-            digit_slots
-                .iter()
-                .filter(|&&idx| p < lock_times[idx])
-                .count()
-        } else {
-            0
-        };
-        let chaos_ratio = if in_chaos && digit_n > 0 {
-            let base = if p < 0.55 {
                 1.0
-            } else {
-                (unlocked_digit_count as f32 / digit_n as f32).clamp(0.18, 1.0)
             };
-            base * smooth_step(0.40, 0.425, p)
-        } else {
-            0.0
-        };
 
-        // 阶段 2 临门一秒微震 + 阶段 3 世界线变动全局微震
-        let pre_pulse = if p >= 0.22 && p < 0.40 {
-            (-(p - 0.22) * 32.0).exp()
-        } else {
-            0.0
-        };
-        let pre_anticipation = if p >= 0.355 && p < 0.40 {
-            smooth_step(0.355, 0.40, p) * 0.35
-        } else {
-            0.0
-        };
+            let base_alpha = (master_alpha * sep_dim).clamp(0.0, 1.0);
+            if base_alpha > 0.004 {
+                if in_pre_tick && fc != pc {
+                    // 23:59:58 -> 23:59:59 变动位利落垂直切换（旧字微上隐，新字由下定格）
+                    let eased = ease_out_cubic(pre_tick_t);
+                    let slide = 18.0 * layout_scale;
 
-        let (global_shake_x, global_shake_y) = if is_locked_cold {
-            (0.0, 0.0)
-        } else if in_chaos {
-            let sx = (hash01(chaos_tick.wrapping_mul(37) ^ 0x1a2b) * 2.0 - 1.0)
-                * 4.8
-                * chaos_ratio;
-            let sy = (hash01(chaos_tick.wrapping_mul(53) ^ 0x9c4d) * 2.0 - 1.0)
-                * 2.8
-                * chaos_ratio;
-            (sx, sy)
-        } else if pre_pulse > 0.02 {
-            let sx = ((elapsed * 95.0).sin()) * 1.4 * pre_pulse;
-            let sy = ((elapsed * 130.0).cos()) * 1.1 * pre_pulse;
-            (sx, sy)
-        } else if pre_anticipation > 0.01 {
-            let sx = (elapsed * 78.0).sin() * 1.2 * pre_anticipation;
-            let sy = (elapsed * 61.0).cos() * 0.6 * pre_anticipation;
-            (sx, sy)
-        } else {
-            (0.0, 0.0)
-        };
+                    let old_alpha = ((1.0 - eased) * base_alpha).clamp(0.0, 1.0);
+                    if old_alpha > 0.004 {
+                        let old_str = fc.encode_utf8(&mut char_buf);
+                        let old_glyphs = self.text.layout_text(
+                            old_str,
+                            [cur_x, slot_y - slide * eased, slot_w, slot_h],
+                            [0.0; 4],
+                            font_family,
+                            font_size,
+                            400,
+                            line_h,
+                            0.0,
+                            "center",
+                            [fg_rgb[0], fg_rgb[1], fg_rgb[2], old_alpha],
+                            None,
+                            None,
+                            true,
+                            true,
+                            pixel_scale,
+                        );
+                        if !old_glyphs.is_empty() {
+                            cmds.push(UiDrawCommand::GlyphRun { glyphs: old_glyphs });
+                        }
+                    }
 
-        // 颜色体系：暖辉光橙 (#FF781E) <-> 冷冽月白/冰青 (#CFE6FF)
-        let warm_ambient = [1.0, 120.0 / 255.0, 30.0 / 255.0];
-        let warm_halo = [1.0, 132.0 / 255.0, 38.0 / 255.0];
-        let warm_core = [1.0, 238.0 / 255.0, 206.0 / 255.0];
-
-        let cold_ambient = [207.0 / 255.0, 230.0 / 255.0, 1.0];
-        let cold_halo = [132.0 / 255.0, 198.0 / 255.0, 1.0];
-        let cold_core = [245.0 / 255.0, 250.0 / 255.0, 1.0];
-
-        let ambient_rgb = if is_locked_cold {
-            cold_ambient
-        } else {
-            warm_ambient
-        };
-
-        // ==================== 1. 极深黑曜石底板（无缝铺满 full_rect） ====================
-        let obsidian = [7.0 / 255.0, 8.0 / 255.0, 11.0 / 255.0, 1.0];
-        push_quad(cmds, full_rect, obsidian, [0.0; 4], 0.0, 0.0);
-
-        // 顶部/底部深蓝黑渐变空气感
-        cmds.push(UiDrawCommand::VerticalGradient {
-            rect: full_rect,
-            top_color: [10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.72 * master_body],
-            bottom_color: [4.0 / 255.0, 5.0 / 255.0, 7.0 / 255.0, 0.85 * master_body],
-        });
-
-        // ==================== 2. 中心多层同心椭圆氛围光晕 ====================
-        let cx = w * 0.5 + global_shake_x * 0.45;
-        let cy = h * 0.5 - 8.0 + global_shake_y * 0.45;
-        let glow_boost = if is_locked_cold {
-            1.12
-        } else {
-            power_flicker * (1.0 + chaos_ratio * 0.28 + pre_pulse * 0.16)
-        };
-        let outer_glow_alpha = (0.19 * master_glow * glow_boost).clamp(0.0, 0.42);
-        let mid_glow_alpha = (0.28 * master_glow * glow_boost).clamp(0.0, 0.55);
-        let core_glow_alpha = (0.16 * master_glow * glow_boost).clamp(0.0, 0.40);
-
-        cmds.push(UiDrawCommand::RadialGlow {
-            rect: [cx - 540.0, cy - 260.0, 1080.0, 520.0],
-            color: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], outer_glow_alpha],
-            power: 2.35,
-        });
-        cmds.push(UiDrawCommand::RadialGlow {
-            rect: [cx - 380.0, cy - 165.0, 760.0, 330.0],
-            color: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], mid_glow_alpha],
-            power: 1.85,
-        });
-        // 紧密包裹整排辉光管的平滑内层径向辉光（避免硬边矩形轮廓）
-        cmds.push(UiDrawCommand::RadialGlow {
-            rect: [cx - 480.0, cy - 132.0, 960.0, 264.0],
-            color: [
-                ambient_rgb[0],
-                ambient_rgb[1],
-                ambient_rgb[2],
-                (core_glow_alpha * 0.72).clamp(0.0, 0.36),
-            ],
-            power: 2.1,
-        });
-
-        // ==================== 3. 计算辉光管阵列布局（1280x720 居中不拉伸） ====================
-        let base_digit_w = 104.0f32;
-        let base_colon_w = 54.0f32;
-        let base_gap = 14.0f32;
-        let base_tube_h = 198.0f32;
-
-        let raw_widths: Vec<f32> = (0..slot_count)
-            .map(|i| {
-                let ch = char_at(&to_chars, i, char_at(&from_chars, i, '0'));
-                if is_separator(ch) {
-                    base_colon_w
+                    let new_alpha = (eased * base_alpha).clamp(0.0, 1.0);
+                    if new_alpha > 0.004 {
+                        let new_str = pc.encode_utf8(&mut char_buf);
+                        let new_glyphs = self.text.layout_text(
+                            new_str,
+                            [cur_x, slot_y + slide * (1.0 - eased), slot_w, slot_h],
+                            [0.0; 4],
+                            font_family,
+                            font_size,
+                            400,
+                            line_h,
+                            0.0,
+                            "center",
+                            [fg_rgb[0], fg_rgb[1], fg_rgb[2], new_alpha],
+                            None,
+                            None,
+                            true,
+                            true,
+                            pixel_scale,
+                        );
+                        if !new_glyphs.is_empty() {
+                            cmds.push(UiDrawCommand::GlyphRun { glyphs: new_glyphs });
+                        }
+                    }
                 } else {
-                    base_digit_w
-                }
-            })
-            .collect();
-        let raw_total_w: f32 =
-            raw_widths.iter().sum::<f32>() + base_gap * (slot_count.saturating_sub(1) as f32);
-        let layout_scale = (1060.0 / raw_total_w.max(1.0)).min(1.0);
-
-        let gap = base_gap * layout_scale;
-        let tube_h = base_tube_h * layout_scale;
-        let total_w = raw_total_w * layout_scale;
-        let start_x = (w - total_w) * 0.5 + global_shake_x;
-        let tube_y = (h - tube_h) * 0.5 - 12.0 + global_shake_y;
-
-        // 辉光管共享金属仪器底座横梁（Divergence Meter Chassis Rail）
-        let rail_pad_x = 34.0 * layout_scale;
-        let rail_x = start_x - rail_pad_x;
-        let rail_w = total_w + rail_pad_x * 2.0;
-        let rail_y = tube_y + tube_h + 8.0 * layout_scale;
-        let rail_h = 30.0 * layout_scale;
-
-        // 底座下方地面柔光投影
-        cmds.push(UiDrawCommand::RadialGlow {
-            rect: [rail_x - 30.0, rail_y + rail_h - 10.0, rail_w + 60.0, 76.0],
-            color: [
-                ambient_rgb[0],
-                ambient_rgb[1],
-                ambient_rgb[2],
-                (0.14 * master_glow).clamp(0.0, 0.30),
-            ],
-            power: 2.2,
-        });
-        // 主金属横梁
-        push_quad(
-            cmds,
-            [rail_x, rail_y, rail_w, rail_h],
-            [18.0 / 255.0, 21.0 / 255.0, 27.0 / 255.0, 0.96 * master_body],
-            [56.0 / 255.0, 64.0 / 255.0, 78.0 / 255.0, 0.32 * master_body],
-            1.0,
-            7.0 * layout_scale,
-        );
-        // 底座顶面受光高光线（反映辉光管的暖橙或冷白色调）
-        push_quad(
-            cmds,
-            [rail_x + 12.0, rail_y + 1.0, rail_w - 24.0, 1.5],
-            [
-                lerp(0.45, ambient_rgb[0], 0.55),
-                lerp(0.48, ambient_rgb[1], 0.55),
-                lerp(0.55, ambient_rgb[2], 0.55),
-                (0.36 * master_glow).clamp(0.0, 0.55),
-            ],
-            [0.0; 4],
-            0.0,
-            1.0,
-        );
-
-        // ==================== 4. 逐支渲染玻璃辉光管（Nixie Tubes） ====================
-        let nixie_font = "SF Mono, Menlo, JetBrains Mono, Consolas, Courier New";
-        let digit_font_size = (118.0 * layout_scale).clamp(48.0, 128.0);
-        let colon_font_size = (92.0 * layout_scale).clamp(38.0, 100.0);
-
-        let mut cur_x = start_x;
-        for i in 0..slot_count {
-            let tube_w = raw_widths[i] * layout_scale;
-            let from_c = char_at(&from_chars, i, '0');
-            let pre_c = char_at(&pre_chars, i, from_c);
-            let to_c = char_at(&to_chars, i, pre_c);
-            let is_colon = is_separator(to_c) && is_separator(from_c);
-
-            // 计算该槽位在当前时间点应显示的字符、锁死状态、局部闪烁与抖动
-            let display_char: char;
-            let mut slot_jitter_x = 0.0f32;
-            let mut slot_jitter_y = 0.0f32;
-            let mut slot_flash = 0.0f32;
-            let mut slot_chroma = 0.0f32;
-            let mut slot_cold_mix = 0.0f32;
-            let slot_brightness: f32;
-
-            if p < 0.22 {
-                display_char = from_c;
-                slot_brightness = power_flicker;
-            } else if p < 0.40 {
-                display_char = pre_c;
-                slot_brightness = power_flicker;
-                if changed_on_pre[i] {
-                    slot_flash = pre_pulse * 0.72;
-                    slot_jitter_y = ((elapsed * 140.0).sin()) * 2.6 * pre_pulse;
-                    slot_jitter_x = ((elapsed * 110.0).cos()) * 1.4 * pre_pulse;
-                }
-            } else if p < 0.72 {
-                let lock_p = lock_times[i];
-                if p < lock_p {
-                    // 高速乱滚中
-                    let slot_seed = chaos_tick
-                        .wrapping_mul(131)
-                        .wrapping_add((i as u32 + 1).wrapping_mul(9973))
-                        ^ 0x51a7_3c19;
-                    if is_colon {
-                        display_char = to_c;
-                        // 冒号高频随机闪烁
-                        let blink = hash01(slot_seed ^ 0x3311);
-                        slot_brightness = if blink > 0.32 { 1.15 } else { 0.16 };
+                    let ch = if p < 0.280 {
+                        fc
+                    } else if p < 0.520 {
+                        pc
                     } else {
-                        let d = (hash_u32(slot_seed) % 10) as u8;
-                        display_char = (b'0' + d) as char;
-                        slot_brightness = 0.88 + 0.30 * hash01(slot_seed ^ 0x7719);
+                        tc
+                    };
+                    let ch_str = ch.encode_utf8(&mut char_buf);
+
+                    // 零点瞬切瞬间的一道单色水平错位残影（纯黑白电影剪辑感）
+                    if ghost_alpha_scale > 0.005 {
+                        let ghost_dx = -cut_shear_x * 1.85;
+                        let ghost_glyphs = self.text.layout_text(
+                            ch_str,
+                            [cur_x + ghost_dx, slot_y, slot_w, slot_h],
+                            [0.0; 4],
+                            font_family,
+                            font_size,
+                            400,
+                            line_h,
+                            0.0,
+                            "center",
+                            [
+                                fg_rgb[0],
+                                fg_rgb[1],
+                                fg_rgb[2],
+                                (base_alpha * ghost_alpha_scale).clamp(0.0, 0.35),
+                            ],
+                            None,
+                            None,
+                            true,
+                            true,
+                            pixel_scale,
+                        );
+                        if !ghost_glyphs.is_empty() {
+                            cmds.push(UiDrawCommand::GlyphRun {
+                                glyphs: ghost_glyphs,
+                            });
+                        }
                     }
-                    slot_chroma = (3.6 + 3.6 * hash01(slot_seed ^ 0x44f1)) * chaos_ratio.max(0.45);
-                    slot_jitter_x = (hash01(slot_seed ^ 0x11aa) * 2.0 - 1.0) * 3.2;
-                    slot_jitter_y = (hash01(slot_seed ^ 0x22bb) * 2.0 - 1.0) * 2.4;
-                } else {
-                    // 刚“咔哒”咬合锁死至 to_c
-                    display_char = to_c;
-                    let since_lock = (p - lock_p).max(0.0);
-                    // 末位在 0.70 锁死时爆发更强一记
-                    let is_last_digit = digit_slots.last().copied() == Some(i);
-                    let flash_gain = if is_last_digit { 1.25 } else { 0.95 };
-                    slot_flash = (-(since_lock) * 52.0).exp() * flash_gain;
-                    // 咬合瞬间 2px 垂直机械回弹
-                    slot_jitter_y = -2.4 * (-(since_lock) * 65.0).exp();
-                    // 锁死后透出一丝即将转为冷白的金属锐光
-                    slot_cold_mix = 0.28 + 0.22 * smooth_step(lock_p, 0.72, p);
-                    slot_brightness = 1.05 + slot_flash * 0.45;
-                }
-            } else {
-                // 0.72..1.00：冷白死寂定格 to_c，零抖动、零色散、零闪烁
-                display_char = to_c;
-                slot_cold_mix = 1.0;
-                slot_brightness = 1.0;
-                slot_flash = (-(p - 0.72) * 28.0).exp() * 0.65;
-            }
 
-            let tx = cur_x + slot_jitter_x;
-            let ty = tube_y + slot_jitter_y;
-            let tube_radius = (tube_w * 0.26).clamp(10.0, 28.0);
-
-            let tube_halo_rgb = lerp_rgb(warm_halo, cold_halo, slot_cold_mix);
-            let tube_core_rgb = lerp_rgb(warm_core, cold_core, slot_cold_mix);
-            let active_glow = (master_glow * slot_brightness).clamp(0.0, 1.8);
-
-            // 4a. 单管背后的柔和空气光晕
-            cmds.push(UiDrawCommand::RadialGlow {
-                rect: [
-                    tx - tube_w * 0.45,
-                    ty - tube_h * 0.22,
-                    tube_w * 1.9,
-                    tube_h * 1.44,
-                ],
-                color: [
-                    tube_halo_rgb[0],
-                    tube_halo_rgb[1],
-                    tube_halo_rgb[2],
-                    ((0.18 + slot_flash * 0.34) * master_glow).clamp(0.0, 0.62),
-                ],
-                power: 2.1,
-            });
-
-            // 4b. 顶部玻璃排气尖嘴（Nixie glass exhaust tip）
-            let tip_w = (tube_w * 0.20).clamp(9.0, 20.0);
-            let tip_h = (10.0 * layout_scale).clamp(6.0, 11.0);
-            push_quad(
-                cmds,
-                [tx + (tube_w - tip_w) * 0.5, ty - tip_h + 2.0, tip_w, tip_h],
-                [24.0 / 255.0, 28.0 / 255.0, 36.0 / 255.0, 0.78 * master_body],
-                [150.0 / 255.0, 170.0 / 255.0, 200.0 / 255.0, 0.20 * master_body],
-                1.0,
-                tip_w * 0.45,
-            );
-
-            // 4c. 底部金属基座与陶瓷绝缘环（Socket）
-            let sock_h = 16.0 * layout_scale;
-            let sock_y = ty + tube_h - 4.0 * layout_scale;
-            push_quad(
-                cmds,
-                [tx + 3.0 * layout_scale, sock_y, tube_w - 6.0 * layout_scale, sock_h],
-                [22.0 / 255.0, 25.0 / 255.0, 32.0 / 255.0, 0.98 * master_body],
-                [82.0 / 255.0, 92.0 / 255.0, 110.0 / 255.0, 0.35 * master_body],
-                1.0,
-                4.0 * layout_scale,
-            );
-            // 底座上方一圈陶瓷环受光边线
-            push_quad(
-                cmds,
-                [
-                    tx + 8.0 * layout_scale,
-                    sock_y + 1.5,
-                    tube_w - 16.0 * layout_scale,
-                    2.0,
-                ],
-                [
-                    tube_halo_rgb[0],
-                    tube_halo_rgb[1],
-                    tube_halo_rgb[2],
-                    ((0.26 + slot_flash * 0.35) * master_glow).clamp(0.0, 0.72),
-                ],
-                [0.0; 4],
-                0.0,
-                1.0,
-            );
-
-            // 4d. 圆角深玻管腔底色 + 玻璃外轮廓边框
-            let border_tint = lerp_rgb([0.38, 0.36, 0.35], [0.58, 0.72, 0.88], slot_cold_mix);
-            push_quad(
-                cmds,
-                [tx, ty, tube_w, tube_h],
-                [11.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0, 0.94 * master_body],
-                [
-                    border_tint[0],
-                    border_tint[1],
-                    border_tint[2],
-                    ((0.24 + slot_flash * 0.42) * master_body).clamp(0.0, 0.82),
-                ],
-                1.4,
-                tube_radius,
-            );
-
-            // 4e. 管腔内部玻璃立体垂直渐层
-            let inner_pad = 5.0 * layout_scale;
-            let inner_x = tx + inner_pad;
-            let inner_y = ty + inner_pad;
-            let inner_w = (tube_w - inner_pad * 2.0).max(4.0);
-            let inner_h = (tube_h - inner_pad * 2.0 - 4.0 * layout_scale).max(4.0);
-            cmds.push(UiDrawCommand::VerticalGradient {
-                rect: [inner_x, inner_y, inner_w, inner_h * 0.55],
-                top_color: [1.0, 1.0, 1.0, 0.055 * master_body],
-                bottom_color: [0.0, 0.0, 0.0, 0.0],
-            });
-
-            // 4f. 管内气体放电局部柔光
-            cmds.push(UiDrawCommand::RadialGlow {
-                rect: [
-                    tx + tube_w * 0.04,
-                    ty + tube_h * 0.12,
-                    tube_w * 0.92,
-                    tube_h * 0.76,
-                ],
-                color: [
-                    tube_halo_rgb[0],
-                    tube_halo_rgb[1],
-                    tube_halo_rgb[2],
-                    ((0.26 + slot_flash * 0.44) * active_glow).clamp(0.0, 0.78),
-                ],
-                power: 1.65,
-            });
-
-            // 4g. 管内极淡横纹金属阳极网影 + 两侧灯丝支柱线
-            let mesh_step = (11.0 * layout_scale).max(7.0);
-            let mut my = ty + 18.0 * layout_scale;
-            let mesh_end = ty + tube_h - 18.0 * layout_scale;
-            let mesh_color = [
-                lerp(0.60, tube_halo_rgb[0], 0.25),
-                lerp(0.56, tube_halo_rgb[1], 0.25),
-                lerp(0.52, tube_halo_rgb[2], 0.25),
-                0.065 * master_body,
-            ];
-            while my < mesh_end {
-                push_quad(
-                    cmds,
-                    [tx + 8.0 * layout_scale, my, tube_w - 16.0 * layout_scale, 1.0],
-                    mesh_color,
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                );
-                my += mesh_step;
-            }
-            // 两侧细微金属电极立柱
-            let rod_color = [0.45, 0.48, 0.54, 0.11 * master_body];
-            push_quad(
-                cmds,
-                [
-                    tx + 12.0 * layout_scale,
-                    ty + 20.0 * layout_scale,
-                    1.0,
-                    tube_h - 32.0 * layout_scale,
-                ],
-                rod_color,
-                [0.0; 4],
-                0.0,
-                0.0,
-            );
-            push_quad(
-                cmds,
-                [
-                    tx + tube_w - 13.0 * layout_scale,
-                    ty + 20.0 * layout_scale,
-                    1.0,
-                    tube_h - 32.0 * layout_scale,
-                ],
-                rod_color,
-                [0.0; 4],
-                0.0,
-                0.0,
-            );
-
-            // 4h. 左右玻璃管壁微妙高光边线
-            push_quad(
-                cmds,
-                [
-                    tx + 4.5 * layout_scale,
-                    ty + tube_radius * 0.72,
-                    2.0 * layout_scale,
-                    tube_h - tube_radius * 1.44,
-                ],
-                [0.85, 0.92, 1.0, (0.19 * master_body).clamp(0.0, 0.28)],
-                [0.0; 4],
-                0.0,
-                1.0,
-            );
-            push_quad(
-                cmds,
-                [
-                    tx + tube_w - 6.0 * layout_scale,
-                    ty + tube_radius * 0.80,
-                    1.2 * layout_scale,
-                    tube_h - tube_radius * 1.60,
-                ],
-                [0.75, 0.85, 1.0, (0.11 * master_body).clamp(0.0, 0.20)],
-                [0.0; 4],
-                0.0,
-                0.8,
-            );
-
-            // 4i. 背景暗灭灯丝残影（未点亮的 '8' 字多层阴极丝）
-            let glyph_rect = [tx, ty + 4.0 * layout_scale, tube_w, tube_h - 10.0 * layout_scale];
-            let font_size = if is_colon {
-                colon_font_size
-            } else {
-                digit_font_size
-            };
-            let line_h = font_size * 1.08;
-
-            if master_body > 0.01 {
-                let ghost_str = if is_colon { ":" } else { "8" };
-                let ghost_rgb = lerp_rgb([0.55, 0.30, 0.14], [0.42, 0.52, 0.64], slot_cold_mix);
-                let ghost_glyphs = self.text.layout_text(
-                    ghost_str,
-                    glyph_rect,
-                    [0.0; 4],
-                    nixie_font,
-                    font_size,
-                    500,
-                    line_h,
-                    0.0,
-                    "center",
-                    [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], 0.095 * master_body],
-                    None,
-                    None,
-                    true,
-                    true,
-                    pixel_scale,
-                );
-                if !ghost_glyphs.is_empty() {
-                    cmds.push(UiDrawCommand::GlyphRun {
-                        glyphs: ghost_glyphs,
-                    });
-                }
-            }
-
-            // 4j. 发光数字本体（外层辉光 + 可选 RGB 色散重影 + 高亮度灯丝核心）
-            if active_glow > 0.008 && display_char != ' ' {
-                let mut ch_buf = [0u8; 4];
-                let ch_str = display_char.encode_utf8(&mut ch_buf);
-
-                // 红/青 RGB 色散偏移重影（阶段 3 乱跳未锁死槽位）
-                if slot_chroma > 0.35 {
-                    let chroma_a = (0.48 * master_glow).clamp(0.0, 0.65);
-                    let red_glyphs = self.text.layout_text(
+                    let glyphs = self.text.layout_text(
                         ch_str,
-                        [
-                            glyph_rect[0] - slot_chroma,
-                            glyph_rect[1] - slot_chroma * 0.15,
-                            glyph_rect[2],
-                            glyph_rect[3],
-                        ],
+                        [cur_x + cut_shear_x, slot_y, slot_w, slot_h],
                         [0.0; 4],
-                        nixie_font,
+                        font_family,
                         font_size,
-                        600,
+                        400,
                         line_h,
                         0.0,
                         "center",
-                        [1.0, 42.0 / 255.0, 72.0 / 255.0, chroma_a],
+                        [fg_rgb[0], fg_rgb[1], fg_rgb[2], base_alpha],
                         None,
                         None,
                         true,
                         true,
                         pixel_scale,
                     );
-                    if !red_glyphs.is_empty() {
-                        cmds.push(UiDrawCommand::GlyphRun { glyphs: red_glyphs });
-                    }
-                    let cyan_glyphs = self.text.layout_text(
-                        ch_str,
-                        [
-                            glyph_rect[0] + slot_chroma,
-                            glyph_rect[1] + slot_chroma * 0.15,
-                            glyph_rect[2],
-                            glyph_rect[3],
-                        ],
-                        [0.0; 4],
-                        nixie_font,
-                        font_size,
-                        600,
-                        line_h,
-                        0.0,
-                        "center",
-                        [38.0 / 255.0, 242.0 / 255.0, 1.0, chroma_a],
-                        None,
-                        None,
-                        true,
-                        true,
-                        pixel_scale,
-                    );
-                    if !cyan_glyphs.is_empty() {
-                        cmds.push(UiDrawCommand::GlyphRun {
-                            glyphs: cyan_glyphs,
-                        });
+                    if !glyphs.is_empty() {
+                        cmds.push(UiDrawCommand::GlyphRun { glyphs });
                     }
                 }
-
-                // 外层柔光辉光叠层（微扩字号 + 柔和偏置，还原辉光管氖气弥散感）
-                let halo_a = ((0.30 + slot_flash * 0.32) * active_glow).clamp(0.0, 0.72);
-                let halo_size = (font_size * 1.045).clamp(40.0, 140.0);
-                let halo_glyphs = self.text.layout_text(
-                    ch_str,
-                    glyph_rect,
-                    [0.0; 4],
-                    nixie_font,
-                    halo_size,
-                    700,
-                    halo_size * 1.08,
-                    0.0,
-                    "center",
-                    [tube_halo_rgb[0], tube_halo_rgb[1], tube_halo_rgb[2], halo_a],
-                    Some([
-                        tube_halo_rgb[0],
-                        tube_halo_rgb[1],
-                        tube_halo_rgb[2],
-                        (halo_a * 0.85).clamp(0.0, 0.85),
-                    ]),
-                    None,
-                    true,
-                    true,
-                    pixel_scale,
-                );
-                if !halo_glyphs.is_empty() {
-                    cmds.push(UiDrawCommand::GlyphRun {
-                        glyphs: halo_glyphs,
-                    });
-                }
-
-                // 中层饱和辉光字形（左右 ±1.6px 轻微扩散）
-                let mid_a = ((0.34 + slot_flash * 0.25) * active_glow).clamp(0.0, 0.78);
-                for dx in [-1.6f32, 1.6f32] {
-                    let spread_glyphs = self.text.layout_text(
-                        ch_str,
-                        [
-                            glyph_rect[0] + dx * layout_scale,
-                            glyph_rect[1],
-                            glyph_rect[2],
-                            glyph_rect[3],
-                        ],
-                        [0.0; 4],
-                        nixie_font,
-                        font_size,
-                        600,
-                        line_h,
-                        0.0,
-                        "center",
-                        [tube_halo_rgb[0], tube_halo_rgb[1], tube_halo_rgb[2], mid_a],
-                        None,
-                        None,
-                        true,
-                        true,
-                        pixel_scale,
-                    );
-                    if !spread_glyphs.is_empty() {
-                        cmds.push(UiDrawCommand::GlyphRun {
-                            glyphs: spread_glyphs,
-                        });
-                    }
-                }
-
-                // 内部高亮度灯丝核心字形（锁死闪爆瞬间冲白）
-                let core_rgb = lerp_rgb(tube_core_rgb, [1.0, 1.0, 1.0], (slot_flash * 0.9).clamp(0.0, 1.0));
-                let core_a = (active_glow.min(1.0) * 0.98).clamp(0.0, 1.0);
-                let core_glyphs = self.text.layout_text(
-                    ch_str,
-                    glyph_rect,
-                    [0.0; 4],
-                    nixie_font,
-                    font_size,
-                    600,
-                    line_h,
-                    0.0,
-                    "center",
-                    [core_rgb[0], core_rgb[1], core_rgb[2], core_a],
-                    Some([
-                        tube_halo_rgb[0],
-                        tube_halo_rgb[1],
-                        tube_halo_rgb[2],
-                        (0.92 * core_a).clamp(0.0, 0.95),
-                    ]),
-                    None,
-                    true,
-                    true,
-                    pixel_scale,
-                );
-                if !core_glyphs.is_empty() {
-                    cmds.push(UiDrawCommand::GlyphRun {
-                        glyphs: core_glyphs,
-                    });
-                }
             }
 
-            // 4k. 锁死瞬间由灯丝核心向四周爆发的通透径向闪光
-            if slot_flash > 0.04 && master_glow > 0.01 {
-                let flash_rgb = lerp_rgb([1.0, 0.94, 0.84], [0.92, 0.97, 1.0], slot_cold_mix.max(0.45));
-                cmds.push(UiDrawCommand::RadialGlow {
-                    rect: [
-                        tx - tube_w * 0.12,
-                        ty + tube_h * 0.06,
-                        tube_w * 1.24,
-                        tube_h * 0.88,
-                    ],
-                    color: [
-                        flash_rgb[0],
-                        flash_rgb[1],
-                        flash_rgb[2],
-                        (slot_flash * 0.52 * master_glow).clamp(0.0, 0.65),
-                    ],
-                    power: 1.85,
-                });
-            }
-
-            // 4l. 前层玻璃镜面高光掠影
-            push_quad(
-                cmds,
-                [
-                    tx + tube_w * 0.14,
-                    ty + 14.0 * layout_scale,
-                    (tube_w * 0.08).clamp(4.0, 9.0),
-                    tube_h * 0.34,
-                ],
-                [1.0, 1.0, 1.0, 0.055 * master_body],
-                [0.0; 4],
-                0.0,
-                4.0,
-            );
-
-            cur_x += tube_w + gap;
+            cur_x += slot_w + slot_gap;
         }
 
-        // ==================== 5. 细腻全屏水平 CRT 扫描线 + 暗角 ====================
-        let scan_step = 5.0f32;
-        let scan_alpha = (0.14 * master_body).clamp(0.0, 0.16);
-        if scan_alpha > 0.005 {
-            let mut sy = fy;
-            let end_y = fy + fh;
-            while sy < end_y {
-                push_quad(
-                    cmds,
-                    [fx, sy, fw, 1.5],
-                    [0.0, 0.0, 0.0, scan_alpha],
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                );
-                sy += scan_step;
-            }
-        }
-
-        cmds.push(UiDrawCommand::Vignette {
-            rect: full_rect,
-            color: [0.0, 0.0, 0.0, 0.64],
-        });
-
-        // ==================== 6. 阶段 3 水平故障撕裂光条（Glitch Bars） ====================
-        if in_chaos && chaos_ratio > 0.05 {
-            let bar_count: u32 = if p < 0.55 { 6 } else { 4 };
-            for b in 0..bar_count {
-                let seed = chaos_tick
-                    .wrapping_mul(257)
-                    .wrapping_add(b.wrapping_mul(4099))
-                    ^ 0x71e3_9b21;
-                // 集中在画面中段 18%..82% 高度，增强时钟周围的撕裂张力
-                let bar_y = fy + fh * (0.16 + hash01(seed ^ 0x101) * 0.68);
-                let bar_h = 2.0 + hash01(seed ^ 0x202) * 7.5;
-                let bar_w = fw * (0.28 + hash01(seed ^ 0x303) * 0.72);
-                let bar_x = fx + hash01(seed ^ 0x404) * (fw - bar_w);
-                let palette_pick = hash_u32(seed ^ 0x505) % 4;
-                let bar_rgb = match palette_pick {
-                    0 => [1.0, 0.55, 0.18],    // 暖辉光橙撕裂
-                    1 => [0.16, 0.94, 1.0],    // 电青色散条
-                    2 => [1.0, 0.20, 0.34],    // 猩红干扰条
-                    _ => [0.92, 0.96, 1.0],    // 高亮白撕裂
-                };
-                let bar_a =
-                    (0.14 + hash01(seed ^ 0x606) * 0.24) * chaos_ratio * master_glow;
-                push_quad(
-                    cmds,
-                    [bar_x, bar_y, bar_w, bar_h],
-                    [bar_rgb[0], bar_rgb[1], bar_rgb[2], bar_a.clamp(0.0, 0.42)],
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                );
-            }
-        }
-
-        // ==================== 7. 阶段 4 强白闪（0.72 瞬间爆发，指数衰减） ====================
-        if p >= 0.72 {
-            let flash_dt = (p - 0.72).max(0.0);
-            let flash_alpha = (0.68 * (-flash_dt * 34.0).exp() * exit_glow).clamp(0.0, 0.72);
-            if flash_alpha > 0.004 {
-                push_quad(
-                    cmds,
-                    full_rect,
-                    [236.0 / 255.0, 246.0 / 255.0, 1.0, flash_alpha],
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                );
-                cmds.push(UiDrawCommand::RadialGlow {
-                    rect: [cx - 640.0, cy - 360.0, 1280.0, 720.0],
-                    color: [1.0, 1.0, 1.0, (flash_alpha * 0.85).clamp(0.0, 0.75)],
-                    power: 1.6,
-                });
-            }
-        }
-
-        // ==================== 8. 阶段 5 末段平滑归黑衔接下一场景 ====================
+        // 5. 末段彻底隐没至纯黑，确保与后续场景零跳变衔接
         if p > 0.92 {
             let fade_black = smooth_step(0.92, 1.0, p);
-            push_quad(
-                cmds,
-                full_rect,
-                [0.0, 0.0, 0.0, fade_black],
-                [0.0; 4],
-                0.0,
-                0.0,
-            );
+            push_quad(cmds, full_rect, [0.0, 0.0, 0.0, fade_black]);
         }
     }
 }

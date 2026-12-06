@@ -20,8 +20,10 @@ use crate::pixel_ui::draw_helpers::{
 use crate::pixel_ui::l10n::{UiLang, format_countdown_content, window_title};
 use crate::pixel_ui::stage_dialogue::format_protagonist_avatar_path;
 use crate::pixel_ui::{
-    ConfirmDialogMode, ConfirmTarget, LoadingKind, PIXEL_TOP_BAR_HEIGHT, PendingGlitchAction,
-    PixelConfirmState, PixelHostAction, PixelHostInput, PixelUiRuntime, ResizeEdge,
+    CLICK_GIF_H_DP, CLICK_GIF_W_DP, CURSOR_TRAIL_LIFETIME_SECS, CURSOR_TRAIL_MAX_ALPHA,
+    ConfirmDialogMode, ConfirmTarget, CursorTrailSample, LoadingKind, PIXEL_TOP_BAR_HEIGHT,
+    PendingGlitchAction, PixelConfirmState, PixelHostAction, PixelHostInput, PixelUiRuntime,
+    ResizeEdge,
 };
 
 // ============================================================================
@@ -129,10 +131,10 @@ pub(crate) fn draw_top_bar(
     let btn_top = (bar_h - btn_h) * 0.5;
 
     let close_x = logical_w - right_pad - btn_w;
-    let full_x = close_x - btn_gap - btn_w;
-    let min_x = full_x - btn_gap - btn_w;
+    let max_x = close_x - btn_gap - btn_w;
+    let min_x = max_x - btn_gap - btn_w;
 
-    let toggle_icon = if host.is_fullscreen || host.is_maximized {
+    let toggle_icon = if host.is_maximized {
         "gui/windows/windows.png"
     } else {
         "gui/windows/fullscreen.png"
@@ -146,10 +148,10 @@ pub(crate) fn draw_top_bar(
             HitAction::TopBarMinimize,
         ),
         (
-            "topbar_fullscreen",
-            full_x,
+            "topbar_maximize",
+            max_x,
             toggle_icon,
-            HitAction::TopBarToggleFullscreen,
+            HitAction::TopBarToggleMaximize,
         ),
         (
             "topbar_close",
@@ -1973,6 +1975,231 @@ pub(crate) fn draw_fps_overlay(
 }
 
 // ============================================================================
+// 6B. 左上角系统提示浮层（对齐原版 Flutter `NotificationOverlay`）
+// ============================================================================
+
+/// 原版 `NotificationOverlay` 淡入与提前消失淡出时长（50ms）。
+pub const TOAST_FADE_IN_SECS: f32 = 0.05;
+/// 剩余时间尾部平滑淡出窗口（120ms）。
+pub const TOAST_TAIL_FADE_OUT_SECS: f32 = 0.12;
+/// 提前被 VM 清空时的平滑淡出时长（50ms）。
+pub const TOAST_DISMISS_FADE_OUT_SECS: f32 = 0.05;
+
+/// 按原版 `ThemeColors.fromPrimary(primary).background`（HSL: `(h, s * 0.3, 0.95)`）推导浅色主题提示框底色。
+fn theme_light_bg_from_primary(primary: [f32; 4]) -> [f32; 4] {
+    let r = primary[0].clamp(0.0, 1.0);
+    let g = primary[1].clamp(0.0, 1.0);
+    let b = primary[2].clamp(0.0, 1.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) * 0.5;
+    let s = if d <= 1e-6 {
+        0.0
+    } else {
+        d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6)
+    };
+    let h = if d <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() <= 1e-6 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+
+    let target_s = (s * 0.3).clamp(0.0, 1.0);
+    let target_l = 0.95_f32;
+    let c = (1.0 - (2.0 * target_l - 1.0).abs()) * target_s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = target_l - c * 0.5;
+    let sector = (h / 60.0).floor() as i32;
+    let (r1, g1, b1) = match sector.rem_euclid(6) {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+        1.0,
+    ]
+}
+
+#[inline]
+fn active_toast_alpha(elapsed: f32, remaining_secs: f32) -> f32 {
+    let fade_in = (elapsed / TOAST_FADE_IN_SECS).clamp(0.0, 1.0);
+    let fade_out = if remaining_secs <= 0.0 {
+        0.0
+    } else {
+        (remaining_secs / TOAST_TAIL_FADE_OUT_SECS).clamp(0.0, 1.0)
+    };
+    (fade_in * fade_out).clamp(0.0, 1.0)
+}
+
+/// 每帧推进左上角 Toast 提示淡入 / 停留 / 淡出状态机。
+pub(crate) fn tick_toast(rt: &mut PixelUiRuntime, state: &UiState, dt: f32) {
+    let active_notice = state
+        .toast
+        .as_ref()
+        .filter(|t| !t.message.trim().is_empty() && t.remaining_secs > 0.0);
+
+    if let Some(notice) = active_notice {
+        let is_new_or_refreshed = notice.message != rt.overlays.toast_last_message
+            || notice.remaining_secs > rt.overlays.toast_last_remaining + 0.05;
+        if is_new_or_refreshed {
+            rt.overlays.toast_last_message = notice.message.clone();
+            // 保证首次出现帧（即使测试传入 dt == 0.0）也立即可见，随后 50ms 平滑淡入至 1.0
+            rt.overlays.toast_elapsed = dt.max(0.016);
+        } else {
+            rt.overlays.toast_elapsed = (rt.overlays.toast_elapsed + dt).min(10.0);
+        }
+        rt.overlays.toast_last_remaining = notice.remaining_secs;
+        rt.overlays.toast_fade_out_message = None;
+        rt.overlays.toast_fade_out_elapsed = 0.0;
+        rt.overlays.toast_fade_out_start_alpha = 0.0;
+    } else {
+        if !rt.overlays.toast_last_message.is_empty() {
+            let prev_alpha = active_toast_alpha(
+                rt.overlays.toast_elapsed,
+                rt.overlays.toast_last_remaining,
+            );
+            let prev_msg = std::mem::take(&mut rt.overlays.toast_last_message);
+            if prev_alpha > 0.02 {
+                rt.overlays.toast_fade_out_message = Some(prev_msg);
+                rt.overlays.toast_fade_out_elapsed = 0.0;
+                rt.overlays.toast_fade_out_start_alpha = prev_alpha;
+            }
+            rt.overlays.toast_last_remaining = 0.0;
+            rt.overlays.toast_elapsed = 0.0;
+        }
+        if rt.overlays.toast_fade_out_message.is_some() {
+            rt.overlays.toast_fade_out_elapsed += dt;
+            if rt.overlays.toast_fade_out_elapsed >= TOAST_DISMISS_FADE_OUT_SECS {
+                rt.overlays.toast_fade_out_message = None;
+                rt.overlays.toast_fade_out_elapsed = 0.0;
+                rt.overlays.toast_fade_out_start_alpha = 0.0;
+            }
+        }
+    }
+}
+
+/// Layer 10C：左上角系统提示框（快速存档/快速读档/存档操作提示）。
+///
+/// 严格对齐原版 `NotificationOverlay`（`notification_overlay.dart` + `configs.sks`）：
+/// - 左上角定位：`left = 18 * ui_scale`，`top = 14 * ui_scale`；
+/// - 约束与内边距：`maxWidth = 560 * ui_scale`，`horizontal = 16 * ui_scale`，`vertical = 10 * ui_scale`；
+/// - 配色：`background.withAlpha(0.90)`、`1px` 边框 `primary.withAlpha(0.42)`、文字色 `primary`、投影 `black @ 0.22`；
+/// - 字号：`45 * 0.52 * ui_scale = 23.4 * ui_scale`（支持中/日/英多语言像素字体栈）；
+/// - 完全 `IgnorePointer`（不注册命中区），绘制层级高于舞台/对话框/菜单/弹窗、低于鼠标光标与 Tooltip。
+pub(crate) fn draw_toast_overlay(
+    rt: &mut PixelUiRuntime,
+    state: &UiState,
+    _host: &PixelHostInput,
+    cmds: &mut Vec<UiDrawCommand>,
+) {
+    let (message, alpha): (String, f32) = if let Some(notice) = state
+        .toast
+        .as_ref()
+        .filter(|t| !t.message.trim().is_empty() && t.remaining_secs > 0.0)
+    {
+        let a = active_toast_alpha(rt.overlays.toast_elapsed, notice.remaining_secs);
+        (notice.message.clone(), a)
+    } else if let Some(ref fading_msg) = rt.overlays.toast_fade_out_message {
+        let t = (rt.overlays.toast_fade_out_elapsed / TOAST_DISMISS_FADE_OUT_SECS).clamp(0.0, 1.0);
+        let a = (rt.overlays.toast_fade_out_start_alpha * (1.0 - t)).clamp(0.0, 1.0);
+        (fading_msg.clone(), a)
+    } else {
+        return;
+    };
+
+    if alpha <= 0.002 || message.trim().is_empty() {
+        return;
+    }
+
+    let (logical_w, logical_h) = rt.logical_size();
+    let ui_scale = ((logical_h / 1080.0) * 0.7 + (logical_w / 1920.0) * 0.3).clamp(0.5, 2.0);
+    let left = 18.0 * ui_scale;
+    let top = 14.0 * ui_scale;
+    let pad_x = 16.0 * ui_scale;
+    let pad_y = 10.0 * ui_scale;
+    let max_box_w = (560.0 * ui_scale).min((logical_w - left * 2.0).max(120.0));
+    let max_text_w = (max_box_w - pad_x * 2.0).max(48.0);
+    let font_size = (45.0 * 0.52 * ui_scale).clamp(10.0, 48.0); // 1080p: 23.4px
+    let line_height = 1.25_f32;
+
+    let lang = UiLang::from_script_lang(&state.settings.script_language);
+    let toast_font = rt.dialogue_font_stack(lang);
+    let measured = rt.text.measure_pixel_text_wrapped(
+        &message,
+        max_text_w,
+        &toast_font,
+        font_size,
+        400,
+        line_height,
+        0.0,
+        rt.pixel_scale,
+        Some(lang.bcp47()),
+    );
+    let text_w = measured.max_line_width.clamp(1.0, max_text_w);
+    let text_h = measured.total_height.max(font_size * line_height);
+    let box_w = (text_w + pad_x * 2.0).clamp(64.0 * ui_scale, max_box_w);
+    let box_h = (text_h + pad_y * 2.0).max(32.0 * ui_scale);
+
+    let primary = rt.palette.theme_pink;
+    let bg_base = theme_light_bg_from_primary(primary);
+    let bg_color = with_alpha(bg_base, 0.90 * alpha);
+    let border_color = with_alpha(primary, 0.42 * alpha);
+    let shadow_color = [0.0, 0.0, 0.0, 0.22 * alpha];
+    let text_color = with_alpha(primary, alpha);
+
+    // 1. 柔和底投影（对齐 BoxShadow offset=(0, 2*scale), black @ 0.22）
+    push_solid_rect(
+        cmds,
+        [left, top + 2.0 * ui_scale, box_w, box_h],
+        shadow_color,
+    );
+    // 2. 浅色半透明背景框 + 1px 主题色边框（直角像素风，baseWindowBorder = 0）
+    push_bordered_rect(
+        cmds,
+        [left, top, box_w, box_h],
+        bg_color,
+        border_color,
+        (1.0 * ui_scale).max(1.0),
+        0.0,
+    );
+    // 3. 提示正文
+    push_pixel_text_styled(
+        cmds,
+        &mut rt.text,
+        &message,
+        [
+            left + pad_x,
+            top + pad_y,
+            (box_w - pad_x * 2.0).max(16.0),
+            (box_h - pad_y * 2.0).max(16.0),
+        ],
+        &toast_font,
+        font_size,
+        400,
+        line_height,
+        0.0,
+        "left",
+        text_color,
+        &[],
+        true,
+        false,
+        rt.pixel_scale,
+        Some(lang.bcp47()),
+    );
+}
+
+// ============================================================================
 // 7. `Shift+H` 主角表情可视化编辑器（完全由 `config.dialogue_ext.protagonist_expressions` 驱动）
 // ============================================================================
 
@@ -2414,243 +2641,425 @@ pub(crate) fn draw_expression_editor(
 }
 
 // ============================================================================
-// 8. 9-Slice 像素 Tooltip 与自定义像素鼠标 / 残影拖尾 / 单次点击 GIF
+// 8. 混合光标与 9-Slice 像素 Tooltip（平时原生 OS 光标；悬停 Click / Tooltip 时 GPU 自绘 + mouse_click.gif）
 // ============================================================================
 
-/// 根据光标状态解析主贴图路径、旋转角（弧度）与是否居中热点。
-fn resolve_cursor_sprite(kind: PixelCursorKind) -> (&'static str, f32, bool) {
+/// 按屏幕逻辑点（dp）坐标与尺寸将像素风光标/动效精灵拆分绘制到内容区（`cmds`）与独立顶栏（`top_bar_cmds`），
+/// 在两个坐标系下各自按精确 `dp -> virtual` 换算，保证任何窗口尺寸与 DPI 下均零拉伸、零缩水且跨顶栏接缝完全对齐。
+#[allow(clippy::too_many_arguments)]
+fn push_dp_sprite_split(
+    cmds: &mut Vec<UiDrawCommand>,
+    top_bar_cmds: &mut Vec<UiDrawCommand>,
+    left_dp: f32,
+    top_dp: f32,
+    w_dp: f32,
+    h_dp: f32,
+    dp_to_v: (f32, f32),
+    top_bar_h_dp: f32,
+    dp_to_bar: (f32, f32),
+    color: [f32; 4],
+    texture: TextureKey,
+    anim_elapsed_secs: Option<f32>,
+    rotation_rad: f32,
+) {
+    let has_top_bar = top_bar_h_dp > 0.5;
+    if !has_top_bar || top_dp + h_dp > 0.0 {
+        push_styled_image(
+            cmds,
+            [
+                left_dp * dp_to_v.0,
+                top_dp * dp_to_v.1,
+                w_dp * dp_to_v.0,
+                h_dp * dp_to_v.1,
+            ],
+            [0.0, 0.0, 1.0, 1.0],
+            color,
+            texture.clone(),
+            Some(false),
+            anim_elapsed_secs,
+            rotation_rad,
+        );
+    }
+    if has_top_bar && top_dp < 0.0 {
+        push_styled_image(
+            top_bar_cmds,
+            [
+                left_dp * dp_to_bar.0,
+                (top_dp + top_bar_h_dp) * dp_to_bar.1,
+                w_dp * dp_to_bar.0,
+                h_dp * dp_to_bar.1,
+            ],
+            [0.0, 0.0, 1.0, 1.0],
+            color,
+            texture,
+            Some(false),
+            anim_elapsed_secs,
+            rotation_rad,
+        );
+    }
+}
+
+/// 按屏幕逻辑点（dp）坐标、尺寸与高斯半径将纯色剪影二维高斯柔影（`UiDrawCommand::IconGlow`）
+/// 拆分绘制到内容区（`cmds`）与独立顶栏（`top_bar_cmds`），确保跨顶栏接缝与任意 DPI 下半径一致。
+#[allow(clippy::too_many_arguments)]
+fn push_dp_icon_glow_split(
+    cmds: &mut Vec<UiDrawCommand>,
+    top_bar_cmds: &mut Vec<UiDrawCommand>,
+    left_dp: f32,
+    top_dp: f32,
+    w_dp: f32,
+    h_dp: f32,
+    dp_to_v: (f32, f32),
+    top_bar_h_dp: f32,
+    dp_to_bar: (f32, f32),
+    color: [f32; 4],
+    sigma_dp: f32,
+    texture: TextureKey,
+) {
+    if color[3] <= 0.001 || w_dp <= 0.0 || h_dp <= 0.0 {
+        return;
+    }
+    let has_top_bar = top_bar_h_dp > 0.5;
+    let pad_dp = if sigma_dp > 0.01 {
+        (sigma_dp * 3.0).ceil().max(2.0)
+    } else {
+        0.0
+    };
+    if !has_top_bar || top_dp + h_dp + pad_dp > 0.0 {
+        let sigma_v = sigma_dp.max(0.0) * ((dp_to_v.0 + dp_to_v.1) * 0.5);
+        cmds.push(UiDrawCommand::IconGlow {
+            rect: [
+                left_dp * dp_to_v.0,
+                top_dp * dp_to_v.1,
+                w_dp * dp_to_v.0,
+                h_dp * dp_to_v.1,
+            ],
+            color,
+            sigma: sigma_v,
+            texture: texture.clone(),
+        });
+    }
+    if has_top_bar && top_dp - pad_dp < 0.0 {
+        let sigma_bar = sigma_dp.max(0.0) * ((dp_to_bar.0 + dp_to_bar.1) * 0.5);
+        top_bar_cmds.push(UiDrawCommand::IconGlow {
+            rect: [
+                left_dp * dp_to_bar.0,
+                (top_dp + top_bar_h_dp) * dp_to_bar.1,
+                w_dp * dp_to_bar.0,
+                h_dp * dp_to_bar.1,
+            ],
+            color,
+            sigma: sigma_bar,
+            texture,
+        });
+    }
+}
+
+/// 悬停游戏内快捷菜单控件时，为纯 GIF 光标（`gui/mouse_click.gif`）叠加的真二维高斯柔和阴影：
+/// 按 `gui/mouse.png`（`30×30` 源图最近邻缩放至 `37×37 dp`）逐像素拟合的 0 偏移柔雾阴影
+/// （`shaders.wgsl` 7×7 `IconGlow` 核拟合 RMSE = 0.013，直通色 `#150534`、透明度 `0.66`、半径 `2.59 dp`）。
+const QUICK_MENU_CURSOR_GIF_SHADOW_COLOR: [f32; 4] =
+    [21.0 / 255.0, 5.0 / 255.0, 52.0 / 255.0, 0.66];
+const QUICK_MENU_CURSOR_GIF_SHADOW_SIGMA_DP: f32 = 2.59;
+
+/// 判断当前悬停控件是否为游戏内对话框四周的快捷菜单按钮（严格排除菜单空间存档锁/删除等非快捷菜单控件）。
+fn is_in_game_quick_menu_hovered(rt: &PixelUiRuntime) -> bool {
+    if rt.menu_space.active_tab.is_some()
+        || rt.loading.is_some()
+        || rt.overlays.confirm_dialog.is_some()
+    {
+        return false;
+    }
+    matches!(
+        rt.hovered_id.as_deref(),
+        Some(
+            "dlg_show"
+                | "dlg_dontsee"
+                | "dlg_qsave"
+                | "dlg_qload"
+                | "dlg_auto"
+                | "dlg_skip"
+                | "dlg_pause"
+                | "dlg_lock"
+                | "dlg_other"
+                | "dlg_save"
+                | "dlg_load"
+                | "dlg_settings"
+        )
+    )
+}
+
+/// 返回指定光标形态对应的静态拖尾纹理、顺时针旋转角（弧度）与是否居中热点（缩放双箭头）。
+#[inline]
+fn trail_cursor_visual(kind: PixelCursorKind) -> (&'static str, f32, bool) {
     match kind {
         PixelCursorKind::ResizeNS => ("gui/mouse_updown.png", 0.0, true),
         PixelCursorKind::ResizeEW => ("gui/mouse_updown.png", FRAC_PI_2, true),
         PixelCursorKind::ResizeNESW => ("gui/mouse_leftdown2righttop.png", 0.0, true),
         PixelCursorKind::ResizeNWSE => ("gui/mouse_lefttop2rightdown.png", 0.0, true),
-        _ => ("gui/mouse.png", 0.0, false),
+        PixelCursorKind::Default
+        | PixelCursorKind::Click
+        | PixelCursorKind::TooltipOnly
+        | PixelCursorKind::Move => ("gui/mouse.png", 0.0, false),
     }
 }
 
-/// Layer 11：九宫格跟随 Tooltip 与自定义像素鼠标（残影拖尾 + 四向缩放光标 + 单次 `mouse_click.gif`）。
+/// Layer 11：混合模式像素光标拖尾、点击循环 GIF 与九宫格跟随 Tooltip。
+///
+/// - 所有非 `TooltipOnly` 状态在移动时于底层绘制 GPU 光标拖尾（最多 7 帧，寿命 180ms，透明度 `0.5 → 0.0`，
+///   按屏幕逻辑点 `native_cursor_dp × native_cursor_dp` 换算，最近邻采样）；
+/// - `Click`（鼠标在窗内、无 Tooltip）：保持 OS 原生自定义主光标可见（不重复绘 `mouse.png` 防重影），
+///   GPU 仅在主光标右侧紧贴（`gap = 0`，垂直居中）叠加无限循环播放的 `gui/mouse_click.gif`（`49×25 dp`）；
+/// - `TooltipOnly`（鼠标在窗内、有非空 Tooltip）：隐藏系统主光标并清空拖尾，绘制九宫格 `gui/tooltips.png` 气泡，
+///   并以光标点为中心绘制无限循环的 `gui/mouse_click.gif`（`49×25 dp`）；
+/// - 其余状态（`Default` / `Move` / `Resize*`）：主光标由 OS 原生光标零延迟负责，GPU 仅负责淡出拖尾。
 pub(crate) fn draw_tooltip_and_cursor(
     rt: &mut PixelUiRuntime,
     host: &PixelHostInput,
-    top_bar_h: f32,
+    top_bar_height_px: f32,
+    top_bar_virtual_height: f32,
     cmds: &mut Vec<UiDrawCommand>,
     top_bar_cmds: &mut Vec<UiDrawCommand>,
 ) {
-    const CURSOR_SIZE: f32 = 37.0;
-    const CLICK_GIF_W: f32 = 49.0;
-    const CLICK_GIF_H: f32 = 25.0;
-    const TRAIL_LIFETIME: f32 = 0.18;
+    if !rt.cursor_in_window {
+        return;
+    }
 
     let (logical_w, logical_h) = rt.logical_size();
     let pal = rt.palette;
     let [mx, my] = rt.mouse_pos;
+    let dp_to_v = rt.cursor_dp_to_virtual();
+    let top_bar_h_dp = if top_bar_height_px > 0.5 && top_bar_virtual_height > 0.5 {
+        top_bar_height_px / rt.window_scale_factor.max(0.5)
+    } else {
+        0.0
+    };
+    let dp_to_bar = rt.cursor_dp_to_top_bar(top_bar_height_px, top_bar_virtual_height);
+    let ptr_x_dp = mx / dp_to_v.0.max(1e-4);
+    let ptr_y_dp = if my < 0.0 && top_bar_h_dp > 0.5 {
+        my / dp_to_bar.1.max(1e-4)
+    } else {
+        my / dp_to_v.1.max(1e-4)
+    };
+    let cursor_dp = rt.native_cursor_dp();
+
     let cursor_kind = if let Some(edge) = host.window_resize_edge {
         PixelCursorKind::from_resize_edge(edge)
     } else {
         rt.active_cursor
     };
 
-    let is_resize = matches!(
-        cursor_kind,
-        PixelCursorKind::ResizeNS
-            | PixelCursorKind::ResizeEW
-            | PixelCursorKind::ResizeNESW
-            | PixelCursorKind::ResizeNWSE
-    );
-    let tooltip_text = if is_resize {
-        None
-    } else {
-        rt.active_tooltip
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    let show_tooltip = tooltip_text.is_some();
-    let show_click_adornment =
-        !show_tooltip && !is_resize && cursor_kind == PixelCursorKind::Click;
-
-    let (primary_rel, primary_rot, center_hotspot) = resolve_cursor_sprite(cursor_kind);
-    let primary_tex = rt.resolve_tex(primary_rel);
-    let click_gif_tex = rt.resolve_tex("gui/mouse_click.gif");
-
-    // 1. 鼠标残影拖尾（非 Tooltip 时绘制，生命周期 180ms；每条残影按采样时的光标形态/热点/旋转绘制）
-    if !show_tooltip && !rt.overlays.cursor_trail.is_empty() {
-        let trail = rt.overlays.cursor_trail.clone();
-        for sample in &trail {
-            let alpha = (0.5 * (1.0 - sample.age / TRAIL_LIFETIME)).clamp(0.0, 0.5);
-            if alpha <= 0.005 {
+    // 1. 鼠标移动拖尾（位于 Click GIF / Tooltip 下方；TooltipOnly 态不绘制）
+    if cursor_kind != PixelCursorKind::TooltipOnly && !rt.cursor_trail.is_empty() {
+        let samples: Vec<CursorTrailSample> = rt.cursor_trail.iter().copied().collect();
+        let now = rt.clock;
+        for sample in samples {
+            let age = (now - sample.created_at_secs).max(0.0);
+            if age >= CURSOR_TRAIL_LIFETIME_SECS {
                 continue;
             }
-            let (sample_rel, sample_rot, sample_center) = resolve_cursor_sprite(sample.kind);
-            let sample_tex = rt.resolve_tex(sample_rel);
-            let hotspot = if sample_center {
-                CURSOR_SIZE * 0.5
+            let opacity = (CURSOR_TRAIL_MAX_ALPHA * (1.0 - age / CURSOR_TRAIL_LIFETIME_SECS))
+                .clamp(0.0, CURSOR_TRAIL_MAX_ALPHA);
+            if opacity <= 0.001 {
+                continue;
+            }
+            let (asset_rel, rot_rad, is_resize) = trail_cursor_visual(sample.kind);
+            let tex = rt.resolve_tex(asset_rel);
+            let half_dp = if is_resize { cursor_dp * 0.5 } else { 0.0 };
+            push_dp_sprite_split(
+                cmds,
+                top_bar_cmds,
+                sample.x_dp - half_dp,
+                sample.y_dp - half_dp,
+                cursor_dp,
+                cursor_dp,
+                dp_to_v,
+                top_bar_h_dp,
+                dp_to_bar,
+                [1.0, 1.0, 1.0, opacity],
+                tex,
+                None,
+                rot_rad,
+            );
+        }
+    }
+
+    match cursor_kind {
+        PixelCursorKind::TooltipOnly => {
+            let Some(tip) = rt
+                .active_tooltip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return;
+            };
+
+            let tip_font = rt.menu_font_stack();
+            let measured = rt.text.measure_pixel_text_wrapped(
+                &tip,
+                f32::INFINITY,
+                &tip_font,
+                12.0,
+                700,
+                1.0,
+                0.0,
+                rt.pixel_scale,
+                None,
+            );
+            let tip_h = 34.0f32;
+            let tip_w = 88.0f32.max(measured.max_line_width + 24.0);
+            let gap = 8.0f32;
+
+            let gif_left_dp = ptr_x_dp - CLICK_GIF_W_DP * 0.5;
+            let gif_top_dp = ptr_y_dp - CLICK_GIF_H_DP * 0.5;
+            let click_gif_w_v = CLICK_GIF_W_DP * dp_to_v.0;
+            let click_gif_h_v = CLICK_GIF_H_DP * dp_to_v.1;
+            let cursor_left = gif_left_dp * dp_to_v.0;
+            let cursor_top = gif_top_dp * dp_to_v.1;
+
+            let pref_right = cursor_left + click_gif_w_v + gap;
+            let pref_left = cursor_left - gap - tip_w;
+            let tip_x = if pref_right + tip_w <= logical_w {
+                pref_right
+            } else if pref_left >= 0.0 {
+                pref_left
+            } else {
+                pref_right.clamp(0.0, (logical_w - tip_w).max(0.0))
+            };
+            let min_tip_y = if top_bar_virtual_height > 0.5 {
+                -top_bar_virtual_height
             } else {
                 0.0
             };
-            let sy = sample.pos[1] - hotspot;
-            push_styled_image(
+            let tip_y = (cursor_top + (click_gif_h_v - tip_h) * 0.5)
+                .clamp(min_tip_y, (logical_h - tip_h).max(min_tip_y));
+
+            let tip_tex = rt.resolve_tex("gui/tooltips.png");
+            let click_gif_tex = rt.resolve_tex("gui/mouse_click.gif");
+
+            // 九宫格像素 Tooltip（Assets/gui/tooltips.png 88×34, centerSlice = [28, 10, 32, 14]）
+            push_nine_slice_pixel(
                 cmds,
-                [sample.pos[0] - hotspot, sy, CURSOR_SIZE, CURSOR_SIZE],
-                [0.0, 0.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0, alpha],
-                sample_tex.clone(),
-                Some(false),
-                None,
-                sample_rot,
+                [tip_x, tip_y, tip_w, tip_h],
+                tip_tex.clone(),
+                [88.0, 34.0],
+                [28.0, 10.0, 32.0, 14.0],
+                pal.white,
             );
-            if top_bar_h > 0.5 && sy < 0.0 {
-                push_styled_image(
+            push_pixel_text_styled(
+                cmds,
+                &mut rt.text,
+                &tip,
+                [tip_x + 6.0, tip_y, tip_w - 12.0, tip_h],
+                &tip_font,
+                12.0,
+                700,
+                1.0,
+                0.0,
+                "center",
+                pal.neon_magenta_top,
+                &[],
+                true,
+                true,
+                rt.pixel_scale,
+                None,
+            );
+            if top_bar_virtual_height > 0.5 && tip_y < 0.0 {
+                let bar_tip_y = tip_y + top_bar_virtual_height;
+                push_nine_slice_pixel(
                     top_bar_cmds,
-                    [
-                        sample.pos[0] - hotspot,
-                        sy + top_bar_h,
-                        CURSOR_SIZE,
-                        CURSOR_SIZE,
-                    ],
-                    [0.0, 0.0, 1.0, 1.0],
-                    [1.0, 1.0, 1.0, alpha],
-                    sample_tex,
-                    Some(false),
+                    [tip_x, bar_tip_y, tip_w, tip_h],
+                    tip_tex,
+                    [88.0, 34.0],
+                    [28.0, 10.0, 32.0, 14.0],
+                    pal.white,
+                );
+                push_pixel_text_styled(
+                    top_bar_cmds,
+                    &mut rt.text,
+                    &tip,
+                    [tip_x + 6.0, bar_tip_y, tip_w - 12.0, tip_h],
+                    &tip_font,
+                    12.0,
+                    700,
+                    1.0,
+                    0.0,
+                    "center",
+                    pal.neon_magenta_top,
+                    &[],
+                    true,
+                    true,
+                    rt.pixel_scale,
                     None,
-                    sample_rot,
                 );
             }
-        }
-    }
 
-    // 2. 九宫格像素 Tooltip（Assets/gui/tooltips.png 88×34, centerSlice = [28, 10, 32, 14]）
-    if let Some(tip) = tooltip_text {
-        let tip_font = rt.menu_font_stack();
-        let measured = rt.text.measure_pixel_text_wrapped(
-            &tip,
-            f32::INFINITY,
-            &tip_font,
-            12.0,
-            700,
-            1.0,
-            0.0,
-            rt.pixel_scale,
-            None,
-        );
-        let tip_h = 34.0f32;
-        let tip_w = 88.0f32.max(measured.max_line_width + 24.0);
-        let gap = 8.0f32;
+            // 仅悬停游戏内快捷菜单控件时，先于主 GIF 下方绘制与 `gui/mouse.png` 一致的 0 偏移真二维高斯柔和阴影
+            // （`IconGlow` 直接采样当前全局无限循环 GIF 动画帧，按 dp 跨顶栏拆分）
+            if is_in_game_quick_menu_hovered(rt) {
+                push_dp_icon_glow_split(
+                    cmds,
+                    top_bar_cmds,
+                    gif_left_dp,
+                    gif_top_dp,
+                    CLICK_GIF_W_DP,
+                    CLICK_GIF_H_DP,
+                    dp_to_v,
+                    top_bar_h_dp,
+                    dp_to_bar,
+                    QUICK_MENU_CURSOR_GIF_SHADOW_COLOR,
+                    QUICK_MENU_CURSOR_GIF_SHADOW_SIGMA_DP,
+                    click_gif_tex.clone(),
+                );
+            }
 
-        let cursor_left = mx - CLICK_GIF_W * 0.5;
-        let cursor_top = my - CLICK_GIF_H * 0.5;
-
-        let pref_right = cursor_left + CLICK_GIF_W + gap;
-        let pref_left = cursor_left - gap - tip_w;
-        let tip_x = if pref_right + tip_w <= logical_w {
-            pref_right
-        } else if pref_left >= 0.0 {
-            pref_left
-        } else {
-            pref_right.clamp(0.0, (logical_w - tip_w).max(0.0))
-        };
-        let tip_y = (cursor_top + (CLICK_GIF_H - tip_h) * 0.5)
-            .clamp(0.0, (logical_h - tip_h).max(0.0));
-
-        let tip_tex = rt.resolve_tex("gui/tooltips.png");
-        push_nine_slice_pixel(
-            cmds,
-            [tip_x, tip_y, tip_w, tip_h],
-            tip_tex,
-            [88.0, 34.0],
-            [28.0, 10.0, 32.0, 14.0],
-            pal.white,
-        );
-        push_pixel_text_styled(
-            cmds,
-            &mut rt.text,
-            &tip,
-            [tip_x + 6.0, tip_y, tip_w - 12.0, tip_h],
-            &tip_font,
-            12.0,
-            700,
-            1.0,
-            0.0,
-            "center",
-            pal.neon_magenta_top,
-            &[],
-            true,
-            true,
-            rt.pixel_scale,
-            None,
-        );
-
-        push_styled_image(
-            cmds,
-            [cursor_left, cursor_top, CLICK_GIF_W, CLICK_GIF_H],
-            [0.0, 0.0, 1.0, 1.0],
-            pal.white,
-            click_gif_tex,
-            Some(false),
-            Some(rt.overlays.cursor_click_gif_elapsed),
-            0.0,
-        );
-        return;
-    }
-
-    // 3. 主像素光标 + 可点击/点击态右侧单次 `mouse_click.gif`
-    let hotspot = if center_hotspot {
-        CURSOR_SIZE * 0.5
-    } else {
-        0.0
-    };
-    let cursor_left = mx - hotspot;
-    let cursor_top = my - hotspot;
-
-    push_styled_image(
-        cmds,
-        [cursor_left, cursor_top, CURSOR_SIZE, CURSOR_SIZE],
-        [0.0, 0.0, 1.0, 1.0],
-        pal.white,
-        primary_tex.clone(),
-        Some(false),
-        None,
-        primary_rot,
-    );
-    if top_bar_h > 0.5 && cursor_top < 0.0 {
-        push_styled_image(
-            top_bar_cmds,
-            [cursor_left, cursor_top + top_bar_h, CURSOR_SIZE, CURSOR_SIZE],
-            [0.0, 0.0, 1.0, 1.0],
-            pal.white,
-            primary_tex,
-            Some(false),
-            None,
-            primary_rot,
-        );
-    }
-
-    if show_click_adornment {
-        let gif_x = cursor_left + CURSOR_SIZE;
-        let gif_y = cursor_top + (CURSOR_SIZE - CLICK_GIF_H) * 0.5;
-        push_styled_image(
-            cmds,
-            [gif_x, gif_y, CLICK_GIF_W, CLICK_GIF_H],
-            [0.0, 0.0, 1.0, 1.0],
-            pal.white,
-            click_gif_tex.clone(),
-            Some(false),
-            Some(rt.overlays.cursor_click_gif_elapsed),
-            0.0,
-        );
-        if top_bar_h > 0.5 && gif_y < 0.0 {
-            push_styled_image(
+            // Tooltip 态居中绘制无限循环 `gui/mouse_click.gif`（按 dp 精确换算，跨顶栏自动拆分）
+            push_dp_sprite_split(
+                cmds,
                 top_bar_cmds,
-                [gif_x, gif_y + top_bar_h, CLICK_GIF_W, CLICK_GIF_H],
-                [0.0, 0.0, 1.0, 1.0],
+                gif_left_dp,
+                gif_top_dp,
+                CLICK_GIF_W_DP,
+                CLICK_GIF_H_DP,
+                dp_to_v,
+                top_bar_h_dp,
+                dp_to_bar,
                 pal.white,
                 click_gif_tex,
-                Some(false),
-                Some(rt.overlays.cursor_click_gif_elapsed),
+                None,
                 0.0,
             );
         }
+        PixelCursorKind::Click => {
+            // 保留 OS 原生自定义主光标可见（不再 GPU 重复绘 mouse.png 避免重影），
+            // 仅在主光标右侧紧贴（gap = 0，垂直居中）叠加无限循环 `gui/mouse_click.gif`（49×25 dp）
+            let click_gif_tex = rt.resolve_tex("gui/mouse_click.gif");
+            let gif_left_dp = ptr_x_dp + cursor_dp;
+            let gif_top_dp = ptr_y_dp + (cursor_dp - CLICK_GIF_H_DP) * 0.5;
+            push_dp_sprite_split(
+                cmds,
+                top_bar_cmds,
+                gif_left_dp,
+                gif_top_dp,
+                CLICK_GIF_W_DP,
+                CLICK_GIF_H_DP,
+                dp_to_v,
+                top_bar_h_dp,
+                dp_to_bar,
+                pal.white,
+                click_gif_tex,
+                None,
+                0.0,
+            );
+        }
+        PixelCursorKind::Default
+        | PixelCursorKind::Move
+        | PixelCursorKind::ResizeNS
+        | PixelCursorKind::ResizeEW
+        | PixelCursorKind::ResizeNESW
+        | PixelCursorKind::ResizeNWSE => {}
     }
 }
 
@@ -2677,9 +3086,9 @@ pub(crate) fn handle_overlay_action(
             rt.push_host_action(PixelHostAction::MinimizeWindow);
             true
         }
-        HitAction::TopBarToggleFullscreen => {
+        HitAction::TopBarToggleMaximize => {
             rt.push_sound(sfx::ADJUST);
-            rt.push_host_action(PixelHostAction::ToggleFullscreen);
+            rt.push_host_action(PixelHostAction::ToggleMaximizeWindow);
             true
         }
         HitAction::TopBarClose => {
@@ -2692,7 +3101,11 @@ pub(crate) fn handle_overlay_action(
             if let Some(dialog) = rt.overlays.confirm_dialog.take() {
                 match dialog.target {
                     ConfirmTarget::QuitGame => rt.start_loading(LoadingKind::Quit),
-                    ConfirmTarget::ReturnToMainMenu => rt.push_vm_cmd(UiCommand::ReturnToTitle),
+                    ConfirmTarget::ReturnToMainMenu => {
+                        rt.menu_space.active_tab = None;
+                        rt.menu_space.standalone_log = false;
+                        rt.push_vm_cmd(UiCommand::ReturnToTitle);
+                    }
                     ConfirmTarget::OverwriteSaveSlot(slot_id) => {
                         rt.push_vm_cmd(UiCommand::SaveSlot(slot_id));
                     }
@@ -3033,7 +3446,7 @@ mod tests {
                 ..
             } if p.contains("gui/windows/fullscreen.png")
         )));
-        // 最大化窗口态显示还原图标 windows.png
+        // 最大化窗口态显示还原图标 windows.png，且点击中间按钮发射 ToggleMaximizeWindow 还原窗口
         let host_max = PixelHostInput {
             is_fullscreen: false,
             is_maximized: true,
@@ -3047,6 +3460,30 @@ mod tests {
                 ..
             } if p.contains("gui/windows/windows.png")
         )));
+        let max_btn_max_state = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "topbar_maximize" && r.action == HitAction::TopBarToggleMaximize)
+            .expect("最大化态应注册 topbar_maximize 热区")
+            .rect;
+        rt.pending_host_actions.clear();
+        rt.handle_pointer_down(
+            [
+                max_btn_max_state[0] + max_btn_max_state[2] * 0.5,
+                max_btn_max_state[1] + max_btn_max_state[3] * 0.5,
+            ],
+            false,
+            &state,
+        );
+        assert_eq!(
+            rt.pending_host_actions,
+            vec![PixelHostAction::ToggleMaximizeWindow]
+        );
+        assert!(
+            !rt.pending_host_actions
+                .contains(&PixelHostAction::ToggleFullscreen)
+        );
+
         // 恢复普通窗口帧供下方热区检查
         let _ = rt.build_frame(&state, &host);
         assert!(rt.hit_regions.iter().any(|r| r.action == HitAction::TopBarDrag));
@@ -3054,9 +3491,33 @@ mod tests {
         assert!(
             rt.hit_regions
                 .iter()
-                .any(|r| r.action == HitAction::TopBarToggleFullscreen)
+                .any(|r| r.id == "topbar_maximize" && r.action == HitAction::TopBarToggleMaximize)
         );
         assert!(rt.hit_regions.iter().any(|r| r.action == HitAction::TopBarClose));
+
+        let max_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.action == HitAction::TopBarToggleMaximize)
+            .unwrap()
+            .rect;
+        rt.pending_host_actions.clear();
+        rt.handle_pointer_down(
+            [
+                max_rect[0] + max_rect[2] * 0.5,
+                max_rect[1] + max_rect[3] * 0.5,
+            ],
+            false,
+            &state,
+        );
+        assert_eq!(
+            rt.pending_host_actions,
+            vec![PixelHostAction::ToggleMaximizeWindow]
+        );
+        assert!(
+            !rt.pending_host_actions
+                .contains(&PixelHostAction::ToggleFullscreen)
+        );
 
         let close_rect = rt
             .hit_regions
@@ -3276,16 +3737,212 @@ mod tests {
             .filter(|r| matches!(r.action, HitAction::ExprEditorSelect(_)))
             .count();
         assert_eq!(expr_cells, 4);
-        assert!(out.commands.iter().any(|c| matches!(
+        // 混合光标模式：四向缩放边缘时保持原生 OS 光标（cursor_visible == true）且零 GPU 光标自绘
+        assert!(out.cursor_visible);
+        assert!(rt.current_cursor_visible(host.window_resize_edge));
+        assert_eq!(out.active_cursor, PixelCursorKind::ResizeEW);
+        let find_cursor_quad = |cmds: &[UiDrawCommand], needle: &str| {
+            cmds.iter().find_map(|c| match c {
+                UiDrawCommand::StyledQuad {
+                    rect,
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    anim_elapsed_secs,
+                    ..
+                } if p.contains(needle) => Some((*rect, *anim_elapsed_secs)),
+                _ => None,
+            })
+        };
+        let has_gpu_cursor_sprite = |cmds: &[UiDrawCommand]| {
+            cmds.iter().any(|c| match c {
+                UiDrawCommand::StyledQuad {
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    ..
+                }
+                | UiDrawCommand::Quad {
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    ..
+                }
+                | UiDrawCommand::RotatedQuad {
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    ..
+                } => {
+                    p.contains("mouse.png")
+                        || p.contains("mouse_updown.png")
+                        || p.contains("mouse_left")
+                        || p.contains("mouse_click.gif")
+                }
+                _ => false,
+            })
+        };
+        assert!(!has_gpu_cursor_sprite(&out.commands));
+        assert!(!has_gpu_cursor_sprite(&out.top_bar_commands));
+
+        // 2. 验证 4 向缩放边缘、Default / Move / Click / TooltipOnly 混合光标状态与 GPU 绘制指令
+        let mut edge_host = host.clone();
+        for (edge, expected) in [
+            (ResizeEdge::North, PixelCursorKind::ResizeNS),
+            (ResizeEdge::South, PixelCursorKind::ResizeNS),
+            (ResizeEdge::West, PixelCursorKind::ResizeEW),
+            (ResizeEdge::NorthEast, PixelCursorKind::ResizeNESW),
+            (ResizeEdge::SouthWest, PixelCursorKind::ResizeNESW),
+            (ResizeEdge::NorthWest, PixelCursorKind::ResizeNWSE),
+            (ResizeEdge::SouthEast, PixelCursorKind::ResizeNWSE),
+        ] {
+            edge_host.window_resize_edge = Some(edge);
+            let o = rt.build_frame(&state, &edge_host);
+            assert!(o.cursor_visible);
+            assert!(rt.current_cursor_visible(Some(edge)));
+            assert_eq!(o.active_cursor, expected);
+            assert!(!has_gpu_cursor_sprite(&o.commands));
+            assert!(!has_gpu_cursor_sprite(&o.top_bar_commands));
+        }
+
+        // 无缩放边缘且鼠标在空白处 -> Default（cursor_visible == true 且零 GPU 光标指令）
+        edge_host.window_resize_edge = None;
+        rt.handle_pointer_move([50.0, 50.0], &state);
+        assert!(rt.current_cursor_visible(None));
+        let out_default = rt.build_frame(&state, &edge_host);
+        assert!(out_default.cursor_visible);
+        assert_eq!(out_default.active_cursor, PixelCursorKind::Default);
+        assert!(!has_gpu_cursor_sprite(&out_default.commands));
+        assert!(!has_gpu_cursor_sprite(&out_default.top_bar_commands));
+
+        // 悬停在表情编辑器可选格子（Click）-> 保留系统自定义光标（cursor_visible == true），
+        // GPU 不再重复绘主箭头 mouse.png，仅在右侧紧贴绘制 49×25 dp 无限循环 mouse_click.gif
+        let cell_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.action, HitAction::ExprEditorSelect(_)))
+            .expect("expr editor cell")
+            .rect;
+        let click_pos = [
+            cell_rect[0] + cell_rect[2] * 0.5,
+            cell_rect[1] + cell_rect[3] * 0.5,
+        ];
+        rt.clear_cursor_trail();
+        rt.handle_pointer_move(click_pos, &state);
+        assert!(rt.current_cursor_visible(None));
+        let out_click_1 = rt.build_frame(&state, &edge_host);
+        assert!(out_click_1.cursor_visible);
+        assert_eq!(out_click_1.active_cursor, PixelCursorKind::Click);
+        assert!(out_click_1.needs_redraw);
+        // Click 态不于当前光标位置重复绘制主箭头 mouse.png（拖尾位于旧位置 [50, 50]）
+        assert!(
+            !out_click_1.commands.iter().any(|c| matches!(
+                c,
+                UiDrawCommand::StyledQuad {
+                    rect,
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    ..
+                } if p.contains("mouse.png")
+                    && (rect[0] - click_pos[0]).abs() < 1e-2
+                    && (rect[1] - click_pos[1]).abs() < 1e-2
+            )),
+            "Click 态不得在当前光标位置重复绘制主指针 mouse.png"
+        );
+        let (gif_rect_1, gif_t1) = find_cursor_quad(&out_click_1.commands, "mouse_click.gif")
+            .expect("Click 应绘制 gui/mouse_click.gif");
+        assert!((gif_rect_1[0] - (click_pos[0] + 37.0)).abs() < 1e-3);
+        assert!((gif_rect_1[1] - (click_pos[1] + (37.0 - 25.0) * 0.5)).abs() < 1e-3);
+        assert!((gif_rect_1[2] - 49.0).abs() < 1e-3);
+        assert!((gif_rect_1[3] - 25.0).abs() < 1e-3);
+        assert_eq!(gif_t1, None, "mouse_click.gif 应传 None 走全局无限循环播放");
+
+        // 持续悬停下一帧：`mouse_click.gif` 维持 None 无限循环不卡末帧
+        let out_click_2 = rt.build_frame(&state, &edge_host);
+        let (_, gif_t2) = find_cursor_quad(&out_click_2.commands, "mouse_click.gif")
+            .expect("Click 第二帧应继续绘制 gui/mouse_click.gif");
+        assert_eq!(gif_t2, None);
+
+        // 悬停在顶部无边框栏按钮（y < 0）：同步输出到 top_bar_commands 避免在顶栏上消失
+        let topbar_close_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.action == HitAction::TopBarClose)
+            .expect("topbar close button")
+            .rect;
+        rt.clear_cursor_trail();
+        rt.handle_pointer_move(
+            [
+                topbar_close_rect[0] + topbar_close_rect[2] * 0.5,
+                topbar_close_rect[1] + topbar_close_rect[3] * 0.5,
+            ],
+            &state,
+        );
+        let out_topbar_click = rt.build_frame(&state, &edge_host);
+        assert!(out_topbar_click.cursor_visible);
+        assert_eq!(out_topbar_click.active_cursor, PixelCursorKind::Click);
+        let (_, topbar_gif_t) = find_cursor_quad(&out_topbar_click.top_bar_commands, "mouse_click.gif")
+            .expect("顶栏 Click 按钮应于 top_bar_commands 绘制 mouse_click.gif");
+        assert_eq!(topbar_gif_t, None);
+
+        // 鼠标移出窗口时立即恢复系统光标可见并清空拖尾与计时
+        rt.set_cursor_in_window(false);
+        assert!(rt.current_cursor_visible(None));
+        let out_outside = rt.build_frame(&state, &edge_host);
+        assert!(out_outside.cursor_visible);
+        assert_eq!(rt.overlays.cursor_click_gif_elapsed, 0.0);
+        assert!(rt.cursor_trail.is_empty());
+        assert!(!has_gpu_cursor_sprite(&out_outside.commands));
+        assert!(!has_gpu_cursor_sprite(&out_outside.top_bar_commands));
+        rt.set_cursor_in_window(true);
+
+        // 打开窗口态菜单空间并悬停标题栏拖拽区 -> Move（原生光标可见、无 mouse_click.gif、GIF 计时清零）
+        rt.overlays.expr_editor_open = false;
+        rt.menu_space.active_tab = Some(crate::pixel_ui::MenuSpaceTab::Settings);
+        state.screen = saki_vm::ActiveScreen::Settings;
+        let _ = rt.build_frame(&state, &edge_host);
+        if let Some(drag_region) = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.cursor == PixelCursorKind::Move)
+        {
+            let dr = drag_region.rect;
+            rt.handle_pointer_move([dr[0] + dr[2] * 0.5, dr[1] + dr[3] * 0.5], &state);
+            assert!(rt.current_cursor_visible(None));
+            let out_move = rt.build_frame(&state, &edge_host);
+            assert!(out_move.cursor_visible);
+            assert_eq!(out_move.active_cursor, PixelCursorKind::Move);
+            assert_eq!(rt.overlays.cursor_click_gif_elapsed, 0.0);
+            assert!(find_cursor_quad(&out_move.commands, "mouse_click.gif").is_none());
+        }
+
+        // 切回对话界面，验证带 Tooltip 控件触发 TooltipOnly：隐藏系统光标、清空拖尾，绘制九宫格 tooltips.png + 循环 mouse_click.gif
+        rt.menu_space.active_tab = None;
+        state.screen = saki_vm::ActiveScreen::Dialogue;
+        let _ = rt.build_frame(&state, &edge_host);
+        let tip_region = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.tooltip.as_deref().is_some_and(|t| !t.trim().is_empty()))
+            .cloned()
+            .expect("dialogue control with tooltip");
+        rt.handle_pointer_move(
+            [
+                tip_region.rect[0] + tip_region.rect[2] * 0.5,
+                tip_region.rect[1] + tip_region.rect[3] * 0.5,
+            ],
+            &state,
+        );
+        assert!(!rt.current_cursor_visible(None));
+        let out_tip = rt.build_frame(&state, &edge_host);
+        assert!(!out_tip.cursor_visible);
+        assert_eq!(out_tip.active_cursor, PixelCursorKind::TooltipOnly);
+        assert!(rt.cursor_trail.is_empty());
+        assert!(find_cursor_quad(&out_tip.commands, "mouse.png").is_none());
+        let (_, tip_gif_t) = find_cursor_quad(&out_tip.commands, "mouse_click.gif")
+            .expect("TooltipOnly 应绘制居中 gui/mouse_click.gif");
+        assert_eq!(tip_gif_t, None);
+        assert!(out_tip.commands.iter().any(|c| matches!(
             c,
             UiDrawCommand::StyledQuad {
-                texture: Some(TextureKey::Asset(p)),
-                rotation_rad,
+                texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
                 ..
-            } if p.contains("mouse_updown.png") && (*rotation_rad - FRAC_PI_2).abs() < 0.01
+            } if p.contains("tooltips.png")
         )));
 
-        // 点击 `neutral_then_shy` 发出 WritePlayerExpressionTag 并预览 split_preview[1] ("shy")
+        // 恢复表情编辑器并点击 `neutral_then_shy` 发出 WritePlayerExpressionTag 并预览 split_preview[1] ("shy")
+        rt.overlays.expr_editor_open = true;
         let handled = handle_overlay_action(
             &mut rt,
             &state,
@@ -3302,6 +3959,326 @@ mod tests {
                     tag: "neutral_then_shy".into(),
                 })
         );
+    }
+
+    #[test]
+    fn quick_menu_tooltip_cursor_gif_draws_dark_offset_shadow_only_for_quick_menu() {
+        let mut rt = test_runtime();
+        let mut state = UiState::default();
+        state.in_game = true;
+        state.screen = ActiveScreen::Dialogue;
+        state.dialogue.visible = true;
+        state.dialogue.text = "测试对白".into();
+        state.dialogue.full_text = "测试对白".into();
+        state.choices = vec![saki_vm::ChoiceItem {
+            index: 0,
+            caption: "选项A".into(),
+        }];
+
+        let host = PixelHostInput {
+            dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        let _ = rt.build_frame(&state, &host);
+
+        let collect_click_gif_quads =
+            |cmds: &[UiDrawCommand]| -> Vec<(usize, [f32; 4], [f32; 4], Option<f32>)> {
+                cmds.iter()
+                    .enumerate()
+                    .filter_map(|(idx, c)| match c {
+                        UiDrawCommand::StyledQuad {
+                            rect,
+                            color,
+                            texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                            anim_elapsed_secs,
+                            ..
+                        } if p.contains("mouse_click.gif") => {
+                            Some((idx, *rect, *color, *anim_elapsed_secs))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+        let collect_click_gif_glows =
+            |cmds: &[UiDrawCommand]| -> Vec<(usize, [f32; 4], [f32; 4], f32)> {
+                cmds.iter()
+                    .enumerate()
+                    .filter_map(|(idx, c)| match c {
+                        UiDrawCommand::IconGlow {
+                            rect,
+                            color,
+                            sigma,
+                            texture: TextureKey::Asset(p) | TextureKey::FilePath(p),
+                        } if p.contains("mouse_click.gif") => Some((idx, *rect, *color, *sigma)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+        // 1. 悬停游戏内快捷菜单按钮（如 dlg_qsave）-> TooltipOnly：
+        //    在主白色 gui/mouse_click.gif 之前应先绘制 1 层与 gui/mouse.png 一致的 0 偏移真二维高斯柔影（IconGlow）
+        let qsave_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "dlg_qsave")
+            .expect("应注册游戏内快捷菜单 dlg_qsave 热区")
+            .rect;
+        rt.handle_pointer_move(
+            [
+                qsave_rect[0] + qsave_rect[2] * 0.5,
+                qsave_rect[1] + qsave_rect[3] * 0.5,
+            ],
+            &state,
+        );
+        let out_quick = rt.build_frame(&state, &host);
+        assert_eq!(out_quick.active_cursor, PixelCursorKind::TooltipOnly);
+        let quick_gifs = collect_click_gif_quads(&out_quick.commands);
+        let quick_glows = collect_click_gif_glows(&out_quick.commands);
+        assert_eq!(
+            quick_gifs.len(),
+            1,
+            "悬停游戏内快捷菜单应只输出 1 个主白色 mouse_click.gif Quad，实际={quick_gifs:?}"
+        );
+        assert_eq!(
+            quick_glows.len(),
+            1,
+            "悬停游戏内快捷菜单应输出 1 层 IconGlow 二维高斯柔影，实际={quick_glows:?}"
+        );
+        let (main_idx, main_rect, main_col, main_anim) = quick_gifs[0];
+        let (glow_idx, glow_rect, glow_col, glow_sigma) = quick_glows[0];
+        assert!(
+            glow_idx < main_idx,
+            "高斯阴影 IconGlow 必须位于主白色 mouse_click.gif 之前"
+        );
+        assert_eq!(main_col, rt.palette.white, "主 mouse_click.gif 应为白色主体");
+        assert_eq!(main_anim, None);
+        assert_eq!(
+            glow_col, QUICK_MENU_CURSOR_GIF_SHADOW_COLOR,
+            "阴影色应严格对齐 gui/mouse.png 拟合的柔和深紫色 #150534@0.66，实际={glow_col:?}"
+        );
+        let dp_to_v = rt.cursor_dp_to_virtual();
+        let expected_sigma =
+            QUICK_MENU_CURSOR_GIF_SHADOW_SIGMA_DP * ((dp_to_v.0 + dp_to_v.1) * 0.5);
+        assert!(
+            (glow_sigma - expected_sigma).abs() < 1e-3,
+            "高斯阴影 sigma 应按 dp 精确换算为 {expected_sigma}，实际={glow_sigma}"
+        );
+        for i in 0..4 {
+            assert!(
+                (glow_rect[i] - main_rect[i]).abs() < 1e-3,
+                "0 偏移对称高斯阴影矩形应与主 GIF 完全重合，glow={glow_rect:?}, main={main_rect:?}"
+            );
+        }
+
+        // 2. 悬停普通 Click 按钮（如游戏内分支选项 branch_choice_0）-> 不应额外输出高斯阴影
+        let choice_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "branch_choice_0")
+            .expect("应注册 branch_choice_0 热区")
+            .rect;
+        rt.handle_pointer_move(
+            [
+                choice_rect[0] + choice_rect[2] * 0.5,
+                choice_rect[1] + choice_rect[3] * 0.5,
+            ],
+            &state,
+        );
+        let out_click = rt.build_frame(&state, &host);
+        assert_eq!(out_click.active_cursor, PixelCursorKind::Click);
+        let click_gifs = collect_click_gif_quads(&out_click.commands);
+        let click_glows = collect_click_gif_glows(&out_click.commands);
+        assert_eq!(
+            click_gifs.len(),
+            1,
+            "普通 Click 悬停应仅输出 1 个主 mouse_click.gif"
+        );
+        assert!(
+            click_glows.is_empty(),
+            "普通 Click 悬停不应额外输出快捷菜单高斯阴影，实际={click_glows:?}"
+        );
+        assert_eq!(click_gifs[0].2, rt.palette.white);
+
+        // 3. 打开菜单空间（存档页）并悬停非快捷菜单的带 Tooltip 控件（如存档槽锁按钮）->
+        //    即使处于 TooltipOnly，也绝不应额外输出快捷菜单阴影
+        state.screen = ActiveScreen::Save;
+        rt.menu_space.active_tab = Some(crate::pixel_ui::MenuSpaceTab::Save);
+        state.save_slots = vec![saki_vm::SaveSlotInfo {
+            slot_id: "1".into(),
+            page: 1,
+            index_in_page: 0,
+            exists: true,
+            save_name: "存档1".into(),
+            excerpt: "测试存档".into(),
+            timestamp: "2026-01-01 12:00".into(),
+            thumbnail_path: None,
+            thumbnail_png: None,
+            is_legacy: false,
+            is_locked: false,
+        }];
+        let _ = rt.build_frame(&state, &host);
+        // 先悬停到存档卡片上触发 in_card_group，使锁定/删除两个非快捷菜单 Tooltip 按钮出现
+        let slot_card_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.action, HitAction::SaveSlotClick { .. }))
+            .expect("存档菜单应注册 SaveSlotClick 卡片热区")
+            .rect;
+        rt.handle_pointer_move(
+            [
+                slot_card_rect[0] + slot_card_rect[2] * 0.5,
+                slot_card_rect[1] + slot_card_rect[3] * 0.5,
+            ],
+            &state,
+        );
+        let _ = rt.build_frame(&state, &host);
+        let _ = rt.build_frame(&state, &host);
+        let slot_tip_region = rt
+            .hit_regions
+            .iter()
+            .find(|r| {
+                r.tooltip.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    && !r.id.starts_with("dlg_")
+            })
+            .cloned()
+            .expect("存档菜单应注册非快捷菜单的带 Tooltip 控件（锁/删除）");
+        rt.handle_pointer_move(
+            [
+                slot_tip_region.rect[0] + slot_tip_region.rect[2] * 0.5,
+                slot_tip_region.rect[1] + slot_tip_region.rect[3] * 0.5,
+            ],
+            &state,
+        );
+        let out_menu_tip = rt.build_frame(&state, &host);
+        assert_eq!(out_menu_tip.active_cursor, PixelCursorKind::TooltipOnly);
+        let menu_tip_gifs = collect_click_gif_quads(&out_menu_tip.commands);
+        let menu_tip_glows = collect_click_gif_glows(&out_menu_tip.commands);
+        assert_eq!(
+            menu_tip_gifs.len(),
+            1,
+            "非快捷菜单的 TooltipOnly 控件应仅输出 1 个主 mouse_click.gif，实际={menu_tip_gifs:?}"
+        );
+        assert!(
+            menu_tip_glows.is_empty(),
+            "非快捷菜单的 TooltipOnly 控件不应额外绘制快捷菜单高斯阴影，实际={menu_tip_glows:?}"
+        );
+        assert_eq!(menu_tip_gifs[0].2, rt.palette.white);
+    }
+
+    #[test]
+    fn branch_choice_hover_keeps_and_recolors_glow_shadow() {
+        let mut rt = test_runtime();
+        let mut state = UiState::default();
+        state.in_game = true;
+        state.screen = ActiveScreen::Dialogue;
+        state.dialogue.visible = true;
+        state.choices = vec![
+            saki_vm::ChoiceItem {
+                index: 0,
+                caption: "选项一".into(),
+            },
+            saki_vm::ChoiceItem {
+                index: 1,
+                caption: "选项二".into(),
+            },
+        ];
+
+        let host = PixelHostInput {
+            dt: 0.2,
+            ..Default::default()
+        };
+
+        let collect_choice_glows = |cmds: &[UiDrawCommand]| -> Vec<([f32; 4], [f32; 4], f32)> {
+            cmds.iter()
+                .filter_map(|c| match c {
+                    UiDrawCommand::IconGlow {
+                        rect,
+                        color,
+                        sigma,
+                        texture: TextureKey::Asset(p) | TextureKey::FilePath(p),
+                    } if p.contains("branch_button") => Some((*rect, *color, *sigma)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. 默认态（未悬停）：每个选项均绘制 2 层 IconGlow（共 4 层），颜色为 choice_glow_default (#FFE639D7)
+        rt.handle_pointer_move([10.0, 10.0], &state);
+        let out_default = rt.build_frame(&state, &host);
+        let default_glows = collect_choice_glows(&out_default.commands);
+        assert_eq!(
+            default_glows.len(),
+            4,
+            "2 个选项默认态应各输出 2 层 IconGlow 阴影"
+        );
+        let def_rgb = rt.palette.choice_glow_default;
+        let hov_rgb = rt.palette.menu_glow_hover;
+        for &(_, col, sig) in &default_glows[..2] {
+            assert!((col[0] - def_rgb[0]).abs() < 1e-3);
+            assert!((col[1] - def_rgb[1]).abs() < 1e-3);
+            assert!((col[2] - def_rgb[2]).abs() < 1e-3);
+            assert!(col[3] > 0.15, "默认态阴影透明度应清晰可见，实际={}", col[3]);
+            assert!(sig > 0.5);
+        }
+        let default_outer_sigma = default_glows[0].2;
+        let default_inner_sigma = default_glows[1].2;
+
+        // 2. 悬停第 1 个选项并推进 200ms 完成 120ms 悬停插值（ht = 1.0）：
+        //    阴影必须保留（仍是 2 层 IconGlow），颜色变为 menu_glow_hover (#FFEAD5EA)，
+        //    sigma 按原版 _hoverStrokeScale (1.3×) 扩张且不透明度保持清晰可见（绝不消失）
+        let choice0_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "branch_choice_0")
+            .expect("应注册 branch_choice_0 热区")
+            .rect;
+        rt.handle_pointer_move(
+            [
+                choice0_rect[0] + choice0_rect[2] * 0.5,
+                choice0_rect[1] + choice0_rect[3] * 0.5,
+            ],
+            &state,
+        );
+        let _ = rt.build_frame(&state, &host);
+        // 单帧 dt 钳位上限 0.1s，需推进 2 帧完成 120ms 悬停插值使 ht 达到 1.0
+        let _ = rt.build_frame(&state, &host);
+        let out_hover = rt.build_frame(&state, &host);
+        let hover_glows = collect_choice_glows(&out_hover.commands);
+        assert_eq!(
+            hover_glows.len(),
+            4,
+            "悬停选项时阴影不得消失，2 个选项仍应输出 4 层 IconGlow"
+        );
+
+        // 第 1 个选项（前 2 层：outer、inner）已完全变色为 hover 色 (#FFEAD5EA) 且清晰可见
+        let (hov_outer_col, hov_outer_sig) = (hover_glows[0].1, hover_glows[0].2);
+        let (hov_inner_col, hov_inner_sig) = (hover_glows[1].1, hover_glows[1].2);
+        for col in [hov_outer_col, hov_inner_col] {
+            assert!(
+                (col[0] - hov_rgb[0]).abs() < 1e-3
+                    && (col[1] - hov_rgb[1]).abs() < 1e-3
+                    && (col[2] - hov_rgb[2]).abs() < 1e-3,
+                "悬停态阴影 RGB 应变为原版悬停色 #FFEAD5EA ({hov_rgb:?})，实际={col:?}"
+            );
+        }
+        assert!(
+            hov_inner_col[3] >= 0.7 && hov_outer_col[3] >= 0.4,
+            "悬停态浅色阴影不透明度应清晰可见，实际 inner={}, outer={}",
+            hov_inner_col[3],
+            hov_outer_col[3]
+        );
+        assert!(
+            (hov_outer_sig / default_outer_sigma - 1.3).abs() < 1e-2
+                && (hov_inner_sig / default_inner_sigma - 1.3).abs() < 1e-2,
+            "悬停态阴影 sigma 应按原版 _hoverStrokeScale=1.3 扩张，默认=({default_outer_sigma}, {default_inner_sigma})，悬停=({hov_outer_sig}, {hov_inner_sig})"
+        );
+
+        // 第 2 个选项（后 2 层）保持默认色 #FFE639D7
+        for &(_, col, _) in &hover_glows[2..4] {
+            assert!((col[0] - def_rgb[0]).abs() < 1e-3);
+            assert!((col[1] - def_rgb[1]).abs() < 1e-3);
+            assert!((col[2] - def_rgb[2]).abs() < 1e-3);
+        }
     }
 }
 

@@ -306,43 +306,9 @@ fn detect_project_source_format(project_dir: &Path) -> ConvertResult<ScriptForma
 }
 
 fn collect_script_files(dir: &Path, rpy_out: &mut Vec<PathBuf>, sks_out: &mut Vec<PathBuf>) {
-    const SKIP_DIRS: &[&str] = &[
-        ".git",
-        ".saki_cache",
-        "target",
-        "build",
-        "dist",
-        "saves",
-        "ui_baked",
-        "ui_src",
-        "ui_generated",
-        "web",
-        "windows",
-        "macos",
-        "linux",
-        "android",
-        "ios",
-        "test",
-        "tools",
-        "python-packages",
-        "cache",
-        "台本",
-    ];
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for p in entries {
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || SKIP_DIRS.contains(&name) {
-            continue;
-        }
-        if p.is_dir() {
-            collect_script_files(&p, rpy_out, sks_out);
-        } else if p.is_file() {
+    for p in crate::discovery::discover_script_files(dir, crate::discovery::ScriptFormatFilter::All)
+    {
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
             match detect_script_format(name) {
                 Some(ScriptFormat::Rpy) => rpy_out.push(p),
                 Some(ScriptFormat::Sks) => sks_out.push(p),

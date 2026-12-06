@@ -166,6 +166,377 @@ pub fn project_virtual_root_aliases(seen: &mut BTreeMap<String, ()>, virtual_roo
     }
 }
 
+/// 与 `sakipak::xor_transform_in_place` 逐字节等价的 O(1) 顺序 / 随机可寻址流式 XOR 还原器。
+#[derive(Debug, Clone)]
+struct SakipakXorStream {
+    key: u64,
+    salt: u64,
+    init_state: u64,
+    cached_block: u64,
+    state: u64,
+    mask: [u8; 8],
+}
+
+impl SakipakXorStream {
+    fn new(key: u64, salt: u64) -> Self {
+        let mut init_state = key ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if init_state == 0 {
+            init_state = 0xD1B5_4A32_D192_ED03;
+        }
+        Self {
+            key,
+            salt,
+            init_state,
+            cached_block: u64::MAX,
+            state: init_state,
+            mask: [0u8; 8],
+        }
+    }
+
+    #[inline]
+    fn splitmix64_next(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn ensure_block(&mut self, target_block: u64) {
+        if self.cached_block == target_block {
+            return;
+        }
+        if self.cached_block != u64::MAX && target_block > self.cached_block {
+            let steps = target_block - self.cached_block;
+            for _ in 0..steps {
+                self.state = Self::splitmix64_next(self.state);
+            }
+        } else {
+            self.state = self.init_state;
+            for _ in 0..=target_block {
+                self.state = Self::splitmix64_next(self.state);
+            }
+        }
+        self.cached_block = target_block;
+        self.mask = self.state.to_le_bytes();
+    }
+
+    fn apply_in_place(&mut self, start_pos: u64, buf: &mut [u8]) {
+        if self.key == 0 || buf.is_empty() {
+            return;
+        }
+        let mut cur = start_pos;
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let block = cur / 8;
+            self.ensure_block(block);
+            let in_block = (cur % 8) as usize;
+            let take = (8 - in_block).min(buf.len() - offset);
+            for i in 0..take {
+                buf[offset + i] ^= self.mask[in_block + i];
+            }
+            cur += take as u64;
+            offset += take;
+        }
+    }
+}
+
+/// 轻量可重开流式资源描述符（不持有打开的文件描述符，支持后台音频流循环重绕与队列延迟启动）。
+#[derive(Debug, Clone)]
+pub struct AssetStreamHandle {
+    inner: AssetStreamHandleInner,
+}
+
+#[derive(Debug, Clone)]
+enum AssetStreamHandleInner {
+    File {
+        path: PathBuf,
+        len: u64,
+    },
+    BoundedFile {
+        path: PathBuf,
+        start: u64,
+        len: u64,
+        xor_key: Option<(u64, u64)>,
+    },
+    Memory(std::sync::Arc<Vec<u8>>),
+}
+
+impl AssetStreamHandle {
+    pub fn from_shared_bytes(bytes: std::sync::Arc<Vec<u8>>) -> Self {
+        Self {
+            inner: AssetStreamHandleInner::Memory(bytes),
+        }
+    }
+
+    pub fn byte_len(&self) -> Option<u64> {
+        match &self.inner {
+            AssetStreamHandleInner::File { len, .. } => Some(*len),
+            AssetStreamHandleInner::BoundedFile { len, .. } => Some(*len),
+            AssetStreamHandleInner::Memory(bytes) => Some(bytes.len() as u64),
+        }
+    }
+
+    pub fn is_memory_backed(&self) -> bool {
+        matches!(self.inner, AssetStreamHandleInner::Memory(_))
+    }
+
+    pub fn shared_bytes(&self) -> Option<std::sync::Arc<Vec<u8>>> {
+        match &self.inner {
+            AssetStreamHandleInner::Memory(bytes) => Some(std::sync::Arc::clone(bytes)),
+            _ => None,
+        }
+    }
+
+    /// 打开一个独立的只读 `AssetStream`（各自拥有独立的文件偏移量，安全无竞态）。
+    pub fn open(&self) -> Result<AssetStream> {
+        match &self.inner {
+            AssetStreamHandleInner::File { path, .. } => AssetStream::open_file(path),
+            AssetStreamHandleInner::BoundedFile {
+                path,
+                start,
+                len,
+                xor_key,
+            } => match *xor_key {
+                Some((key, salt)) => AssetStream::open_sakipak_stream(path, *start, *len, key, true, salt),
+                None => AssetStream::open_bounded_file(path, *start, *len),
+            },
+            AssetStreamHandleInner::Memory(bytes) => {
+                Ok(AssetStream::from_shared_bytes(std::sync::Arc::clone(bytes)))
+            }
+        }
+    }
+}
+
+/// 跨平台只读可随机寻址流式资源句柄（实现 `Read + Seek + Send + Sync`）：
+/// - 散文件直接持有 `std::fs::File`（零整文件堆拷贝）；
+/// - `.sakipak` / `.rpa` 未压缩条目直接持有封包 `std::fs::File` 的有界切片视图（支持流式 XOR 还原）；
+/// - 仅当封包条目经压缩或处于纯内存仓库时才回退为内存缓冲。
+#[derive(Debug)]
+pub struct AssetStream {
+    inner: AssetStreamInner,
+}
+
+#[derive(Debug, Clone)]
+struct SharedBytes(std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+#[derive(Debug)]
+enum AssetStreamInner {
+    File {
+        path: PathBuf,
+        file: fs::File,
+        len: u64,
+    },
+    BoundedFile {
+        path: PathBuf,
+        file: fs::File,
+        start: u64,
+        len: u64,
+        pos: u64,
+        xor: Option<SakipakXorStream>,
+    },
+    Memory {
+        cursor: std::io::Cursor<SharedBytes>,
+        len: u64,
+    },
+}
+
+impl AssetStream {
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self::from_shared_bytes(std::sync::Arc::new(bytes))
+    }
+
+    pub fn from_shared_bytes(bytes: std::sync::Arc<Vec<u8>>) -> Self {
+        let len = bytes.len() as u64;
+        Self {
+            inner: AssetStreamInner::Memory {
+                cursor: std::io::Cursor::new(SharedBytes(bytes)),
+                len,
+            },
+        }
+    }
+
+    pub fn open_file(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let file = fs::File::open(&path)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            inner: AssetStreamInner::File { path, file, len },
+        })
+    }
+
+    pub fn open_bounded_file(path: impl Into<PathBuf>, start: u64, len: u64) -> Result<Self> {
+        let path = path.into();
+        let mut file = fs::File::open(&path)?;
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Self {
+            inner: AssetStreamInner::BoundedFile {
+                path,
+                file,
+                start,
+                len,
+                pos: 0,
+                xor: None,
+            },
+        })
+    }
+
+    fn open_sakipak_stream(
+        path: impl Into<PathBuf>,
+        start: u64,
+        len: u64,
+        xor_key: u64,
+        obfuscated: bool,
+        salt: u64,
+    ) -> Result<Self> {
+        let path = path.into();
+        let mut file = fs::File::open(&path)?;
+        file.seek(SeekFrom::Start(start))?;
+        let xor = if obfuscated && xor_key != 0 {
+            Some(SakipakXorStream::new(xor_key, salt))
+        } else {
+            None
+        };
+        Ok(Self {
+            inner: AssetStreamInner::BoundedFile {
+                path,
+                file,
+                start,
+                len,
+                pos: 0,
+                xor,
+            },
+        })
+    }
+
+    pub fn is_seekable(&self) -> bool {
+        true
+    }
+
+    pub fn byte_len(&self) -> Option<u64> {
+        match &self.inner {
+            AssetStreamInner::File { len, .. } => Some(*len),
+            AssetStreamInner::BoundedFile { len, .. } => Some(*len),
+            AssetStreamInner::Memory { len, .. } => Some(*len),
+        }
+    }
+
+    pub fn is_memory_backed(&self) -> bool {
+        matches!(self.inner, AssetStreamInner::Memory { .. })
+    }
+
+    pub fn shared_bytes(&self) -> Option<std::sync::Arc<Vec<u8>>> {
+        match &self.inner {
+            AssetStreamInner::Memory { cursor, .. } => Some(std::sync::Arc::clone(&cursor.get_ref().0)),
+            _ => None,
+        }
+    }
+
+    /// 导出可独立重新打开的轻量句柄（文件/封包流仅保留路径与切片元数据，不额外占用 FD 或内存）。
+    pub fn reopen_handle(&self) -> AssetStreamHandle {
+        match &self.inner {
+            AssetStreamInner::File { path, len, .. } => AssetStreamHandle {
+                inner: AssetStreamHandleInner::File {
+                    path: path.clone(),
+                    len: *len,
+                },
+            },
+            AssetStreamInner::BoundedFile {
+                path,
+                start,
+                len,
+                xor,
+                ..
+            } => AssetStreamHandle {
+                inner: AssetStreamHandleInner::BoundedFile {
+                    path: path.clone(),
+                    start: *start,
+                    len: *len,
+                    xor_key: xor.as_ref().map(|x| (x.key, x.salt)),
+                },
+            },
+            AssetStreamInner::Memory { cursor, .. } => AssetStreamHandle {
+                inner: AssetStreamHandleInner::Memory(std::sync::Arc::clone(&cursor.get_ref().0)),
+            },
+        }
+    }
+}
+
+impl Read for AssetStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match &mut self.inner {
+            AssetStreamInner::File { file, .. } => file.read(buf),
+            AssetStreamInner::BoundedFile {
+                file,
+                len,
+                pos,
+                xor,
+                ..
+            } => {
+                if *pos >= *len || buf.is_empty() {
+                    return Ok(0);
+                }
+                let remaining = (*len - *pos) as usize;
+                let max_read = buf.len().min(remaining);
+                let n = file.read(&mut buf[..max_read])?;
+                if n > 0 {
+                    if let Some(xor_stream) = xor.as_mut() {
+                        xor_stream.apply_in_place(*pos, &mut buf[..n]);
+                    }
+                    *pos += n as u64;
+                }
+                Ok(n)
+            }
+            AssetStreamInner::Memory { cursor, .. } => cursor.read(buf),
+        }
+    }
+}
+
+impl Seek for AssetStream {
+    fn seek(&mut self, pos_req: SeekFrom) -> std::io::Result<u64> {
+        match &mut self.inner {
+            AssetStreamInner::File { file, .. } => file.seek(pos_req),
+            AssetStreamInner::BoundedFile {
+                file,
+                start,
+                len,
+                pos,
+                ..
+            } => {
+                let target: i128 = match pos_req {
+                    SeekFrom::Start(off) => off as i128,
+                    SeekFrom::Current(delta) => *pos as i128 + delta as i128,
+                    SeekFrom::End(delta) => *len as i128 + delta as i128,
+                };
+                if target < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "cannot seek before start of bounded asset stream",
+                    ));
+                }
+                let clamped = (target as u64).min(*len);
+                let phys = start.checked_add(clamped).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "bounded asset stream offset overflow",
+                    )
+                })?;
+                file.seek(SeekFrom::Start(phys))?;
+                *pos = clamped;
+                Ok(clamped)
+            }
+            AssetStreamInner::Memory { cursor, .. } => cursor.seek(pos_req),
+        }
+    }
+}
+
 /// 跨平台只读资源抽象（桌面读本地目录/`.rpa`/`.sakipak`，WASM 走内存分块 `.sakipak` + `media/` URL，主机走 VFS）。
 pub trait AssetStore: Send + Sync {
     fn read_bytes(&self, logical_path: &str) -> Result<Vec<u8>>;
@@ -173,6 +544,10 @@ pub trait AssetStore: Send + Sync {
     fn list_files(&self) -> Vec<String>;
     fn byte_len(&self, _logical_path: &str) -> Option<u64> {
         None
+    }
+    /// 打开只读流式资源句柄（桌面端散文件与 `.sakipak` 未压缩条目零整文件堆拷贝直读；压缩条目或内存仓回退内存缓冲）。
+    fn open_stream(&self, logical_path: &str) -> Result<AssetStream> {
+        Ok(AssetStream::from_bytes(self.read_bytes(logical_path)?))
     }
     fn read_text(&self, logical_path: &str) -> Result<String> {
         let bytes = self.read_bytes(logical_path)?;
@@ -871,6 +1246,59 @@ impl AssetStore for LocalAssetStore {
             }
         }
         None
+    }
+
+    fn open_stream(&self, logical_path: &str) -> Result<AssetStream> {
+        let norm = normalize_asset_path(logical_path)?;
+        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+            // 1. 散文件直接打开 std::fs::File（零整文件堆拷贝）
+            for root in &self.roots {
+                let full = root.join(&cand);
+                if full.is_file() {
+                    return AssetStream::open_file(full);
+                }
+            }
+            // 2. .sakipak 条目：未压缩条目（compression == 0）直接打开底层包文件切片视图（支持流式 XOR 还原），
+            //    仅当确实经过 zlib 压缩时才回退到内存缓冲。
+            if let Some(entry) = self.pak_entries.get(&cand) {
+                if entry.meta.compression == 0 && entry.meta.stored_len == entry.meta.raw_len {
+                    let obfuscated = (entry.meta.entry_flags & 1) != 0;
+                    return AssetStream::open_sakipak_stream(
+                        &entry.archive_path,
+                        entry.meta.offset,
+                        entry.meta.raw_len,
+                        entry.xor_key,
+                        obfuscated,
+                        entry.meta.offset,
+                    );
+                }
+                let bytes = sakipak::read_sakipak_entry_from_disk(
+                    &entry.archive_path,
+                    entry.xor_key,
+                    &entry.meta,
+                )?;
+                return Ok(AssetStream::from_bytes(bytes));
+            }
+            // 3. .rpa 条目：无 prefix 时直接切片读，含 prefix 时回退内存缓冲
+            if let Some(entry) = self.rpa_entries.get(&cand) {
+                if entry.prefix.is_empty() {
+                    return AssetStream::open_bounded_file(
+                        &entry.archive_path,
+                        entry.offset,
+                        entry.length,
+                    );
+                }
+                let mut f = fs::File::open(&entry.archive_path)?;
+                f.seek(SeekFrom::Start(entry.offset))?;
+                let mut body = vec![0u8; entry.length as usize];
+                f.read_exact(&mut body)?;
+                let mut out = Vec::with_capacity(entry.prefix.len() + body.len());
+                out.extend_from_slice(&entry.prefix);
+                out.extend_from_slice(&body);
+                return Ok(AssetStream::from_bytes(out));
+            }
+        }
+        Err(AssetError::NotFound(norm))
     }
 }
 
@@ -2826,6 +3254,514 @@ where
     }))
 }
 
+const STREAMING_MAX_ANIM_FRAMES: usize = 512;
+
+#[derive(Clone)]
+struct ArcBytes(std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ArcBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// 动画容器类型（流式解码器支持多帧 GIF 与动图 WebP）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimationFormat {
+    Gif,
+    WebP,
+}
+
+/// 零像素解压快速探测得到的多帧动图元数据（逻辑画布尺寸、每帧延迟与总时长）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimationMeta {
+    pub format: AnimationFormat,
+    /// 按 `max_dim` 等比缩放后的输出宽度。
+    pub width: u32,
+    /// 按 `max_dim` 等比缩放后的输出高度。
+    pub height: u32,
+    /// 每一帧延迟（毫秒，范围 16..=10_000，与 `decode_animated_rgba8` 保持完全一致）。
+    pub frame_delays_ms: Vec<u32>,
+    /// 所有帧累计总循环周期（毫秒，>= 16）。
+    pub total_duration_ms: u64,
+}
+
+/// 将直通 Alpha RGBA8 像素原地预乘（与渲染器上传规则保持完全一致的整数四舍五入）。
+pub fn premultiply_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u16;
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+        }
+    }
+}
+
+#[inline]
+fn normalize_delay_ms(num: u32, den: u32) -> u32 {
+    if den == 0 || num == 0 {
+        100
+    } else {
+        ((num as f64 / den as f64).round() as u32).clamp(16, 10_000)
+    }
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    while pos < bytes.len() {
+        let len = bytes[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            return Some(pos);
+        }
+        pos = pos.checked_add(len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// 零 LZW 解压快速扫描 GIF87a/GIF89a 逻辑尺寸与所有帧延迟（百帧 GIF 仅耗时 < 0.1ms）。
+fn probe_gif_meta(bytes: &[u8], max_dim: u32) -> Option<AnimationMeta> {
+    if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let raw_w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let raw_h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    if raw_w == 0 || raw_h == 0 {
+        return None;
+    }
+    let packed = bytes[10];
+    let mut pos = 13usize;
+    if (packed & 0x80) != 0 {
+        let gct_len = 3usize << ((packed & 0x07) + 1);
+        pos = pos.checked_add(gct_len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+
+    let mut frame_delays_ms = Vec::new();
+    let mut pending_delay_ms: Option<u32> = None;
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            0x3B => break, // GIF Trailer
+            0x21 => {
+                // Extension Introducer
+                if pos + 2 > bytes.len() {
+                    break;
+                }
+                let label = bytes[pos + 1];
+                pos += 2;
+                if label == 0xF9 {
+                    // Graphic Control Extension
+                    if pos >= bytes.len() {
+                        break;
+                    }
+                    let block_size = bytes[pos] as usize;
+                    if block_size >= 4 && pos + 1 + block_size <= bytes.len() {
+                        let delay_cs =
+                            u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as u32;
+                        pending_delay_ms = Some(normalize_delay_ms(delay_cs * 10, 1));
+                    }
+                }
+                let Some(next) = skip_gif_sub_blocks(bytes, pos) else {
+                    break;
+                };
+                pos = next;
+            }
+            0x2C => {
+                // Image Descriptor (10 bytes including 0x2C)
+                if pos + 10 > bytes.len() {
+                    break;
+                }
+                let img_w = u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+                let img_h = u16::from_le_bytes([bytes[pos + 7], bytes[pos + 8]]) as u32;
+                let img_packed = bytes[pos + 9];
+                pos += 10;
+                if (img_packed & 0x80) != 0 {
+                    let lct_len = 3usize << ((img_packed & 0x07) + 1);
+                    let Some(next) = pos.checked_add(lct_len) else {
+                        break;
+                    };
+                    if next > bytes.len() {
+                        break;
+                    }
+                    pos = next;
+                }
+                // LZW minimum code size
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1;
+                let Some(next) = skip_gif_sub_blocks(bytes, pos) else {
+                    break;
+                };
+                pos = next;
+                let delay = pending_delay_ms.take().unwrap_or(100);
+                if img_w > 0 && img_h > 0 && frame_delays_ms.len() < STREAMING_MAX_ANIM_FRAMES {
+                    frame_delays_ms.push(delay);
+                }
+            }
+            0x00 => {
+                // 部分非标准 GIF 在块间存在零填充字节
+                pos += 1;
+            }
+            _ => break,
+        }
+    }
+
+    if frame_delays_ms.len() <= 1 {
+        return None;
+    }
+    let (width, height) = compute_scaled_dims(raw_w, raw_h, max_dim);
+    let total_duration_ms: u64 = frame_delays_ms
+        .iter()
+        .map(|&d| d as u64)
+        .sum::<u64>()
+        .max(16);
+    Some(AnimationMeta {
+        format: AnimationFormat::Gif,
+        width,
+        height,
+        frame_delays_ms,
+        total_duration_ms,
+    })
+}
+
+/// 零像素解压快速扫描 RIFF/WEBP 动图 `VP8X` 与所有 `ANMF` 帧延迟。
+fn probe_webp_meta(bytes: &[u8], max_dim: u32) -> Option<AnimationMeta> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut has_anim = false;
+    let mut raw_w = 0u32;
+    let mut raw_h = 0u32;
+    let mut frame_delays_ms = Vec::new();
+
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(chunk_len) else {
+            break;
+        };
+        if data_end > bytes.len() {
+            break;
+        }
+        let payload = &bytes[data_start..data_end];
+        match fourcc {
+            b"VP8X" if payload.len() >= 10 => {
+                has_anim = (payload[0] & 0x02) != 0;
+                raw_w = (payload[4] as u32
+                    | ((payload[5] as u32) << 8)
+                    | ((payload[6] as u32) << 16))
+                    + 1;
+                raw_h = (payload[7] as u32
+                    | ((payload[8] as u32) << 8)
+                    | ((payload[9] as u32) << 16))
+                    + 1;
+            }
+            b"ANMF" if payload.len() >= 16 => {
+                let dur = payload[12] as u32
+                    | ((payload[13] as u32) << 8)
+                    | ((payload[14] as u32) << 16);
+                let delay_ms = normalize_delay_ms(dur, 1);
+                if frame_delays_ms.len() < STREAMING_MAX_ANIM_FRAMES {
+                    frame_delays_ms.push(delay_ms);
+                }
+            }
+            _ => {}
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        let Some(next) = data_start.checked_add(padded) else {
+            break;
+        };
+        pos = next;
+    }
+
+    if !has_anim || raw_w == 0 || raw_h == 0 || frame_delays_ms.len() <= 1 {
+        return None;
+    }
+    let (width, height) = compute_scaled_dims(raw_w, raw_h, max_dim);
+    let total_duration_ms: u64 = frame_delays_ms
+        .iter()
+        .map(|&d| d as u64)
+        .sum::<u64>()
+        .max(16);
+    Some(AnimationMeta {
+        format: AnimationFormat::WebP,
+        width,
+        height,
+        frame_delays_ms,
+        total_duration_ms,
+    })
+}
+
+/// 快速探测字节流是否为多帧动图（GIF / WebP）并返回逻辑尺寸与帧延迟表，完全不解压像素。
+pub fn probe_animation_meta(bytes: &[u8], max_dim: u32) -> Option<AnimationMeta> {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return probe_gif_meta(bytes, max_dim);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return probe_webp_meta(bytes, max_dim);
+    }
+    None
+}
+
+/// 逐帧流式动图解码器（覆盖多帧 GIF 与动图 WebP）。
+///
+/// 仅常驻一份原始压缩字节 `Arc<Vec<u8>>` 与解码器单画布工作缓冲（1–2 帧 RGBA8），
+/// 彻底避免将 120 帧动图一次性展开为数百 MB 内存。
+/// 内部完整复用 `image::AnimationDecoder::into_frames()` 惰性合成器，
+/// 100% 精确处理 GIF 全部 `DisposalMethod`（`Keep` / `Background` / `Previous`）、
+/// 局部帧偏移/宽高、透明色、每帧精确延迟与无缝循环播放。
+pub struct StreamingAnimationDecoder {
+    bytes: std::sync::Arc<Vec<u8>>,
+    format: AnimationFormat,
+    max_dim: u32,
+    width: u32,
+    height: u32,
+    frame_delays_ms: Vec<u32>,
+    total_duration_ms: u64,
+    frames: image::Frames<'static>,
+    /// 最近一次成功产出帧的 0-based 索引；刚 reset 尚未拉取第 0 帧时为 `None`。
+    current_frame_index: Option<usize>,
+}
+
+impl StreamingAnimationDecoder {
+    fn build_frames(
+        bytes: &std::sync::Arc<Vec<u8>>,
+        format: AnimationFormat,
+    ) -> Result<image::Frames<'static>> {
+        use image::AnimationDecoder;
+        let cursor = std::io::Cursor::new(ArcBytes(std::sync::Arc::clone(bytes)));
+        match format {
+            AnimationFormat::Gif => {
+                let dec = image::codecs::gif::GifDecoder::new(cursor)?;
+                Ok(dec.into_frames())
+            }
+            AnimationFormat::WebP => {
+                let dec = image::codecs::webp::WebPDecoder::new(cursor)?;
+                Ok(dec.into_frames())
+            }
+        }
+    }
+
+    fn convert_frame(&self, frame: image::Frame) -> Option<AnimatedRgbaFrame> {
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay_ms = normalize_delay_ms(num, den);
+        let buf = frame.into_buffer();
+        let (w, h) = buf.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (out_w, out_h, rgba) = if self.max_dim > 0 && w.max(h) > self.max_dim {
+            let (new_w, new_h) = compute_scaled_dims(w, h, self.max_dim);
+            let resized = image::imageops::resize(
+                &buf,
+                new_w,
+                new_h,
+                image::imageops::FilterType::Triangle,
+            );
+            (new_w, new_h, resized.into_raw())
+        } else {
+            (w, h, buf.into_raw())
+        };
+        Some(AnimatedRgbaFrame {
+            width: out_w,
+            height: out_h,
+            rgba,
+            delay_ms,
+        })
+    }
+
+    /// 打开流式动图解码器并**仅解码第 0 帧**（若为单帧静态图或非动图则返回 `Ok(None)`）。
+    pub fn open(
+        bytes: std::sync::Arc<Vec<u8>>,
+        max_dim: u32,
+    ) -> Result<Option<(Self, AnimatedRgbaFrame)>> {
+        let Some(meta) = probe_animation_meta(&bytes, max_dim) else {
+            return Ok(None);
+        };
+        let frames = Self::build_frames(&bytes, meta.format)?;
+        let mut decoder = Self {
+            bytes,
+            format: meta.format,
+            max_dim,
+            width: meta.width,
+            height: meta.height,
+            frame_delays_ms: meta.frame_delays_ms,
+            total_duration_ms: meta.total_duration_ms,
+            frames,
+            current_frame_index: None,
+        };
+        let first = decoder.next_frame_internal()?;
+        decoder.width = first.width;
+        decoder.height = first.height;
+        Ok(Some((decoder, first)))
+    }
+
+    /// 以已知元数据打开流式解码器，停在“第 0 帧之前”状态（不预先解码像素，常用于后台工作线程接管）。
+    pub fn from_bytes_reset(
+        bytes: std::sync::Arc<Vec<u8>>,
+        max_dim: u32,
+    ) -> Result<Option<Self>> {
+        let Some(meta) = probe_animation_meta(&bytes, max_dim) else {
+            return Ok(None);
+        };
+        let frames = Self::build_frames(&bytes, meta.format)?;
+        Ok(Some(Self {
+            bytes,
+            format: meta.format,
+            max_dim,
+            width: meta.width,
+            height: meta.height,
+            frame_delays_ms: meta.frame_delays_ms,
+            total_duration_ms: meta.total_duration_ms,
+            frames,
+            current_frame_index: None,
+        }))
+    }
+
+    pub fn format(&self) -> AnimationFormat {
+        self.format
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frame_delays_ms.len()
+    }
+
+    pub fn frame_delays_ms(&self) -> &[u32] {
+        &self.frame_delays_ms
+    }
+
+    pub fn total_duration_ms(&self) -> u64 {
+        self.total_duration_ms
+    }
+
+    pub fn current_frame_index(&self) -> Option<usize> {
+        self.current_frame_index
+    }
+
+    pub fn compressed_bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// 估算解码器常驻 CPU 内存字节数（压缩字节 + 内部单张合成画布缓冲）。
+    pub fn estimated_working_bytes(&self) -> u64 {
+        let canvas_bytes = (self.width as u64)
+            .saturating_mul(self.height as u64)
+            .saturating_mul(4);
+        (self.bytes.len() as u64).saturating_add(canvas_bytes)
+    }
+
+    /// 重置解码器回到第 0 帧之前（下一次 `next_frame()` 将产出第 0 帧）。
+    pub fn reset(&mut self) -> Result<()> {
+        self.frames = Self::build_frames(&self.bytes, self.format)?;
+        self.current_frame_index = None;
+        Ok(())
+    }
+
+    fn next_frame_internal(&mut self) -> Result<AnimatedRgbaFrame> {
+        // 如果已达最大帧上限，则无缝回绕到第 0 帧
+        if let Some(cur) = self.current_frame_index {
+            if cur + 1 >= STREAMING_MAX_ANIM_FRAMES {
+                self.reset()?;
+            }
+        }
+        for attempt in 0..2 {
+            while let Some(frame_res) = self.frames.next() {
+                let frame = frame_res?;
+                if let Some(out) = self.convert_frame(frame) {
+                    let next_idx = match self.current_frame_index {
+                        None => 0,
+                        Some(idx) => idx + 1,
+                    };
+                    self.current_frame_index = Some(next_idx);
+                    return Ok(out);
+                }
+            }
+            if attempt == 0 {
+                // 到达末尾：无缝重启并循环回到第 0 帧
+                self.reset()?;
+            }
+        }
+        Err(AssetError::Archive("动图流中未解码到有效帧".to_string()))
+    }
+
+    /// 按需逐帧解码下一帧（直通 Alpha RGBA8）；到达末帧后自动循环回到第 0 帧。
+    pub fn next_frame(&mut self) -> Result<AnimatedRgbaFrame> {
+        self.next_frame_internal()
+    }
+
+    /// 按需逐帧解码下一帧并原地完成 Alpha 预乘；到达末帧后自动循环回到第 0 帧。
+    pub fn next_frame_premultiplied(&mut self) -> Result<AnimatedRgbaFrame> {
+        let mut frame = self.next_frame_internal()?;
+        premultiply_rgba_in_place(&mut frame.rgba);
+        Ok(frame)
+    }
+
+    /// 流式步进到指定帧号 `target_idx`（自动按 `frame_count` 取模）。
+    /// - 若 `target_idx` 为下一帧，仅解码 1 帧；
+    /// - 若 `target_idx` 位于当前帧之后，流式跳过中间帧合成到目标帧；
+    /// - 若 `target_idx` 位于当前帧之前（含循环回绕或重播），重置解码器并步进到 `target_idx`。
+    pub fn seek_to_frame(&mut self, target_idx: usize) -> Result<AnimatedRgbaFrame> {
+        let count = self.frame_delays_ms.len().max(1);
+        let target = target_idx % count;
+        let need_reset = match self.current_frame_index {
+            None => false,
+            Some(cur) => target <= cur,
+        };
+        if need_reset {
+            self.reset()?;
+        }
+        let mut steps = 0usize;
+        loop {
+            let frame = self.next_frame_internal()?;
+            if self.current_frame_index == Some(target) {
+                return Ok(frame);
+            }
+            steps += 1;
+            // 防御：若真实解码帧数少于快速扫描帧数，最多扫描一轮避免死循环
+            if steps >= count {
+                return Ok(frame);
+            }
+        }
+    }
+
+    /// 流式步进到指定帧号并原地完成 Alpha 预乘。
+    pub fn seek_to_frame_premultiplied(&mut self, target_idx: usize) -> Result<AnimatedRgbaFrame> {
+        let mut frame = self.seek_to_frame(target_idx)?;
+        premultiply_rgba_in_place(&mut frame.rgba);
+        Ok(frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3923,5 +4859,287 @@ mod tests {
         assert_eq!(mem.read_bytes("only_ab.txt").unwrap(), b"AB_FROM_PACK_B");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 构造标准 GIF89a 字节流（支持自定义每帧局部偏移/尺寸、透明色索引、延迟与全部 DisposalMethod）。
+    fn build_custom_gif89a(
+        canvas_w: u16,
+        canvas_h: u16,
+        frames: &[(u16, u16, u16, u16, u8, u16, Option<u8>, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        // Logical Screen Descriptor: GCT=1, 4 colors (packed = 0x80 | 0x01 = 0x81)
+        out.extend_from_slice(&canvas_w.to_le_bytes());
+        out.extend_from_slice(&canvas_h.to_le_bytes());
+        out.push(0x81); // GCT flag + size 1 => 4 colors
+        out.push(0); // bg color index
+        out.push(0); // pixel aspect ratio
+        // Global Color Table (4 RGB entries)
+        out.extend_from_slice(&[
+            0, 0, 0, // 0: transparent / black
+            220, 40, 40, // 1: red
+            40, 210, 60, // 2: green
+            40, 80, 230, // 3: blue
+        ]);
+        // NETSCAPE2.0 infinite loop extension
+        out.extend_from_slice(&[
+            0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
+            0x03, 0x01, 0x00, 0x00, 0x00,
+        ]);
+
+        for (left, top, w, h, disposal, delay_cs, transparent_idx, pixels) in frames {
+            assert_eq!(pixels.len(), (*w as usize) * (*h as usize));
+            // Graphic Control Extension
+            let gce_packed = ((disposal & 0x07) << 2) | u8::from(transparent_idx.is_some());
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, gce_packed]);
+            out.extend_from_slice(&delay_cs.to_le_bytes());
+            out.push(transparent_idx.unwrap_or(0));
+            out.push(0x00);
+
+            // Image Descriptor
+            out.push(0x2C);
+            out.extend_from_slice(&left.to_le_bytes());
+            out.extend_from_slice(&top.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.push(0x00); // no LCT, not interlaced
+
+            // LZW stream with min_code_size = 2 (Clear=4, EOI=5), emit Clear before each pixel
+            // so the table never grows past 3-bit codes.
+            out.push(2);
+            let mut lzw_bytes = Vec::new();
+            let mut bit_buf: u32 = 0;
+            let mut bit_count: u32 = 0;
+            let mut push_code = |code: u32| {
+                bit_buf |= code << bit_count;
+                bit_count += 3;
+                while bit_count >= 8 {
+                    lzw_bytes.push((bit_buf & 0xFF) as u8);
+                    bit_buf >>= 8;
+                    bit_count -= 8;
+                }
+            };
+            for &px in pixels {
+                push_code(4); // Clear
+                push_code((px & 0x03) as u32);
+            }
+            push_code(5); // EOI
+            if bit_count > 0 {
+                lzw_bytes.push((bit_buf & 0xFF) as u8);
+            }
+            for chunk in lzw_bytes.chunks(255) {
+                out.push(chunk.len() as u8);
+                out.extend_from_slice(chunk);
+            }
+            out.push(0x00); // block terminator
+        }
+        out.push(0x3B); // Trailer
+        out
+    }
+
+    #[test]
+    fn streaming_gif_matches_full_decode_across_all_disposal_methods_and_loops() {
+        // 4x4 画布，4 帧全面覆盖：
+        // - Frame 0: 全画布红底 + Keep (disposal=1), delay=5cs (50ms)
+        // - Frame 1: 局部 (1,1,2,2) 含透明索引0与绿色2 + Previous (disposal=3), delay=12cs (120ms)
+        // - Frame 2: 局部 (0,0,2,2) 蓝色3 + Background (disposal=2), delay=0cs (默认 100ms)
+        // - Frame 3: 局部 (2,2,2,2) 绿色2 + Keep (disposal=1), delay=1cs (钳位 16ms)
+        let gif_bytes = build_custom_gif89a(
+            4,
+            4,
+            &[
+                (0, 0, 4, 4, 1, 5, Some(0), vec![1; 16]),
+                (1, 1, 2, 2, 3, 12, Some(0), vec![2, 0, 0, 2]),
+                (0, 0, 2, 2, 2, 0, Some(0), vec![3, 3, 3, 3]),
+                (2, 2, 2, 2, 1, 1, Some(0), vec![2, 0, 2, 2]),
+            ],
+        );
+
+        let full = decode_animated_rgba8(&gif_bytes)
+            .expect("full decode gif")
+            .expect("must be multi-frame gif");
+        assert_eq!(full.frames.len(), 4);
+        assert_eq!(full.frames[0].delay_ms, 50);
+        assert_eq!(full.frames[1].delay_ms, 120);
+        assert_eq!(full.frames[2].delay_ms, 100);
+        assert_eq!(full.frames[3].delay_ms, 16);
+
+        let meta = probe_animation_meta(&gif_bytes, 0).expect("probe gif meta");
+        assert_eq!(meta.format, AnimationFormat::Gif);
+        assert_eq!((meta.width, meta.height), (full.width, full.height));
+        assert_eq!(meta.frame_delays_ms, vec![50, 120, 100, 16]);
+        assert_eq!(meta.total_duration_ms, full.total_duration_ms);
+
+        let shared = std::sync::Arc::new(gif_bytes.clone());
+        let (mut dec, first) = StreamingAnimationDecoder::open(std::sync::Arc::clone(&shared), 0)
+            .expect("open streaming gif")
+            .expect("multi-frame streaming gif");
+        assert_eq!(dec.frame_count(), 4);
+        assert_eq!(dec.current_frame_index(), Some(0));
+        assert_eq!(first.rgba, full.frames[0].rgba);
+        assert_eq!(first.delay_ms, full.frames[0].delay_ms);
+
+        // 完整走完 2 个循环周期（第 1..7 帧），逐像素与全帧解码 100% 对齐
+        for step in 1..(full.frames.len() * 2) {
+            let expected_idx = step % full.frames.len();
+            let f = dec.next_frame().expect("next streaming frame");
+            assert_eq!(dec.current_frame_index(), Some(expected_idx));
+            assert_eq!(
+                (f.width, f.height, f.delay_ms),
+                (
+                    full.frames[expected_idx].width,
+                    full.frames[expected_idx].height,
+                    full.frames[expected_idx].delay_ms
+                )
+            );
+            assert_eq!(
+                f.rgba, full.frames[expected_idx].rgba,
+                "第 {step} 步（帧 {expected_idx}）像素与全帧解码不一致"
+            );
+        }
+
+        // seek_to_frame 向前/向后/跨循环跳转验证 + 预乘一致性
+        for target in [2usize, 0, 3, 1, 3, 2] {
+            let mut expected = full.frames[target].rgba.clone();
+            premultiply_rgba_in_place(&mut expected);
+            let got = dec
+                .seek_to_frame_premultiplied(target)
+                .expect("seek frame");
+            assert_eq!(dec.current_frame_index(), Some(target));
+            assert_eq!(got.rgba, expected, "seek_to_frame({target}) 预乘像素不一致");
+        }
+
+        // max_dim 降采样一致性
+        let big_gif = build_custom_gif89a(
+            16,
+            8,
+            &[
+                (0, 0, 16, 8, 1, 8, None, vec![1; 128]),
+                (4, 2, 8, 4, 2, 8, Some(0), vec![2; 32]),
+            ],
+        );
+        let full_down = decode_animated_rgba8_max_dim(&big_gif, 8)
+            .unwrap()
+            .unwrap();
+        let (mut dec_down, f0) =
+            StreamingAnimationDecoder::open(std::sync::Arc::new(big_gif), 8)
+                .unwrap()
+                .unwrap();
+        let f1 = dec_down.next_frame().unwrap();
+        assert_eq!((f0.width, f0.height), (8, 4));
+        assert_eq!(f0.rgba, full_down.frames[0].rgba);
+        assert_eq!(f1.rgba, full_down.frames[1].rgba);
+
+        // 单帧 GIF 返回 None
+        let single_gif = build_custom_gif89a(4, 4, &[(0, 0, 4, 4, 1, 10, None, vec![1; 16])]);
+        assert!(probe_animation_meta(&single_gif, 0).is_none());
+        assert!(
+            StreamingAnimationDecoder::open(std::sync::Arc::new(single_gif), 0)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn open_stream_direct_reads_loose_and_sakipak_stored_entries_with_xor_and_seek() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_assets_open_stream_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("audio")).unwrap();
+
+        // 1. 散文件（验证直读 File，非内存回退）
+        let loose_payload: Vec<u8> = (0..4096u32).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        fs::write(dir.join("audio/loose.mp3"), &loose_payload).unwrap();
+
+        // 2. .sakipak 封包：同时包含未压缩音频（带 XOR 混淆）与 zlib 压缩文本
+        let pak_path = dir.join("game.sakipak");
+        let audio_payload: Vec<u8> = (0..13_579u32)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        let text_payload = "hello world! ".repeat(500).into_bytes();
+
+        let mut writer = SakipakWriter::create(&pak_path, SakipakOptions::default()).unwrap();
+        writer.add_bytes("audio/bgm_xor.mp3", &audio_payload).unwrap();
+        writer.add_bytes("scripts/story.txt", &text_payload).unwrap();
+        writer.finish().unwrap();
+
+        // 3. 无 XOR 封包
+        let pak_plain = dir.join("plain.sakipak");
+        let plain_opts = SakipakOptions {
+            compress: true,
+            obfuscate: false,
+            xor_key: 0,
+        };
+        let mut w2 = SakipakWriter::create(&pak_plain, plain_opts).unwrap();
+        w2.add_bytes("audio/bgm_plain.ogg", &audio_payload).unwrap();
+        w2.finish().unwrap();
+
+        let store = LocalAssetStore::new(&dir);
+
+        // 验证散文件
+        let mut s_loose = store.open_stream("audio/loose.mp3").unwrap();
+        assert!(!s_loose.is_memory_backed());
+        assert_eq!(s_loose.byte_len(), Some(loose_payload.len() as u64));
+        let mut got_loose = Vec::new();
+        s_loose.read_to_end(&mut got_loose).unwrap();
+        assert_eq!(got_loose, loose_payload);
+
+        // 验证 .sakipak 未压缩带 XOR 条目：非内存直读 + 非对齐分块读 + 随机前/后/尾部 seek
+        let mut s_xor = store.open_stream("audio/bgm_xor.mp3").unwrap();
+        assert!(!s_xor.is_memory_backed(), "未压缩音频条目应直接切片流式读取，不整包入堆");
+        assert_eq!(s_xor.byte_len(), Some(audio_payload.len() as u64));
+        let mut got_xor = Vec::new();
+        let mut chunk = [0u8; 37];
+        loop {
+            let n = s_xor.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            got_xor.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(got_xor, audio_payload);
+
+        // 随机 seek 验证（跨越 8 字节块边界）
+        for &(pos, len) in &[(0usize, 13usize), (5, 29), (4093, 128), (13_500, 79), (1, 7), (8192, 64)] {
+            assert_eq!(s_xor.seek(SeekFrom::Start(pos as u64)).unwrap(), pos as u64);
+            let mut slice = vec![0u8; len];
+            s_xor.read_exact(&mut slice).unwrap();
+            assert_eq!(slice, &audio_payload[pos..pos + len], "seek pos={pos}, len={len}");
+        }
+        // SeekFrom::End + SeekFrom::Current 验证
+        assert_eq!(
+            s_xor.seek(SeekFrom::End(-16)).unwrap(),
+            (audio_payload.len() - 16) as u64
+        );
+        let mut tail = [0u8; 16];
+        s_xor.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail[..], &audio_payload[audio_payload.len() - 16..]);
+
+        // 验证 reopen_handle 独立打开无偏移冲突
+        let handle = s_xor.reopen_handle();
+        assert!(!handle.is_memory_backed());
+        let mut reopened = handle.open().unwrap();
+        let mut head = [0u8; 24];
+        reopened.read_exact(&mut head).unwrap();
+        assert_eq!(&head[..], &audio_payload[..24]);
+
+        // 验证无 XOR 封包直读
+        let mut s_plain = store.open_stream("audio/bgm_plain.ogg").unwrap();
+        assert!(!s_plain.is_memory_backed());
+        let mut got_plain = Vec::new();
+        s_plain.read_to_end(&mut got_plain).unwrap();
+        assert_eq!(got_plain, audio_payload);
+
+        // 验证 zlib 压缩条目自动回退内存缓冲
+        let mut s_comp = store.open_stream("scripts/story.txt").unwrap();
+        assert!(s_comp.is_memory_backed());
+        let mut got_comp = Vec::new();
+        s_comp.read_to_end(&mut got_comp).unwrap();
+        assert_eq!(got_comp, text_payload);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

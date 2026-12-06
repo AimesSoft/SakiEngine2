@@ -22,6 +22,18 @@
         <button class="sk-nav-item" data-saki-action="custom:tab:terminal" data-saki-selected="custom.tab == 'terminal'" data-saki-widget="button">输出日志</button>
       </nav>
 
+      <div class="sk-rail-theme">
+        <div class="sk-rail-seg-row">
+          <button class="sk-rail-seg" data-saki-action="custom:set_theme_classic" data-saki-selected="custom.theme_preset == 'classic'" data-saki-widget="button">经典</button>
+          <button class="sk-rail-seg" data-saki-action="custom:set_theme_misarin" data-saki-selected="custom.theme_preset == 'misarin'" data-saki-widget="button">黑白灰</button>
+        </div>
+        <div class="sk-rail-seg-row">
+          <button class="sk-rail-seg" data-saki-action="custom:set_appearance_system" data-saki-selected="custom.appearance_mode == 'system'" data-saki-widget="button">系统</button>
+          <button class="sk-rail-seg" data-saki-action="custom:set_appearance_light" data-saki-selected="custom.appearance_mode == 'light'" data-saki-widget="button">浅色</button>
+          <button class="sk-rail-seg" data-saki-action="custom:set_appearance_dark" data-saki-selected="custom.appearance_mode == 'dark'" data-saki-widget="button">深色</button>
+        </div>
+      </div>
+
       <div class="sk-rail-foot">
         <span class="sk-rail-meta" data-saki-bind="custom.hub_engine_meta">Metal</span>
       </div>
@@ -354,6 +366,9 @@
       <span class="sk-wb-loc-text" data-saki-bind="custom.wb_loc_badge">script:1</span>
 
       <div class="sk-wb-bar-right">
+        <button class="sk-wb-tool" data-saki-action="custom:cycle_theme_preset" data-saki-bind="custom.theme_preset_label" data-saki-widget="button">经典</button>
+        <button class="sk-wb-tool" data-saki-action="custom:cycle_appearance" data-saki-bind="custom.appearance_label" data-saki-widget="button">跟随系统</button>
+        <div class="sk-wb-sep"></div>
         <button class="sk-wb-tool" data-saki-action="custom:launch_game" data-saki-widget="button">独立运行</button>
         <button class="sk-wb-tool" data-saki-action="custom:open_hub_window" data-saki-widget="button">项目中心</button>
         <button class="sk-wb-cta" data-saki-action="custom:export_release" data-saki-widget="button">导出</button>

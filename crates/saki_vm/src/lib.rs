@@ -20,9 +20,9 @@ use saki_assets::{
 use saki_audio::{AudioChannel, AudioEngine, AudioVolumes};
 use saki_script::{
     COMPILED_SCRIPTS_ASSET_PATH, DollarStmt, Expr, MapEvalContext, Node, RecognizedConfigStmt,
-    ScriptFile, SksSayStmt, Stmt, Value, WebTextAction, clean_rich_text, decode_script_bundle,
-    eval_expr, is_script_path, normalize_language_tag, parse_rich_text_segments, parse_script_file,
-    resolve_localized_text,
+    ScriptFile, ScriptFormatFilter, SksSayStmt, Stmt, Value, WebTextAction, clean_rich_text,
+    decode_script_bundle, discover_script_rel_paths, eval_expr, filter_discoverable_script_paths,
+    normalize_language_tag, parse_rich_text_segments, parse_script_file, resolve_localized_text,
 };
 use saki_scene::{
     BlendMode, CinematicPresetParams, CinematicVideoState, DisplayableCatalog, ImageEntry,
@@ -81,6 +81,17 @@ pub struct LayeredImageCatalogInfo {
     pub standalone_attrs: Vec<String>,
 }
 
+/// 调试面板 Canvas 目录条目（来自 `project_config.script_extensions.canvases`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasCatalogInfo {
+    pub id: String,
+    pub kind: String,
+    pub looping: bool,
+    pub blocking: bool,
+    pub duration_secs: f32,
+    pub layers: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum FlatOp {
     Node {
@@ -99,6 +110,9 @@ pub(crate) enum FlatOp {
 }
 
 const MAX_ROLLBACK: usize = 100;
+/// 历史记录中最多保留的完整 `RollbackSnapshot` 窗口大小（超出窗口的早期条目置为 `None`，
+/// 保留 `ui.history` 纯文本记录不受影响，防止长时游玩数千句对白后内存无限膨胀）。
+const MAX_HISTORY_SNAPSHOTS: usize = 150;
 const PERSISTENT_DEBOUNCE_SECS: f32 = 0.35;
 
 #[derive(Debug, Clone)]
@@ -174,6 +188,7 @@ pub struct GameVm {
     after_rollback: bool,
     toggle_skip_mode: bool,
     hold_skip_mode: bool,
+    seeking_next_choice: bool,
     pause_timer: Option<(f32, bool)>,
     pending_post_transition_pause: Option<f32>,
     pending_voice: Option<String>,
@@ -332,13 +347,9 @@ impl GameVm {
             let bytes = assets.read_bytes(COMPILED_SCRIPTS_ASSET_PATH)?;
             decode_script_bundle(&bytes)?
         } else {
-            let mut script_files: Vec<String> = assets
-                .list_files()
-                .into_iter()
-                .filter(|f| is_script_path(f))
-                .collect();
-            script_files.sort();
-            script_files.dedup();
+            let all_files = assets.list_files();
+            let script_files =
+                filter_discoverable_script_paths(&all_files, ScriptFormatFilter::All);
 
             let mut out = Vec::with_capacity(script_files.len());
             for rel in &script_files {
@@ -388,13 +399,9 @@ impl GameVm {
             let bytes = assets.read_bytes(COMPILED_SCRIPTS_ASSET_PATH)?;
             decode_script_bundle(&bytes)?
         } else {
-            let mut script_files: Vec<String> = assets
-                .list_files()
-                .into_iter()
-                .filter(|f| is_script_path(f))
-                .collect();
-            script_files.sort();
-            script_files.dedup();
+            let all_files = assets.list_files();
+            let script_files =
+                filter_discoverable_script_paths(&all_files, ScriptFormatFilter::All);
 
             let mut out = Vec::with_capacity(script_files.len());
             for rel in &script_files {
@@ -456,18 +463,14 @@ impl GameVm {
         }
         let assets: Arc<dyn AssetStore> = Arc::new(LocalAssetStore::with_roots(roots));
 
-        // 收集并解析所有 `.rpy` 与 `.sks` 剧本文件（只读取项目 `game/` 或 `GameScript/` 下的脚本）
-        let mut script_files: Vec<String> = assets
-            .list_files()
-            .into_iter()
-            .filter(|f| is_script_path(f))
-            .collect();
+        // 收集并解析所有 `.rpy` 与 `.sks` 剧本文件（只读取项目 `game/` 或 `GameScript/` 下的有效脚本）
         let local_scripts = collect_local_script_files(&game_dir);
-        if !local_scripts.is_empty() {
-            script_files = local_scripts;
-        }
-        script_files.sort();
-        script_files.dedup();
+        let script_files: Vec<String> = if !local_scripts.is_empty() {
+            local_scripts
+        } else {
+            let all_files = assets.list_files();
+            filter_discoverable_script_paths(&all_files, ScriptFormatFilter::All)
+        };
 
         let parsed_files: Vec<ScriptFile> = if script_files.is_empty()
             && assets.exists(COMPILED_SCRIPTS_ASSET_PATH)
@@ -561,6 +564,7 @@ impl GameVm {
             after_rollback: false,
             toggle_skip_mode: false,
             hold_skip_mode: false,
+            seeking_next_choice: false,
             pause_timer: None,
             pending_post_transition_pause: None,
             pending_voice: None,
@@ -645,7 +649,8 @@ impl GameVm {
             "flowchart_chapter".into(),
             vm.ui.flowchart.chapter_label(),
         );
-        vm.refresh_save_slots();
+        // 启动阶段仅扫描当前页轻量元数据（槽位/章名/对白摘要/时间），推迟到进入存/读档界面再按需读取 640×360 PNG 缩略图
+        vm.refresh_save_slots_metadata_only();
         vm.refresh_has_continue_save();
         vm.sync_audio_volumes();
         vm.sync_main_menu_bgm();
@@ -933,6 +938,16 @@ impl GameVm {
                 restored.script_language = restored.default_script_language.clone();
             }
             restored.dialog_opacity = restored.dialog_opacity.clamp(0.3, 1.0);
+            if !restored.auto_forward_time.is_finite() || restored.auto_forward_time <= 0.0 {
+                restored.auto_forward_time = 1.5;
+            } else if self.project_config.uses_pixel_ui()
+                && (restored.auto_forward_time - 15.0).abs() < 0.01
+            {
+                // 迁移历史默认 15.0s：像素 UI 无独立自动推进滑条，对齐原版 AutoPlayManager 1.5s 阅读停顿
+                restored.auto_forward_time = 1.5;
+            } else {
+                restored.auto_forward_time = restored.auto_forward_time.clamp(0.5, 30.0);
+            }
             restored.master_volume = restored.master_volume.clamp(0.0, 1.0);
             restored.music_volume = restored.music_volume.clamp(0.0, 1.0);
             restored.sound_volume = restored.sound_volume.clamp(0.0, 1.0);
@@ -2078,8 +2093,111 @@ impl GameVm {
         self.toggle_skip_mode || self.hold_skip_mode
     }
 
+    /// 处于手动/切换快进或「下一个选项」快穿中时为 `true`（跳过转场、停顿、震动并立即展开整句文本）。
+    pub(crate) fn is_fast_traversing(&self) -> bool {
+        self.is_skipping() || self.seeking_next_choice
+    }
+
     fn sync_skip_mode(&mut self) {
         self.ui.dialogue.skip_mode = self.is_skipping();
+    }
+
+    fn can_start_auto_mode(&self) -> bool {
+        self.ui.in_game
+            && self.ui.screen == ActiveScreen::Dialogue
+            && !self.ui.video_playing
+            && self.ui.choices.is_empty()
+            && !self.is_extended_popup_active()
+    }
+
+    pub(crate) fn stop_auto_mode(&mut self) {
+        self.ui.dialogue.auto_mode = false;
+        self.ui.settings.auto_forward_enabled = false;
+        self.auto_timer = 0.0;
+    }
+
+    fn effective_auto_forward_delay(&self) -> f32 {
+        let raw = self.ui.settings.auto_forward_time;
+        if raw.is_finite() && raw > 0.0 {
+            raw.clamp(0.5, 30.0)
+        } else {
+            1.5
+        }
+    }
+
+    fn localized_quick_toast(&self, kind: &str) -> &'static str {
+        let lang = self.ui.settings.script_language.trim().to_ascii_lowercase();
+        let is_zhc = matches!(lang.as_str(), "zhc" | "zh-hant" | "zh_tw" | "zh-tw" | "tw");
+        let is_en = matches!(lang.as_str(), "en" | "en-us" | "en_us" | "en-gb");
+        let is_jp = matches!(lang.as_str(), "jp" | "ja" | "ja-jp" | "ja_jp");
+        let is_ko = matches!(lang.as_str(), "ko" | "kr" | "ko-kr" | "ko_kr");
+        match kind {
+            "quick_save_ok" => {
+                if is_zhc {
+                    "快速存檔成功"
+                } else if is_en {
+                    "Quick save completed"
+                } else if is_jp {
+                    "クイックセーブしました"
+                } else if is_ko {
+                    "빠른 저장 완료"
+                } else {
+                    "快速存档成功"
+                }
+            }
+            "quick_save_fail" => {
+                if is_zhc {
+                    "快速存檔失敗"
+                } else if is_en {
+                    "Quick save failed"
+                } else if is_jp {
+                    "クイックセーブに失敗しました"
+                } else if is_ko {
+                    "빠른 저장 실패"
+                } else {
+                    "快速存档失败"
+                }
+            }
+            "quick_load_ok" => {
+                if is_zhc {
+                    "快速讀檔成功"
+                } else if is_en {
+                    "Quick load completed"
+                } else if is_jp {
+                    "クイックロードしました"
+                } else if is_ko {
+                    "빠른 불러오기 완료"
+                } else {
+                    "快速读档成功"
+                }
+            }
+            "quick_load_empty" => {
+                if is_zhc {
+                    "沒有快速存檔"
+                } else if is_en {
+                    "No quick save found"
+                } else if is_jp {
+                    "クイックセーブがありません"
+                } else if is_ko {
+                    "빠른 저장이 없습니다"
+                } else {
+                    "没有快速存档"
+                }
+            }
+            _ => {
+                if is_zhc {
+                    "快速讀檔失敗"
+                } else if is_en {
+                    "Quick load failed"
+                } else if is_jp {
+                    "クイックロードに失敗しました"
+                } else if is_ko {
+                    "빠른 불러오기 실패"
+                } else {
+                    "快速读档失败"
+                }
+            }
+        }
     }
 
     pub fn current_pc(&self) -> usize {
@@ -2246,6 +2364,7 @@ impl GameVm {
         self.gallery_media_started = false;
         self.ui.screen = ActiveScreen::Dialogue;
         self.ui.return_screen = ActiveScreen::Dialogue;
+        self.release_save_thumbnails();
         self.ui.confirm = None;
         self.ui.video_playing = false;
         self.ui.video_skip_hint = None;
@@ -2264,6 +2383,7 @@ impl GameVm {
         self.after_rollback = false;
         self.toggle_skip_mode = false;
         self.hold_skip_mode = false;
+        self.stop_auto_mode();
         self.sync_skip_mode();
         self.pause_timer = None;
         self.pending_post_transition_pause = None;
@@ -3048,6 +3168,7 @@ impl GameVm {
         self.ui.in_game = false;
         self.ui.screen = ActiveScreen::MainMenu;
         self.ui.return_screen = ActiveScreen::MainMenu;
+        self.release_save_thumbnails();
         self.ui.choices.clear();
         self.ui.dialogue.web_text = None;
         self.ui.dialogue.web_text_preset = None;
@@ -3065,6 +3186,7 @@ impl GameVm {
         self.clear_sks_line_timers();
         self.toggle_skip_mode = false;
         self.hold_skip_mode = false;
+        self.stop_auto_mode();
         self.sync_skip_mode();
         self.scene.finish_transition();
         self.scene.clear_in_game_effects();
@@ -3107,11 +3229,15 @@ impl GameVm {
             UiCommand::Rollback => self.handle_rollback(),
             UiCommand::Choose(idx) => self.handle_choice(idx),
             UiCommand::ToggleAuto => {
-                self.ui.dialogue.auto_mode = !self.ui.dialogue.auto_mode;
-                self.ui.settings.auto_forward_enabled = self.ui.dialogue.auto_mode;
-                self.auto_timer = 0.0;
                 if self.ui.dialogue.auto_mode {
+                    self.stop_auto_mode();
+                } else if self.can_start_auto_mode() {
+                    self.ui.dialogue.auto_mode = true;
+                    self.ui.settings.auto_forward_enabled = true;
+                    self.auto_timer = 0.0;
+                    self.ui.dialogue.hidden = false;
                     self.toggle_skip_mode = false;
+                    self.hold_skip_mode = false;
                     self.sync_skip_mode();
                 }
             }
@@ -3120,21 +3246,30 @@ impl GameVm {
                 self.sync_skip_mode();
                 self.skip_timer = 0.0;
                 if self.is_skipping() {
-                    self.ui.dialogue.auto_mode = false;
+                    self.stop_auto_mode();
+                    if !self.ui.dialogue.typewriter_done {
+                        self.reveal_all_text();
+                    }
                 }
             }
             UiCommand::SetHoldSkip(active) => {
                 if self.hold_skip_mode != active {
                     self.hold_skip_mode = active;
                     if active {
-                        self.ui.dialogue.auto_mode = false;
+                        self.stop_auto_mode();
                         self.skip_timer = 0.06; // 按下立刻响应，无需等完整节拍
+                        if !self.ui.dialogue.typewriter_done {
+                            self.reveal_all_text();
+                        }
                     } else {
                         // 松开 Ctrl/Command 时同步退出可能同时开启的快进，对齐原版行为
                         self.toggle_skip_mode = false;
                     }
                     self.sync_skip_mode();
                 }
+            }
+            UiCommand::JumpToNextChoice => {
+                self.jump_to_next_choice();
             }
             UiCommand::ToggleHideUi => {
                 self.ui.dialogue.hidden = !self.ui.dialogue.hidden;
@@ -3144,15 +3279,27 @@ impl GameVm {
                 }
             }
             UiCommand::QuickSave => {
-                if self.save_to_slot("quick-1", screenshot_png).is_ok() {
-                    self.show_toast("快速存档已保存");
+                if !self.ui.in_game {
+                    let msg = self.localized_quick_toast("quick_save_fail");
+                    self.show_toast(msg);
+                } else if self.save_to_slot("quick-1", screenshot_png).is_ok() {
+                    let msg = self.localized_quick_toast("quick_save_ok");
+                    self.show_toast(msg);
+                } else {
+                    let msg = self.localized_quick_toast("quick_save_fail");
+                    self.show_toast(msg);
                 }
             }
             UiCommand::QuickLoad => {
-                if self.load_from_slot("quick-1").is_ok() {
-                    self.show_toast("已读取快速存档");
+                if !save::save_slot_exists(self.save_storage.as_ref(), "quick-1") {
+                    let msg = self.localized_quick_toast("quick_load_empty");
+                    self.show_toast(msg);
+                } else if self.load_from_slot("quick-1").is_ok() {
+                    let msg = self.localized_quick_toast("quick_load_ok");
+                    self.show_toast(msg);
                 } else {
-                    self.show_toast("暂无快速存档");
+                    let msg = self.localized_quick_toast("quick_load_fail");
+                    self.show_toast(msg);
                 }
             }
             UiCommand::OpenScreen(target) => {
@@ -3166,9 +3313,11 @@ impl GameVm {
                 }
                 if target != ActiveScreen::Dialogue {
                     self.toggle_skip_mode = false;
+                    self.stop_auto_mode();
                     self.sync_skip_mode();
                 }
                 if target == ActiveScreen::Gallery {
+                    self.release_save_thumbnails();
                     self.enter_gallery();
                 } else {
                     if self.ui.screen == ActiveScreen::Gallery {
@@ -3177,6 +3326,8 @@ impl GameVm {
                     self.ui.screen = target;
                     if matches!(target, ActiveScreen::Save | ActiveScreen::Load) {
                         self.refresh_save_slots();
+                    } else {
+                        self.release_save_thumbnails();
                     }
                     if target == ActiveScreen::History {
                         self.refresh_history_time_labels();
@@ -3206,6 +3357,7 @@ impl GameVm {
                     } else {
                         ActiveScreen::MainMenu
                     };
+                    self.release_save_thumbnails();
                 }
             }
             UiCommand::RequestReturnToTitle => {
@@ -3248,7 +3400,7 @@ impl GameVm {
                     self.show_toast(&format!("档位 {slot_id} 已锁定，无法覆盖"));
                 } else if self.ui.in_game {
                     if self.save_to_slot(&slot_id, screenshot_png).is_ok() {
-                        self.refresh_save_slots();
+                        self.refresh_save_slots_for_current_screen();
                         self.show_toast(&format!("已保存到档位 {slot_id}"));
                     }
                 } else {
@@ -3268,7 +3420,7 @@ impl GameVm {
                         self.show_toast(&format!("档位 {slot_id} 已锁定，无法覆盖"));
                     } else if self.ui.in_game {
                         if self.save_to_slot(&slot_id, screenshot_png).is_ok() {
-                            self.refresh_save_slots();
+                            self.refresh_save_slots_for_current_screen();
                             self.show_toast(&format!("已保存到档位 {slot_id}"));
                         }
                     } else {
@@ -3283,12 +3435,12 @@ impl GameVm {
             UiCommand::ToggleLockSlot(slot_id) => {
                 if self.persistent.locked_slots.remove(&slot_id) {
                     self.flush_persistent();
-                    self.refresh_save_slots();
+                    self.refresh_save_slots_for_current_screen();
                     self.show_toast(&format!("已解除档位 {slot_id} 锁定"));
                 } else if self.slot_exists(&slot_id) {
                     self.persistent.locked_slots.insert(slot_id.clone());
                     self.flush_persistent();
-                    self.refresh_save_slots();
+                    self.refresh_save_slots_for_current_screen();
                     self.show_toast(&format!("已锁定档位 {slot_id}"));
                 } else {
                     self.show_toast("空档位无法锁定");
@@ -3374,7 +3526,7 @@ impl GameVm {
                     self.invalidate_slot_cache(&slot_id);
                     self.invalidate_slot_cache(&target_slot_id);
                     self.flush_persistent();
-                    self.refresh_save_slots();
+                    self.refresh_save_slots_for_current_screen();
                     self.show_toast(&format!("已将档位 {slot_id} 移至 {target_slot_id}"));
                 } else {
                     self.show_toast("移动存档失败");
@@ -3408,7 +3560,7 @@ impl GameVm {
                 self.invalidate_slot_cache(&slot_id);
                 self.flush_persistent();
                 self.refresh_has_continue_save();
-                self.refresh_save_slots();
+                self.refresh_save_slots_for_current_screen();
                 if deleted {
                     self.show_toast(&format!("已删除档位 {slot_id}"));
                 }
@@ -3423,7 +3575,9 @@ impl GameVm {
                 } else {
                     self.ui.save_page = page.clamp(1, 10);
                 }
-                self.refresh_save_slots();
+                // 翻页前清理上一页缓存的缩略图，避免多页 PNG 在内存中持续累积
+                self.save_slot_cache.clear();
+                self.refresh_save_slots_for_current_screen();
             }
             UiCommand::SavePageDelta(delta) => {
                 if self.project_config.uses_pixel_ui() {
@@ -3438,7 +3592,8 @@ impl GameVm {
                     let next = (self.ui.save_page as i32 + delta).clamp(1, 10) as usize;
                     self.ui.save_page = next;
                 }
-                self.refresh_save_slots();
+                self.save_slot_cache.clear();
+                self.refresh_save_slots_for_current_screen();
             }
             UiCommand::RequestHistoryJump(idx) => {
                 let jumpable = self
@@ -3552,6 +3707,9 @@ impl GameVm {
                     default_script_language: default_lang,
                     ..SettingsState::default()
                 };
+                if let Some(default_bgm) = self.project_config.default_bgm_volume {
+                    self.ui.settings.music_volume = default_bgm.clamp(0.0, 1.0);
+                }
                 self.ui.main_menu_theme_light = true;
                 if self.project_config.gallery_unlock.unlock_flag.is_none()
                     || self.ui.main_menu_theme_unlocked
@@ -3613,7 +3771,12 @@ impl GameVm {
                 self.persist_settings();
             }
             UiCommand::SetAutoForwardTime(v) => {
-                self.ui.settings.auto_forward_time = v.clamp(1.0, 30.0).round();
+                let clamped = v.clamp(0.5, 30.0);
+                self.ui.settings.auto_forward_time = if clamped < 1.0 {
+                    (clamped * 2.0).round() / 2.0
+                } else {
+                    clamped.round()
+                };
                 self.mark_persistent_dirty();
             }
             UiCommand::SetSkipAfterChoices(enabled) => {
@@ -4901,11 +5064,13 @@ impl GameVm {
                 self.scene.finish_transition();
                 self.waiting_transition = false;
                 self.pending_post_transition_pause = None;
+                self.sync_extended_ui_state();
                 self.step_until_wait();
                 return;
             }
             if self.scene.active_transition.is_none() {
                 self.waiting_transition = false;
+                self.sync_extended_ui_state();
                 if let Some(post_dur) = self.pending_post_transition_pause.take() {
                     self.pause_timer = Some((post_dur.max(0.05), false));
                 } else {
@@ -5105,18 +5270,21 @@ impl GameVm {
         // 扩展运行时 `cinematic_auto` 900ms 演出自动推进
         self.tick_extended_cinematic_auto(dt);
 
-        // 自动前进模式
-        if self.ui.dialogue.auto_mode
-            && self.waiting_click
-            && self.ui.dialogue.typewriter_done
-            && self.ui.choices.is_empty()
-            && !self.is_extended_popup_active()
-            && !self.extended_blocks_regular_auto()
-        {
-            self.auto_timer += dt;
-            if self.auto_timer >= self.ui.settings.auto_forward_time {
-                self.auto_timer = 0.0;
-                self.handle_advance();
+        // 自动前进模式（对齐原版 AutoPlayManager：等待打字机完成后停留阅读延迟再自动推进；遇到选项/弹窗立即停止）
+        if self.ui.dialogue.auto_mode {
+            if !self.ui.choices.is_empty() || self.is_extended_popup_active() {
+                self.stop_auto_mode();
+            } else if self.waiting_click
+                && self.ui.dialogue.typewriter_done
+                && !self.ui.dialogue.hidden
+                && !self.extended_blocks_regular_auto()
+            {
+                let delay = self.effective_auto_forward_delay();
+                self.auto_timer += dt;
+                if self.auto_timer >= delay {
+                    self.auto_timer = 0.0;
+                    self.handle_advance_automated();
+                }
             }
         }
 
@@ -5132,7 +5300,7 @@ impl GameVm {
                     if !self.ui.dialogue.typewriter_done {
                         self.reveal_all_text();
                     } else {
-                        self.handle_advance();
+                        self.handle_advance_automated();
                     }
                 }
             } else if !self.hold_skip_mode {
@@ -5168,6 +5336,13 @@ impl GameVm {
     }
 
     fn handle_advance(&mut self) {
+        if self.ui.dialogue.auto_mode {
+            self.stop_auto_mode();
+        }
+        self.handle_advance_automated();
+    }
+
+    pub(crate) fn handle_advance_automated(&mut self) {
         if self.ui.dialogue.hidden {
             self.ui.dialogue.hidden = false;
             return;
@@ -5180,6 +5355,7 @@ impl GameVm {
             self.scene.finish_transition();
             self.waiting_transition = false;
             self.pending_post_transition_pause = None;
+            self.sync_extended_ui_state();
             self.step_until_wait();
             return;
         }
@@ -5223,6 +5399,240 @@ impl GameVm {
         }
     }
 
+    /// 只读前瞻检测从 `start_pc` 出发是否可达任意 `Stmt::Menu`（对齐原版 `GameManager._hasReachableChoice`）。
+    /// 无可达分支选项时点击「下一个选项」保持无操作，不会误跳至结局或主菜单。
+    fn has_reachable_choice_from(&self, start_pc: usize) -> bool {
+        let mut worklist: Vec<(usize, Vec<usize>, BTreeMap<String, Value>, bool)> = vec![(
+            start_pc,
+            self.call_stack.clone(),
+            self.vars.clone(),
+            false,
+        )];
+        let mut visited: HashSet<(usize, usize, bool)> = HashSet::new();
+        let mut budget = 100_000usize;
+
+        while let Some((mut pc, mut stack, mut sim_vars, mut vars_unknown)) = worklist.pop() {
+            while pc < self.ops.len() && budget > 0 {
+                budget -= 1;
+                let stack_top = stack.last().copied().unwrap_or(usize::MAX);
+                if !visited.insert((pc, stack_top, vars_unknown)) {
+                    break;
+                }
+                match &self.ops[pc] {
+                    FlatOp::JumpUncond { target } => {
+                        pc = *target;
+                    }
+                    FlatOp::JumpIfFalse { condition, target } => {
+                        if vars_unknown {
+                            worklist.push((*target, stack.clone(), sim_vars.clone(), true));
+                            pc += 1;
+                        } else {
+                            let mut ctx = MapEvalContext::default();
+                            ctx.vars = sim_vars.clone();
+                            ctx.persistent = self.persistent.data.clone();
+                            let truth = eval_expr(condition, &mut ctx)
+                                .map(|v| v.is_truthy())
+                                .unwrap_or(false);
+                            if truth {
+                                pc += 1;
+                            } else {
+                                pc = *target;
+                            }
+                        }
+                    }
+                    FlatOp::Node { stmt, .. } => match stmt {
+                        Stmt::Menu { items, .. } => {
+                            if !items.is_empty() {
+                                return true;
+                            }
+                            pc += 1;
+                        }
+                        Stmt::Jump { target, .. } => {
+                            if let Some(&dest) = self.labels.get(target) {
+                                pc = dest;
+                            } else {
+                                break;
+                            }
+                        }
+                        Stmt::Call { target, .. } => {
+                            if let Some(&dest) = self.labels.get(target) {
+                                if stack.len() < 32 {
+                                    stack.push(pc + 1);
+                                }
+                                pc = dest;
+                            } else {
+                                pc += 1;
+                            }
+                        }
+                        Stmt::Return { .. } => {
+                            if let Some(ret) = stack.pop() {
+                                pc = ret;
+                            } else {
+                                break;
+                            }
+                        }
+                        Stmt::Dollar { parsed, .. } => {
+                            match parsed {
+                                DollarStmt::Assign { target, value } => {
+                                    let mut ctx = MapEvalContext::default();
+                                    ctx.vars = sim_vars.clone();
+                                    ctx.persistent = self.persistent.data.clone();
+                                    if let Ok(val) = eval_expr(value, &mut ctx) {
+                                        if !target.starts_with("persistent.") {
+                                            sim_vars.insert(target.clone(), val);
+                                        }
+                                    } else {
+                                        vars_unknown = true;
+                                    }
+                                }
+                                DollarStmt::AugAssign { target, op, value } => {
+                                    let mut ctx = MapEvalContext::default();
+                                    ctx.vars = sim_vars.clone();
+                                    ctx.persistent = self.persistent.data.clone();
+                                    let combined = Expr::Binary {
+                                        op: *op,
+                                        left: Box::new(Expr::Ident(target.clone())),
+                                        right: Box::new(value.clone()),
+                                    };
+                                    if let Ok(val) = eval_expr(&combined, &mut ctx) {
+                                        if !target.starts_with("persistent.") {
+                                            sim_vars.insert(target.clone(), val);
+                                        }
+                                    } else {
+                                        vars_unknown = true;
+                                    }
+                                }
+                                DollarStmt::Expr(_) => {
+                                    vars_unknown = true;
+                                }
+                            }
+                            pc += 1;
+                        }
+                        Stmt::SksApiCall { .. } => {
+                            vars_unknown = true;
+                            pc += 1;
+                        }
+                        _ => {
+                            pc += 1;
+                        }
+                    },
+                }
+            }
+        }
+        false
+    }
+
+    /// 立即无阻塞连续推进剧情直至下一个分支选项（对齐原版 Flutter `GameManager.jumpToNextChoice`）。
+    /// 中间每句对白的场景/立绘/音乐/变量/历史记录均正常执行，仅省略等待与点击；
+    /// 若后续无可达分支选项则保持原状返回 `false`。
+    pub fn jump_to_next_choice(&mut self) -> bool {
+        if !self.ui.in_game
+            || self.ui.screen != ActiveScreen::Dialogue
+            || self.ui.video_playing
+            || self.is_extended_popup_active()
+            || self.seeking_next_choice
+        {
+            return false;
+        }
+        if !self.ui.choices.is_empty() {
+            self.stop_auto_mode();
+            self.toggle_skip_mode = false;
+            self.hold_skip_mode = false;
+            self.sync_skip_mode();
+            return true;
+        }
+        if !self.has_reachable_choice_from(self.pc) {
+            return false;
+        }
+
+        self.stop_auto_mode();
+        self.toggle_skip_mode = false;
+        self.hold_skip_mode = false;
+        self.sync_skip_mode();
+
+        // 先结算当前句与任何未完成的转场/画布/全屏文本/暂停，再进入快穿循环
+        self.flush_timed_expression_if_pending();
+        if self.waiting_transition {
+            self.scene.finish_transition();
+            self.waiting_transition = false;
+            self.pending_post_transition_pause = None;
+            self.sync_extended_ui_state();
+        }
+        if self.waiting_canvas {
+            self.scene.finish_script_canvas();
+            self.waiting_canvas = false;
+            self.sync_script_canvas_view();
+        }
+        if self.extended_rt.waiting_fullscreen_text {
+            self.extended_rt.waiting_fullscreen_text = false;
+            self.extended_rt.fullscreen_text_sfx_timer = 0.0;
+            if let Some(ext) = self.ui.extended.as_mut() {
+                if let Some(ft) = ext.fullscreen_text.take() {
+                    if let Some(gap_bg) = ft.gap_bg.clone() {
+                        self.extended_rt.fullscreen_text_revision =
+                            self.extended_rt.fullscreen_text_revision.saturating_add(1);
+                        ext.fullscreen_text = Some(
+                            ft.into_gap_backdrop(gap_bg, self.extended_rt.fullscreen_text_revision),
+                        );
+                    }
+                }
+            }
+        }
+        self.pause_timer = None;
+        self.pending_post_transition_pause = None;
+        self.pending_scene_transition = false;
+        self.pending_hide_transition = false;
+        self.ui.dialogue.hidden = false;
+        self.audio.stop(AudioChannel::Voice, 0.0);
+        self.audio.stop(AudioChannel::Sound, 0.0);
+        self.reveal_all_text();
+
+        self.seeking_next_choice = true;
+        let mut steps = 0usize;
+        while steps < 100_000 {
+            steps += 1;
+            if !self.ui.choices.is_empty()
+                || self.is_extended_popup_active()
+                || self.ui.video_playing
+                || !self.ui.in_game
+                || self.ui.screen != ActiveScreen::Dialogue
+            {
+                break;
+            }
+            let prev_pc = self.pc;
+            let prev_stack_len = self.call_stack.len();
+            self.waiting_click = false;
+            self.after_rollback = false;
+            self.step_until_wait();
+            if !self.ui.choices.is_empty()
+                || self.is_extended_popup_active()
+                || self.ui.video_playing
+                || !self.ui.in_game
+                || self.ui.screen != ActiveScreen::Dialogue
+            {
+                break;
+            }
+            if self.pc == prev_pc && self.call_stack.len() == prev_stack_len && !self.waiting_click
+            {
+                break;
+            }
+        }
+        self.seeking_next_choice = false;
+
+        self.scene.finish_transition();
+        self.scene.clear_pending_transition_snapshot();
+        self.reveal_all_text();
+        self.sync_extended_ui_state();
+        self.sync_script_canvas_view();
+        self.emit_cinematic_video_sync();
+        self.stop_auto_mode();
+        self.toggle_skip_mode = false;
+        self.hold_skip_mode = false;
+        self.sync_skip_mode();
+
+        !self.ui.choices.is_empty() || self.is_extended_popup_active()
+    }
+
     fn reveal_all_text(&mut self) {
         let total = self.ui.dialogue.full_text.chars().count();
         self.ui.dialogue.visible_chars = total;
@@ -5241,6 +5651,35 @@ impl GameVm {
         self.ui.history.truncate(len);
         self.history_snapshots.truncate(len);
         self.history_timestamps.truncate(len);
+    }
+
+    fn push_history_snapshot(&mut self, snap: RollbackSnapshot) {
+        self.history_snapshots.push(Some(snap));
+        self.prune_old_history_snapshots();
+    }
+
+    fn prune_old_history_snapshots(&mut self) {
+        let len = self.history_snapshots.len();
+        if len <= MAX_HISTORY_SNAPSHOTS {
+            return;
+        }
+        let cutoff = len - MAX_HISTORY_SNAPSHOTS;
+        for idx in (0..cutoff).rev() {
+            let snap_was_some = self.history_snapshots[idx].take().is_some();
+            let jump_was_true = self
+                .ui
+                .history
+                .get_mut(idx)
+                .map(|entry| {
+                    let prev = entry.can_jump;
+                    entry.can_jump = false;
+                    prev
+                })
+                .unwrap_or(false);
+            if !snap_was_some && !jump_was_true {
+                break;
+            }
+        }
     }
 
     fn settled_scene_for_snapshot(&self) -> SceneState {
@@ -5271,6 +5710,8 @@ impl GameVm {
         snap.dialogue.visible = !snap.dialogue.full_text.is_empty()
             || !snap.dialogue.nvl_entries.is_empty();
         self.ui.dialogue = snap.dialogue.clone();
+        self.stop_auto_mode();
+        self.sync_skip_mode();
         self.reveal_all_text();
         self.ui.dialogue.can_rollback = !self.rollback_stack.is_empty();
         self.ui.choices.clear();
@@ -5372,7 +5813,7 @@ impl GameVm {
                     let seen_scene = self.pending_scene_transition;
                     self.pending_scene_transition = false;
                     self.pending_hide_transition = false;
-                    if !self.is_skipping() && !self.after_rollback {
+                    if !self.is_fast_traversing() && !self.after_rollback {
                         let kind = if seen_scene {
                             TransitionKind::default_scene()
                         } else {
@@ -5443,10 +5884,11 @@ impl GameVm {
                 if let Some(we) = with_expr {
                     self.pending_scene_transition = false;
                     self.pending_hide_transition = false;
-                    if !self.is_skipping() && !self.after_rollback {
+                    if !self.is_fast_traversing() && !self.after_rollback {
                         if self.scene.trigger_with(we, &mut ctx) {
                             self.ui.dialogue.visible = false;
                             self.waiting_transition = true;
+                            self.sync_extended_ui_state();
                             return true;
                         }
                     } else {
@@ -5455,6 +5897,7 @@ impl GameVm {
                 } else {
                     self.pending_scene_transition = true;
                 }
+                self.sync_extended_ui_state();
                 false
             }
             Stmt::Show {
@@ -5466,7 +5909,7 @@ impl GameVm {
                 if let Some(we) = with_expr {
                     self.pending_scene_transition = false;
                     self.pending_hide_transition = false;
-                    if !self.is_skipping() && !self.after_rollback {
+                    if !self.is_fast_traversing() && !self.after_rollback {
                         if self.scene.trigger_with(we, &mut ctx) {
                             self.ui.dialogue.visible = false;
                             self.waiting_transition = true;
@@ -5492,10 +5935,11 @@ impl GameVm {
                 if let Some(we) = with_expr {
                     self.pending_scene_transition = false;
                     self.pending_hide_transition = false;
-                    if !self.is_skipping() && !self.after_rollback {
+                    if !self.is_fast_traversing() && !self.after_rollback {
                         if self.scene.trigger_with(we, &mut ctx) {
                             self.ui.dialogue.visible = false;
                             self.waiting_transition = true;
+                            self.sync_extended_ui_state();
                             return true;
                         }
                     } else {
@@ -5504,13 +5948,14 @@ impl GameVm {
                 } else {
                     self.pending_hide_transition = true;
                 }
+                self.sync_extended_ui_state();
                 false
             }
             Stmt::With { expr } => {
                 self.pending_scene_transition = false;
                 self.pending_hide_transition = false;
                 if self.is_dialogue_shake_expr(expr) {
-                    if !self.is_skipping() && !self.after_rollback {
+                    if !self.is_fast_traversing() && !self.after_rollback {
                         self.dialogue_shake_armed = true;
                         if self.ui.dialogue.visible {
                             self.ui.dialogue.dialogue_shake_nonce =
@@ -5520,7 +5965,9 @@ impl GameVm {
                     self.scene.clear_pending_transition_snapshot();
                     return false;
                 }
-                if !self.is_skipping() && (!self.after_rollback || self.is_squint_expr(expr)) {
+                if !self.is_fast_traversing()
+                    && (!self.after_rollback || self.is_squint_expr(expr))
+                {
                     if self.scene.trigger_with(expr, &mut ctx) {
                         self.ui.dialogue.visible = false;
                         self.waiting_transition = true;
@@ -5628,6 +6075,9 @@ impl GameVm {
                 false
             }
             Stmt::Pause { duration } => {
+                if self.seeking_next_choice || (self.is_skipping() && duration.is_some()) {
+                    return false;
+                }
                 self.ui.dialogue.visible = false;
                 let dur = duration
                     .as_ref()
@@ -5760,20 +6210,27 @@ impl GameVm {
                     });
                 }
 
+                // 快进或快穿到下一选项时立即展开整句文本，确保渲染帧绝不出现空对话框
+                if self.is_fast_traversing() {
+                    self.reveal_all_text();
+                }
+
                 // 播放关联语音
                 let voice_played = self.pending_voice.take();
-                if let Some(ref vp) = voice_played {
-                    let voice_scale =
-                        self.character_voice_scale(who.as_deref(), &speaker_name);
-                    let _ = self.audio.play_from_store(
-                        self.assets.as_ref(),
-                        AudioChannel::Voice,
-                        vp,
-                        false,
-                        0.0,
-                        0.0,
-                        voice_scale,
-                    );
+                if !self.seeking_next_choice {
+                    if let Some(ref vp) = voice_played {
+                        let voice_scale =
+                            self.character_voice_scale(who.as_deref(), &speaker_name);
+                        let _ = self.audio.play_from_store(
+                            self.assets.as_ref(),
+                            AudioChannel::Voice,
+                            vp,
+                            false,
+                            0.0,
+                            0.0,
+                            voice_scale,
+                        );
+                    }
                 }
 
                 // 记录本句完整快照，供后续回滚与履历精准跳转使用
@@ -5804,11 +6261,11 @@ impl GameVm {
                     history_len: hist_idx + 1,
                 };
                 self.current_say_snapshot = Some(cur_snap.clone());
-                self.history_snapshots.push(Some(cur_snap));
+                self.push_history_snapshot(cur_snap);
                 self.history_timestamps.push(Some(current_unix_secs()));
 
                 if let Some(we) = with_expr {
-                    if !self.is_skipping() {
+                    if !self.is_fast_traversing() {
                         if self.is_dialogue_shake_expr(we) {
                             self.ui.dialogue.dialogue_shake_nonce =
                                 self.ui.dialogue.dialogue_shake_nonce.wrapping_add(1);
@@ -5825,6 +6282,8 @@ impl GameVm {
                 true
             }
             Stmt::Menu { items, caption, .. } => {
+                // 遇到分支选项立即停止自动播放（对齐原版 AutoPlayManager.forceStopOnBlocking）
+                self.stop_auto_mode();
                 if self.try_intercept_extended_menu(items) {
                     if let Some(flow_id) =
                         self.flowchart_graph.node_for_pc(exec_pc).map(str::to_string)
@@ -5987,7 +6446,7 @@ impl GameVm {
                 }
                 self.sync_extended_ui_state();
                 let mut wait_trans = false;
-                if self.is_skipping() || self.after_rollback {
+                if self.is_fast_traversing() || self.after_rollback {
                     self.scene.clear_pending_transition_snapshot();
                 } else if let Some(tr) = transition.as_deref() {
                     match parse_sks_transition_with_aliases(
@@ -6035,8 +6494,9 @@ impl GameVm {
                         self.scene.clear_pending_transition_snapshot();
                     }
                 }
+                self.sync_extended_ui_state();
                 if let Some(t) = *timer {
-                    if !self.is_skipping() && t > 0.01 {
+                    if !self.is_fast_traversing() && t > 0.01 {
                         if wait_trans {
                             self.pending_post_transition_pause = Some(t as f32);
                         } else {
@@ -6108,7 +6568,7 @@ impl GameVm {
                     &self.catalog,
                     &mut ctx,
                 );
-                if self.is_skipping() || self.after_rollback {
+                if self.is_fast_traversing() || self.after_rollback {
                     self.scene.clear_pending_transition_snapshot();
                 } else if let Some(tr) = transition.as_deref() {
                     if let Some(kind) = parse_sks_transition_with_aliases(
@@ -6118,6 +6578,7 @@ impl GameVm {
                         if self.scene.trigger_transition(kind) {
                             self.ui.dialogue.visible = false;
                             self.waiting_transition = true;
+                            self.sync_extended_ui_state();
                             return true;
                         }
                     } else {
@@ -6130,12 +6591,14 @@ impl GameVm {
                     {
                         self.ui.dialogue.visible = false;
                         self.waiting_transition = true;
+                        self.sync_extended_ui_state();
                         return true;
                     }
                     self.scene.clear_pending_transition_snapshot();
                 } else {
                     self.scene.clear_pending_transition_snapshot();
                 }
+                self.sync_extended_ui_state();
                 false
             }
             Stmt::SksHide {
@@ -6158,6 +6621,7 @@ impl GameVm {
                     self.sync_script_canvas_view();
                 }
                 self.scene.clear_pending_transition_snapshot();
+                self.sync_extended_ui_state();
                 false
             }
             Stmt::SksMovie { file, timer, .. } => {
@@ -6178,7 +6642,7 @@ impl GameVm {
                     return true;
                 }
                 if let Some(t) = *timer {
-                    if !self.is_skipping() && t > 0.01 {
+                    if !self.is_fast_traversing() && t > 0.01 {
                         self.pause_timer = Some((t as f32, false));
                         return true;
                     }
@@ -6195,7 +6659,7 @@ impl GameVm {
                 self.scene
                     .apply_sks_anime(name, *looping, *keep, *timer, &self.catalog);
                 if let Some(tr) = transition.as_deref() {
-                    if !self.is_skipping() && !self.after_rollback {
+                    if !self.is_fast_traversing() && !self.after_rollback {
                         if let Some(kind) = parse_sks_transition_with_aliases(
                             tr,
                             &self.project_config.transition_aliases,
@@ -6215,12 +6679,27 @@ impl GameVm {
                 false
             }
             Stmt::SksCanvas { id } => {
-                self.scene.apply_sks_canvas(id.as_deref());
-                if id.is_none() {
-                    self.waiting_canvas = false;
+                match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(cid) => {
+                        return self.exec_extended_canvas_play(&[(
+                            "id".to_string(),
+                            cid.to_string(),
+                        )]);
+                    }
+                    None => {
+                        let prev_id = self
+                            .scene
+                            .active_canvas
+                            .as_ref()
+                            .map(|c| c.id.clone())
+                            .or_else(|| self.ui.script_canvas.as_ref().map(|c| c.id.clone()));
+                        self.scene.clear_script_canvas();
+                        self.clear_script_canvas_custom_params(prev_id.as_deref());
+                        self.waiting_canvas = false;
+                        self.sync_script_canvas_view();
+                        return false;
+                    }
                 }
-                self.sync_script_canvas_view();
-                false
             }
             Stmt::SksFx { filter } => {
                 self.scene.apply_sks_fx(filter);
@@ -6231,7 +6710,7 @@ impl GameVm {
                 intensity,
                 target,
             } => {
-                if !self.is_skipping() {
+                if !self.is_fast_traversing() {
                     self.scene
                         .apply_sks_shake(*duration, *intensity, target.as_deref());
                 }
@@ -6324,7 +6803,7 @@ impl GameVm {
                             &mut ctx,
                         );
                         if let Some((_, delay, ref end_expr)) = s.timed_expression {
-                            if delay <= 0.0 || self.is_skipping() {
+                            if delay <= 0.0 || self.is_fast_traversing() {
                                 self.scene.apply_sks_show(
                                     ch,
                                     s.pose.as_deref(),
@@ -6374,7 +6853,7 @@ impl GameVm {
                     .dialogue_tag
                     .as_deref()
                     .is_some_and(|t| t.trim().to_ascii_lowercase().starts_with("shake"));
-                if self.dialogue_shake_armed || (tag_shake && !self.is_skipping()) {
+                if self.dialogue_shake_armed || (tag_shake && !self.is_fast_traversing()) {
                     self.dialogue_shake_armed = false;
                     self.ui.dialogue.dialogue_shake_nonce =
                         self.ui.dialogue.dialogue_shake_nonce.wrapping_add(1);
@@ -6450,19 +6929,26 @@ impl GameVm {
                     });
                 }
 
+                // 快进或快穿到下一选项时立即展开整句文本，确保渲染帧绝不出现空对话框
+                if self.is_fast_traversing() {
+                    self.reveal_all_text();
+                }
+
                 let voice_played = self.pending_voice.take();
-                if let Some(ref vp) = voice_played {
-                    let voice_scale =
-                        self.character_voice_scale(s.character.as_deref(), &speaker_name);
-                    let _ = self.audio.play_from_store(
-                        self.assets.as_ref(),
-                        AudioChannel::Voice,
-                        vp,
-                        false,
-                        0.0,
-                        0.0,
-                        voice_scale,
-                    );
+                if !self.seeking_next_choice {
+                    if let Some(ref vp) = voice_played {
+                        let voice_scale =
+                            self.character_voice_scale(s.character.as_deref(), &speaker_name);
+                        let _ = self.audio.play_from_store(
+                            self.assets.as_ref(),
+                            AudioChannel::Voice,
+                            vp,
+                            false,
+                            0.0,
+                            0.0,
+                            voice_scale,
+                        );
+                    }
                 }
 
                 let mut cur_dialogue_snap = self.ui.dialogue.clone();
@@ -6492,7 +6978,7 @@ impl GameVm {
                     history_len: hist_idx + 1,
                 };
                 self.current_say_snapshot = Some(cur_snap.clone());
-                self.history_snapshots.push(Some(cur_snap));
+                self.push_history_snapshot(cur_snap);
                 self.history_timestamps.push(Some(current_unix_secs()));
 
                 self.waiting_click = true;
@@ -6923,15 +7409,16 @@ impl GameVm {
     }
 
     pub fn load_from_slot(&mut self, slot_id: &str) -> Result<()> {
-        self.ui.splash = None;
-        self.main_menu_bgm_active = false;
-        self.gallery_media_started = false;
-        self.append_file_log("SAVE", &format!("loading slot {slot_id}"));
         let loaded = save::read_save_slot_with_cg_tags(
             self.save_storage.as_ref(),
             slot_id,
             &self.project_config.legacy_save.legacy_cg_tags,
         )?;
+        let preserved_toast = self.ui.toast.clone();
+        self.ui.splash = None;
+        self.main_menu_bgm_active = false;
+        self.gallery_media_started = false;
+        self.append_file_log("SAVE", &format!("loading slot {slot_id}"));
         self.rollback_stack.clear();
         self.current_say_snapshot = None;
         self.ui.dialogue.can_rollback = false;
@@ -6964,9 +7451,22 @@ impl GameVm {
                 self.call_stack = snap.call_stack.iter().map(|(_, p)| *p).collect();
                 self.vars = snap.vars;
                 self.reset_scene_with_aliases(snap.scene);
-                // 兼容历史 `.save`：自动背景（tag=="bg"）补齐 `fit_to_viewport = true`，CG/layeredimage 保持 false 避免双重缩小
+                // 兼容历史 `.save`：自动背景（tag=="bg"）补齐 `fit_to_viewport = true`，CG/layeredimage 保持 false 避免双重缩小；
+                // 若当前项目未启用 `auto_lighting` 矩阵滤镜，则清除存档中可能残留的 `auto_lighting_mc`
+                let uses_auto_matrix = self.scene.uses_auto_lighting_matrix();
+                if self
+                    .project_config
+                    .auto_lighting
+                    .as_ref()
+                    .is_some_and(|c| !c.enabled)
+                {
+                    self.scene.current_scene_lighting = None;
+                }
                 for objs in self.scene.layers.values_mut() {
                     for obj in objs.iter_mut() {
+                        if !uses_auto_matrix {
+                            obj.auto_lighting_mc = MatrixColor::default();
+                        }
                         if obj.tag == "bg" {
                             for layer in &mut obj.layers {
                                 if (layer.zoom - 1.0).abs() < 0.001 {
@@ -7019,6 +7519,7 @@ impl GameVm {
                 }
                 self.ui.in_game = true;
                 self.ui.screen = ActiveScreen::Dialogue;
+                self.release_save_thumbnails();
                 self.ui.video_playing = false;
                 self.ui.video_skip_hint = None;
                 self.gallery_film_active = false;
@@ -7030,6 +7531,7 @@ impl GameVm {
                 self.pending_hide_transition = false;
                 self.after_rollback = false;
                 self.toggle_skip_mode = false;
+                self.stop_auto_mode();
                 self.sync_skip_mode();
                 self.audio.set_music_track_gain(1.0);
                 self.audio.set_video_gain_scale(1.0);
@@ -7059,6 +7561,9 @@ impl GameVm {
                 self.restore_extended_state_after_load_or_rollback();
                 self.sync_script_canvas_view();
                 self.step_until_wait();
+                if self.ui.toast.is_none() {
+                    self.ui.toast = preserved_toast;
+                }
                 Ok(())
             }
             Err(legacy) => {
@@ -7082,31 +7587,60 @@ impl GameVm {
                 self.pc = start_pc;
                 self.ui.in_game = true;
                 self.ui.screen = ActiveScreen::Dialogue;
+                self.release_save_thumbnails();
                 self.waiting_click = false;
                 self.waiting_transition = false;
                 self.pending_scene_transition = false;
                 self.pending_hide_transition = false;
                 self.after_rollback = false;
                 self.toggle_skip_mode = false;
+                self.stop_auto_mode();
                 self.sync_skip_mode();
                 self.step_until_wait();
+                if self.ui.toast.is_none() {
+                    self.ui.toast = preserved_toast;
+                }
                 Ok(())
             }
         }
     }
 
     pub fn refresh_save_slots(&mut self) {
+        self.refresh_save_slots_inner(true);
+    }
+
+    /// 仅扫描当前存档页的轻量元数据（槽位、章名、对白摘要、时间戳），不读取/解压 `screenshot.png`。
+    pub fn refresh_save_slots_metadata_only(&mut self) {
+        self.refresh_save_slots_inner(false);
+    }
+
+    /// 释放当前 `ui.save_slots` 及 `save_slot_cache` 中驻留的存档缩略图 PNG 字节，
+    /// 保留轻量元数据以供非存档界面判断槽位存在性，彻底回收 ~10–25 MB CPU 内存。
+    pub fn release_save_thumbnails(&mut self) {
+        for slot in &mut self.ui.save_slots {
+            slot.thumbnail_png = None;
+        }
+        self.save_slot_cache.clear();
+    }
+
+    pub(crate) fn refresh_save_slots_for_current_screen(&mut self) {
+        let include_thumbnails = matches!(self.ui.screen, ActiveScreen::Save | ActiveScreen::Load);
+        self.refresh_save_slots_inner(include_thumbnails);
+    }
+
+    fn refresh_save_slots_inner(&mut self, include_thumbnails: bool) {
         if self.project_config.uses_pixel_ui() {
-            self.refresh_extended_save_slots();
+            self.refresh_extended_save_slots(include_thumbnails);
             return;
         }
         let slots_per_page = if self.ui.is_sks_project { 24 } else { 6 };
-        let mut slots = save::list_page_slots_cached(
+        let mut slots = save::list_page_slots_cached_with_thumbnails(
             self.save_storage.as_ref(),
             self.ui.save_page,
             slots_per_page,
             &self.persistent.locked_slots,
             &mut self.save_slot_cache,
+            include_thumbnails,
         );
         if self.ui.is_sks_project {
             for slot in &mut slots {
@@ -7808,14 +8342,22 @@ impl GameVm {
         out
     }
 
-    /// 工作台专用：直接进入首个有效剧情画面（自动跳过开场纯 `renpy.pause` 黑屏卡顿，并立刻完成过渡与打字机）。
+    /// 工作台专用：直接进入首个有效剧情画面（自动跳过开场纯 `renpy.pause`、扩展弹窗拦截、全屏文字或阻塞画布等待，并立刻完成过渡与打字机）。
     pub fn enter_workbench_preview(&mut self) {
         self.start_new_game();
-        for _ in 0..12 {
-            if self.ui.dialogue.visible && !self.ui.dialogue.full_text.is_empty() {
+        for _ in 0..16 {
+            if self.ui.dialogue.visible
+                && !self.ui.dialogue.full_text.is_empty()
+                && !self.is_extended_popup_active()
+                && !self.extended_rt.waiting_fullscreen_text
+            {
                 break;
             }
-            if self.pause_timer.is_some() {
+            if self.is_extended_popup_active() {
+                self.handle_extended_popup_confirm();
+            } else if self.extended_rt.waiting_fullscreen_text {
+                self.handle_extended_fullscreen_text_advance();
+            } else if self.pause_timer.is_some() {
                 self.pause_timer = None;
                 self.waiting_click = false;
                 self.waiting_transition = false;
@@ -7934,11 +8476,14 @@ impl GameVm {
             let low = rel.to_ascii_lowercase();
             let is_music_dir = low.starts_with("assets/music/")
                 || low.starts_with("music/")
+                || low.starts_with("audio/bgm/")
+                || low.starts_with("bgm/")
                 || low.starts_with("assets/web_overlay/audio/");
             let is_audio = low.ends_with(".ogg")
                 || low.ends_with(".mp3")
                 || low.ends_with(".wav")
-                || low.ends_with(".flac");
+                || low.ends_with(".flac")
+                || low.ends_with(".m4a");
             if is_music_dir && is_audio {
                 let stem = std::path::Path::new(&rel)
                     .file_stem()
@@ -7949,6 +8494,95 @@ impl GameVm {
             }
         }
         seen.into_iter().collect()
+    }
+
+    /// 解析背景资源的本地化中文/多语种地名（来自 `project_config.hud.locations` 含时段拼接；未配置时返回 `None`）。
+    pub fn resolve_background_display_name(&self, bg_name: &str) -> Option<String> {
+        let clean = bg_name.trim().strip_prefix("bg ").unwrap_or(bg_name.trim());
+        let key = extended::resolve_location_key_from_bg(Some(clean))?;
+        let lang = self.ui.settings.script_language.trim();
+        let lang = if lang.is_empty() { "zh" } else { lang };
+        extended::resolve_location_display_name(&self.project_config.hud, &key, lang)
+            .or_else(|| extended::resolve_location_display_name(&self.project_config.hud, &key, "zh"))
+    }
+
+    /// 列出项目配置中的全部自定义 ScriptCanvas（`project_config.script_extensions.canvases`）。
+    pub fn list_catalog_canvases(&self) -> Vec<CanvasCatalogInfo> {
+        self.project_config
+            .script_extensions
+            .canvases
+            .iter()
+            .map(|(id, cfg)| CanvasCatalogInfo {
+                id: id.clone(),
+                kind: cfg.kind.clone(),
+                looping: cfg.looping,
+                blocking: cfg.blocking,
+                duration_secs: cfg.duration_secs,
+                layers: cfg.layers.clone(),
+            })
+            .collect()
+    }
+
+    /// 返回当前激活的 Canvas ID（若有）。
+    pub fn active_canvas_id(&self) -> Option<&str> {
+        self.scene.active_canvas.as_ref().map(|c| c.id.as_str())
+    }
+
+    /// 解析指定角色在给定 pose / 第一层差分 / 第二层叠加差分下的真实图片图层路径（兼容 SKS 与 Ren'Py，供调试面板缩略图复用）。
+    pub fn resolve_character_preview_layers(
+        &self,
+        tag_or_id: &str,
+        pose: Option<&str>,
+        expr_l1: Option<&str>,
+        expr_l2: Option<&str>,
+    ) -> Vec<String> {
+        let is_rpy = self.catalog.layered_images.contains_key(tag_or_id)
+            || self.catalog.images.contains_key(tag_or_id);
+        if !is_rpy {
+            let (_, res_id, _, _, _) =
+                resolve_sks_char_target(tag_or_id, &self.catalog.sks_characters);
+            let mut expr_tokens = Vec::new();
+            if let Some(e1) = expr_l1.filter(|s| !s.trim().is_empty()) {
+                expr_tokens.push(e1);
+            }
+            if let Some(e2) = expr_l2.filter(|s| !s.trim().is_empty()) {
+                expr_tokens.push(e2);
+            }
+            let expr_joined = if expr_tokens.is_empty() {
+                None
+            } else {
+                Some(expr_tokens.join(" "))
+            };
+            return self
+                .catalog
+                .sks_assets
+                .resolve_character_layers(&res_id, pose, expr_joined.as_deref())
+                .into_iter()
+                .filter_map(|l| match l.source {
+                    LayerSource::Image(p) if !p.is_empty() => Some(p),
+                    _ => None,
+                })
+                .collect();
+        }
+        let mut attrs = Vec::new();
+        if let Some(p) = pose.filter(|s| !s.trim().is_empty()) {
+            attrs.push(p.to_string());
+        }
+        if let Some(e1) = expr_l1.filter(|s| !s.trim().is_empty()) {
+            attrs.push(e1.to_string());
+        }
+        if let Some(e2) = expr_l2.filter(|s| !s.trim().is_empty()) {
+            attrs.push(e2.to_string());
+        }
+        let mut ctx = self.eval_ctx();
+        let (resolved, _) = self.catalog.resolve_displayable(tag_or_id, &attrs, &mut ctx);
+        resolved
+            .into_iter()
+            .filter_map(|l| match l.source {
+                LayerSource::Image(p) if !p.is_empty() => Some(p),
+                _ => None,
+            })
+            .collect()
     }
 
     /// 列出当前全部运行时变量（供变量监视面板展示）。
@@ -8178,15 +8812,9 @@ impl GameVm {
         let game_dir = self.project_meta.game_dir.clone();
         let mut script_files = collect_local_script_files(&game_dir);
         if script_files.is_empty() {
-            script_files = self
-                .assets
-                .list_files()
-                .into_iter()
-                .filter(|f| is_script_path(f))
-                .collect();
+            let all_files = self.assets.list_files();
+            script_files = filter_discoverable_script_paths(&all_files, ScriptFormatFilter::All);
         }
-        script_files.sort();
-        script_files.dedup();
 
         let override_match_idx = override_file
             .and_then(|(ov_rel, _)| find_override_script_index(&script_files, ov_rel));
@@ -9302,7 +9930,20 @@ impl GameVm {
                 }
                 Stmt::SksCanvas { id } => {
                     if step_idx >= stage_replay_from_step {
-                        self.scene.apply_sks_canvas(id.as_deref());
+                        match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(cid) => {
+                                let is_oneshot_blocking = self
+                                    .lookup_canvas_preset(cid)
+                                    .is_some_and(|p| p.blocking && !p.looping);
+                                if is_oneshot_blocking {
+                                    self.scene.clear_script_canvas();
+                                } else {
+                                    self.scene.apply_sks_canvas(Some(cid));
+                                }
+                            }
+                            None => self.scene.clear_script_canvas(),
+                        }
+                        self.waiting_canvas = false;
                         self.sync_script_canvas_view();
                     }
                 }
@@ -9585,7 +10226,7 @@ impl GameVm {
                 false,
             )
         } else {
-            // SKS 背景：剥离已知时段后缀后按需匹配 `<base>-yuu` / `<base>-yoru` / `<base>` / `<base>-asa`
+            // SKS 背景：剥离已知时段后缀后按需匹配 `<base>-yuu` / `<base>-dusk` / `<base>-yoru` / `<base>-night` / `<base>` / `<base>-asa`
             let lower = trimmed.to_ascii_lowercase();
             let base = lower
                 .strip_suffix("-yuu")
@@ -9594,19 +10235,51 @@ impl GameVm {
                 .unwrap_or(&lower);
             let (resolved_name, has_var) = match eff_lighting {
                 Some("dusk") => {
-                    let cand = format!("{base}-yuu");
-                    if self.catalog.sks_assets.find_background(&cand).is_some() {
-                        (cand, true)
+                    if (lower.ends_with("-dusk")
+                        || lower.ends_with("_dusk")
+                        || lower.ends_with("-yuu")
+                        || lower.ends_with("-sunset")
+                        || lower.ends_with("-evening"))
+                        && self.catalog.sks_assets.find_background(&lower).is_some()
+                    {
+                        (lower.clone(), true)
                     } else {
-                        (trimmed.to_string(), false)
+                        let base_stripped = base
+                            .strip_suffix("-night")
+                            .or_else(|| base.strip_suffix("-day"))
+                            .unwrap_or(base);
+                        let cand_yuu = format!("{base_stripped}-yuu");
+                        let cand_dusk = format!("{base_stripped}-dusk");
+                        if self.catalog.sks_assets.find_background(&cand_yuu).is_some() {
+                            (cand_yuu, true)
+                        } else if self.catalog.sks_assets.find_background(&cand_dusk).is_some() {
+                            (cand_dusk, true)
+                        } else {
+                            (trimmed.to_string(), false)
+                        }
                     }
                 }
                 Some("night") => {
-                    let cand = format!("{base}-yoru");
-                    if self.catalog.sks_assets.find_background(&cand).is_some() {
-                        (cand, true)
+                    if (lower.ends_with("-night")
+                        || lower.ends_with("_night")
+                        || lower.ends_with("-yoru"))
+                        && self.catalog.sks_assets.find_background(&lower).is_some()
+                    {
+                        (lower.clone(), true)
                     } else {
-                        (trimmed.to_string(), false)
+                        let base_stripped = base
+                            .strip_suffix("-dusk")
+                            .or_else(|| base.strip_suffix("-day"))
+                            .unwrap_or(base);
+                        let cand_yoru = format!("{base_stripped}-yoru");
+                        let cand_night = format!("{base_stripped}-night");
+                        if self.catalog.sks_assets.find_background(&cand_yoru).is_some() {
+                            (cand_yoru, true)
+                        } else if self.catalog.sks_assets.find_background(&cand_night).is_some() {
+                            (cand_night, true)
+                        } else {
+                            (trimmed.to_string(), false)
+                        }
                     }
                 }
                 _ => {
@@ -9670,6 +10343,7 @@ impl GameVm {
             sks_resource_id: None,
             sks_pose: None,
             sks_expression: None,
+            sks_pose_id: None,
             pose_tween: None,
             opacity_tween: None,
             auto_lighting_mc: MatrixColor::default(),
@@ -9707,14 +10381,14 @@ impl GameVm {
                 // 自动光照滤镜交由 `auto_lighting_mc` 统一管理，避免覆盖 `transform.matrixcolor` 或双倍叠色
                 o.transform.matrixcolor = MatrixColor::default();
             } else {
-                o.transform.matrixcolor = preview_mc.clone();
+                // 未启用 `auto_lighting` 矩阵滤镜且角色无 `lighting` 图层组时，不得强行写入时段预览滤镜
+                o.auto_lighting_mc = MatrixColor::default();
             }
         }
         objs.sort_by_key(|o| o.zorder);
 
-        if uses_auto_matrix {
-            self.scene.refresh_auto_lighting_on_layer("master", &self.catalog);
-        }
+        self.scene
+            .refresh_auto_lighting_on_layer("master", &self.catalog);
 
         self.apply_dev_transition(transition);
     }
@@ -9746,19 +10420,31 @@ impl GameVm {
             let (pose, expr) = split_sks_char_attrs(attrs, true);
             let (slot_tag, resource_id, def_pose_id, _, _) =
                 resolve_sks_char_target(tag, &self.catalog.sks_characters);
-            let sks_pos_arg = match position {
+            let default_pose = def_pose_id.as_deref().or_else(|| {
+                self.catalog
+                    .sks_poses
+                    .contains_key("pose")
+                    .then_some("pose")
+                    .or_else(|| {
+                        self.catalog
+                            .sks_poses
+                            .contains_key("auto_pose")
+                            .then_some("auto_pose")
+                    })
+            });
+            let sks_pos_arg = match position.map(str::trim) {
                 Some("left") | Some("center") | Some("right") | Some("truecenter") | Some("keep") => {
                     None
                 }
-                Some("default") => def_pose_id.as_deref().or_else(|| {
-                    self.catalog
-                        .sks_poses
-                        .contains_key("auto_pose")
-                        .then_some("auto_pose")
-                        .or_else(|| self.catalog.sks_poses.contains_key("pose").then_some("pose"))
-                }),
-                Some(p) if !p.is_empty() => Some(p),
-                _ => None,
+                Some("pose") => {
+                    if self.catalog.sks_poses.contains_key("pose") {
+                        Some("pose")
+                    } else {
+                        default_pose
+                    }
+                }
+                None | Some("") | Some("default") => default_pose,
+                Some(p) => Some(p),
             };
 
             let mut ctx = self.eval_ctx();
@@ -9774,7 +10460,6 @@ impl GameVm {
             );
 
             let uses_auto_matrix = self.scene.uses_auto_lighting_matrix();
-            let preview_mc = lighting_preview_matrixcolor(self.scene.current_scene_lighting.as_deref());
             if let Some(objs) = self.scene.layers.get_mut("master") {
                 if let Some(obj) = objs.iter_mut().find(|o| {
                     !o.is_scene_bg
@@ -9782,7 +10467,7 @@ impl GameVm {
                         && (o.alias.as_deref().unwrap_or(o.tag.as_str()) == slot_tag.as_str()
                             || o.sks_resource_id.as_deref() == Some(resource_id.as_str()))
                 }) {
-                    if let Some(pos) = position {
+                    if let Some(pos) = position.map(str::trim) {
                         if matches!(pos, "left" | "center" | "right" | "truecenter") {
                             let target_x = match pos {
                                 "left" => 0.25,
@@ -9790,6 +10475,7 @@ impl GameVm {
                                 _ => 0.5,
                             };
                             obj.auto_position = false;
+                            obj.sks_pose_id = Some(pos.to_string());
                             obj.transform.xpos = PosCoord::Fraction(target_x);
                             if pos == "truecenter" {
                                 obj.transform.ypos = PosCoord::Fraction(0.5);
@@ -9809,7 +10495,7 @@ impl GameVm {
                         obj.transform.alpha = tw.to;
                     }
                     if !uses_auto_matrix {
-                        obj.transform.matrixcolor = preview_mc;
+                        obj.auto_lighting_mc = MatrixColor::default();
                     }
                 }
                 relayout_auto_positions(objs);
@@ -9869,20 +10555,14 @@ impl GameVm {
         let mut ctx = self.eval_ctx();
         self.scene
             .apply_show(&imspec, &inline_atl, &self.catalog, &mut ctx);
-        let has_lighting_group = self
-            .catalog
-            .layered_images
-            .get(tag)
-            .is_some_and(|d| d.groups.iter().any(|g| g.name == "lighting"));
-        if !has_lighting_group && !self.scene.uses_auto_lighting_matrix() {
-            let preview_mc =
-                lighting_preview_matrixcolor(self.scene.current_scene_lighting.as_deref());
+        // 未启用 `auto_lighting` 矩阵滤镜且角色无 `lighting` 图层组时，不得写入时段预览色彩滤镜
+        if !self.scene.uses_auto_lighting_matrix() {
             if let Some(objs) = self.scene.layers.get_mut("master") {
                 if let Some(obj) = objs
                     .iter_mut()
                     .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == tag)
                 {
-                    obj.transform.matrixcolor = preview_mc;
+                    obj.auto_lighting_mc = MatrixColor::default();
                 }
             }
         }
@@ -10054,6 +10734,64 @@ impl GameVm {
                 self.current_music_spec = None;
             }
         }
+    }
+
+    /// 舞台实时试听指定 BGM 或停止音乐（支持相对路径或无后缀 SKS 曲目名）。
+    pub fn dev_preview_music(&mut self, track: Option<&str>) {
+        match track.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let resolved = self
+                    .catalog
+                    .sks_assets
+                    .find_audio("music", raw)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| raw.to_string());
+                self.dev_play_music(Some(&resolved));
+            }
+            None => self.dev_play_music(None),
+        }
+    }
+
+    /// 舞台实时预览指定 ScriptCanvas（`None` 时清理并隐藏当前 Canvas，绝不阻塞交互）。
+    pub fn dev_preview_canvas(&mut self, canvas_id: Option<&str>) {
+        match canvas_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => {
+                self.ensure_in_game_stage();
+                self.ensure_extended_ui_state();
+                let preset = self.lookup_canvas_preset(cid).cloned();
+                let is_looping = preset.as_ref().is_some_and(|p| p.looping);
+                let duration = if is_looping {
+                    0.0
+                } else {
+                    preset
+                        .as_ref()
+                        .map(|p| p.duration_secs)
+                        .filter(|&d| d > 0.0)
+                        .unwrap_or(0.0)
+                };
+                self.clear_script_canvas_custom_params(Some(cid));
+                self.scene.start_script_canvas(cid, duration, false, false);
+                self.waiting_canvas = false;
+                self.sync_script_canvas_view();
+            }
+            None => {
+                let prev_id = self
+                    .scene
+                    .active_canvas
+                    .as_ref()
+                    .map(|c| c.id.clone())
+                    .or_else(|| self.ui.script_canvas.as_ref().map(|c| c.id.clone()));
+                self.scene.clear_script_canvas();
+                self.clear_script_canvas_custom_params(prev_id.as_deref());
+                self.waiting_canvas = false;
+                self.sync_script_canvas_view();
+            }
+        }
+    }
+
+    /// 调试面板操作：安全返回标题主菜单。
+    pub fn dev_return_to_title(&mut self) {
+        self.return_to_main_menu_clean(Some("已返回标题画面"));
     }
 
     fn apply_dev_transition(&mut self, transition: Option<&str>) {
@@ -10299,48 +11037,7 @@ pub fn strip_renpy_text_tags(raw: &str) -> String {
 }
 
 fn collect_local_script_files(game_dir: &std::path::Path) -> Vec<String> {
-    const SKIP_DIRS: &[&str] = &[
-        ".git",
-        ".saki_cache",
-        "target",
-        "build",
-        "dist",
-        "node_modules",
-        "ui_baked",
-        "web",
-        "windows",
-        "macos",
-        "linux",
-        "android",
-        "ios",
-        "test",
-        "tools",
-    ];
-    let mut out = Vec::new();
-    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if SKIP_DIRS.contains(&name) {
-                        continue;
-                    }
-                }
-                walk(base, &path, out);
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("rpy") || ext.eq_ignore_ascii_case("sks") {
-                    if let Ok(rel) = path.strip_prefix(base) {
-                        out.push(rel.to_string_lossy().replace('\\', "/"));
-                    }
-                }
-            }
-        }
-    }
-    if game_dir.is_dir() {
-        walk(game_dir, game_dir, &mut out);
-    }
-    out
+    discover_script_rel_paths(game_dir, ScriptFormatFilter::All)
 }
 
 fn normalize_script_rel_path(path: &str) -> String {
@@ -12896,6 +13593,12 @@ return
                 .expect("应存在背景");
             assert_eq!(bg.attributes, vec!["forest-yuu"]);
             assert_eq!(vm.scene.current_scene_lighting.as_deref(), Some("dusk"));
+            let ch = vm.scene.layers["master"]
+                .iter()
+                .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "x")
+                .expect("x 应仍在场");
+            assert_eq!(ch.transform.matrixcolor, saki_scene::MatrixColor::default());
+            assert_eq!(ch.auto_lighting_mc, saki_scene::MatrixColor::default());
         }
 
         vm.dev_set_cg("cg_ev happy", Some("none"));
@@ -13289,6 +13992,192 @@ label finish:
     }
 
     #[test]
+    fn auto_lighting_disabled_or_omitted_never_tints_character_in_script_or_devtools() {
+        let menhera_cfg_path = std::path::Path::new(
+            "/Library/Afolder/RustProject/SakiEngine2Project/Menhera-Maiden/Menhera-Maiden/saki.config.json",
+        );
+        if menhera_cfg_path.is_file() {
+            let real_cfg = saki_assets::ProjectConfig::load_from_file(menhera_cfg_path)
+                .expect("load Menhera-Maiden saki.config.json");
+            real_cfg
+                .validate()
+                .expect("validate Menhera-Maiden saki.config.json");
+            let al = real_cfg
+                .auto_lighting
+                .as_ref()
+                .expect("Menhera-Maiden should explicitly declare auto_lighting");
+            assert!(!al.enabled);
+            assert!(!al.apply_matrix_filter);
+            assert_eq!(
+                extended::resolve_location_display_name(&real_cfg.hud, "plaza-night", "zh_cn")
+                    .as_deref(),
+                Some("横东广场・夜晚")
+            );
+            assert_eq!(
+                extended::resolve_location_display_name(&real_cfg.hud, "school-dusk", "zh_cn")
+                    .as_deref(),
+                Some("学校・黄昏")
+            );
+            assert_eq!(
+                extended::resolve_location_display_name(&real_cfg.hud, "plaza-day", "zh_cn")
+                    .as_deref(),
+                Some("横东广场・晨")
+            );
+        }
+
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "explicit_disabled",
+                r#"{"version":1,"auto_lighting":{"enabled":false,"apply_matrix_filter":false}}"#,
+                true,
+            ),
+            ("omitted", r#"{"version":1}"#, false),
+            (
+                "matrix_filter_disabled",
+                r#"{"version":1,"auto_lighting":{"enabled":true,"apply_matrix_filter":false}}"#,
+                false,
+            ),
+        ];
+
+        for (case_name, cfg_json, expect_lighting_none) in cases {
+            let base = std::env::temp_dir().join(format!(
+                "saki_vm_auto_lighting_off_{case_name}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("GameScript/configs")).unwrap();
+            std::fs::create_dir_all(base.join("GameScript/labels")).unwrap();
+            std::fs::create_dir_all(base.join("Assets/images/backgrounds")).unwrap();
+            std::fs::create_dir_all(base.join("Assets/images/characters/pose")).unwrap();
+            std::fs::create_dir_all(base.join("Assets/images/characters/emoji")).unwrap();
+            std::fs::write(
+                base.join("project.json"),
+                r#"{"name":"NoAutoLightTest","display_name":"禁用自动光照测试","start_label":"start","extra_asset_roots":["Assets"]}"#,
+            )
+            .unwrap();
+            std::fs::write(base.join("saki.config.json"), cfg_json).unwrap();
+            std::fs::write(
+                base.join("GameScript/configs/characters.sks"),
+                "aru : \"爱琉\" : aru\n",
+            )
+            .unwrap();
+            std::fs::write(base.join("GameScript/configs/poses.sks"), "").unwrap();
+            std::fs::write(base.join("GameScript/configs/animation.sks"), "").unwrap();
+            std::fs::write(base.join("GameScript/configs/configs.sks"), "").unwrap();
+            std::fs::write(
+                base.join("GameScript/labels/start.sks"),
+                "label start\nscene plaza-night\nshow aru pose1 happy\n\"夜晚广场\"\nscene school-dusk\nshow aru pose1 happy\n\"黄昏学校\"\nreturn\n",
+            )
+            .unwrap();
+            for rel in [
+                "Assets/images/backgrounds/plaza-night.webp",
+                "Assets/images/backgrounds/school-dusk.webp",
+                "Assets/images/characters/pose/aru-pose1.webp",
+                "Assets/images/characters/emoji/aru-happy.webp",
+            ] {
+                std::fs::write(base.join(rel), b"dummy").unwrap();
+            }
+
+            let saves = base.join("saves");
+            let mut vm = GameVm::load_project(
+                base.clone(),
+                Box::new(LocalSaveStorage::new(saves).unwrap()),
+            )
+            .expect("load project");
+            assert!(
+                !vm.scene.uses_auto_lighting_matrix(),
+                "case {case_name}: uses_auto_lighting_matrix 应为 false"
+            );
+
+            vm.start_new_game();
+            if *expect_lighting_none {
+                assert_eq!(vm.scene.current_scene_lighting, None);
+            }
+            {
+                let ch = vm.scene.layers["master"]
+                    .iter()
+                    .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "aru")
+                    .expect("aru should be visible on plaza-night");
+                assert_eq!(
+                    ch.transform.matrixcolor,
+                    saki_scene::MatrixColor::default(),
+                    "case {case_name}: 剧本执行 plaza-night 不得写入 transform.matrixcolor"
+                );
+                assert_eq!(
+                    ch.auto_lighting_mc,
+                    saki_scene::MatrixColor::default(),
+                    "case {case_name}: 剧本执行 plaza-night 不得写入 auto_lighting_mc"
+                );
+            }
+
+            // Studio/DevTools 实时预览切换立绘与背景均不得给立绘加滤镜
+            vm.dev_set_character(
+                "aru",
+                &["pose1".into(), "happy".into()],
+                Some("center"),
+                Some("none"),
+            );
+            {
+                let ch = vm.scene.layers["master"]
+                    .iter()
+                    .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "aru")
+                    .unwrap();
+                assert_eq!(
+                    ch.transform.matrixcolor,
+                    saki_scene::MatrixColor::default(),
+                    "case {case_name}: dev_set_character 不得给立绘写入 preview 滤镜"
+                );
+                assert_eq!(ch.auto_lighting_mc, saki_scene::MatrixColor::default());
+            }
+
+            for (bg_name, lighting) in [("school-dusk", Some("dusk")), ("plaza-night", Some("night"))] {
+                vm.dev_set_background(bg_name, lighting, Some("none"));
+                let ch = vm.scene.layers["master"]
+                    .iter()
+                    .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "aru")
+                    .unwrap();
+                assert_eq!(
+                    ch.transform.matrixcolor,
+                    saki_scene::MatrixColor::default(),
+                    "case {case_name}: dev_set_background({bg_name}) 不得给立绘写入滤镜"
+                );
+                assert_eq!(
+                    ch.auto_lighting_mc,
+                    saki_scene::MatrixColor::default(),
+                    "case {case_name}: dev_set_background({bg_name}) 不得给立绘写入 auto_lighting_mc"
+                );
+                let bg = vm.scene.layers["master"]
+                    .iter()
+                    .find(|o| o.is_scene_bg && !o.is_cg)
+                    .unwrap();
+                assert_eq!(
+                    bg.transform.matrixcolor,
+                    saki_scene::MatrixColor::default(),
+                    "case {case_name}: 自带时段图 {bg_name} 不应叠加二次预览滤镜"
+                );
+            }
+
+            // 读档恢复时即使存档中曾残留 auto_lighting_mc 也必须归零
+            if let Some(ch) = vm.scene.layers.get_mut("master").and_then(|v| {
+                v.iter_mut()
+                    .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "aru")
+            }) {
+                ch.auto_lighting_mc.tint = [0.64, 0.74, 1.0, 1.0];
+            }
+            vm.save_to_slot("0", None).expect("save slot 0");
+            vm.load_from_slot("0").expect("load slot 0");
+            let ch_loaded = vm.scene.layers["master"]
+                .iter()
+                .find(|o| !o.is_scene_bg && !o.is_cg && o.tag == "aru")
+                .unwrap();
+            assert_eq!(ch_loaded.transform.matrixcolor, saki_scene::MatrixColor::default());
+            assert_eq!(ch_loaded.auto_lighting_mc, saki_scene::MatrixColor::default());
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
     fn slider_settings_debounce_and_flush_on_tick_or_drop() {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13656,4 +14545,570 @@ return
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn save_thumbnails_load_on_demand_and_release_on_leave() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_lazy_thumbs_{}_{}",
+            std::process::id(),
+            current_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let game_dir = base.join("game");
+        let saves_dir = base.join("saves");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(
+            game_dir.join("script.rpy"),
+            "label start:\n    \"第一句测试对白。\"\n    \"第二句测试对白。\"\n    return\n",
+        )
+        .unwrap();
+
+        let fake_png = vec![0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+
+        // 先创建并写入一个带缩略图的存档 1-1
+        {
+            let mut vm = GameVm::load_project(
+                base.clone(),
+                Box::new(LocalSaveStorage::new(saves_dir.clone()).unwrap()),
+            )
+            .expect("load project 1");
+            vm.start_new_game();
+            vm.save_to_slot("1-1", Some(&fake_png)).expect("save 1-1");
+        }
+
+        // 重新启动 VM：启动阶段仅扫描元数据，不把 thumbnail_png 读入内存
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(LocalSaveStorage::new(saves_dir).unwrap()),
+        )
+        .expect("load project 2");
+        assert_eq!(vm.ui.screen, ActiveScreen::MainMenu);
+        assert!(vm.ui.save_slots[0].exists, "启动时应保留轻量槽位元数据");
+        assert!(
+            vm.ui.save_slots[0].thumbnail_png.is_none(),
+            "启动时不应提前加载存档缩略图 PNG"
+        );
+        assert!(
+            vm.save_slot_cache.is_empty(),
+            "启动时不应向带图缓存填充缩略图"
+        );
+
+        // 进入读档界面：按需加载当前页缩略图
+        vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Load), None);
+        assert_eq!(vm.ui.screen, ActiveScreen::Load);
+        assert_eq!(
+            vm.ui.save_slots[0].thumbnail_png.as_deref(),
+            Some(fake_png.as_slice()),
+            "进入读档界面后应按需加载当前页缩略图"
+        );
+        assert!(
+            vm.ui.save_slots[0]
+                .thumbnail_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("save_thumb://1-1#"))
+        );
+
+        // 离开读档界面：立刻释放 CPU 侧缩略图字节与缓存，但保留轻量元数据
+        vm.dispatch(UiCommand::CloseOverlay, None);
+        assert_eq!(vm.ui.screen, ActiveScreen::MainMenu);
+        assert!(vm.ui.save_slots[0].exists);
+        assert!(
+            vm.ui.save_slots[0].thumbnail_png.is_none(),
+            "离开读档界面后应立即释放 thumbnail_png"
+        );
+        assert!(
+            vm.save_slot_cache.is_empty(),
+            "离开读档界面后应清空 save_slot_cache"
+        );
+
+        // 再次进入并读档成功：切入 Dialogue 后同样释放缩略图
+        vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Load), None);
+        assert!(vm.ui.save_slots[0].thumbnail_png.is_some());
+        vm.dispatch(UiCommand::LoadSlot("1-1".into()), None);
+        assert_eq!(vm.ui.screen, ActiveScreen::Dialogue);
+        assert!(vm.ui.save_slots[0].thumbnail_png.is_none());
+        assert!(vm.save_slot_cache.is_empty());
+
+        drop(vm);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn history_snapshots_enforces_bounded_window_while_preserving_text_log() {
+        let total_lines = MAX_HISTORY_SNAPSHOTS + 60;
+        let mut script = String::from("label start:\n");
+        for i in 0..total_lines {
+            script.push_str(&format!("    \"第{i}句对白\"\n"));
+        }
+        script.push_str("    return\n");
+
+        let mut store = saki_assets::MemoryAssetStore::new();
+        store
+            .insert_bytes("script.rpy", script.into_bytes())
+            .unwrap();
+        let save = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm =
+            GameVm::load_from_store(Arc::new(store), save, AudioEngine::new_software(48_000))
+                .unwrap();
+
+        vm.dispatch(UiCommand::StartGame, None);
+        for _ in 1..total_lines {
+            vm.finish_current_typewriter_immediately();
+            vm.dispatch(UiCommand::Advance, None);
+        }
+
+        assert_eq!(vm.ui.history.len(), total_lines);
+        assert_eq!(vm.history_snapshots.len(), total_lines);
+
+        let cutoff = total_lines - MAX_HISTORY_SNAPSHOTS;
+        let live_snapshots = vm.history_snapshots.iter().filter(|s| s.is_some()).count();
+        assert_eq!(
+            live_snapshots, MAX_HISTORY_SNAPSHOTS,
+            "仅应保留最近 {MAX_HISTORY_SNAPSHOTS} 条完整 RollbackSnapshot"
+        );
+
+        // 超出窗口的早期条目：快照置为 None、can_jump 为 false，但纯文本内容完好保留
+        for idx in 0..cutoff {
+            assert!(
+                vm.history_snapshots[idx].is_none(),
+                "早期条目 #{idx} 的快照应已释放"
+            );
+            assert!(
+                !vm.ui.history[idx].can_jump,
+                "早期条目 #{idx} 应标记为不可跳转"
+            );
+            assert_eq!(vm.ui.history[idx].text, format!("第{idx}句对白"));
+        }
+        // 窗口内的近期条目：快照完整且可跳转
+        for idx in cutoff..total_lines {
+            assert!(
+                vm.history_snapshots[idx].is_some(),
+                "窗口内条目 #{idx} 的快照应保留"
+            );
+            assert!(vm.ui.history[idx].can_jump);
+        }
+
+        // 请求跳转到窗口外早期条目会被安全拒绝，不弹窗、不崩溃
+        vm.dispatch(UiCommand::RequestHistoryJump(0), None);
+        assert!(vm.ui.confirm.is_none());
+
+        // 跳转到窗口内某条目应正常恢复状态并截断历史
+        let jump_target = cutoff + 10;
+        vm.dispatch(UiCommand::HistoryJump(jump_target), None);
+        assert_eq!(vm.ui.history.len(), jump_target + 1);
+        assert_eq!(vm.ui.dialogue.full_text, format!("第{jump_target}句对白"));
+    }
+
+    #[test]
+    fn bug_b1_auto_play_advances_dialogue_and_stops_at_choice_or_manual_advance() {
+        let script = r#"
+label start:
+    "第一句对白"
+    "第二句对白"
+    menu:
+        "选项甲":
+            "选择了甲"
+            "甲的下一句"
+        "选项乙":
+            "选择了乙"
+    return
+"#;
+        let mut store = saki_assets::MemoryAssetStore::new();
+        store
+            .insert_bytes("script.rpy", script.as_bytes().to_vec())
+            .unwrap();
+        let save = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm =
+            GameVm::load_from_store(Arc::new(store), save, AudioEngine::new_software(48_000))
+                .unwrap();
+
+        assert!(
+            (vm.ui.settings.auto_forward_time - 1.5).abs() < 0.01,
+            "默认自动播放停顿应为 1.5 秒，实为 {}",
+            vm.ui.settings.auto_forward_time
+        );
+
+        vm.dispatch(UiCommand::StartGame, None);
+        assert_eq!(vm.ui.dialogue.full_text, "第一句对白");
+
+        // 开启自动播放：打字机完成后约 1.5 秒自动推进到第二句
+        vm.dispatch(UiCommand::ToggleAuto, None);
+        assert!(vm.ui.dialogue.auto_mode);
+        for _ in 0..30 {
+            vm.tick(0.1);
+            if vm.ui.dialogue.full_text == "第二句对白" {
+                break;
+            }
+        }
+        assert_eq!(
+            vm.ui.dialogue.full_text, "第二句对白",
+            "开启自动播放后应在合理时间（~1.5s）内自动推进对白"
+        );
+        assert!(vm.ui.dialogue.auto_mode);
+
+        // 继续 tick 推进到分支选项：遇到分支选项必须自动停止自动播放
+        for _ in 0..30 {
+            vm.tick(0.1);
+            if !vm.ui.choices.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(vm.ui.choices.len(), 2);
+        assert!(
+            !vm.ui.dialogue.auto_mode,
+            "遇到分支选项后 auto_mode 必须自动停止"
+        );
+
+        // 选项界面下点击 ToggleAuto 不应开启自动播放
+        vm.dispatch(UiCommand::ToggleAuto, None);
+        assert!(!vm.ui.dialogue.auto_mode);
+
+        // 选中选项后重新开启自动播放，手动 Advance 应停止自动播放
+        vm.dispatch(UiCommand::Choose(0), None);
+        assert_eq!(vm.ui.dialogue.full_text, "选择了甲");
+        vm.dispatch(UiCommand::ToggleAuto, None);
+        assert!(vm.ui.dialogue.auto_mode);
+        vm.dispatch(UiCommand::Advance, None);
+        assert!(
+            !vm.ui.dialogue.auto_mode,
+            "手动推进对白时应停止自动播放"
+        );
+    }
+
+    #[test]
+    fn bug_b2_jump_to_next_choice_reaches_menu_and_noop_without_choice() {
+        assert_eq!(
+            parse_ui_action("jump_to_next_choice"),
+            Some(UiCommand::JumpToNextChoice)
+        );
+        assert_eq!(
+            parse_ui_action("next_choice"),
+            Some(UiCommand::JumpToNextChoice)
+        );
+
+        let script = r#"
+label start:
+    $ flag = True
+    "开场第一句"
+    pause 10.0
+    "中间第二句"
+    if flag:
+        "条件分支第三句"
+    menu:
+        "走向终点":
+            "终点第一句"
+            "终点第二句"
+            return
+        "另一分支":
+            "另一句"
+            return
+"#;
+        let mut store = saki_assets::MemoryAssetStore::new();
+        store
+            .insert_bytes("script.rpy", script.as_bytes().to_vec())
+            .unwrap();
+        let save = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm =
+            GameVm::load_from_store(Arc::new(store), save, AudioEngine::new_software(48_000))
+                .unwrap();
+
+        vm.dispatch(UiCommand::StartGame, None);
+        assert_eq!(vm.ui.dialogue.full_text, "开场第一句");
+        assert!(vm.ui.choices.is_empty());
+
+        // 点击「下一个选项」：跳过中间对白与 pause 10.0，精准停在分支选项处
+        vm.dispatch(UiCommand::JumpToNextChoice, None);
+        assert_eq!(vm.ui.choices.len(), 2);
+        assert_eq!(vm.ui.choices[0].caption, "走向终点");
+        assert_eq!(vm.ui.dialogue.full_text, "条件分支第三句");
+        assert_eq!(vm.ui.dialogue.text, "条件分支第三句");
+        assert!(vm.ui.dialogue.typewriter_done);
+        assert!(!vm.ui.dialogue.skip_mode);
+        assert!(!vm.ui.dialogue.auto_mode);
+        let hist: Vec<&str> = vm.ui.history.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(hist, vec!["开场第一句", "中间第二句", "条件分支第三句"]);
+
+        // 选中无后续分支选项的路线后，再次触发「下一个选项」必须保持原状（无操作、不退回主菜单）
+        vm.dispatch(UiCommand::Choose(0), None);
+        assert_eq!(vm.ui.dialogue.full_text, "终点第一句");
+        let pc_before = vm.current_pc();
+        assert!(
+            !vm.jump_to_next_choice(),
+            "后续无可达选项时 jump_to_next_choice 应返回 false"
+        );
+        assert_eq!(vm.ui.screen, ActiveScreen::Dialogue);
+        assert!(vm.ui.in_game);
+        assert_eq!(vm.current_pc(), pc_before);
+        assert_eq!(vm.ui.dialogue.full_text, "终点第一句");
+    }
+
+    #[test]
+    fn bug_d_skip_mode_reveals_full_dialogue_text_immediately_on_every_line() {
+        let script = r#"
+label start:
+    "第一句快进测试文本"
+    "第二句快进测试文本"
+    pause 2.0
+    "第三句快进测试文本"
+    "第四句快进测试文本"
+    menu:
+        "停在这里":
+            "结束"
+    return
+"#;
+        let mut store = saki_assets::MemoryAssetStore::new();
+        store
+            .insert_bytes("script.rpy", script.as_bytes().to_vec())
+            .unwrap();
+        let save = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm =
+            GameVm::load_from_store(Arc::new(store), save, AudioEngine::new_software(48_000))
+                .unwrap();
+
+        vm.dispatch(UiCommand::StartGame, None);
+        assert_eq!(vm.ui.dialogue.full_text, "第一句快进测试文本");
+        assert_eq!(vm.ui.dialogue.visible_chars, 0);
+        assert!(vm.ui.dialogue.text.is_empty());
+
+        // 开启强制快进（允许跳过未读）并点击快进：当前句应立即 100% 完整可见
+        vm.dispatch(UiCommand::SetSkipUnseen(true), None);
+        vm.dispatch(UiCommand::ToggleSkip, None);
+        assert!(vm.ui.dialogue.skip_mode);
+        assert_eq!(vm.ui.dialogue.text, "第一句快进测试文本");
+        assert_eq!(
+            vm.ui.dialogue.visible_chars,
+            "第一句快进测试文本".chars().count()
+        );
+        assert!(vm.ui.dialogue.typewriter_done);
+
+        // 模拟每次 tick 超过 55ms 节拍（此前必现每帧空对话框）：逐句快进时每一帧文本都必须 100% 完整非空
+        let mut seen = vec![vm.ui.dialogue.text.clone()];
+        for _ in 0..8 {
+            vm.tick(0.06);
+            assert!(
+                vm.ui.dialogue.visible,
+                "快进期间（含越过 pause 时）对话框不应闪烁为空/隐藏"
+            );
+            assert!(
+                !vm.ui.dialogue.text.is_empty(),
+                "快进推进后的对话框文本绝不可为空"
+            );
+            assert_eq!(
+                vm.ui.dialogue.text, vm.ui.dialogue.full_text,
+                "快进每句对白必须立即完整显示全文"
+            );
+            assert_eq!(
+                vm.ui.dialogue.visible_chars,
+                vm.ui.dialogue.full_text.chars().count()
+            );
+            assert!(vm.ui.dialogue.typewriter_done);
+            if seen.last() != Some(&vm.ui.dialogue.text) {
+                seen.push(vm.ui.dialogue.text.clone());
+            }
+            if !vm.ui.choices.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                "第一句快进测试文本",
+                "第二句快进测试文本",
+                "第三句快进测试文本",
+                "第四句快进测试文本",
+            ]
+        );
+        assert_eq!(vm.ui.choices.len(), 1);
+    }
+
+    #[test]
+    fn bug_a_quick_save_and_quick_load_toast_persists_and_localizes() {
+        let script = r#"
+label start:
+    "第一句存档点"
+    "第二句进度"
+    return
+"#;
+        let mut store = saki_assets::MemoryAssetStore::new();
+        store
+            .insert_bytes("script.rpy", script.as_bytes().to_vec())
+            .unwrap();
+        let save = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm =
+            GameVm::load_from_store(Arc::new(store), save, AudioEngine::new_software(48_000))
+                .unwrap();
+
+        vm.dispatch(UiCommand::StartGame, None);
+        assert_eq!(vm.ui.dialogue.full_text, "第一句存档点");
+
+        // 无快速存档时执行快速读档：弹出“没有快速存档”提示且不破坏当前对白
+        vm.dispatch(UiCommand::QuickLoad, None);
+        let empty_toast = vm.ui.toast.as_ref().expect("无快速存档应显示 toast");
+        assert_eq!(empty_toast.message, "没有快速存档");
+        assert!(empty_toast.remaining_secs >= 2.0);
+        assert_eq!(vm.ui.dialogue.full_text, "第一句存档点");
+
+        // 快速存档：写入有效 toast
+        vm.dispatch(UiCommand::QuickSave, None);
+        let save_toast = vm.ui.toast.as_ref().expect("快速存档应显示 toast");
+        assert_eq!(save_toast.message, "快速存档成功");
+        assert!(save_toast.remaining_secs >= 2.0);
+
+        // 推进到第二句后执行快速读档：恢复第一句的同时，toast 必须保留“快速读档成功”且不被快照覆盖清空
+        vm.finish_current_typewriter_immediately();
+        vm.dispatch(UiCommand::Advance, None);
+        assert_eq!(vm.ui.dialogue.full_text, "第二句进度");
+
+        vm.dispatch(UiCommand::QuickLoad, None);
+        assert_eq!(vm.ui.dialogue.full_text, "第一句存档点");
+        let load_toast = vm
+            .ui
+            .toast
+            .as_ref()
+            .expect("快速读档后 toast 不得被快照恢复清空");
+        assert_eq!(load_toast.message, "快速读档成功");
+        assert!(load_toast.remaining_secs >= 2.0);
+
+        // 持续约 2.6 秒后自然消失
+        for _ in 0..10 {
+            vm.tick(0.1);
+        }
+        assert!(vm.ui.toast.is_some(), "1 秒后 toast 仍应可见");
+        for _ in 0..20 {
+            vm.tick(0.1);
+        }
+        assert!(vm.ui.toast.is_none(), "超过 3 秒后 toast 应自动消失");
+
+        // 多语言文案校验（繁 / 英 / 日）
+        for (lang, expected_save, expected_load) in [
+            ("zhc", "快速存檔成功", "快速讀檔成功"),
+            ("en", "Quick save completed", "Quick load completed"),
+            ("jp", "クイックセーブしました", "クイックロードしました"),
+        ] {
+            vm.dispatch(UiCommand::SetScriptLanguage(lang.into()), None);
+            vm.dispatch(UiCommand::QuickSave, None);
+            assert_eq!(
+                vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+                Some(expected_save)
+            );
+            vm.dispatch(UiCommand::QuickLoad, None);
+            assert_eq!(
+                vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+                Some(expected_load)
+            );
+        }
+    }
+
+    #[test]
+    fn devtools_sks_pose_music_and_canvas_preview_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_vm_devtools_preview_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/backgrounds")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/music")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "center: scale=0 xcenter=0.5 ycenter=1.0 anchor=bottomCenter\n\
+             pose: scale=1.35 xcenter=0.5 ycenter=0.72 anchor=center\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "aru : \"阿尔\" : aru at pose\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\ncanvas aru_intro_scan\naru \"完成\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("saki.config.json"),
+            r#"{
+                "hud": { "locations": { "classroom": { "zh": "教室" } } },
+                "script_extensions": {
+                    "canvases": {
+                        "aru_intro_scan": {
+                            "kind": "character_pan",
+                            "looping": false,
+                            "blocking": true,
+                            "duration_secs": 3.5,
+                            "layers": ["Assets/images/characters/aru-pose1.png"]
+                        },
+                        "pixel_rain": {
+                            "kind": "pixel_rain",
+                            "looping": true,
+                            "blocking": false,
+                            "duration_secs": 4.0
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("Assets/images/characters/aru-pose1.png"), b"png").unwrap();
+        std::fs::write(dir.join("Assets/images/characters/aru-happy.png"), b"png").unwrap();
+        std::fs::write(dir.join("Assets/images/backgrounds/classroom.png"), b"png").unwrap();
+        std::fs::write(dir.join("Assets/music/rain_theme.m4a"), b"m4a").unwrap();
+
+        let save_dir = dir.join("saves");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(save_dir).unwrap()),
+        )
+        .expect("load project");
+
+        // 1. 背景本地化名称解析
+        assert_eq!(
+            vm.resolve_background_display_name("classroom").as_deref(),
+            Some("教室")
+        );
+
+        // 2. 音乐枚举（含 .m4a）与实时试听/停止
+        let tracks = vm.list_music_tracks();
+        assert!(tracks.iter().any(|(p, _)| p.ends_with("rain_theme.m4a")));
+        vm.dev_preview_music(Some("rain_theme"));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.ends_with("rain_theme.m4a"))
+        );
+        vm.dev_preview_music(None);
+        assert_eq!(vm.current_music_spec(), None);
+
+        // 3. Canvas 枚举、实时预览与清理
+        let canvases = vm.list_catalog_canvases();
+        assert_eq!(canvases.len(), 2);
+        vm.dev_preview_canvas(Some("pixel_rain"));
+        assert_eq!(vm.active_canvas_id(), Some("pixel_rain"));
+        assert!(!vm.waiting_canvas, "调试预览 Canvas 不应阻塞交互");
+        vm.dev_preview_canvas(None);
+        assert_eq!(vm.active_canvas_id(), None);
+
+        // 4. `canvas <id>` 脚本语法自动读取 script_extensions.canvases 预设参数（阻塞扫镜）
+        vm.start_new_game();
+        assert_eq!(vm.active_canvas_id(), Some("aru_intro_scan"));
+        assert!(vm.waiting_canvas, "canvas aru_intro_scan 应按预设 blocking=true 阻塞");
+
+        // 5. dev_set_character 在 None / "default" / "pose" 时使用 pose 而非 center
+        for pos in [None, Some("default"), Some("pose")] {
+            vm.dev_set_character("aru", &["pose1".into(), "happy".into()], pos, Some("none"));
+            let obj = vm
+                .scene
+                .layers
+                .get("master")
+                .unwrap()
+                .iter()
+                .find(|o| o.tag == "aru")
+                .unwrap();
+            assert_eq!(obj.sks_pose_id.as_deref(), Some("pose"));
+            assert!((obj.transform.viewport_height_scale.unwrap_or(0.0) - 1.35).abs() < 1e-3);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

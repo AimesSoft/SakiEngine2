@@ -519,4 +519,33 @@ open(p, "w", encoding="utf-8").write(s)
 fi
 
 echo "[cross-deps-linux] Linux x64 原生依赖与 sysroot 全部就绪: $DIST_ROOT"
+
+# 自动重定位 .pc 文件中的 .cross_deps 绝对路径（兼容仓库移动或复用历史 .cross_deps 缓存）
+python3 - "$ROOT/.cross_deps" "$SYSROOT" "$DIST_ROOT" << 'PY'
+import os, re, sys
+cross_deps_root = os.path.abspath(sys.argv[1])
+roots = sys.argv[2:]
+pat = re.compile(r"[^\s=:\"'`]+/\.cross_deps(?=/|$)")
+updated = 0
+for r in roots:
+    if not os.path.isdir(r):
+        continue
+    for dirpath, _, filenames in os.walk(r):
+        for fname in filenames:
+            if not fname.endswith(".pc"):
+                continue
+            p = os.path.join(dirpath, fname)
+            try:
+                raw = open(p, "r", encoding="utf-8").read()
+            except Exception:
+                continue
+            new = pat.sub(cross_deps_root, raw)
+            if new != raw:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(new)
+                updated += 1
+if updated:
+    print(f"[cross-deps-linux] 已自动重定位 {updated} 个 pkg-config (.pc) 文件路径 -> {cross_deps_root}")
+PY
+
 ls -lh "$FFMPEG_DIST/lib/"*.a "$DAV1D_DIST/lib/"*.a "$ZLIB_DIST/lib/"*.a

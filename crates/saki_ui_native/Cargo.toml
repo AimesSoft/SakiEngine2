@@ -22,6 +22,7 @@ saki_vm = { path = "../saki_vm" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fontique = { workspace = true, features = ["system"] }
+memmap2 = "0.9"
 parley = { workspace = true, features = ["system"] }
 
 [dev-dependencies]

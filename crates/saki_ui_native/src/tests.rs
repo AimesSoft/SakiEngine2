@@ -4697,7 +4697,7 @@ fn builtin_clock_shift_renders_all_phases_without_nan_and_supports_offscreen_png
         }
     };
 
-    for &p in &[0.12f32, 0.30, 0.48, 0.64, 0.76, 0.96] {
+    for &p in &[0.12f32, 0.30, 0.45, 0.54, 0.57, 0.76, 0.95] {
         state.script_canvas = Some(saki_vm::ScriptCanvasView {
             id: "builtin.clock_shift".into(),
             elapsed: p * duration,
@@ -4723,34 +4723,42 @@ fn builtin_clock_shift_renders_all_phases_without_nan_and_supports_offscreen_png
             .filter(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty()))
             .count();
         assert!(
-            quad_count >= 50,
-            "p={p} 应生成丰富的辉光管/扫描线 Quad 绘制指令，实际={quad_count}"
+            quad_count >= 1,
+            "p={p} 应至少包含全屏底板 Quad，实际={quad_count}"
         );
         assert!(
             glyph_run_count >= 8,
-            "p={p} 应生成至少 8 组灯丝残影与辉光数字 GlyphRun，实际={glyph_run_count}"
+            "p={p} 应渲染全部 8 个时钟槽位字形，实际={glyph_run_count}"
         );
 
-        // 核验暖橙阶段 (0.12) vs 冷白定格阶段 (0.76) 中心氛围光晕色温翻转
-        if (p - 0.12).abs() < 1e-4 {
-            let has_warm_glow = frame.draw_commands.iter().any(|c| {
+        // 核验正常阶段 (0.12 / 0.76) 为纯黑底板、零点反相阶段 (0.54) 切为高对比亮白底板 + 漆黑前景字
+        if (p - 0.12).abs() < 1e-4 || (p - 0.76).abs() < 1e-4 {
+            let has_dark_bg = frame.draw_commands.iter().any(|c| {
                 matches!(
                     c,
-                    UiDrawCommand::RadialGlow { color, .. }
-                        if color[0] > 0.9 && color[2] < 0.25 && color[3] > 0.05
+                    UiDrawCommand::Quad { color, texture: None, .. }
+                        if color[0] < 0.08 && color[1] < 0.08 && color[2] < 0.08 && color[3] > 0.95
                 )
             });
-            assert!(has_warm_glow, "p=0.12 应为暖辉光橙氛围光晕");
+            assert!(has_dark_bg, "p={p} 应为极简纯黑背景");
         }
-        if (p - 0.76).abs() < 1e-4 {
-            let has_cold_glow = frame.draw_commands.iter().any(|c| {
+        if (p - 0.54).abs() < 1e-4 {
+            let has_inverted_white_bg = frame.draw_commands.iter().any(|c| {
                 matches!(
                     c,
-                    UiDrawCommand::RadialGlow { color, .. }
-                        if color[2] > color[0] && color[2] > 0.9 && color[3] > 0.05
+                    UiDrawCommand::Quad { color, texture: None, .. }
+                        if color[0] > 0.90 && color[1] > 0.90 && color[2] > 0.90 && color[3] > 0.95
                 )
             });
-            assert!(has_cold_glow, "p=0.76 应已瞬切为冷冽月白/冰青氛围光晕");
+            let has_dark_glyphs = frame.draw_commands.iter().any(|c| {
+                matches!(
+                    c,
+                    UiDrawCommand::GlyphRun { glyphs }
+                        if glyphs.iter().any(|g| g.color[0] < 0.10 && g.color[1] < 0.10 && g.color[2] < 0.10)
+                )
+            });
+            assert!(has_inverted_white_bg, "p=0.54 零点反相帧应为高对比亮白背景");
+            assert!(has_dark_glyphs, "p=0.54 零点反相帧数字应翻转为深黑色");
         }
 
         // 走一遍真实 wgpu 离屏渲染管线验证零报错
@@ -4764,12 +4772,12 @@ fn builtin_clock_shift_renders_all_phases_without_nan_and_supports_offscreen_png
         }
     }
 
-    // 16:10 (1440x900) 视口下黑曜石底板应铺满 full_rect [0, -40, 1280, 800] 无黑边
+    // 16:10 (1440x900) 视口下背景底板应铺满 full_rect [0, -40, 1280, 800] 无黑边
     state.script_canvas = Some(saki_vm::ScriptCanvasView {
         id: "builtin.clock_shift".into(),
-        elapsed: 0.48 * duration,
+        elapsed: 0.45 * duration,
         duration,
-        progress: 0.48,
+        progress: 0.45,
     });
     let frame_16_10 = ui.build_frame(0.016, (1440, 900), &state, &custom, &mut renderer);
     assert!(
@@ -4781,6 +4789,6 @@ fn builtin_clock_shift_renders_all_phases_without_nan_and_supports_offscreen_png
                     && (rect[2] - 1280.0).abs() < 0.5
                     && (rect[3] - 800.0).abs() < 0.5
         )),
-        "16:10 视口下 clock_shift 黑曜石底板应铺满 full_rect [0, -40, 1280, 800]"
+        "16:10 视口下 clock_shift 背景底板应铺满 full_rect [0, -40, 1280, 800]"
     );
 }

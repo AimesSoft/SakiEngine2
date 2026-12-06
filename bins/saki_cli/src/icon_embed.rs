@@ -280,14 +280,124 @@ fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
-/// 纯 Rust 构造 Windows PE `.rsrc` 资源节（包含 `RT_ICON (3)` 与 `RT_GROUP_ICON (14)`）。
-fn build_rsrc_section_bytes(rsrc_rva: u32, frames: &[ParsedIcoFrame<'_>]) -> Vec<u8> {
+/// 从既有 PE 的 `.rsrc` 资源目录中提取 `RT_MANIFEST (24)` 的原始字节（若存在）。
+/// 这样在重写 `.rsrc` 嵌入项目图标时可无损保留 `PerMonitorV2` 等应用清单，避免 DPI 感知丢失。
+fn extract_existing_rt_manifest(pe_bytes: &[u8]) -> Option<Vec<u8>> {
+    const RT_MANIFEST: u32 = 24;
+    const DIR_BIT: u32 = 0x8000_0000;
+
+    if pe_bytes.len() < 0x40 || &pe_bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = read_u32_le(pe_bytes, 0x3C).ok()? as usize;
+    if pe_bytes.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+        return None;
+    }
+    let coff_off = pe_off + 4;
+    let num_sections = read_u16_le(pe_bytes, coff_off + 2).ok()? as usize;
+    let opt_size = read_u16_le(pe_bytes, coff_off + 16).ok()? as usize;
+    let opt_off = coff_off + 20;
+    let magic = read_u16_le(pe_bytes, opt_off).ok()?;
+    let dd_rel = match magic {
+        0x020B => 112usize,
+        0x010B => 96usize,
+        _ => return None,
+    };
+    let num_rva_and_sizes = read_u32_le(pe_bytes, opt_off + dd_rel - 4).ok()?;
+    if num_rva_and_sizes <= 2 {
+        return None;
+    }
+    let rsrc_dd_off = opt_off + dd_rel + 2 * 8;
+    let rsrc_rva = read_u32_le(pe_bytes, rsrc_dd_off).ok()?;
+    let rsrc_size = read_u32_le(pe_bytes, rsrc_dd_off + 4).ok()?;
+    if rsrc_rva == 0 || rsrc_size == 0 {
+        return None;
+    }
+
+    let sec_table_off = opt_off + opt_size;
+    let rva_to_file_off = |rva: u32| -> Option<usize> {
+        for i in 0..num_sections {
+            let sh = sec_table_off + i * 40;
+            let vsize = read_u32_le(pe_bytes, sh + 8).ok()?;
+            let vaddr = read_u32_le(pe_bytes, sh + 12).ok()?;
+            let raw_size = read_u32_le(pe_bytes, sh + 16).ok()?;
+            let raw_ptr = read_u32_le(pe_bytes, sh + 20).ok()?;
+            let span = vsize.max(raw_size);
+            if rva >= vaddr && rva < vaddr.saturating_add(span) {
+                let delta = rva - vaddr;
+                if delta < raw_size {
+                    return Some((raw_ptr + delta) as usize);
+                }
+            }
+        }
+        None
+    };
+
+    let rsrc_base = rva_to_file_off(rsrc_rva)?;
+    let read_dir_entries = |dir_rel: u32| -> Option<Vec<(u32, u32)>> {
+        let dir_off = rsrc_base.checked_add(dir_rel as usize)?;
+        let named = read_u16_le(pe_bytes, dir_off + 12).ok()? as usize;
+        let by_id = read_u16_le(pe_bytes, dir_off + 14).ok()? as usize;
+        let mut out = Vec::with_capacity(by_id);
+        let start = dir_off + 16 + named * 8;
+        for i in 0..by_id {
+            let e = start + i * 8;
+            let id = read_u32_le(pe_bytes, e).ok()?;
+            let off = read_u32_le(pe_bytes, e + 4).ok()?;
+            out.push((id, off));
+        }
+        Some(out)
+    };
+
+    // Level 1: 找到 RT_MANIFEST (24)
+    let l1 = read_dir_entries(0)?;
+    let (_, manifest_l2_off) = l1.into_iter().find(|&(id, _)| id == RT_MANIFEST)?;
+    if manifest_l2_off & DIR_BIT == 0 {
+        return None;
+    }
+    // Level 2: 优先取 ID=1，否则取第一个条目
+    let l2 = read_dir_entries(manifest_l2_off & !DIR_BIT)?;
+    let (_, manifest_l3_off) = l2
+        .iter()
+        .copied()
+        .find(|&(id, _)| id == 1)
+        .or_else(|| l2.into_iter().next())?;
+    if manifest_l3_off & DIR_BIT == 0 {
+        return None;
+    }
+    // Level 3: 语言目录 -> IMAGE_RESOURCE_DATA_ENTRY
+    let l3 = read_dir_entries(manifest_l3_off & !DIR_BIT)?;
+    let (_, data_entry_rel) = l3.into_iter().next()?;
+    if data_entry_rel & DIR_BIT != 0 {
+        return None;
+    }
+    let data_entry_off = rsrc_base.checked_add(data_entry_rel as usize)?;
+    let data_rva = read_u32_le(pe_bytes, data_entry_off).ok()?;
+    let data_len = read_u32_le(pe_bytes, data_entry_off + 4).ok()? as usize;
+    if data_len == 0 || data_len > 1024 * 1024 {
+        return None;
+    }
+    let data_file_off = rva_to_file_off(data_rva)?;
+    let slice = pe_bytes.get(data_file_off..data_file_off.checked_add(data_len)?)?;
+    Some(slice.to_vec())
+}
+
+/// 纯 Rust 构造 Windows PE `.rsrc` 资源节（包含 `RT_ICON (3)`、`RT_GROUP_ICON (14)` 与可选的 `RT_MANIFEST (24)`）。
+fn build_rsrc_section_bytes(
+    rsrc_rva: u32,
+    frames: &[ParsedIcoFrame<'_>],
+    manifest_payload: Option<&[u8]>,
+) -> Vec<u8> {
     const RT_ICON: u32 = 3;
     const RT_GROUP_ICON: u32 = 14;
+    const RT_MANIFEST: u32 = 24;
     const LANG_EN_US: u32 = 0x0409;
     const DIR_BIT: u32 = 0x8000_0000;
 
     let n = frames.len();
+    let has_manifest = manifest_payload.is_some();
+    let root_entries = if has_manifest { 3u32 } else { 2u32 };
+
     // 构造 GRPICONDIR + N * GRPICONDIRENTRY (14 字节)
     let mut group_blob = Vec::with_capacity(6 + n * 14);
     group_blob.extend_from_slice(&0u16.to_le_bytes());
@@ -300,13 +410,31 @@ fn build_rsrc_section_bytes(rsrc_rva: u32, frames: &[ParsedIcoFrame<'_>]) -> Vec
 
     // 精确预计算各目录与数据项在 `.rsrc` 节内的偏移
     let root_dir_off = 0u32;
-    let rt_icon_dir_off = root_dir_off + 16 + 2 * 8;
+    let rt_icon_dir_off = root_dir_off + 16 + root_entries * 8;
     let rt_group_dir_off = rt_icon_dir_off + 16 + (n as u32) * 8;
-    let icon_lang_dirs_off = rt_group_dir_off + 16 + 8;
+    let rt_manifest_dir_off = rt_group_dir_off + 16 + 8;
+    let icon_lang_dirs_off = if has_manifest {
+        rt_manifest_dir_off + 16 + 8
+    } else {
+        rt_manifest_dir_off
+    };
     let group_lang_dir_off = icon_lang_dirs_off + (n as u32) * 24;
-    let icon_data_entries_off = group_lang_dir_off + 24;
+    let manifest_lang_dir_off = group_lang_dir_off + 24;
+    let icon_data_entries_off = if has_manifest {
+        manifest_lang_dir_off + 24
+    } else {
+        manifest_lang_dir_off
+    };
     let group_data_entry_off = icon_data_entries_off + (n as u32) * 16;
-    let mut cursor = align_up(group_data_entry_off + 16, 4);
+    let manifest_data_entry_off = group_data_entry_off + 16;
+    let mut cursor = align_up(
+        if has_manifest {
+            manifest_data_entry_off + 16
+        } else {
+            manifest_data_entry_off
+        },
+        4,
+    );
 
     let mut icon_payload_offs = Vec::with_capacity(n);
     for f in frames {
@@ -314,7 +442,13 @@ fn build_rsrc_section_bytes(rsrc_rva: u32, frames: &[ParsedIcoFrame<'_>]) -> Vec
         cursor = align_up(cursor + f.payload.len() as u32, 4);
     }
     let group_payload_off = cursor;
-    let total_size = align_up(group_payload_off + group_blob.len() as u32, 4);
+    cursor = align_up(group_payload_off + group_blob.len() as u32, 4);
+    let manifest_payload_off = cursor;
+    let total_size = if let Some(m) = manifest_payload {
+        align_up(manifest_payload_off + m.len() as u32, 4)
+    } else {
+        cursor
+    };
 
     let mut buf = Vec::with_capacity(total_size as usize);
     let push_dir = |buf: &mut Vec<u8>, id_entries: &[(u32, u32)]| {
@@ -331,15 +465,26 @@ fn build_rsrc_section_bytes(rsrc_rva: u32, frames: &[ParsedIcoFrame<'_>]) -> Vec
         }
     };
 
-    // Level 1: Root (ID 升序: 3=RT_ICON, 14=RT_GROUP_ICON)
+    // Level 1: Root (ID 升序: 3=RT_ICON, 14=RT_GROUP_ICON, 可选 24=RT_MANIFEST)
     debug_assert_eq!(buf.len() as u32, root_dir_off);
-    push_dir(
-        &mut buf,
-        &[
-            (RT_ICON, DIR_BIT | rt_icon_dir_off),
-            (RT_GROUP_ICON, DIR_BIT | rt_group_dir_off),
-        ],
-    );
+    if has_manifest {
+        push_dir(
+            &mut buf,
+            &[
+                (RT_ICON, DIR_BIT | rt_icon_dir_off),
+                (RT_GROUP_ICON, DIR_BIT | rt_group_dir_off),
+                (RT_MANIFEST, DIR_BIT | rt_manifest_dir_off),
+            ],
+        );
+    } else {
+        push_dir(
+            &mut buf,
+            &[
+                (RT_ICON, DIR_BIT | rt_icon_dir_off),
+                (RT_GROUP_ICON, DIR_BIT | rt_group_dir_off),
+            ],
+        );
+    }
 
     // Level 2a: RT_ICON -> IDs 1..=N
     debug_assert_eq!(buf.len() as u32, rt_icon_dir_off);
@@ -351,6 +496,12 @@ fn build_rsrc_section_bytes(rsrc_rva: u32, frames: &[ParsedIcoFrame<'_>]) -> Vec
     // Level 2b: RT_GROUP_ICON -> ID 1
     debug_assert_eq!(buf.len() as u32, rt_group_dir_off);
     push_dir(&mut buf, &[(1, DIR_BIT | group_lang_dir_off)]);
+
+    // Level 2c (optional): RT_MANIFEST -> ID 1
+    if has_manifest {
+        debug_assert_eq!(buf.len() as u32, rt_manifest_dir_off);
+        push_dir(&mut buf, &[(1, DIR_BIT | manifest_lang_dir_off)]);
+    }
 
     // Level 3a: N * Icon Lang Dir -> Icon Data Entry
     debug_assert_eq!(buf.len() as u32, icon_lang_dirs_off);
@@ -364,6 +515,12 @@ fn build_rsrc_section_bytes(rsrc_rva: u32, frames: &[ParsedIcoFrame<'_>]) -> Vec
     // Level 3b: Group Lang Dir -> Group Data Entry
     debug_assert_eq!(buf.len() as u32, group_lang_dir_off);
     push_dir(&mut buf, &[(LANG_EN_US, group_data_entry_off)]);
+
+    // Level 3c (optional): Manifest Lang Dir -> Manifest Data Entry
+    if has_manifest {
+        debug_assert_eq!(buf.len() as u32, manifest_lang_dir_off);
+        push_dir(&mut buf, &[(LANG_EN_US, manifest_data_entry_off)]);
+    }
 
     // Data Entries (注意: OffsetToData 为相对于映像基址的 RVA！)
     debug_assert_eq!(buf.len() as u32, icon_data_entries_off);
@@ -379,6 +536,14 @@ fn build_rsrc_section_bytes(rsrc_rva: u32, frames: &[ParsedIcoFrame<'_>]) -> Vec
     buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
 
+    if let Some(m) = manifest_payload {
+        debug_assert_eq!(buf.len() as u32, manifest_data_entry_off);
+        buf.extend_from_slice(&(rsrc_rva + manifest_payload_off).to_le_bytes());
+        buf.extend_from_slice(&(m.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+
     // Payloads (4 字节对齐)
     for (i, f) in frames.iter().enumerate() {
         while (buf.len() as u32) < icon_payload_offs[i] {
@@ -390,6 +555,12 @@ fn build_rsrc_section_bytes(rsrc_rva: u32, frames: &[ParsedIcoFrame<'_>]) -> Vec
         buf.push(0);
     }
     buf.extend_from_slice(&group_blob);
+    if let Some(m) = manifest_payload {
+        while (buf.len() as u32) < manifest_payload_off {
+            buf.push(0);
+        }
+        buf.extend_from_slice(m);
+    }
     while (buf.len() as u32) < total_size {
         buf.push(0);
     }
@@ -473,7 +644,8 @@ pub fn embed_ico_into_pe(pe_bytes: &[u8], ico_bytes: &[u8]) -> Result<Vec<u8>> {
     };
     let rsrc_raw_off = align_up(base_file_len as u32, file_align);
 
-    let mut rsrc_blob = build_rsrc_section_bytes(rsrc_rva, &frames);
+    let existing_manifest = extract_existing_rt_manifest(pe_bytes);
+    let mut rsrc_blob = build_rsrc_section_bytes(rsrc_rva, &frames, existing_manifest.as_deref());
     let rsrc_vsize = rsrc_blob.len() as u32;
     let rsrc_raw_size = align_up(rsrc_vsize, file_align);
     rsrc_blob.resize(rsrc_raw_size as usize, 0);
@@ -600,6 +772,34 @@ mod tests {
         assert_eq!(read_u16_le(&patched, raw_off + 14).unwrap(), 2);
         assert_eq!(read_u32_le(&patched, raw_off + 16).unwrap(), 3);
         assert_eq!(read_u32_le(&patched, raw_off + 24).unwrap(), 14);
+
+        // 校验带 RT_MANIFEST 的 PE 经 embed_ico_into_pe 后能无损保留清单
+        let manifest_xml = br#"<?xml version="1.0" encoding="UTF-8"?><assembly><dpiAwareness>PerMonitorV2</dpiAwareness></assembly>"#;
+        let rsrc_with_manifest = build_rsrc_section_bytes(0x2000, &frames, Some(manifest_xml));
+        let mut pe_with_manifest = make_minimal_pe64();
+        let raw_off_m = 0x600u32;
+        let vsize_m = rsrc_with_manifest.len() as u32;
+        let raw_size_m = align_up(vsize_m, 0x200);
+        let mut padded_m = rsrc_with_manifest;
+        padded_m.resize(raw_size_m as usize, 0);
+        pe_with_manifest.extend_from_slice(&padded_m);
+        let sec1_m = 0x80 + 4 + 20 + 240 + 40;
+        pe_with_manifest[sec1_m..sec1_m + 8].copy_from_slice(b".rsrc\0\0\0");
+        write_u32_le(&mut pe_with_manifest, sec1_m + 8, vsize_m);
+        write_u32_le(&mut pe_with_manifest, sec1_m + 12, 0x2000);
+        write_u32_le(&mut pe_with_manifest, sec1_m + 16, raw_size_m);
+        write_u32_le(&mut pe_with_manifest, sec1_m + 20, raw_off_m);
+        write_u32_le(&mut pe_with_manifest, sec1_m + 36, 0x4000_0040);
+        write_u16_le(&mut pe_with_manifest, 0x80 + 4 + 2, 2);
+        write_u32_le(&mut pe_with_manifest, 0x80 + 4 + 20 + 56, align_up(0x2000 + vsize_m, 0x1000));
+        write_u32_le(&mut pe_with_manifest, 0x80 + 4 + 20 + 112 + 16, 0x2000);
+        write_u32_le(&mut pe_with_manifest, 0x80 + 4 + 20 + 112 + 20, vsize_m);
+
+        let patched_m = embed_ico_into_pe(&pe_with_manifest, &ico).unwrap();
+        assert_eq!(
+            extract_existing_rt_manifest(&patched_m).as_deref(),
+            Some(manifest_xml.as_slice())
+        );
 
         let _ = fs::remove_file(&tmp);
     }

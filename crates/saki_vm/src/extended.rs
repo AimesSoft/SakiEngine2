@@ -23,7 +23,8 @@ use saki_assets::{
 };
 use saki_audio::AudioChannel;
 use saki_scene::{
-    FilterAnimKind, LayerSource, SceneFilterKind, SceneFilterState, SceneObject, parse_hex_color,
+    FilterAnimKind, LayerSource, SceneFilterKind, SceneFilterState, SceneObject,
+    inspect_sks_layers_info, layers_have_cg, layers_have_pip_stage_background, parse_hex_color,
 };
 use saki_script::{
     MapEvalContext, MenuItem, Stmt, Value, eval_expr, normalize_language_tag,
@@ -505,6 +506,15 @@ pub struct ExtendedUiState {
     /// 对话栏播控区锁定标志（锁定后屏蔽 auto / skip / pause / other）
     #[serde(default)]
     pub playback_controls_locked: bool,
+    /// 当前视觉帧是否应启用 25.5:9 画中画舞台裁剪（与 HUD 地点文本 `location_key` 解耦）：
+    /// - `Some(true)`：普通非纯色、非 CG 背景图场景；
+    /// - `Some(false)`：纯色场景（`#RRGGBB`）、全屏 CG 场景或无背景场景（全画布展示，不裁切、不画白边）；
+    /// - `None`：未由 VM 同步（仅兼容外部单测/旧快照，按 `location_key` 兜底）。
+    #[serde(default)]
+    pub stage_viewport_active: Option<bool>,
+    /// 当前视觉帧是否存在激活的全屏 CG。
+    #[serde(default)]
+    pub has_active_cg: bool,
 }
 
 impl Default for ExtendedUiState {
@@ -530,7 +540,24 @@ impl Default for ExtendedUiState {
             midline_switch_trigger_chars: Vec::new(),
             save_page_tab: default_extended_save_page_tab(),
             playback_controls_locked: false,
+            stage_viewport_active: None,
+            has_active_cg: false,
         }
+    }
+}
+
+impl ExtendedUiState {
+    /// 判定当前扩展状态是否应启用 25.5:9 画中画舞台裁剪（纯色背景或全屏 CG 一律返回 `false`）。
+    pub fn should_use_stage_viewport(&self) -> bool {
+        if self.has_active_cg {
+            return false;
+        }
+        if let Some(active) = self.stage_viewport_active {
+            return active;
+        }
+        self.location_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty() && !k.trim().starts_with('#'))
     }
 }
 
@@ -1995,7 +2022,7 @@ impl GameVm {
         lower
     }
 
-    fn lookup_canvas_preset(&self, id: &str) -> Option<&CanvasPresetConfig> {
+    pub(crate) fn lookup_canvas_preset(&self, id: &str) -> Option<&CanvasPresetConfig> {
         let trimmed = id.trim();
         if trimmed.is_empty() {
             return None;
@@ -2352,11 +2379,13 @@ impl GameVm {
             ext.is_protagonist_speaking = false;
             ext.midline_switch_trigger_chars.clear();
             ext.playback_controls_locked = false;
+            ext.stage_viewport_active = Some(false);
+            ext.has_active_cg = false;
         }
         self.sync_extended_ui_state();
     }
 
-    fn ensure_extended_ui_state(&mut self) {
+    pub(crate) fn ensure_extended_ui_state(&mut self) {
         if self.ui.extended.is_none() {
             self.ui.extended = Some(ExtendedUiState::default());
         }
@@ -2398,16 +2427,32 @@ impl GameVm {
             &default_lang,
         );
 
-        // 2. 地点推导（优先从当前场景背景推导，回退到 vars 中记录）
-        let scene_bg = self.scene.current_sks_scene_info().2;
-        if let Some(loc_key) = resolve_location_key_from_bg(scene_bg.as_deref()) {
-            self.vars
-                .insert(VAR_EXT_LOCATION_KEY.into(), Value::Str(loc_key));
+        // 2. 地点推导与真实画中画舞台判定解耦：
+        // - `vars[VAR_EXT_LOCATION_KEY]` 始终追踪逻辑场景最近一次普通背景地点，供存档与回归普通场景复用；
+        // - `stage_viewport_active` / `has_active_cg` 严格依据当前视觉帧真实场景内容判定（纯色背景或 CG 一律为 false）；
+        // - 转场前半段（`render_old_scene_only`）依据旧场景快照推导视觉布局与地点文本，避免切换瞬间闪跳。
+        let (_, cur_has_cg, scene_bg) = self.scene.current_sks_scene_info();
+        if !cur_has_cg {
+            if let Some(loc_key) = resolve_location_key_from_bg(scene_bg.as_deref()) {
+                self.vars
+                    .insert(VAR_EXT_LOCATION_KEY.into(), Value::Str(loc_key));
+            }
         }
-        let location_key = self.vars.get(VAR_EXT_LOCATION_KEY).and_then(|v| match v {
+        let stored_location_key = self.vars.get(VAR_EXT_LOCATION_KEY).and_then(|v| match v {
             Value::Str(s) if !s.trim().is_empty() => Some(s.clone()),
             _ => None,
         });
+        let render_old_only = self.scene.transition_effects().render_old_scene_only;
+        let visual_layers = self.scene.visual_master_layers();
+        let has_active_cg = visual_layers.is_some_and(layers_have_cg);
+        let stage_viewport_active = Some(visual_layers.is_some_and(layers_have_pip_stage_background));
+        let location_key = if render_old_only {
+            visual_layers
+                .and_then(|objs| resolve_location_key_from_bg(inspect_sks_layers_info(objs).2.as_deref()))
+                .or(stored_location_key)
+        } else {
+            stored_location_key
+        };
         let location_display = location_key.as_deref().and_then(|k| {
             resolve_location_display_name(&self.project_config.hud, k, &lang)
                 .or_else(|| Some(k.to_string()))
@@ -2499,6 +2544,8 @@ impl GameVm {
             ext.active_player_avatar = active_player_avatar;
             ext.is_protagonist_speaking = is_protag;
             ext.midline_switch_trigger_chars = midline_triggers;
+            ext.stage_viewport_active = stage_viewport_active;
+            ext.has_active_cg = has_active_cg;
 
             // 语言切换时刷新当前全屏文本与弹窗文案
             if let Some(ft) = ext.fullscreen_text.as_mut() {
@@ -2734,7 +2781,7 @@ impl GameVm {
         }
     }
 
-    fn exec_extended_canvas_play(&mut self, params: &[(String, String)]) -> bool {
+    pub(crate) fn exec_extended_canvas_play(&mut self, params: &[(String, String)]) -> bool {
         let parse_bool = |v: &str| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -2842,7 +2889,7 @@ impl GameVm {
                 .insert(format!("canvas.{id}.{k_lower}"), v.clone());
         }
 
-        if self.is_skipping() && wait {
+        if self.is_fast_traversing() && wait {
             if clear_on_end {
                 self.scene.clear_script_canvas();
                 self.clear_script_canvas_custom_params(Some(&id));
@@ -2900,23 +2947,25 @@ impl GameVm {
         self.ui.dialogue.rich_text.clear();
         self.ui.dialogue.typewriter_done = true;
 
-        if let Some(ref sfx_path) = state.sfx {
-            let fade = if state.loop_sfx { 0.16 } else { 0.0 };
-            let _ = self.audio.play_from_store(
-                self.assets.as_ref(),
-                AudioChannel::Sound,
-                sfx_path,
-                state.loop_sfx,
-                fade,
-                0.0,
-                1.0,
-            );
+        if !self.seeking_next_choice {
+            if let Some(ref sfx_path) = state.sfx {
+                let fade = if state.loop_sfx { 0.16 } else { 0.0 };
+                let _ = self.audio.play_from_store(
+                    self.assets.as_ref(),
+                    AudioChannel::Sound,
+                    sfx_path,
+                    state.loop_sfx,
+                    fade,
+                    0.0,
+                    1.0,
+                );
+            }
         }
 
         let should_wait = state.wait;
         let gap_bg = state.gap_bg.clone();
 
-        if self.is_skipping() && should_wait {
+        if self.is_fast_traversing() && should_wait {
             self.extended_rt.waiting_fullscreen_text = false;
             self.extended_rt.fullscreen_text_sfx_timer = 0.0;
             if let Some(ext) = self.ui.extended.as_mut() {
@@ -3294,6 +3343,7 @@ impl GameVm {
         let default_lang = self.ui.settings.default_script_language.clone();
 
         if let Some(dead_end) = detect_dead_end_popup(items, interceptors, &lang, &default_lang) {
+            self.stop_auto_mode();
             self.ensure_extended_ui_state();
             self.ui.choices.clear();
             if let Some(ext) = self.ui.extended.as_mut() {
@@ -3307,6 +3357,7 @@ impl GameVm {
         if let Some(countdown) =
             detect_countdown_popup(items, interceptors, &self.project_config.hud, &lang)
         {
+            self.stop_auto_mode();
             self.ensure_extended_ui_state();
             self.ui.choices.clear();
             if let Some(ext) = self.ui.extended.as_mut() {
@@ -3607,7 +3658,9 @@ impl GameVm {
         if let Some(ext) = self.ui.extended.as_mut() {
             ext.save_page_tab = norm;
         }
-        self.refresh_save_slots();
+        // 翻页/切页签前先释放上一页缓存的缩略图，内存中仅保留当前可见页
+        self.save_slot_cache.clear();
+        self.refresh_save_slots_for_current_screen();
     }
 
     pub(crate) fn handle_extended_toggle_playback_lock(&mut self) {
@@ -3617,7 +3670,7 @@ impl GameVm {
     }
 
     /// 像素界面存档分页刷新：`AUTO`（6 格） / `QUICK`（第 1 格 `quick-1` + 5 空占位） / `1..=9`（每页 6 格）。
-    pub(crate) fn refresh_extended_save_slots(&mut self) {
+    pub(crate) fn refresh_extended_save_slots(&mut self, include_thumbnails: bool) {
         let tab = self
             .ui
             .extended
@@ -3635,13 +3688,13 @@ impl GameVm {
                 let mut slots = Vec::with_capacity(EXTENDED_SLOTS_PER_PAGE);
                 for idx in 1..=EXTENDED_SLOTS_PER_PAGE {
                     let slot_id = format!("auto-{idx}");
-                    slots.push(self.inspect_single_save_slot(&slot_id, 0, idx));
+                    slots.push(self.inspect_single_save_slot(&slot_id, 0, idx, include_thumbnails));
                 }
                 self.ui.save_slots = slots;
             }
             "quick" => {
                 let mut slots = Vec::with_capacity(EXTENDED_SLOTS_PER_PAGE);
-                slots.push(self.inspect_single_save_slot("quick-1", 0, 1));
+                slots.push(self.inspect_single_save_slot("quick-1", 0, 1, include_thumbnails));
                 for idx in 2..=EXTENDED_SLOTS_PER_PAGE {
                     slots.push(SaveSlotInfo {
                         slot_id: format!("quick-{idx}"),
@@ -3665,12 +3718,13 @@ impl GameVm {
                     .unwrap_or(self.ui.save_page)
                     .clamp(1, EXTENDED_MAX_NUMBERED_PAGES);
                 self.ui.save_page = page;
-                let mut slots = save::list_page_slots_cached(
+                let mut slots = save::list_page_slots_cached_with_thumbnails(
                     self.save_storage.as_ref(),
                     page,
                     EXTENDED_SLOTS_PER_PAGE,
                     &self.persistent.locked_slots,
                     &mut self.save_slot_cache,
+                    include_thumbnails,
                 );
                 for slot in &mut slots {
                     if slot.exists {
@@ -3682,7 +3736,13 @@ impl GameVm {
         }
     }
 
-    fn inspect_single_save_slot(&mut self, slot_id: &str, page: usize, idx: usize) -> SaveSlotInfo {
+    fn inspect_single_save_slot(
+        &mut self,
+        slot_id: &str,
+        page: usize,
+        idx: usize,
+        include_thumbnails: bool,
+    ) -> SaveSlotInfo {
         let is_locked = self.persistent.locked_slots.contains(slot_id);
         let existing: HashSet<String> = self
             .save_storage
@@ -3733,6 +3793,24 @@ impl GameVm {
                     info.save_name = save::wrap_save_name(&snap.save_name);
                     info.excerpt = snap.excerpt;
                     info.timestamp = snap.timestamp;
+                    if include_thumbnails {
+                        if let Ok(bytes) = self.save_storage.read_file(&normal) {
+                            if let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+                            {
+                                if let Ok(mut shot_f) = zip.by_name("screenshot.png") {
+                                    let mut png = Vec::new();
+                                    use std::io::Read as _;
+                                    if shot_f.read_to_end(&mut png).is_ok() && !png.is_empty() {
+                                        let hash = save::fnv1a_64(&png);
+                                        info.thumbnail_path = Some(format!(
+                                            "save_thumb://{slot_id}#{hash:016x}"
+                                        ));
+                                        info.thumbnail_png = Some(png);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 save::LoadedSave::LegacySaki1(s1) => {
                     info.is_legacy = true;
@@ -3748,11 +3826,14 @@ impl GameVm {
                     } else {
                         save::format_epoch_ms_timestamp(s1.save_time_ms)
                     };
-                    if let Some(png) = s1.screenshot_png {
-                        if !png.is_empty() {
-                            let hash = save::fnv1a_64(&png);
-                            info.thumbnail_path = Some(format!("save_thumb://{slot_id}#{hash:016x}"));
-                            info.thumbnail_png = Some(png);
+                    if include_thumbnails {
+                        if let Some(png) = s1.screenshot_png {
+                            if !png.is_empty() {
+                                let hash = save::fnv1a_64(&png);
+                                info.thumbnail_path =
+                                    Some(format!("save_thumb://{slot_id}#{hash:016x}"));
+                                info.thumbnail_png = Some(png);
+                            }
                         }
                     }
                 }
@@ -3879,7 +3960,7 @@ impl GameVm {
         self.extended_rt.cinematic_auto_timer += dt;
         if self.extended_rt.cinematic_auto_timer >= EXTENDED_CINEMATIC_AUTO_DELAY_SECS {
             self.extended_rt.cinematic_auto_timer = 0.0;
-            self.handle_advance();
+            self.handle_advance_automated();
         }
     }
 }
@@ -4235,6 +4316,57 @@ mod tests {
         assert!(ext2.settings.show_fps_overlay);
         assert_eq!(ext2.settings.developer_alias_stage, 2);
         assert!((vm2.scene.transition_speed_multiplier - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reset_settings_respects_project_default_bgm_volume() {
+        let mut cfg = make_neutral_extended_config();
+        cfg.default_bgm_volume = Some(0.5);
+        let storage = Arc::new(MemorySaveStorage::default());
+        let mut vm = build_synthetic_vm(&cfg, "label start\n\"hello\"\nreturn\n", storage);
+
+        // 首次启动已应用项目默认音乐音量 0.5
+        assert!((vm.ui.settings.music_volume - 0.5).abs() < 1e-4);
+
+        // 玩家将音乐音量调到 0.95 后执行恢复默认设置
+        vm.dispatch(
+            UiCommand::SetVolume {
+                channel: "music".into(),
+                value: 0.95,
+            },
+            None,
+        );
+        assert!((vm.ui.settings.music_volume - 0.95).abs() < 1e-4);
+        assert!((vm.audio.volumes().music - 0.95).abs() < 1e-4);
+
+        vm.dispatch(UiCommand::ResetSettings, None);
+        assert!(
+            (vm.ui.settings.music_volume - 0.5).abs() < 1e-4,
+            "ResetSettings 应恢复为项目配置的 default_bgm_volume=0.5，实际 {}",
+            vm.ui.settings.music_volume
+        );
+        assert!(
+            (vm.audio.volumes().music - 0.5).abs() < 1e-4,
+            "ResetSettings 后音频引擎音量应同步为 0.5，实际 {}",
+            vm.audio.volumes().music
+        );
+
+        // 未配置 default_bgm_volume 时恢复到全局默认 0.8
+        let mut cfg_none = make_neutral_extended_config();
+        cfg_none.default_bgm_volume = None;
+        let storage_none = Arc::new(MemorySaveStorage::default());
+        let mut vm_none =
+            build_synthetic_vm(&cfg_none, "label start\n\"hello\"\nreturn\n", storage_none);
+        vm_none.dispatch(
+            UiCommand::SetVolume {
+                channel: "music".into(),
+                value: 0.25,
+            },
+            None,
+        );
+        vm_none.dispatch(UiCommand::ResetSettings, None);
+        assert!((vm_none.ui.settings.music_volume - 0.8).abs() < 1e-4);
+        assert!((vm_none.audio.volumes().music - 0.8).abs() < 1e-4);
     }
 
     #[test]
@@ -4707,6 +4839,7 @@ return
                     sks_resource_id: None,
                     sks_pose: None,
                     sks_expression: None,
+                    sks_pose_id: None,
                     pose_tween: None,
                     opacity_tween: None,
                     auto_lighting_mc: saki_scene::MatrixColor::default(),
@@ -4735,6 +4868,7 @@ return
                     sks_resource_id: Some("alice".into()),
                     sks_pose: Some("pose1".into()),
                     sks_expression: Some("neutral".into()),
+                    sks_pose_id: None,
                     pose_tween: None,
                     opacity_tween: None,
                     auto_lighting_mc: saki_scene::MatrixColor::default(),
@@ -4783,5 +4917,92 @@ return
             },
             stmt: Stmt::SksSay(SksSayStmt::default()),
         };
+    }
+
+    #[test]
+    fn solid_color_and_cg_scenes_disable_stage_viewport_and_restore_on_bg() {
+        let cfg = make_neutral_extended_config();
+        let storage = Arc::new(MemorySaveStorage::default());
+        let script = r#"label start
+scene central-square-night
+"普通背景图场景"
+scene #120040 with fade
+"深紫纯色场景"
+scene #FFFFFF with none
+"纯白场景"
+scene central-square-night with none
+"恢复普通背景图"
+cg cg001 with none
+"全屏 CG 场景"
+hide cg immediate
+"隐藏 CG 后恢复背景图"
+return
+"#;
+        let mut vm = build_synthetic_vm(&cfg, script, storage);
+        vm.dispatch(UiCommand::StartGame, None);
+
+        let advance_to_next = |vm: &mut GameVm| {
+            if vm.ui.dialogue.visible && !vm.ui.dialogue.typewriter_done {
+                vm.dispatch(UiCommand::Advance, None);
+            }
+            vm.dispatch(UiCommand::Advance, None);
+        };
+
+        // 1) 普通背景图：stage_viewport_active == Some(true)
+        let ext = vm.ui.extended.as_ref().expect("extended state");
+        assert_eq!(ext.location_key.as_deref(), Some("central-square-night"));
+        assert_eq!(ext.stage_viewport_active, Some(true));
+        assert!(!ext.has_active_cg);
+        assert!(ext.should_use_stage_viewport());
+
+        // 2) 切到纯色场景 #120040 with fade：
+        //    转场前半段 (render_old_scene_only) 保留旧 PiP 布局避免闪跳，过中点/完成后自动关闭 stage_viewport
+        advance_to_next(&mut vm);
+        assert!(vm.is_waiting_transition());
+        let ext_fade_start = vm.ui.extended.as_ref().unwrap();
+        assert!(
+            ext_fade_start.should_use_stage_viewport(),
+            "Fade 前半段应保持旧 PiP 舞台布局不闪跳"
+        );
+        for _ in 0..20 {
+            if vm.is_waiting_transition() {
+                vm.tick(0.1);
+            }
+        }
+        let ext_solid1 = vm.ui.extended.as_ref().unwrap();
+        assert_eq!(ext_solid1.stage_viewport_active, Some(false));
+        assert!(
+            !ext_solid1.should_use_stage_viewport(),
+            "纯色场景 #120040 即使存在旧 location_key 也不得激活 25.5:9 长条框"
+        );
+
+        // 3) 再切纯白 #FFFFFF：保持关闭
+        advance_to_next(&mut vm);
+        let ext_solid2 = vm.ui.extended.as_ref().unwrap();
+        assert_eq!(ext_solid2.stage_viewport_active, Some(false));
+        assert!(!ext_solid2.should_use_stage_viewport());
+
+        // 4) 切回普通背景图：立即恢复 stage_viewport_active == Some(true)
+        advance_to_next(&mut vm);
+        let ext_restored = vm.ui.extended.as_ref().unwrap();
+        assert_eq!(ext_restored.stage_viewport_active, Some(true));
+        assert!(ext_restored.should_use_stage_viewport());
+
+        // 5) 全屏 CG（cg cg001）：has_active_cg == true，stage_viewport_active == Some(false)
+        advance_to_next(&mut vm);
+        let ext_cg = vm.ui.extended.as_ref().unwrap();
+        assert!(ext_cg.has_active_cg);
+        assert_eq!(ext_cg.stage_viewport_active, Some(false));
+        assert!(
+            !ext_cg.should_use_stage_viewport(),
+            "全屏 CG 场景不得激活 25.5:9 长条框"
+        );
+
+        // 6) hide cg immediate：立即恢复下方普通背景图的 stage_viewport_active == Some(true)
+        advance_to_next(&mut vm);
+        let ext_after_hide = vm.ui.extended.as_ref().unwrap();
+        assert!(!ext_after_hide.has_active_cg);
+        assert_eq!(ext_after_hide.stage_viewport_active, Some(true));
+        assert!(ext_after_hide.should_use_stage_viewport());
     }
 }

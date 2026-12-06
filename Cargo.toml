@@ -66,6 +66,7 @@ ropey = "1.6.1"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 
 [profile.dev.package.symphonia-core]
 opt-level = 3

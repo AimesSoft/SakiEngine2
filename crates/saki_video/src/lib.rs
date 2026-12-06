@@ -1,14 +1,28 @@
 //! 视频播放适配层：通过 `VideoPlayer` Trait 封装 `liberika` (`erika` crate)。
 //!
-//! 桌面端启用 `video-liberika` feature 时直连同级 `../liberika`（`erika` crate）；
-//! WASM / 主机端关闭该 feature 时自动切换为平台可替换的空实现，保持核心零强耦合。
+//! 桌面端启用 `video-liberika` feature 时直连 `erika` 并在后台专属工作线程中完成全部
+//! 解码调度、硬件帧回读（D3D11VA / VideoToolbox → 系统内存）、平面整理、无缝循环
+//! `seek(0)` preroll 以及短转场热备复用；渲染主线程取帧严格 O(1) 非阻塞。
+//! WASM / 关闭该 feature 时自动切换为平台可替换的空实现，保持核心零强耦合。
+
+#[cfg(any(test, all(feature = "video-liberika", not(target_arch = "wasm32"))))]
+mod pool;
+#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+mod worker;
 
 #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
 use std::path::Path;
 #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+use std::sync::Arc;
+#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+use std::sync::atomic::Ordering;
+#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+
+#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+use worker::{SharedVideoState, WorkerCommand, WorkerHandle};
 
 /// 视频色彩转换矩阵标准（BT.709 / BT.601）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,8 +92,9 @@ pub struct VideoAudioChunk {
     pub channels: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VideoStatus {
+    #[default]
     Idle,
     Opening,
     Playing,
@@ -132,6 +147,17 @@ pub trait VideoPlayer: Send {
     fn status(&self) -> VideoStatus;
     fn poll_video_frame(&mut self) -> Option<VideoFrameData>;
     fn poll_audio_chunks(&mut self) -> Vec<VideoAudioChunk>;
+
+    /// 零拷贝借用最新已就绪的视频帧（向后兼容扩展，object-safe）。
+    ///
+    /// 仅在后台已产出新帧时返回 `Some(&VideoFrameData)`，同时将上一帧平面缓冲自动归还内部
+    /// 复用池，彻底消除主线程每帧释放大块 `Vec<u8>` 的堆抖动与跨线程释放争用。
+    fn poll_video_frame_ref(&mut self) -> Option<&VideoFrameData> {
+        None
+    }
+
+    /// 将通过 `poll_video_frame()` 取出的帧缓冲显式归还给内部缓冲池复用（向后兼容扩展）。
+    fn recycle_video_frame(&mut self, _frame: VideoFrameData) {}
 }
 
 /// 创建当前平台默认视频播放器。
@@ -146,15 +172,30 @@ pub fn create_default_video_player() -> Box<dyn VideoPlayer> {
     }
 }
 
+/// 在进程启动最早期（单线程阶段）为 `erika` 软件视频解码设置默认线程上限（4 线程）。
+///
+/// `erika v0.3.8` 未通过 `PlayerConfig`/`PlaybackSessionConfig` 暴露解码线程数 API，
+/// 仅读取 `ERIKA_VIDEO_DECODE_THREADS`（未设置时 `0` 表示 FFmpeg 自动按 `核心数 + 1` 上限 16、
+/// `libdav1d` 按 `1.5 × 核心数` 分配帧级解码线程，多核桌面机软解回退时每路解码器会多囤积数十 MB 参考帧）。
+/// 若外部已设置 `ERIKA_VIDEO_DECODE_THREADS`，则完全尊重外部配置。
+///
+/// # Safety
+/// 必须在 `main()` 最早期、尚未派生任何后台线程前调用，以满足 Rust 2024 `std::env::set_var` 线程安全约束。
+pub unsafe fn configure_default_decode_threads_before_spawning_threads() {
+    #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+    {
+        if std::env::var_os(erika::ffmpeg::VIDEO_DECODE_THREADS_ENV).is_none() {
+            // SAFETY: 调用方保证此时进程仍为单线程启动阶段。
+            unsafe {
+                std::env::set_var(erika::ffmpeg::VIDEO_DECODE_THREADS_ENV, "4");
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct NullVideoPlayer {
     status: VideoStatus,
-}
-
-impl Default for VideoStatus {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 impl VideoPlayer for NullVideoPlayer {
@@ -179,45 +220,15 @@ impl VideoPlayer for NullVideoPlayer {
 }
 
 #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
-const RECOVERY_COOLDOWN: Duration = Duration::from_millis(300);
-
-#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
 const WATCHDOG_POLL_GAP_RESET: Duration = Duration::from_secs(1);
 
 #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
 const WATCHDOG_STALL_TIMEOUT: Duration = Duration::from_secs(4);
 
-#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
-const HW_IMPORT_FAILURE_FALLBACK_THRESHOLD: u32 = 3;
-
-/// 自愈重建冷却节流器：限制在冷却窗口（300ms）内最多触发一次重建，防止异常风暴。
-#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
-#[derive(Debug, Default)]
-struct RecoveryThrottle {
-    last_attempt_at: Option<Instant>,
-}
-
-#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
-impl RecoveryThrottle {
-    fn try_acquire(&mut self, now: Instant) -> bool {
-        if let Some(last) = self.last_attempt_at {
-            if now.saturating_duration_since(last) < RECOVERY_COOLDOWN {
-                return false;
-            }
-        }
-        self.last_attempt_at = Some(now);
-        true
-    }
-
-    fn reset(&mut self) {
-        self.last_attempt_at = None;
-    }
-}
-
 /// 前台活跃出帧停滞看门狗：
 /// 仅在循环播放、非主动暂停且处于 `Playing` 态时监控连续前台轮询出帧；
 /// 若两次轮询间隔超过 1.0s（如刚从后台/阻塞恢复），先重置缓冲期避免首帧误判；
-/// 仅在连续前台轮询超过 4.0s 仍无新视频帧时触发自愈。
+/// 仅在连续前台轮询超过 4.0s 仍无新视频帧时触发后台自愈。
 #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
 #[derive(Debug, Default)]
 struct FrameStallWatchdog {
@@ -267,29 +278,21 @@ impl FrameStallWatchdog {
 }
 
 #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
-struct ActiveLiberika {
-    player: erika::Player,
-    events: crossbeam_channel::Receiver<erika::PlayerEvent>,
-    video_rx: crossbeam_channel::Receiver<erika::PlayerVideoFrame>,
-    audio_rx: Option<crossbeam_channel::Receiver<erika::PlayerAudioFrame>>,
-}
-
-#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
 pub struct LiberikaVideoPlayer {
-    /// 懒初始化：仅在实际播放视频时创建 `erika::Player`，空闲或 `stop()` 后立即释放解码线程与帧队列内存。
-    inner: Option<ActiveLiberika>,
-    status: VideoStatus,
+    /// 主线程与后台解码/回读线程共享的 O(1) 状态与复用缓冲池。
+    shared: Arc<SharedVideoState>,
+    /// 懒启动的后台工作线程：仅在首次打开视频时创建，Drop 时优雅关停并释放全部解码器与缓冲。
+    worker: Option<WorkerHandle>,
+    /// 供 `poll_video_frame_ref()` 零拷贝借用的主线程展示槽，下次取新帧或停止时自动归还复用池。
+    presented_frame: Option<VideoFrameData>,
+    /// 单调递增会话代数，彻底隔离异步打开/停止后的旧事件与旧帧。
+    session_gen: u64,
     looping: bool,
     loop_start_secs: f64,
     muted: bool,
     playback_rate: f64,
-    pending_start_secs: f64,
     current_uri: Option<String>,
     user_paused: bool,
-    last_known_position_secs: f64,
-    preferred_audio_track_id: Option<i64>,
-    consecutive_hw_import_failures: u32,
-    recovery_throttle: RecoveryThrottle,
     stall_watchdog: FrameStallWatchdog,
 }
 
@@ -297,464 +300,77 @@ pub struct LiberikaVideoPlayer {
 impl LiberikaVideoPlayer {
     pub fn new() -> Self {
         Self {
-            inner: None,
-            status: VideoStatus::Idle,
+            shared: Arc::new(SharedVideoState::new()),
+            worker: None,
+            presented_frame: None,
+            session_gen: 0,
             looping: false,
             loop_start_secs: 0.0,
             muted: false,
             playback_rate: 1.0,
-            pending_start_secs: 0.0,
             current_uri: None,
             user_paused: false,
-            last_known_position_secs: 0.0,
-            preferred_audio_track_id: None,
-            consecutive_hw_import_failures: 0,
-            recovery_throttle: RecoveryThrottle::default(),
             stall_watchdog: FrameStallWatchdog::default(),
         }
     }
 
-    fn recreate_player(&mut self) {
-        if let Some(old) = self.inner.take() {
-            let _ = old.player.close();
-        }
-        let player = erika::Player::new(erika::PlayerConfig::default());
-        let events = player.subscribe();
-        let video_rx = player.subscribe_video_frames();
-        // 静音通道不订阅音频流，根除未消费 PCM 导致的 `audio_output_backpressure` 致命超时
-        let audio_rx = if self.muted {
-            None
-        } else {
-            Some(player.subscribe_audio_frames())
-        };
-        self.inner = Some(ActiveLiberika {
-            player,
-            events,
-            video_rx,
-            audio_rx,
-        });
+    fn ensure_worker(&mut self) -> &WorkerHandle {
+        self.worker
+            .get_or_insert_with(|| WorkerHandle::spawn(Arc::clone(&self.shared)))
     }
 
-    fn open_internal(&mut self, uri: &str, options: VideoOpenOptions) -> Result<()> {
-        if !Path::new(uri).exists() && !uri.contains("://") {
-            anyhow::bail!("视频文件不存在: {uri}");
-        }
-        // 先同步配置状态再重建播放器，确保 `recreate_player` 按最新 `muted` 决定是否订阅音频帧
-        self.looping = options.looping;
-        self.muted = options.muted;
-        self.playback_rate = options.playback_rate.clamp(0.1, 16.0);
-        self.pending_start_secs = options.start_secs.max(0.0);
-        self.last_known_position_secs = self.pending_start_secs;
-        self.current_uri = Some(uri.to_string());
-        self.user_paused = false;
-        self.preferred_audio_track_id = None;
-        self.consecutive_hw_import_failures = 0;
-        self.stall_watchdog.reset(Instant::now());
-
-        // 重建干净的 liberika 实例，彻底杜绝 close() 后的 `player is closed` 与旧媒体事件串流
-        self.recreate_player();
-
-        let open_res = if let Some(active) = self.inner.as_ref() {
-            active
-                .player
-                .open(erika::MediaRequest::new(uri.to_string()))
-                .map_err(|e| anyhow::anyhow!("liberika 打开视频失败 {uri}: {e}"))
-        } else {
-            Ok(())
-        };
-
-        if let Err(err) = open_res {
-            if let Some(active) = self.inner.take() {
-                let _ = active.player.close();
-            }
-            self.status = VideoStatus::Error;
-            return Err(err);
-        }
-
-        if let Some(active) = self.inner.as_ref() {
-            if active.player.state() == erika::PlayerState::Ready {
-                self.preferred_audio_track_id = Self::resolve_audio_track_id(&active.player, None);
-                if self.muted {
-                    let _ = active.player.select_audio_track(None);
-                }
-            }
-        }
-        self.status = VideoStatus::Opening;
-        Ok(())
-    }
-
-    fn resolve_audio_track_id(player: &erika::Player, preferred: Option<i64>) -> Option<i64> {
-        let tracks = player.tracks();
-        if let Some(id) = preferred {
-            if tracks
-                .iter()
-                .any(|t| t.kind == erika::TrackKind::Audio && t.id == id)
-            {
-                return Some(id);
-            }
-        }
-        if let Some(id) = player.track_selection().audio {
-            return Some(id);
-        }
-        tracks
-            .into_iter()
-            .find(|t| t.kind == erika::TrackKind::Audio)
-            .map(|t| t.id)
-    }
-
-    fn play_or_already_playing(player: &erika::Player) -> std::result::Result<(), erika::PlayerError> {
-        if player.playback_intent_state() == erika::PlayerState::Playing {
-            return Ok(());
-        }
-        match player.play() {
-            Ok(())
-            | Err(erika::PlayerError::InvalidStateTransition {
-                from: erika::PlayerState::Playing,
-                ..
-            }) => Ok(()),
-            Err(err) => Err(err),
+    fn send_command(&mut self, cmd: WorkerCommand) {
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.cmd_tx.send(cmd);
         }
     }
 
-    fn resume_recovery_position(&self) -> f64 {
-        let fallback = self.loop_start_secs.max(0.0);
-        if self.status == VideoStatus::Ended {
-            return fallback;
-        }
-        if let Some(active) = self.inner.as_ref() {
-            if active.player.state() == erika::PlayerState::Stopped {
-                return fallback;
-            }
-        }
-        let pos = self.last_known_position_secs.max(0.0);
-        let duration = self.duration_secs();
-        if pos > 0.01 && (duration <= 0.0 || pos < (duration - 0.25).max(0.0)) {
-            pos
-        } else {
-            fallback
-        }
+    fn next_session_gen(&mut self) -> u64 {
+        self.session_gen = self.session_gen.wrapping_add(1).max(1);
+        self.shared
+            .latest_session_gen
+            .store(self.session_gen, Ordering::Release);
+        self.session_gen
     }
 
-    /// 统一带 300ms 冷却的自愈重建入口：重建全新的 `erika::Player` 并从目标位置恢复。
-    fn recover_playback(&mut self, seek_secs: Option<f64>) -> bool {
-        let Some(uri) = self.current_uri.clone() else {
-            return false;
-        };
-        if !self.recovery_throttle.try_acquire(Instant::now()) {
-            return false;
-        }
-        let target_secs = seek_secs.unwrap_or(self.loop_start_secs).max(0.0);
-        let preserve_paused = self.user_paused;
-        let opts = VideoOpenOptions {
-            looping: self.looping,
-            start_secs: target_secs,
-            playback_rate: self.playback_rate,
-            muted: self.muted,
-        };
-        eprintln!(
-            "[saki_video] 触发播放器自愈重建: uri={uri}, start_secs={target_secs:.3}, looping={}, muted={}",
-            opts.looping, opts.muted
-        );
-        match self.open_internal(&uri, opts) {
-            Ok(()) => {
-                if preserve_paused {
-                    self.user_paused = true;
-                }
-                true
-            }
-            Err(err) => {
-                eprintln!("[saki_video] 播放器自愈重建失败: {err}");
-                self.status = VideoStatus::Error;
-                false
+    fn recycle_presented_frame(&mut self) {
+        if let Some(prev) = self.presented_frame.take() {
+            if let Ok(mut io) = self.shared.io.lock() {
+                io.frame_pool.recycle_frame(prev, true);
             }
         }
     }
 
-    fn drain_events(&mut self) {
-        let mut pending_recovery: Option<f64> = None;
-        let mut rewound_this_drain = false;
+    fn check_watchdog_and_trigger_recovery(&mut self, got_frame: bool) {
         let now = Instant::now();
-
-        if let Some(active) = self.inner.as_mut() {
-            while let Ok(ev) = active.events.try_recv() {
-                match ev {
-                    erika::PlayerEvent::StateChanged(erika::PlayerState::Ready) => {
-                        if self.preferred_audio_track_id.is_none() {
-                            self.preferred_audio_track_id =
-                                Self::resolve_audio_track_id(&active.player, None);
-                        }
-                        if self.muted {
-                            let _ = active.player.select_audio_track(None);
-                        }
-                        if self.pending_start_secs > 0.01 {
-                            let start = self.pending_start_secs;
-                            if let Err(err) = active.player.seek(Duration::from_secs_f64(start)) {
-                                eprintln!(
-                                    "[saki_video] Ready 态起始定位 seek({start:.3}s) 失败: {err}"
-                                );
-                            } else {
-                                self.last_known_position_secs = start;
-                            }
-                            self.pending_start_secs = 0.0;
-                        }
-                        if (self.playback_rate - 1.0).abs() > 0.005 {
-                            let _ = active.player.set_playback_rate(self.playback_rate);
-                        }
-                        if self.user_paused {
-                            self.status = VideoStatus::Paused;
-                            self.stall_watchdog.reset(now);
-                        } else {
-                            match Self::play_or_already_playing(&active.player) {
-                                Ok(()) => {
-                                    self.status = VideoStatus::Playing;
-                                    self.stall_watchdog.reset(now);
-                                }
-                                Err(err) => {
-                                    eprintln!("[saki_video] Ready 态启动播放失败: {err}");
-                                    self.status = VideoStatus::Error;
-                                    if self.looping && self.current_uri.is_some() {
-                                        pending_recovery = Some(self.loop_start_secs);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    erika::PlayerEvent::StateChanged(erika::PlayerState::Playing) => {
-                        self.status = VideoStatus::Playing;
-                        self.stall_watchdog.reset(now);
-                    }
-                    erika::PlayerEvent::StateChanged(erika::PlayerState::Paused) => {
-                        self.status = VideoStatus::Paused;
-                    }
-                    erika::PlayerEvent::StateChanged(erika::PlayerState::Stopped) => {
-                        if self.looping && !self.user_paused {
-                            let target_secs = self.loop_start_secs.max(0.0);
-                            let target = Duration::from_secs_f64(target_secs);
-                            let rewind_res = active
-                                .player
-                                .seek(target)
-                                .and_then(|()| Self::play_or_already_playing(&active.player));
-                            match rewind_res {
-                                Ok(()) => {
-                                    if (self.playback_rate - 1.0).abs() > 0.005 {
-                                        let _ =
-                                            active.player.set_playback_rate(self.playback_rate);
-                                    }
-                                    self.last_known_position_secs = target_secs;
-                                    self.status = VideoStatus::Playing;
-                                    self.stall_watchdog.reset(now);
-                                    rewound_this_drain = true;
-                                    continue;
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[saki_video] Stopped 态循环重绕失败，准备自愈重建: {err}"
-                                    );
-                                    if self.current_uri.is_some() {
-                                        pending_recovery = Some(target_secs);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        self.status = VideoStatus::Ended;
-                    }
-                    erika::PlayerEvent::Ended => {
-                        if rewound_this_drain {
-                            continue;
-                        }
-                        if self.looping && !self.user_paused {
-                            let target_secs = self.loop_start_secs.max(0.0);
-                            let target = Duration::from_secs_f64(target_secs);
-                            let rewind_res = active
-                                .player
-                                .seek(target)
-                                .and_then(|()| Self::play_or_already_playing(&active.player));
-                            match rewind_res {
-                                Ok(()) => {
-                                    if (self.playback_rate - 1.0).abs() > 0.005 {
-                                        let _ =
-                                            active.player.set_playback_rate(self.playback_rate);
-                                    }
-                                    self.last_known_position_secs = target_secs;
-                                    self.status = VideoStatus::Playing;
-                                    self.stall_watchdog.reset(now);
-                                    rewound_this_drain = true;
-                                    continue;
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[saki_video] Ended 事件循环重绕失败，准备自愈重建: {err}"
-                                    );
-                                    if self.current_uri.is_some() {
-                                        pending_recovery = Some(target_secs);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        self.status = VideoStatus::Ended;
-                    }
-                    erika::PlayerEvent::StateChanged(erika::PlayerState::Closed) => {
-                        eprintln!("[saki_video] 底层播放器意外进入 Closed 状态");
-                        self.status = VideoStatus::Ended;
-                        if self.looping && !self.user_paused && self.current_uri.is_some() {
-                            pending_recovery = Some(self.loop_start_secs);
-                            break;
-                        }
-                    }
-                    erika::PlayerEvent::StateChanged(erika::PlayerState::Error) => {
-                        eprintln!("[saki_video] 底层播放器状态切换为 Error");
-                        self.status = VideoStatus::Error;
-                        if self.looping && !self.user_paused && self.current_uri.is_some() {
-                            pending_recovery = Some(self.loop_start_secs);
-                            break;
-                        }
-                    }
-                    erika::PlayerEvent::Error(err) => {
-                        eprintln!("[saki_video] 底层播放器报错: {err}");
-                        self.status = VideoStatus::Error;
-                        if self.looping && !self.user_paused && self.current_uri.is_some() {
-                            pending_recovery = Some(self.loop_start_secs);
-                            break;
-                        }
-                    }
-                    erika::PlayerEvent::PositionChanged(pos) => {
-                        self.last_known_position_secs = pos.as_secs_f64();
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 兜底检查底层实时状态，防止事件丢弃或早先已进入 Error/Closed
-        if pending_recovery.is_none() {
-            if let Some(active) = self.inner.as_ref() {
-                match active.player.state() {
-                    erika::PlayerState::Error => {
-                        if self.status != VideoStatus::Error {
-                            eprintln!("[saki_video] 检测到播放器底层处于 Error 状态");
-                            self.status = VideoStatus::Error;
-                        }
-                        if self.looping && !self.user_paused && self.current_uri.is_some() {
-                            pending_recovery = Some(self.loop_start_secs);
-                        }
-                    }
-                    erika::PlayerState::Closed => {
-                        if self.status != VideoStatus::Ended {
-                            eprintln!("[saki_video] 检测到播放器底层处于 Closed 状态");
-                            self.status = VideoStatus::Ended;
-                        }
-                        if self.looping && !self.user_paused && self.current_uri.is_some() {
-                            pending_recovery = Some(self.loop_start_secs);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if let Some(target_secs) = pending_recovery {
-            self.recover_playback(Some(target_secs));
+        let status = self.status();
+        let watchdog_active = self.looping && !self.user_paused && status == VideoStatus::Playing;
+        if self
+            .stall_watchdog
+            .check_poll(now, watchdog_active, got_frame)
+        {
+            // 重置看门狗计时，防止异步重建期间每一帧都重复向后台灌入 Recover 命令
+            self.stall_watchdog.reset(now);
+            eprintln!(
+                "[saki_video] 前台循环播放连续 {}s 未收到新视频帧，触发后台异步自愈重建",
+                WATCHDOG_STALL_TIMEOUT.as_secs()
+            );
+            let target_secs = self.loop_start_secs;
+            let session_gen = self.session_gen;
+            self.send_command(WorkerCommand::Recover {
+                session_gen,
+                target_secs,
+            });
         }
     }
 
-    fn try_take_latest_video_frame(&mut self) -> Option<VideoFrameData> {
-        let latest = {
-            let active = self.inner.as_ref()?;
-            if self.muted {
-                if let Some(audio_rx) = active.audio_rx.as_ref() {
-                    while audio_rx.try_recv().is_ok() {}
-                }
-            }
-            // 只保留最新一帧避免积压掉帧
-            let mut latest = None;
-            while let Ok(frame) = active.video_rx.try_recv() {
-                latest = Some(frame);
-            }
-            latest?
-        };
-
-        let color_info = map_erika_color_info(
-            latest.frame.color_range(),
-            latest.frame.matrix_coefficients(),
-            latest.frame.transfer_function(),
-        );
-        // 先判断硬件解码帧（D3D11VA / VideoToolbox 等）再通过 av_hwframe_transfer_data 下传至系统内存，
-        // 避免对硬件像素格式直接调用 to_planar_frame() 触发 swscaler 不支持硬件格式的报错刷屏。
-        let planar = if latest.frame.has_hw_frames_context()
-            || latest.frame.is_d3d11va()
-            || latest.frame.is_videotoolbox()
-        {
-            let hw = latest.frame.decoded_frame()?;
-            match hw.transfer_to_system_memory() {
-                Ok(sw) => {
-                    self.consecutive_hw_import_failures = 0;
-                    sw.to_planar_frame()?
-                }
-                Err(err) => {
-                    self.consecutive_hw_import_failures =
-                        self.consecutive_hw_import_failures.saturating_add(1);
-                    eprintln!(
-                        "[saki_video] 硬件帧下传系统内存失败 ({}/{}): {err}",
-                        self.consecutive_hw_import_failures, HW_IMPORT_FAILURE_FALLBACK_THRESHOLD
-                    );
-                    if self.consecutive_hw_import_failures >= HW_IMPORT_FAILURE_FALLBACK_THRESHOLD {
-                        if let Some(active) = self.inner.as_ref() {
-                            let codec = active
-                                .player
-                                .tracks()
-                                .into_iter()
-                                .find(|t| t.kind == erika::TrackKind::Video && t.selected)
-                                .and_then(|t| t.codec);
-                            let failure = erika::VideoFrameImportFailure {
-                                decode_backend: latest.decode_backend,
-                                mediacodec_surface: false,
-                                codec,
-                                pixel_format: latest.frame.pixel_format(),
-                                line_sizes: latest.frame.line_sizes(),
-                                width: latest.frame.width(),
-                                height: latest.frame.height(),
-                                generation: latest.generation,
-                                reason: format!("hw_transfer_to_system_memory_failed: {err}"),
-                            };
-                            if let Err(report_err) =
-                                active.player.report_video_frame_import_failure(failure)
-                            {
-                                eprintln!(
-                                    "[saki_video] 上报硬件帧导入失败并请求回退软解失败: {report_err}"
-                                );
-                            }
-                        }
-                        self.consecutive_hw_import_failures = 0;
-                    }
-                    return None;
-                }
-            }
-        } else {
-            let p = latest.frame.to_planar_frame()?;
-            self.consecutive_hw_import_failures = 0;
-            p
-        };
-
-        if let Some(pts) = latest.pts {
-            self.last_known_position_secs = pts.as_secs_f64();
+    #[cfg(test)]
+    fn sync_worker_for_test(&mut self) {
+        if let Some(worker) = self.worker.as_ref() {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let _ = worker.cmd_tx.send(WorkerCommand::SyncBarrier(tx));
+            let _ = rx.recv_timeout(Duration::from_secs(5));
         }
-        let (luma, chroma) = match planar.format {
-            erika::ffmpeg::PlanarPixelFormat::Nv12 => (planar.luma, planar.chroma),
-            erika::ffmpeg::PlanarPixelFormat::P010 => (
-                planar.luma.chunks_exact(2).map(|c| c[1]).collect(),
-                planar.chroma.chunks_exact(2).map(|c| c[1]).collect(),
-            ),
-        };
-        Some(VideoFrameData::Nv12 {
-            width: planar.width,
-            height: planar.height,
-            luma,
-            chroma,
-            color_info,
-        })
     }
 }
 
@@ -762,6 +378,19 @@ impl LiberikaVideoPlayer {
 impl Default for LiberikaVideoPlayer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+impl Drop for LiberikaVideoPlayer {
+    fn drop(&mut self) {
+        self.presented_frame = None;
+        if let Some(worker) = self.worker.take() {
+            worker.shutdown();
+        }
+        if let Ok(mut io) = self.shared.io.lock() {
+            io.clear_all();
+        }
     }
 }
 
@@ -778,264 +407,298 @@ impl VideoPlayer for LiberikaVideoPlayer {
     }
 
     fn open_with_options(&mut self, uri: &str, options: VideoOpenOptions) -> Result<()> {
-        self.recovery_throttle.reset();
-        self.open_internal(uri, options)
+        if !Path::new(uri).exists() && !uri.contains("://") {
+            anyhow::bail!("视频文件不存在: {uri}");
+        }
+
+        // 先回收主线程展示槽并清空旧会话残留帧（保留缓冲池容量供新帧复用）
+        self.recycle_presented_frame();
+        if let Ok(mut io) = self.shared.io.lock() {
+            io.discard_pending_media(true);
+        }
+
+        let start_secs = options.start_secs.max(0.0);
+        let rate = options.playback_rate.clamp(0.1, 16.0);
+        self.looping = options.looping;
+        self.muted = options.muted;
+        self.playback_rate = rate;
+        self.current_uri = Some(uri.to_string());
+        self.user_paused = false;
+        self.stall_watchdog.reset(Instant::now());
+
+        let session_gen = self.next_session_gen();
+        if let Ok(mut meta) = self.shared.meta.lock() {
+            meta.session_gen = session_gen;
+            meta.status = VideoStatus::Opening;
+            meta.clock_base_secs = start_secs;
+            meta.clock_anchor = None;
+            meta.clock_rate = rate;
+            meta.clock_running = false;
+            meta.duration_secs = 0.0;
+        }
+
+        let loop_start_secs = self.loop_start_secs;
+        let worker = self.ensure_worker();
+        let _ = worker.cmd_tx.send(WorkerCommand::Open {
+            session_gen,
+            uri: uri.to_string(),
+            options: VideoOpenOptions {
+                looping: options.looping,
+                start_secs,
+                playback_rate: rate,
+                muted: options.muted,
+            },
+            loop_start_secs,
+        });
+        Ok(())
     }
 
     fn pause(&mut self) {
         let pos = self.position_secs();
-        if pos > 0.0 {
-            self.last_known_position_secs = pos;
-        }
         self.user_paused = true;
-        self.status = VideoStatus::Paused;
         self.stall_watchdog.reset(Instant::now());
-        if let Some(active) = self.inner.as_ref() {
-            let _ = active.player.pause();
+        if let Ok(mut meta) = self.shared.meta.lock() {
+            meta.status = VideoStatus::Paused;
+            if pos > 0.0 {
+                meta.clock_base_secs = pos;
+            }
+            meta.clock_anchor = None;
+            meta.clock_running = false;
         }
+        let session_gen = self.session_gen;
+        self.send_command(WorkerCommand::Pause { session_gen });
     }
 
     fn resume(&mut self) {
-        // 先消费挂后台期间可能累积的 Error/Stopped/Closed/Ended 事件，再结合实时状态判断是否需要自愈重建
-        self.drain_events();
         self.user_paused = false;
+        let now = Instant::now();
+        self.stall_watchdog.reset(now);
 
-        let backend_state = self.inner.as_ref().map(|a| a.player.state());
-        let needs_recovery = self.inner.is_none()
-            || matches!(self.status, VideoStatus::Error | VideoStatus::Ended)
-            || matches!(
-                backend_state,
-                Some(
-                    erika::PlayerState::Error
-                        | erika::PlayerState::Closed
-                        | erika::PlayerState::Stopped
-                )
-            );
-
-        if needs_recovery {
+        let cur_status = self.status();
+        if matches!(cur_status, VideoStatus::Error | VideoStatus::Ended) {
             if self.current_uri.is_some() {
-                let target = self.resume_recovery_position();
-                self.recover_playback(Some(target));
+                if let Ok(mut meta) = self.shared.meta.lock() {
+                    meta.status = VideoStatus::Opening;
+                    meta.clock_anchor = None;
+                    meta.clock_running = false;
+                }
+                let session_gen = self.session_gen;
+                self.send_command(WorkerCommand::Resume { session_gen });
             }
             return;
         }
 
-        if self.status == VideoStatus::Opening {
-            self.stall_watchdog.reset(Instant::now());
-            return;
+        if cur_status == VideoStatus::Paused {
+            let rate = self.playback_rate;
+            if let Ok(mut meta) = self.shared.meta.lock() {
+                meta.status = VideoStatus::Playing;
+                meta.clock_anchor = Some(now);
+                meta.clock_rate = rate;
+                meta.clock_running = true;
+            }
         }
 
-        let play_result = self
-            .inner
-            .as_ref()
-            .map(|active| Self::play_or_already_playing(&active.player));
-        match play_result {
-            Some(Ok(())) => {
-                self.status = VideoStatus::Playing;
-                self.stall_watchdog.reset(Instant::now());
-            }
-            Some(Err(err)) => {
-                eprintln!("[saki_video] resume() 启动播放失败，尝试自愈重建: {err}");
-                let target = self.resume_recovery_position();
-                self.recover_playback(Some(target));
-            }
-            None => {}
-        }
+        let session_gen = self.session_gen;
+        self.send_command(WorkerCommand::Resume { session_gen });
     }
 
     fn stop(&mut self) {
-        if let Some(active) = self.inner.take() {
-            let _ = active.player.close();
-            while active.video_rx.try_recv().is_ok() {}
-            if let Some(audio_rx) = active.audio_rx {
-                while audio_rx.try_recv().is_ok() {}
+        if self.worker.is_none() {
+            // 尚未启动后台线程时直接彻底释放全部缓冲，绝不滞留内存
+            self.presented_frame = None;
+            if let Ok(mut io) = self.shared.io.lock() {
+                io.clear_all();
+            }
+        } else {
+            // 先把主线程展示槽归还给后台线程统一释放，避免主线程触发大块 VirtualFree，
+            // 后台线程收到 Stop 后会立刻调用 io.clear_all() 彻底释放缓冲池与 ready_frame。
+            self.recycle_presented_frame();
+            if let Ok(mut io) = self.shared.io.lock() {
+                io.discard_pending_media(true);
             }
         }
-        self.status = VideoStatus::Idle;
+
+        let session_gen = self.next_session_gen();
+        if let Ok(mut meta) = self.shared.meta.lock() {
+            meta.session_gen = session_gen;
+            meta.status = VideoStatus::Idle;
+            meta.clock_base_secs = 0.0;
+            meta.clock_anchor = None;
+            meta.clock_rate = 1.0;
+            meta.clock_running = false;
+            meta.duration_secs = 0.0;
+        }
+
         self.looping = false;
         self.loop_start_secs = 0.0;
         self.muted = false;
-        self.pending_start_secs = 0.0;
         self.current_uri = None;
         self.user_paused = false;
-        self.last_known_position_secs = 0.0;
-        self.preferred_audio_track_id = None;
-        self.consecutive_hw_import_failures = 0;
-        self.recovery_throttle.reset();
         self.stall_watchdog.clear();
+
+        self.send_command(WorkerCommand::Stop {
+            session_gen,
+            allow_standby: true,
+        });
     }
 
     fn seek(&mut self, secs: f64) {
         let clamped = secs.max(0.0);
-        self.last_known_position_secs = clamped;
-        if self.status == VideoStatus::Opening {
-            self.pending_start_secs = clamped;
-            self.stall_watchdog.reset(Instant::now());
-            return;
-        }
+        let now = Instant::now();
+        self.stall_watchdog.reset(now);
 
-        let backend_dead = matches!(
-            self.inner.as_ref().map(|a| a.player.state()),
-            Some(erika::PlayerState::Error | erika::PlayerState::Closed)
-        );
-        if self.status == VideoStatus::Error || self.inner.is_none() || backend_dead {
-            if self.current_uri.is_some() {
-                self.recover_playback(Some(clamped));
+        // 显式 seek 时丢弃待播旧帧（回收到池），避免拖动进度条后闪现旧位置画面
+        if let Ok(mut io) = self.shared.io.lock() {
+            if let Some(prev) = io.ready_frame.take() {
+                io.frame_pool.recycle_frame(prev, true);
             }
-            return;
         }
 
         let ensure_playing =
-            self.status == VideoStatus::Ended || (self.looping && !self.user_paused);
-        let mut needs_recovery = false;
-        if let Some(active) = self.inner.as_ref() {
-            match active.player.seek(Duration::from_secs_f64(clamped)) {
-                Ok(()) => {
-                    self.stall_watchdog.reset(Instant::now());
-                    if ensure_playing {
-                        match Self::play_or_already_playing(&active.player) {
-                            Ok(()) => {
-                                self.status = VideoStatus::Playing;
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[saki_video] seek({clamped:.3}s) 后恢复播放失败，尝试自愈重建: {err}"
-                                );
-                                needs_recovery = true;
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    eprintln!("[saki_video] seek({clamped:.3}s) 失败，尝试自愈重建: {err}");
-                    needs_recovery = true;
-                }
+            !self.user_paused && (self.looping || self.status() == VideoStatus::Ended);
+        let rate = self.playback_rate;
+        if let Ok(mut meta) = self.shared.meta.lock() {
+            meta.clock_base_secs = clamped;
+            if ensure_playing && meta.status != VideoStatus::Opening {
+                meta.status = VideoStatus::Playing;
+                meta.clock_anchor = Some(now);
+                meta.clock_rate = rate;
+                meta.clock_running = true;
+            } else if meta.clock_running {
+                meta.clock_anchor = Some(now);
             }
         }
-        if needs_recovery && self.current_uri.is_some() {
-            self.recover_playback(Some(clamped));
-        }
+
+        let session_gen = self.session_gen;
+        self.send_command(WorkerCommand::Seek {
+            session_gen,
+            secs: clamped,
+        });
     }
 
     fn set_looping(&mut self, looping: bool) {
         self.looping = looping;
+        let session_gen = self.session_gen;
+        self.send_command(WorkerCommand::SetLooping {
+            session_gen,
+            looping,
+        });
     }
 
     fn set_loop_start_secs(&mut self, secs: f64) {
-        self.loop_start_secs = secs.max(0.0);
+        let clamped = secs.max(0.0);
+        self.loop_start_secs = clamped;
+        let session_gen = self.session_gen;
+        self.send_command(WorkerCommand::SetLoopStartSecs {
+            session_gen,
+            secs: clamped,
+        });
     }
 
     fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
-        let Some(active) = self.inner.as_mut() else {
-            return;
-        };
         if muted {
-            if let Some(track_id) = active.player.track_selection().audio {
-                self.preferred_audio_track_id = Some(track_id);
-            }
-            active.audio_rx = None;
-            let _ = active.player.select_audio_track(None);
-        } else {
-            if active.audio_rx.is_none() {
-                active.audio_rx = Some(active.player.subscribe_audio_frames());
-            }
-            if active.player.track_selection().audio.is_none() {
-                if let Some(track_id) =
-                    Self::resolve_audio_track_id(&active.player, self.preferred_audio_track_id)
-                {
-                    let _ = active.player.select_audio_track(Some(track_id));
-                }
+            if let Ok(mut io) = self.shared.io.lock() {
+                io.audio_chunks.clear();
             }
         }
+        let session_gen = self.session_gen;
+        self.send_command(WorkerCommand::SetMuted { session_gen, muted });
     }
 
     fn set_playback_rate(&mut self, rate: f32) {
-        self.playback_rate = (rate as f64).clamp(0.1, 16.0);
-        if self.status != VideoStatus::Opening {
-            if let Some(active) = self.inner.as_ref() {
-                let _ = active.player.set_playback_rate(self.playback_rate);
+        let clamped = (rate as f64).clamp(0.1, 16.0);
+        self.playback_rate = clamped;
+        let now = Instant::now();
+        if let Ok(mut meta) = self.shared.meta.lock() {
+            if meta.clock_running {
+                meta.clock_base_secs = meta.current_position_secs();
+                meta.clock_anchor = Some(now);
             }
+            meta.clock_rate = clamped;
         }
+        let session_gen = self.session_gen;
+        self.send_command(WorkerCommand::SetPlaybackRate {
+            session_gen,
+            rate: clamped,
+        });
     }
 
     fn position_secs(&self) -> f64 {
-        self.inner
-            .as_ref()
-            .map(|a| a.player.playback_snapshot().media_time().as_secs_f64())
+        self.shared
+            .meta
+            .lock()
+            .map(|m| m.current_position_secs())
             .unwrap_or(0.0)
     }
 
     fn duration_secs(&self) -> f64 {
-        self.inner
-            .as_ref()
-            .and_then(|a| a.player.duration())
-            .map(|d| d.as_secs_f64())
+        self.shared
+            .meta
+            .lock()
+            .map(|m| m.duration_secs)
             .unwrap_or(0.0)
     }
 
     fn status(&self) -> VideoStatus {
-        self.status
+        self.shared
+            .meta
+            .lock()
+            .map(|m| m.status)
+            .unwrap_or(VideoStatus::Idle)
     }
 
     fn poll_video_frame(&mut self) -> Option<VideoFrameData> {
-        self.drain_events();
-        let now = Instant::now();
-        let frame_out = self.try_take_latest_video_frame();
-        let watchdog_active =
-            self.looping && !self.user_paused && self.status == VideoStatus::Playing;
-        if self
-            .stall_watchdog
-            .check_poll(now, watchdog_active, frame_out.is_some())
-        {
-            eprintln!(
-                "[saki_video] 前台循环播放连续 {}s 未收到新视频帧，触发自愈重建",
-                WATCHDOG_STALL_TIMEOUT.as_secs()
-            );
-            self.recover_playback(Some(self.loop_start_secs));
-        }
+        // 若此前使用过借用接口，将旧展示槽归还复用池
+        self.recycle_presented_frame();
+        let frame_out = self
+            .shared
+            .io
+            .lock()
+            .ok()
+            .and_then(|mut io| io.ready_frame.take());
+        self.check_watchdog_and_trigger_recovery(frame_out.is_some());
         frame_out
     }
 
+    fn poll_video_frame_ref(&mut self) -> Option<&VideoFrameData> {
+        let got_frame = {
+            if let Ok(mut io) = self.shared.io.lock() {
+                if let Some(next_frame) = io.ready_frame.take() {
+                    if let Some(prev) = self.presented_frame.replace(next_frame) {
+                        io.frame_pool.recycle_frame(prev, true);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        self.check_watchdog_and_trigger_recovery(got_frame);
+        if got_frame {
+            self.presented_frame.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn recycle_video_frame(&mut self, frame: VideoFrameData) {
+        if let Ok(mut io) = self.shared.io.lock() {
+            io.frame_pool.recycle_frame(frame, true);
+        }
+    }
+
     fn poll_audio_chunks(&mut self) -> Vec<VideoAudioChunk> {
-        self.drain_events();
         if self.muted {
             return Vec::new();
         }
-        let Some(active) = self.inner.as_ref() else {
-            return Vec::new();
-        };
-        let Some(audio_rx) = active.audio_rx.as_ref() else {
-            return Vec::new();
-        };
-        let mut chunks = Vec::new();
-        while let Ok(pcm) = audio_rx.try_recv() {
-            chunks.push(VideoAudioChunk {
-                samples: pcm.frame.samples,
-                sample_rate: pcm.frame.format.sample_rate,
-                channels: pcm.frame.format.channels as u16,
-            });
-        }
-        chunks
-    }
-}
-
-#[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
-fn map_erika_color_info(
-    range: erika::renderer::pipeline::ColorRange,
-    matrix: erika::renderer::pipeline::MatrixCoefficients,
-    transfer: erika::TransferFunction,
-) -> VideoColorInfo {
-    VideoColorInfo {
-        full_range: matches!(range, erika::renderer::pipeline::ColorRange::Full),
-        matrix: match matrix {
-            erika::renderer::pipeline::MatrixCoefficients::Bt601 => VideoColorMatrix::Bt601,
-            _ => VideoColorMatrix::Bt709,
-        },
-        transfer: match transfer {
-            erika::TransferFunction::Bt1886 => VideoColorTransfer::Bt1886,
-            _ => VideoColorTransfer::Srgb,
-        },
+        self.shared
+            .io
+            .lock()
+            .map(|mut io| io.audio_chunks.drain(..).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -1054,8 +717,9 @@ mod tests {
     #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
     #[test]
     fn map_erika_color_metadata_accurately() {
-        use erika::renderer::pipeline::{ColorRange, MatrixCoefficients};
         use erika::TransferFunction;
+        use erika::renderer::pipeline::{ColorRange, MatrixCoefficients};
+        use worker::map_erika_color_info;
 
         // BT.709 limited + BT.1886 常规视频
         let bt709_tv = map_erika_color_info(
@@ -1130,6 +794,8 @@ mod tests {
     #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
     #[test]
     fn recovery_throttle_enforces_300ms_cooldown() {
+        use worker::RecoveryThrottle;
+
         let base = Instant::now();
         let mut throttle = RecoveryThrottle::default();
 
@@ -1150,35 +816,47 @@ mod tests {
     #[test]
     fn muted_toggle_controls_audio_subscription() {
         let mut player = LiberikaVideoPlayer::new();
-
-        // 静音状态下创建底层播放器不订阅音频流
+        let session_gen = player.next_session_gen();
         player.muted = true;
-        player.recreate_player();
+        {
+            let worker = player.ensure_worker();
+            let _ = worker.cmd_tx.send(WorkerCommand::CreateBarePlayerForTest {
+                session_gen,
+                muted: true,
+            });
+        }
+        player.sync_worker_for_test();
         assert!(
-            player.inner.as_ref().unwrap().audio_rx.is_none(),
+            !player.shared.meta.lock().unwrap().audio_subscribed,
             "静音重建时不应订阅音频帧通道"
         );
         assert!(player.poll_audio_chunks().is_empty());
 
-        // 解除静音时重新订阅音频帧通道
+        // 解除静音时在后台重新订阅音频帧通道
         player.set_muted(false);
+        player.sync_worker_for_test();
         assert!(!player.muted);
         assert!(
-            player.inner.as_ref().unwrap().audio_rx.is_some(),
+            player.shared.meta.lock().unwrap().audio_subscribed,
             "取消静音后应重新订阅音频帧通道"
         );
 
         // 再次静音时立即释放音频接收端
         player.set_muted(true);
+        player.sync_worker_for_test();
         assert!(player.muted);
         assert!(
-            player.inner.as_ref().unwrap().audio_rx.is_none(),
+            !player.shared.meta.lock().unwrap().audio_subscribed,
             "再次静音后应丢弃音频帧通道避免背压"
         );
 
-        // 清理测试创建的播放器线程
+        // 停止后释放空测试播放器（无媒体时长，不进入热备）
         player.stop();
-        assert!(player.inner.is_none());
+        player.sync_worker_for_test();
+        let meta = player.shared.meta.lock().unwrap();
+        assert!(!meta.has_active_backend);
+        assert!(!meta.has_standby_backend);
+        drop(meta);
         assert!(!player.muted);
     }
 
@@ -1186,8 +864,20 @@ mod tests {
     #[test]
     fn pause_and_resume_track_user_paused_state() {
         let mut player = LiberikaVideoPlayer::new();
-        player.recreate_player();
-        player.status = VideoStatus::Playing;
+        let session_gen = player.next_session_gen();
+        {
+            let mut meta = player.shared.meta.lock().unwrap();
+            meta.session_gen = session_gen;
+            meta.status = VideoStatus::Playing;
+        }
+        {
+            let worker = player.ensure_worker();
+            let _ = worker.cmd_tx.send(WorkerCommand::CreateBarePlayerForTest {
+                session_gen,
+                muted: true,
+            });
+        }
+        player.sync_worker_for_test();
 
         player.pause();
         assert!(player.user_paused);
@@ -1195,10 +885,307 @@ mod tests {
 
         // 没有 current_uri 且底层未打开媒体时 resume 清除 user_paused 而不 panic
         player.resume();
+        player.sync_worker_for_test();
         assert!(!player.user_paused);
 
         player.stop();
+        player.sync_worker_for_test();
         assert!(!player.user_paused);
         assert_eq!(player.status(), VideoStatus::Idle);
+    }
+
+    #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+    #[test]
+    fn poll_video_frame_ref_and_recycle_reuse_frame_pool() {
+        let mut player = LiberikaVideoPlayer::new();
+
+        // 模拟后台连续发布两帧
+        let f1 = VideoFrameData::Nv12 {
+            width: 16,
+            height: 16,
+            luma: vec![11u8; 16 * 16],
+            chroma: vec![22u8; 16 * 8],
+            color_info: VideoColorInfo::default(),
+        };
+        let f2 = VideoFrameData::Nv12 {
+            width: 16,
+            height: 16,
+            luma: vec![33u8; 16 * 16],
+            chroma: vec![44u8; 16 * 8],
+            color_info: VideoColorInfo::default(),
+        };
+
+        player.shared.io.lock().unwrap().publish_frame(f1);
+        {
+            let frame_ref = player
+                .poll_video_frame_ref()
+                .expect("首帧应通过借用接口立即可见");
+            assert_eq!(frame_ref.dimensions(), (16, 16));
+        }
+        // 无新帧时再次 poll_video_frame_ref 应返回 None，避免重复上传 GPU
+        assert!(player.poll_video_frame_ref().is_none());
+
+        // 后台发布第二帧，再次借用时应把第一帧自动回收进复用池
+        player.shared.io.lock().unwrap().publish_frame(f2);
+        {
+            let frame_ref = player
+                .poll_video_frame_ref()
+                .expect("新帧应通过借用接口 O(1) 换入");
+            assert_eq!(frame_ref.dimensions(), (16, 16));
+        }
+        assert_eq!(
+            player.shared.io.lock().unwrap().frame_pool.free_len(),
+            1,
+            "上一帧展示槽应已自动归还到缓冲池"
+        );
+
+        // 测试按值接口 + 显式 recycle_video_frame 归还
+        let f3 = VideoFrameData::Nv12 {
+            width: 16,
+            height: 16,
+            luma: vec![55u8; 16 * 16],
+            chroma: vec![66u8; 16 * 8],
+            color_info: VideoColorInfo::default(),
+        };
+        player.shared.io.lock().unwrap().publish_frame(f3);
+        let owned = player.poll_video_frame().expect("按值取帧应成功");
+        // 调 poll_video_frame 时之前的 presented_frame (f2) 也会归还池（双缓冲上限 2）
+        assert_eq!(player.shared.io.lock().unwrap().frame_pool.free_len(), 2);
+        player.recycle_video_frame(owned);
+        {
+            let io = player.shared.io.lock().unwrap();
+            assert_eq!(io.frame_pool.free_len(), 2, "双缓冲池上限严格控制在 2 帧");
+            assert_eq!(
+                io.frame_pool.retired_len(),
+                1,
+                "超出双缓冲上限的归还帧应进入 retired 队列由后台线程释放"
+            );
+        }
+
+        // 未启动后台线程时调用 stop() 必须立刻清零全部帧缓冲与池内存
+        player.stop();
+        {
+            let io = player.shared.io.lock().unwrap();
+            assert!(io.ready_frame.is_none());
+            assert_eq!(io.frame_pool.free_len(), 0);
+            assert_eq!(io.frame_pool.retired_len(), 0);
+        }
+    }
+
+    #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+    #[test]
+    fn open_missing_file_returns_error_immediately_without_spawning_worker() {
+        let mut player = LiberikaVideoPlayer::new();
+        let res = player.open("/nonexistent/path/to/saki_video_missing.mp4", true);
+        assert!(res.is_err());
+        assert!(player.worker.is_none(), "不存在的文件应同步报错，不启动后台线程");
+        assert_eq!(player.status(), VideoStatus::Idle);
+    }
+
+    #[cfg(all(feature = "video-liberika", not(target_arch = "wasm32")))]
+    #[test]
+    fn real_short_video_async_loop_standby_reuse_and_ttl_release() {
+        use std::process::Command;
+
+        // 利用本机 ffmpeg 生成 0.6 秒 320x240 VP8 WebM 短测试片（贴合真实故障转场视频格式，
+        // 且避免无 GUI 沙盒 CI 环境下系统硬件解码服务无 XPC 权限导致阻塞）；若无 ffmpeg 则跳过。
+        let temp_path = std::env::temp_dir().join(format!(
+            "saki_video_e2e_short_{}.webm",
+            std::process::id()
+        ));
+        let gen_status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=0.6:size=320x240:rate=30",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libvpx",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-g",
+                "15",
+            ])
+            .arg(&temp_path)
+            .status();
+        let Ok(status) = gen_status else {
+            return;
+        };
+        if !status.success() || !temp_path.exists() {
+            let _ = std::fs::remove_file(&temp_path);
+            return;
+        }
+
+        let uri = temp_path.to_string_lossy().to_string();
+        let mut player = LiberikaVideoPlayer::new();
+
+        // 1. 验证 open 异步非阻塞返回
+        let open_start = Instant::now();
+        player
+            .open_with_options(
+                &uri,
+                VideoOpenOptions {
+                    looping: true,
+                    start_secs: 0.0,
+                    playback_rate: 1.0,
+                    muted: true,
+                },
+            )
+            .expect("open short mp4");
+        assert!(
+            open_start.elapsed() < Duration::from_millis(50),
+            "open_with_options 不应阻塞主线程: {:?}",
+            open_start.elapsed()
+        );
+
+        // 先等待后台冷打开完成并产出首帧（隔离冷打开时间与后续循环验证窗口）
+        let open_wait_start = Instant::now();
+        let mut first_frame_ready = false;
+        while open_wait_start.elapsed() < Duration::from_secs(5) {
+            if player.poll_video_frame_ref().is_some() {
+                first_frame_ready = true;
+                break;
+            }
+            let st = player.status();
+            assert!(
+                !matches!(st, VideoStatus::Error),
+                "打开短测试片不应进入 Error 状态"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            first_frame_ready,
+            "后台应在 5s 内完成冷打开并产出首帧 (status={:?})",
+            player.status()
+        );
+
+        // 2. 跨过至少 2 个 0.6s EOF 周期，验证无缝后台循环不闪 Ended、持续出帧且 poll 非阻塞
+        let loop_start = Instant::now();
+        let mut frames_seen = 1usize;
+        let mut frames_after_first_eof = 0usize;
+        let mut max_poll_cost = Duration::ZERO;
+        while loop_start.elapsed() < Duration::from_millis(1600) {
+            let poll_begin = Instant::now();
+            let got = player.poll_video_frame_ref().is_some();
+            let poll_cost = poll_begin.elapsed();
+            if poll_cost > max_poll_cost {
+                max_poll_cost = poll_cost;
+            }
+            if got {
+                frames_seen += 1;
+                if loop_start.elapsed() > Duration::from_millis(850) {
+                    frames_after_first_eof += 1;
+                }
+            }
+            let st = player.status();
+            assert!(
+                !matches!(st, VideoStatus::Ended | VideoStatus::Error),
+                "循环视频跨 EOF 期间状态不应闪变至 {st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        assert!(frames_seen >= 5, "后台应稳定输出解码帧，实际={frames_seen}");
+        assert!(
+            frames_after_first_eof >= 2,
+            "跨过首次 0.6s EOF 后应继续无缝出帧，实际={frames_after_first_eof}"
+        );
+        assert!(
+            max_poll_cost < Duration::from_millis(10),
+            "主线程 poll_video_frame_ref 必须 O(1) 非阻塞，最大耗时={max_poll_cost:?}"
+        );
+        {
+            let io = player.shared.io.lock().unwrap();
+            assert_eq!(
+                io.frame_pool.free_len(),
+                0,
+                "8-bit NV12 帧不可复用，播放期间不得囤积在 free 缓冲池"
+            );
+            assert_eq!(
+                io.frame_pool.retired_len(),
+                0,
+                "8-bit NV12 帧不可复用，播放期间不得囤积在 retired 队列"
+            );
+        }
+
+        // 3. stop 后短片应进入热备（standby），再次打开同 URI 应热复用免重建
+        player.stop();
+        assert_eq!(player.status(), VideoStatus::Idle);
+        player.sync_worker_for_test();
+        {
+            let meta = player.shared.meta.lock().unwrap();
+            assert!(!meta.has_active_backend);
+            assert!(meta.has_standby_backend, "<=10s 短片 stop 后应进入热备");
+            assert_eq!(meta.standby_reuse_count, 0);
+        }
+
+        player
+            .open_with_options(
+                &uri,
+                VideoOpenOptions {
+                    looping: false,
+                    start_secs: 0.0,
+                    playback_rate: 1.5,
+                    muted: true,
+                },
+            )
+            .expect("reopen from standby");
+        player.sync_worker_for_test();
+        {
+            let meta = player.shared.meta.lock().unwrap();
+            assert!(meta.has_active_backend);
+            assert!(!meta.has_standby_backend);
+            assert_eq!(meta.standby_reuse_count, 1, "同 URI 再次打开应命中热备复用");
+        }
+
+        // 验证热复用后能正常出帧
+        let reuse_wait = Instant::now();
+        let mut reuse_frames = 0usize;
+        while reuse_wait.elapsed() < Duration::from_millis(600) {
+            if player.poll_video_frame_ref().is_some() {
+                reuse_frames += 1;
+                if reuse_frames >= 2 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reuse_frames >= 1, "热复用恢复播放后应快速出帧");
+
+        // 4. 再次 stop 并缩短测试 TTL，验证到期后彻底销毁热备与 CPU 缓冲池
+        {
+            let worker = player.ensure_worker();
+            let _ = worker
+                .cmd_tx
+                .send(WorkerCommand::SetStandbyTtlForTest(Duration::from_millis(80)));
+        }
+        player.stop();
+        player.sync_worker_for_test();
+        assert!(player.shared.meta.lock().unwrap().has_standby_backend);
+
+        std::thread::sleep(Duration::from_millis(220));
+        player.sync_worker_for_test();
+        {
+            let meta = player.shared.meta.lock().unwrap();
+            assert!(
+                !meta.has_standby_backend,
+                "热备超过 TTL 后必须自动销毁释放全部解码器与硬件句柄"
+            );
+            assert!(!meta.has_active_backend);
+        }
+        assert_eq!(
+            player.shared.io.lock().unwrap().frame_pool.free_len(),
+            0,
+            "热备销毁后应清空全部 CPU 平面缓冲池内存"
+        );
+
+        drop(player);
+        let _ = std::fs::remove_file(&temp_path);
     }
 }

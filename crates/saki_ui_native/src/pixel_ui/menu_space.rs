@@ -22,11 +22,15 @@ use crate::pixel_ui::l10n::{
     format_transition_speed, format_typewriter_speed, lookup_i18n_str, resolve_staff_alias,
     tooltip, typewriter_preview_lines, ui_text,
 };
+use crate::pixel_ui::stage_dialogue::probe_texture_aspect;
 use crate::pixel_ui::{
     ConfirmDialogMode, ConfirmTarget, MenuSpaceTab, PIXEL_LOGICAL_H, PIXEL_LOGICAL_W,
     PendingGlitchAction, PixelHostAction, PixelHostInput, PixelScrollbarDrag, PixelSliderDrag,
     PixelUiRuntime, ResizeEdge,
 };
+
+/// `gui/jump.png` 原始尺寸 46×34 对应的自然宽高比（用于 `BoxFit.contain` 兜底，防止横向拉伸）。
+const LOG_JUMP_ICON_NATURAL_ASPECT: f32 = 46.0 / 34.0;
 
 /// 窗口模式最小尺寸（`360 × 270`）。
 pub const MENU_WINDOW_MIN_W: f32 = 360.0;
@@ -79,18 +83,11 @@ pub(crate) fn draw_menu_space(
 
     // 顶栏已分离到独立区域 `top_bar_commands`，虚拟画布内 top_inset = 0
     let _ = host;
-    let top_inset = 0.0f32;
     let (lw, lh) = rt.logical_size();
-    let menu_display_mode = state
-        .extended
-        .as_ref()
-        .map(|ext| ext.settings.menu_display_mode.as_str())
-        .unwrap_or(state.settings.menu_display_mode.as_str());
-    let is_windowed = menu_display_mode.eq_ignore_ascii_case("windowed");
+    let is_windowed = rt.is_menu_windowed(state);
 
     let panel_rect = if is_windowed {
-        rt.menu_space.window_rect = clamp_window_rect_in(rt.menu_space.window_rect, top_inset, lw, lh);
-        rt.menu_space.window_rect
+        rt.current_menu_window_rect()
     } else {
         [0.0, 0.0, lw, lh]
     };
@@ -373,7 +370,7 @@ pub(crate) fn handle_menu_space_action(
         HitAction::MenuClose => {
             let _ = handle_menu_space_pointer_up(rt);
             rt.push_sound(sfx::BACK);
-            rt.trigger_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
+            rt.trigger_menu_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
             true
         }
         HitAction::MenuTab(target_tab) => {
@@ -703,7 +700,7 @@ pub(crate) fn handle_menu_space_scroll(
                 && rt.clock - rt.menu_space.log_opened_at >= LOG_BOTTOM_CLOSE_DEBOUNCE_SECS
             {
                 rt.push_sound(sfx::BACK);
-                rt.trigger_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
+                rt.trigger_menu_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
                 return true;
             }
             rt.menu_space.log_scroll = (rt.menu_space.log_scroll + delta_y * 64.0)
@@ -725,7 +722,7 @@ pub(crate) fn handle_menu_space_key(
     if key == "Escape" {
         let _ = handle_menu_space_pointer_up(rt);
         rt.push_sound(sfx::BACK);
-        rt.trigger_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
+        rt.trigger_menu_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
         return true;
     }
 
@@ -746,14 +743,14 @@ pub(crate) fn handle_menu_space_key(
             "ArrowDown" | "Down" => {
                 if len == 0 {
                     rt.push_sound(sfx::BACK);
-                    rt.trigger_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
+                    rt.trigger_menu_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
                     return true;
                 }
                 let cur = rt.menu_space.log_selected_index.unwrap_or(len - 1);
                 if cur + 1 >= len {
                     // 已在最新条按 ↓ 自动关闭 LOG
                     rt.push_sound(sfx::BACK);
-                    rt.trigger_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
+                    rt.trigger_menu_glitch(state, Some(PendingGlitchAction::CloseMenuSpace));
                 } else {
                     let next = cur + 1;
                     rt.menu_space.log_selected_index = Some(next);
@@ -2708,6 +2705,7 @@ fn draw_log_page(
     };
 
     let tex_jump = rt.resolve_tex("gui/jump.png");
+    let jump_natural_aspect = probe_texture_aspect(rt, &tex_jump).unwrap_or(LOG_JUMP_ICON_NATURAL_ASPECT);
     let mouse_in_vp = interactive && point_in_rect(rt.mouse_pos, vp_rect);
 
     cmds.push(UiDrawCommand::PushClip(vp_rect));
@@ -2777,9 +2775,10 @@ fn draw_log_page(
                 );
             }
 
-            // 列 2：跳转图标按钮（gui/jump.png 66×30 * ms，顶偏移 8*ms，与左右列紧邻）
+            // 列 2：跳转图标按钮（外层点击槽 66×30 * ms，顶偏移 8*ms，与左右列紧邻；图标按 gui/jump.png 自然宽高比 46:34 做 BoxFit.contain 居中绘制，彻底消除横向拉伸）
             let jump_y = row_y + entry_vpad + 8.0 * ms;
-            let jump_rect = [jump_x, jump_y, jump_w, jump_h];
+            let jump_slot_rect = [jump_x, jump_y, jump_w, jump_h];
+            let jump_draw_rect = contain_rect_centered(jump_slot_rect, jump_natural_aspect);
             if entry.can_jump {
                 let jump_alpha =
                     if jump_hovered || rt.pressed_id.as_deref() == Some(jump_id.as_str()) {
@@ -2790,12 +2789,12 @@ fn draw_log_page(
                         0.0
                     };
                 if jump_alpha > 0.01 {
-                    push_pixel_image(cmds, jump_rect, tex_jump.clone(), jump_alpha);
+                    push_pixel_image(cmds, jump_draw_rect, tex_jump.clone(), jump_alpha);
                 }
                 if interactive {
                     rt.hit_regions.push(PixelHitRegion {
                         id: jump_id,
-                        rect: jump_rect,
+                        rect: jump_slot_rect,
                         clip: Some(vp_rect),
                         action: HitAction::LogJump(entry.index),
                         cursor: PixelCursorKind::Click,
@@ -3825,6 +3824,26 @@ fn sync_log_scroll_to_selected(rt: &mut PixelUiRuntime, selected: usize, total: 
     let target = (frac_from_bottom * rt.menu_space.log_max_scroll)
         .clamp(0.0, rt.menu_space.log_max_scroll);
     rt.menu_space.log_scroll = target;
+}
+
+/// 按 `BoxFit.contain` 在容器矩形内居中适配目标宽高比，彻底避免非等比拉伸。
+fn contain_rect_centered(container: [f32; 4], natural_aspect: f32) -> [f32; 4] {
+    let [x, y, w, h] = container;
+    if w <= 0.0 || h <= 0.0 || !natural_aspect.is_finite() || natural_aspect <= 0.0 {
+        return container;
+    }
+    let box_aspect = w / h;
+    let (draw_w, draw_h) = if natural_aspect >= box_aspect {
+        (w, w / natural_aspect)
+    } else {
+        (h * natural_aspect, h)
+    };
+    [
+        x + (w - draw_w) * 0.5,
+        y + (h - draw_h) * 0.5,
+        draw_w,
+        draw_h,
+    ]
 }
 
 pub(crate) fn clamp_window_rect_in(r: [f32; 4], top_inset: f32, lw: f32, lh: f32) -> [f32; 4] {

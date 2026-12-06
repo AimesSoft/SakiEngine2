@@ -20,8 +20,9 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use pixel_ui_host::{PixelUiRuntimeHost, app_key_to_pixel_ui_str};
 use saki_app::{
-    AppAction, AppController, AppKey, AppMenu, AppMenuBar, AppMenuEntry, AppMenuItemState,
-    AppMenuShortcut, AppModifiers, PointerButton, ResizeDirection, copy_to_clipboard, run_app,
+    AppAction, AppController, AppCursor, AppKey, AppMenu, AppMenuBar, AppMenuEntry,
+    AppMenuItemState, AppMenuShortcut, AppModifiers, CursorIcon, CustomCursorId, NativeCursorImage,
+    PointerButton, ResizeDirection, copy_to_clipboard, resize_dir_cursor_icon, run_app,
     update_native_menu_states,
 };
 use saki_assets::{LocalSaveStorage, ProjectMeta};
@@ -85,7 +86,9 @@ struct RuntimeMenuSnapshot {
 
 struct RuntimeController {
     vm: GameVm,
-    ui: NativeUiRuntime,
+    /// 旧版声明式 UI 运行时；当 `uses_pixel_ui == true` 时保持 `None`，避免重复初始化
+    /// `TextEngine` 与系统字体扫描（仅在非 pixel_ui 路径或需要回退时按需初始化）。
+    ui: Option<NativeUiRuntime>,
     pixel_ui: Option<PixelUiRuntimeHost>,
     custom_ui: CustomUiData,
     video: Box<dyn VideoPlayer>,
@@ -136,8 +139,21 @@ impl Drop for RuntimeController {
 }
 
 impl RuntimeController {
+    /// 仅在非 `pixel_ui` 路径或需要回退到声明式 UI 时按需初始化 `NativeUiRuntime`。
+    fn ensure_native_ui(&mut self) -> &mut NativeUiRuntime {
+        if self.ui.is_none() {
+            let mut rt = NativeUiRuntime::empty(Vec::new());
+            rt.attach_asset_store(self.vm.assets.clone());
+            self.ui = Some(rt);
+        }
+        self.ui.as_mut().expect("NativeUiRuntime initialized")
+    }
+
     fn flush_ui_sounds(&mut self) {
-        for sfx in self.ui.take_ui_sounds() {
+        let Some(ui) = self.ui.as_mut() else {
+            return;
+        };
+        for sfx in ui.take_ui_sounds() {
             self.vm.play_ui_sound(sfx);
         }
     }
@@ -168,7 +184,9 @@ impl RuntimeController {
     }
 
     fn has_ui_screen(&self, screen_id: &str) -> bool {
-        self.ui.manifest.screens.iter().any(|s| s.id == screen_id)
+        self.ui
+            .as_ref()
+            .is_some_and(|ui| ui.manifest.screens.iter().any(|s| s.id == screen_id))
     }
 
     fn build_game_menu_bar(&self) -> AppMenuBar {
@@ -478,7 +496,9 @@ impl RuntimeController {
     }
 
     fn toggle_overlay_screen(&mut self, target: ActiveScreen) {
-        let _ = self.ui.close_open_dropdown();
+        if let Some(ui) = self.ui.as_mut() {
+            let _ = ui.close_open_dropdown();
+        }
         if self.vm.ui.screen == target {
             self.pending_commands.push(UiCommand::CloseOverlay);
         } else {
@@ -557,12 +577,16 @@ impl RuntimeController {
             "app.settings" => self.toggle_overlay_screen(ActiveScreen::Settings),
             "help.open" => self.toggle_overlay_screen(ActiveScreen::Help),
             "game.start" => {
-                let _ = self.ui.close_open_dropdown();
+                if let Some(ui) = self.ui.as_mut() {
+                    let _ = ui.close_open_dropdown();
+                }
                 self.pending_commands.push(UiCommand::StartGame);
             }
             "game.continue" => {
                 if self.vm.ui.has_continue_save {
-                    let _ = self.ui.close_open_dropdown();
+                    if let Some(ui) = self.ui.as_mut() {
+                        let _ = ui.close_open_dropdown();
+                    }
                     self.pending_commands.push(UiCommand::ContinueGame);
                 }
             }
@@ -580,7 +604,9 @@ impl RuntimeController {
             "game.quick_load" => self.pending_commands.push(UiCommand::QuickLoad),
             "game.return_title" => {
                 if self.vm.ui.in_game {
-                    let _ = self.ui.close_open_dropdown();
+                    if let Some(ui) = self.ui.as_mut() {
+                        let _ = ui.close_open_dropdown();
+                    }
                     self.pending_commands.push(UiCommand::RequestReturnToTitle);
                 }
             }
@@ -765,13 +791,39 @@ impl AppController for RuntimeController {
 
     fn hide_system_cursor(&self) -> bool {
         self.vm.project_config.custom_cursor
-            && !self.pixel_ui.as_ref().is_some_and(|p| p.cursor_visible)
+            && self.pixel_ui.as_ref().is_some_and(|p| !p.cursor_visible)
     }
 
     fn keep_window_aspect(&self) -> Option<f32> {
         self.pixel_ui
             .as_ref()
             .and_then(|p| p.keep_window_aspect(&self.vm))
+    }
+
+    fn content_top_inset_px_for_size(
+        &self,
+        inner_w_px: u32,
+        inner_h_px: u32,
+        scale_factor: f64,
+    ) -> Option<f32> {
+        self.pixel_ui.as_ref().and_then(|p| {
+            p.content_top_inset_px_for_size(&self.vm, inner_w_px, inner_h_px, scale_factor)
+        })
+    }
+
+    fn window_cutout_rects_px(
+        &self,
+        inner_w_px: u32,
+        inner_h_px: u32,
+        scale_factor: f64,
+    ) -> Vec<[i32; 4]> {
+        if self.vm.ui.settings.fullscreen || !self.vm.project_config.borderless_chrome {
+            return Vec::new();
+        }
+        self.pixel_ui
+            .as_ref()
+            .map(|p| p.window_cutout_rects_px(&self.vm, inner_w_px, inner_h_px, scale_factor))
+            .unwrap_or_default()
     }
 
     fn borderless_resize_exclusion_rect(&self) -> Option<[f32; 4]> {
@@ -810,7 +862,7 @@ impl AppController for RuntimeController {
 
     fn on_scale_factor_changed(&mut self, scale_factor: f64) {
         if let Some(p) = self.pixel_ui.as_mut() {
-            p.window_scale_factor = (scale_factor as f32).max(0.5);
+            p.on_scale_factor_changed(scale_factor, &self.vm);
         }
     }
 
@@ -913,7 +965,30 @@ impl AppController for RuntimeController {
         if self.vm.ui.is_splash_blocking() {
             return false;
         }
-        self.ui.has_hovered_target()
+        self.ui.as_ref().is_some_and(|ui| ui.has_hovered_target())
+    }
+
+    fn native_cursor_image(&self, id: CustomCursorId) -> Option<NativeCursorImage> {
+        self.pixel_ui
+            .as_ref()
+            .and_then(|p| p.native_cursor_image(id))
+    }
+
+    fn desired_cursor(&self, resize_dir: Option<ResizeDirection>) -> AppCursor {
+        if self.devtools_enabled && self.devtools_state.open && self.devtools_ui.is_hovered() {
+            return AppCursor::System(CursorIcon::Pointer);
+        }
+        if let Some(p) = self.pixel_ui.as_ref() {
+            return p.desired_cursor(self.vm.project_config.custom_cursor, resize_dir);
+        }
+        let icon = resize_dir.map(resize_dir_cursor_icon).unwrap_or_else(|| {
+            if self.wants_pointer_cursor() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        });
+        AppCursor::System(icon)
     }
 
     fn on_ready(&mut self, active_backend_name: &str, renderer: &mut SakiRenderer) {
@@ -942,8 +1017,9 @@ impl AppController for RuntimeController {
         }
         // 仅按需预热当前活跃界面当前可见分支的皮肤（跳过隐藏主题与未进入页面的 2x 大皮肤）
         if self.pixel_ui.is_none() {
-            self.ui
-                .warm_screen_textures(self.vm.ui.screen.as_str(), Some(&self.vm.ui), renderer);
+            if let Some(ui) = self.ui.as_mut() {
+                ui.warm_screen_textures(self.vm.ui.screen.as_str(), Some(&self.vm.ui), renderer);
+            }
         }
 
         if self.auto_start {
@@ -974,7 +1050,9 @@ impl AppController for RuntimeController {
         target_size: (u32, u32),
     ) {
         if self.pixel_ui.is_none() {
-            self.ui.check_hot_reload(renderer);
+            if let Some(ui) = self.ui.as_mut() {
+                ui.check_hot_reload(renderer);
+            }
         }
 
         // 开发模式全资产文件监听热重载（150ms 防抖）
@@ -1017,6 +1095,9 @@ impl AppController for RuntimeController {
                         self.vm.show_toast(&msg);
                     }
                     AssetChange::UiSrcChanged(_) => {
+                        if self.pixel_ui.is_some() {
+                            continue;
+                        }
                         use std::sync::atomic::Ordering;
                         if !self.ui_rebaking.swap(true, Ordering::AcqRel) {
                             let flag = Arc::clone(&self.ui_rebaking);
@@ -1126,6 +1207,7 @@ impl AppController for RuntimeController {
         if self.vm.ui.video_playing || gallery_film_open {
             if let Some(frame) = self.video.poll_video_frame() {
                 renderer.upload_video_frame(&frame);
+                self.video.recycle_video_frame(frame);
             }
             for chunk in self.video.poll_audio_chunks() {
                 self.vm
@@ -1145,6 +1227,8 @@ impl AppController for RuntimeController {
                 || (matches!(video_status, VideoStatus::Error) && !self.window_occluded);
             if video_finished {
                 if !gallery_film_open {
+                    self.video.stop();
+                    self.vm.audio.clear_video_pcm();
                     renderer.clear_video_frame();
                 }
                 self.vm.on_video_ended();
@@ -1161,6 +1245,7 @@ impl AppController for RuntimeController {
             } else {
                 if let Some(frame) = self.cinematic_video.poll_video_frame() {
                     renderer.upload_cinematic_video_frame(&frame);
+                    self.cinematic_video.recycle_video_frame(frame);
                 }
                 let _ = self.cinematic_video.poll_audio_chunks();
             }
@@ -1219,9 +1304,11 @@ impl AppController for RuntimeController {
             );
             self.pump_vm_events();
         } else {
-            let mut frame_out = self
-                .ui
-                .build_frame(dt, target_size, &self.vm.ui, &self.custom_ui, renderer);
+            renderer.clear_stage_chrome_commands();
+            let _ = self.ensure_native_ui();
+            let ui = self.ui.as_mut().expect("NativeUiRuntime initialized");
+            let mut frame_out =
+                ui.build_frame(dt, target_size, &self.vm.ui, &self.custom_ui, renderer);
             if self.devtools_enabled && self.devtools_state.open {
                 self.devtools_state.sync_stage_from_vm(&self.vm);
                 let vt = renderer.current_viewport_transform(target_size.0, target_size.1);
@@ -1230,10 +1317,10 @@ impl AppController for RuntimeController {
                     &mut self.devtools_ui,
                     &mut self.devtools_state,
                     &self.vm,
-                    &mut self.ui.text,
+                    &mut ui.text,
                     pixel_scale,
                 );
-                for up in self.ui.text.take_uploads() {
+                for up in ui.text.take_uploads() {
                     renderer.update_glyph_atlas_region(up.x, up.y, up.w, up.h, &up.rgba);
                 }
                 frame_out.draw_commands.extend(overlay_cmds);
@@ -1254,6 +1341,9 @@ impl AppController for RuntimeController {
         if self.devtools_enabled && self.devtools_state.open {
             self.devtools_ui.on_pointer_move(vx, vy);
             if self.devtools_ui.contains_point(vx, vy) {
+                if let Some(p) = self.pixel_ui.as_mut() {
+                    p.cursor_visible = true;
+                }
                 return;
             }
         }
@@ -1263,7 +1353,7 @@ impl AppController for RuntimeController {
             let nx = ((vx / vw.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
             let ny = ((vy / vh.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
             self.vm.scene.set_mouse_position(nx, ny);
-            p.ui.handle_pointer_move([vx, vy], &self.vm.ui);
+            p.on_pointer_move([vx, vy], &self.vm);
             return;
         }
         if self.vm.ui.is_splash_blocking() {
@@ -1282,9 +1372,13 @@ impl AppController for RuntimeController {
             let dx = vx - self.flowchart_last_ptr[0];
             let dy = vy - self.flowchart_last_ptr[1];
             self.flowchart_last_ptr = [vx, vy];
-            self.ui.pan_flowchart(dx, dy);
+            if let Some(ui) = self.ui.as_mut() {
+                ui.pan_flowchart(dx, dy);
+            }
         }
-        self.ui.on_pointer_move(vx, vy, &mut self.pending_commands);
+        if let Some(ui) = self.ui.as_mut() {
+            ui.on_pointer_move(vx, vy, &mut self.pending_commands);
+        }
         self.flush_ui_sounds();
     }
 
@@ -1323,7 +1417,10 @@ impl AppController for RuntimeController {
         }
         match button {
             PointerButton::Left => {
-                let consumed = self.ui.on_pointer_down(vx, vy, &mut self.pending_commands);
+                let consumed = self
+                    .ui
+                    .as_mut()
+                    .is_some_and(|ui| ui.on_pointer_down(vx, vy, &mut self.pending_commands));
                 self.flush_ui_sounds();
                 if !consumed && self.vm.ui.screen == ActiveScreen::Dialogue {
                     self.pending_commands.push(UiCommand::Advance);
@@ -1331,7 +1428,10 @@ impl AppController for RuntimeController {
                     self.pending_commands.push(UiCommand::SkipVideo);
                 } else if !consumed
                     && self.vm.ui.screen == ActiveScreen::Gallery
-                    && self.ui.is_pointer_in_gallery_stage(vx, vy)
+                    && self
+                        .ui
+                        .as_ref()
+                        .is_some_and(|ui| ui.is_pointer_in_gallery_stage(vx, vy))
                 {
                     let now = Instant::now();
                     let is_dbl = self
@@ -1347,7 +1447,10 @@ impl AppController for RuntimeController {
                     }
                 } else if !consumed
                     && self.vm.ui.screen == ActiveScreen::Flowchart
-                    && self.ui.is_pointer_in_flowchart_canvas(vx, vy)
+                    && self
+                        .ui
+                        .as_ref()
+                        .is_some_and(|ui| ui.is_pointer_in_flowchart_canvas(vx, vy))
                 {
                     let now = Instant::now();
                     let is_dbl = self
@@ -1355,7 +1458,9 @@ impl AppController for RuntimeController {
                         .is_some_and(|prev| now.duration_since(prev).as_millis() <= 320);
                     self.last_flowchart_click = Some(now);
                     if is_dbl {
-                        self.ui.reset_flowchart_view();
+                        if let Some(ui) = self.ui.as_mut() {
+                            ui.reset_flowchart_view();
+                        }
                         self.flowchart_dragging = false;
                     } else {
                         self.flowchart_dragging = true;
@@ -1364,7 +1469,7 @@ impl AppController for RuntimeController {
                 }
             }
             PointerButton::Right => {
-                if self.ui.close_open_dropdown() {
+                if self.ui.as_mut().is_some_and(|ui| ui.close_open_dropdown()) {
                     return;
                 }
                 if self.vm.ui.confirm.is_some() {
@@ -1397,8 +1502,9 @@ impl AppController for RuntimeController {
         if button == PointerButton::Left {
             self.gallery_dragging = false;
             self.flowchart_dragging = false;
-            self.ui
-                .on_pointer_up(vx, vy, &self.vm.ui, &mut self.pending_commands);
+            if let Some(ui) = self.ui.as_mut() {
+                ui.on_pointer_up(vx, vy, &self.vm.ui, &mut self.pending_commands);
+            }
             self.flush_ui_sounds();
             self.vm.flush_persistent_settings();
         }
@@ -1438,18 +1544,22 @@ impl AppController for RuntimeController {
         } else if self.vm.ui.screen == ActiveScreen::Gallery
             && self
                 .ui
-                .is_pointer_in_gallery_stage(self.pointer_pos[0], self.pointer_pos[1])
+                .as_ref()
+                .is_some_and(|ui| ui.is_pointer_in_gallery_stage(self.pointer_pos[0], self.pointer_pos[1]))
         {
             self.pending_commands
                 .push(UiCommand::GalleryZoomCamera(delta_y * 0.14));
         } else if self.vm.ui.screen == ActiveScreen::Flowchart
             && self
                 .ui
-                .is_pointer_in_flowchart_canvas(self.pointer_pos[0], self.pointer_pos[1])
+                .as_ref()
+                .is_some_and(|ui| ui.is_pointer_in_flowchart_canvas(self.pointer_pos[0], self.pointer_pos[1]))
         {
-            self.ui.zoom_flowchart(delta_y * 0.14, self.pointer_pos);
-        } else {
-            self.ui.on_scroll(delta_y);
+            if let Some(ui) = self.ui.as_mut() {
+                ui.zoom_flowchart(delta_y * 0.14, self.pointer_pos);
+            }
+        } else if let Some(ui) = self.ui.as_mut() {
+            ui.on_scroll(delta_y);
         }
     }
 
@@ -1462,16 +1572,23 @@ impl AppController for RuntimeController {
         self.sync_hold_skip();
     }
 
+    fn on_cursor_in_window_changed(&mut self, in_window: bool) {
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.on_cursor_in_window_changed(in_window);
+        }
+    }
+
     fn on_focus_changed(&mut self, focused: bool) {
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.on_focus_changed(focused);
+        }
         if !focused {
             self.ctrl_held = false;
             self.super_held = false;
             self.gallery_dragging = false;
             self.flowchart_dragging = false;
-            self.ui.cancel_drag();
-            if let Some(p) = self.pixel_ui.as_mut() {
-                p.shift_held = false;
-                p.ui.cancel_all_drags();
+            if let Some(ui) = self.ui.as_mut() {
+                ui.cancel_drag();
             }
             self.vm.flush_persistent_settings();
             self.sync_hold_skip();
@@ -1633,8 +1750,8 @@ impl AppController for RuntimeController {
                 }
                 if self.vm.ui.screen == ActiveScreen::Dialogue {
                     self.pending_commands.push(UiCommand::Advance);
-                } else {
-                    self.ui.on_scroll_first(-2.5);
+                } else if let Some(ui) = self.ui.as_mut() {
+                    ui.on_scroll_first(-2.5);
                 }
             }
             AppKey::Up if !has_cmd_mod => {
@@ -1648,8 +1765,8 @@ impl AppController for RuntimeController {
                         self.pending_commands
                             .push(UiCommand::OpenScreen(ActiveScreen::History));
                     }
-                } else {
-                    self.ui.on_scroll_first(2.5);
+                } else if let Some(ui) = self.ui.as_mut() {
+                    ui.on_scroll_first(2.5);
                 }
             }
             AppKey::Tab if !has_cmd_mod => {
@@ -1661,7 +1778,7 @@ impl AppController for RuntimeController {
                 }
             }
             AppKey::Escape => {
-                if self.ui.close_open_dropdown() {
+                if self.ui.as_mut().is_some_and(|ui| ui.close_open_dropdown()) {
                     return;
                 }
                 if self.vm.ui.video_playing {
@@ -1715,11 +1832,15 @@ impl AppController for RuntimeController {
         {
             return;
         }
-        let _ = self.ui.on_text_input(text, &mut self.custom_ui);
+        if let Some(ui) = self.ui.as_mut() {
+            let _ = ui.on_text_input(text, &mut self.custom_ui);
+        }
     }
 
     fn on_ime_preedit(&mut self, text: &str) {
-        self.ui.on_ime_preedit(text);
+        if let Some(ui) = self.ui.as_mut() {
+            ui.on_ime_preedit(text);
+        }
     }
 
     fn take_app_actions(&mut self) -> Vec<AppAction> {
@@ -1772,6 +1893,10 @@ fn ensure_ui_compiled_and_baked(project_root: &Path, meta: &ProjectMeta) -> Resu
 }
 
 fn main() {
+    // SAFETY: 位于 main() 入口最早期，尚未创建任何后台线程。
+    unsafe {
+        saki_video::configure_default_decode_threads_before_spawning_threads();
+    }
     if let Err(e) = run() {
         eprintln!("[saki_runtime] 启动失败: {e:#}");
         process::exit(1);
@@ -2256,12 +2381,13 @@ fn run() -> Result<()> {
             let save_storage = Box::new(LocalSaveStorage::new(saves_dir.clone())?);
             let vm = GameVm::load_standalone(content_root.clone(), save_storage)?;
             let uses_pixel_ui = vm.project_config.uses_pixel_ui();
-            let mut ui = match NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked") {
-                Ok(rt) => rt,
-                Err(_) if uses_pixel_ui => NativeUiRuntime::empty(Vec::new()),
-                Err(e) => return Err(e),
+            let ui = if uses_pixel_ui {
+                None
+            } else {
+                let mut rt = NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked")?;
+                rt.attach_asset_store(vm.assets.clone());
+                Some(rt)
             };
-            ui.attach_asset_store(vm.assets.clone());
             let pixel_ui = if uses_pixel_ui {
                 Some(PixelUiRuntimeHost::new(
                     &vm,
@@ -2307,21 +2433,14 @@ fn run() -> Result<()> {
             asset_roots.extend(meta.extra_asset_roots.clone());
 
             let ui = if uses_pixel_ui {
-                let has_any_ui = meta.ui_src_dir.is_dir()
-                    || find_manifest_path_in_dir(&meta.ui_baked_dir).is_some();
-                if has_any_ui {
-                    if let Err(e) = ensure_ui_compiled_and_baked(&project_root, &meta) {
-                        eprintln!("[saki_runtime] 像素预设占位 UI 烘焙跳过: {e}");
-                    }
-                    NativeUiRuntime::load(meta.ui_baked_dir.clone(), asset_roots.clone())
-                        .unwrap_or_else(|_| NativeUiRuntime::empty(asset_roots.clone()))
-                } else {
-                    NativeUiRuntime::empty(asset_roots.clone())
-                }
+                None
             } else {
                 // 开发启动时自动完成增量 ui-check + 纯数据 2x 皮肤烘焙
                 ensure_ui_compiled_and_baked(&project_root, &meta)?;
-                NativeUiRuntime::load(meta.ui_baked_dir.clone(), asset_roots.clone())?
+                Some(NativeUiRuntime::load(
+                    meta.ui_baked_dir.clone(),
+                    asset_roots.clone(),
+                )?)
             };
 
             let devtools_enabled = !explicit_no_devtools;
@@ -2744,7 +2863,7 @@ mod tests {
         vm.dispatch(UiCommand::CloseOverlay, None);
         let mut ctrl = RuntimeController {
             vm,
-            ui,
+            ui: Some(ui),
             pixel_ui: None,
             custom_ui: CustomUiData::default(),
             video: create_default_video_player(),
@@ -2957,6 +3076,7 @@ mod tests {
         for _ in 0..100 {
             if let Some(frame) = video.poll_video_frame() {
                 renderer.upload_video_frame(&frame);
+                video.recycle_video_frame(frame);
                 op_frames += 1;
                 if op_frames >= 5 {
                     break;
@@ -3025,6 +3145,7 @@ mod tests {
             for _ in 0..80 {
                 if let Some(frame) = cine_player.poll_video_frame() {
                     renderer.upload_cinematic_video_frame(&frame);
+                    cine_player.recycle_video_frame(frame);
                     uploaded = true;
                     break;
                 }
@@ -4035,7 +4156,7 @@ mod tests {
         devtools_state.sync_from_vm(&vm);
         let mut ctrl = RuntimeController {
             vm,
-            ui,
+            ui: Some(ui),
             pixel_ui: None,
             custom_ui: CustomUiData::default(),
             video: create_default_video_player(),

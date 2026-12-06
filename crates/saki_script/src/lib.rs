@@ -4,6 +4,7 @@
 pub mod ast;
 pub mod bytecode;
 pub mod convert;
+pub mod discovery;
 pub mod expr;
 pub mod locale;
 pub mod parser;
@@ -22,6 +23,11 @@ pub use bytecode::{
 pub use convert::{
     ConvertDiagnostic, ConvertError, ConvertOptions, ConvertOutput, ConvertSeverity, ConvertTarget,
     convert_project_dir, convert_project_dir_to_memory, convert_script_text,
+};
+pub use discovery::{
+    ScriptFormatFilter, discover_script_files, discover_script_rel_paths,
+    filter_discoverable_script_paths, is_discoverable_script_path_in_root,
+    is_discoverable_script_rel_path, is_ignored_script_dir_name, is_standard_gamescript_dir,
 };
 pub use expr::{EvalContext, ExprError, MapEvalContext, Value, eval_expr, parse_dollar, parse_expr};
 pub use locale::{
@@ -333,9 +339,7 @@ return
         if !root.is_dir() {
             return;
         }
-        let mut files = Vec::new();
-        collect_ext_files(&root, "sks", &mut files);
-        files.sort();
+        let files = discover_script_files(&root, ScriptFormatFilter::SksOnly);
         assert!(!files.is_empty(), "expected .sks files in {}", root.display());
 
         let loaded: Vec<(String, String)> = files

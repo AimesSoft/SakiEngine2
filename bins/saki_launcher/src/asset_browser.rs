@@ -14,11 +14,12 @@ use saki_renderer::{TextureKey, UiDrawCommand, SakiRenderer};
 use saki_ui_native::text::TextEngine;
 use saki_vm::{AssetPreviewItem, GameVm};
 
-// 暖纸 + 矿物青浅色色板
+// 暖纸 + 矿物青浅色色板（默认值）
 const COL_BG: [f32; 4] = [0.980, 0.973, 0.949, 1.0]; // #FAF8F2
 const COL_BAR: [f32; 4] = [0.957, 0.945, 0.910, 1.0]; // #F4F1E8
 const COL_CARD: [f32; 4] = [0.980, 0.973, 0.949, 1.0]; // #FAF8F2
 const COL_CARD_HOV: [f32; 4] = [0.902, 0.933, 0.929, 1.0]; // #E6EEED
+const COL_CARD_SEL: [f32; 4] = [0.886, 0.937, 0.945, 1.0]; // #E2EFF1
 const COL_THUMB_BG: [f32; 4] = [0.937, 0.925, 0.886, 1.0]; // #EFECE2
 const COL_BORDER: [f32; 4] = [0.835, 0.816, 0.765, 1.0]; // #D5D0C3
 const COL_BORDER_SEL: [f32; 4] = [0.243, 0.573, 0.659, 1.0]; // #3E92A8
@@ -26,6 +27,45 @@ const COL_TEXT: [f32; 4] = [0.286, 0.369, 0.349, 1.0]; // #495E59
 const COL_TEXT_BRIGHT: [f32; 4] = [0.118, 0.208, 0.188, 1.0]; // #1E3530
 const COL_MUTED: [f32; 4] = [0.478, 0.529, 0.510, 1.0]; // #7A8782
 const COL_INPUT: [f32; 4] = [0.980, 0.973, 0.949, 1.0]; // #FAF8F2
+const COL_SCROLL_THUMB: [f32; 4] = [0.169, 0.271, 0.247, 0.24];
+
+/// 美术素材库浏览器动态色板（默认 Classic Light 暖纸 + 矿物青）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssetBrowserPalette {
+    pub bg: [f32; 4],
+    pub bar: [f32; 4],
+    pub card: [f32; 4],
+    pub card_hover: [f32; 4],
+    pub card_selected: [f32; 4],
+    pub thumb_bg: [f32; 4],
+    pub border: [f32; 4],
+    pub border_selected: [f32; 4],
+    pub text: [f32; 4],
+    pub text_bright: [f32; 4],
+    pub muted: [f32; 4],
+    pub input: [f32; 4],
+    pub scroll_thumb: [f32; 4],
+}
+
+impl Default for AssetBrowserPalette {
+    fn default() -> Self {
+        Self {
+            bg: COL_BG,
+            bar: COL_BAR,
+            card: COL_CARD,
+            card_hover: COL_CARD_HOV,
+            card_selected: COL_CARD_SEL,
+            thumb_bg: COL_THUMB_BG,
+            border: COL_BORDER,
+            border_selected: COL_BORDER_SEL,
+            text: COL_TEXT,
+            text_bright: COL_TEXT_BRIGHT,
+            muted: COL_MUTED,
+            input: COL_INPUT,
+            scroll_thumb: COL_SCROLL_THUMB,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetKind {
@@ -82,6 +122,7 @@ pub struct AssetBrowser {
     last_rect: [f32; 4],
     grid_rect: [f32; 4],
     hits: Vec<Hit>,
+    palette: AssetBrowserPalette,
 }
 
 impl Default for AssetBrowser {
@@ -108,7 +149,17 @@ impl AssetBrowser {
             last_rect: [0.0; 4],
             grid_rect: [0.0; 4],
             hits: Vec::new(),
+            palette: AssetBrowserPalette::default(),
         }
+    }
+
+    pub fn set_palette(&mut self, palette: AssetBrowserPalette) {
+        self.palette = palette;
+    }
+
+    #[allow(dead_code)]
+    pub fn palette(&self) -> AssetBrowserPalette {
+        self.palette
     }
 
     pub fn sync_from_vm(&mut self, vm: &GameVm) {
@@ -252,21 +303,22 @@ impl AssetBrowser {
     ) -> Vec<UiDrawCommand> {
         self.last_rect = rect;
         self.hits.clear();
+        let pal = self.palette;
         let mut cmds = Vec::new();
         let [rx, ry, rw, rh] = rect;
 
         // 纯净护眼底板
-        push_quad(&mut cmds, rect, COL_BG, [0.0; 4], 0.0, 0.0);
+        push_quad(&mut cmds, rect, pal.bg, [0.0; 4], 0.0, 0.0);
 
         // 1. 顶部极简扁平子分类 + 筛选栏（宽屏单行 28px；右侧面板窄宽 <560px 自动拆两行 56px，杜绝重叠）
         let compact_two_row = rw < 560.0;
         let row1_h = 28.0;
         let bar_h = if compact_two_row { 56.0 } else { 28.0 };
-        push_quad(&mut cmds, [rx, ry, rw, bar_h], COL_BAR, [0.0; 4], 0.0, 0.0);
+        push_quad(&mut cmds, [rx, ry, rw, bar_h], pal.bar, [0.0; 4], 0.0, 0.0);
         push_quad(
             &mut cmds,
             [rx, ry + row1_h - 1.0, rw, 1.0],
-            COL_BORDER,
+            pal.border,
             [0.0; 4],
             0.0,
             0.0,
@@ -275,7 +327,7 @@ impl AssetBrowser {
             push_quad(
                 &mut cmds,
                 [rx, ry + bar_h - 1.0, rw, 1.0],
-                COL_BORDER,
+                pal.border,
                 [0.0; 4],
                 0.0,
                 0.0,
@@ -295,13 +347,13 @@ impl AssetBrowser {
             let active = self.kind == k;
             let hov = point_in_rect(self.pointer[0], self.pointer[1], r);
             if hov && !active {
-                push_quad(&mut cmds, r, [0.902, 0.933, 0.929, 1.0], [0.0; 4], 0.0, 0.0);
+                push_quad(&mut cmds, r, pal.card_hover, [0.0; 4], 0.0, 0.0);
             }
             if active {
                 push_quad(
                     &mut cmds,
                     [cx + 6.0, ry + row1_h - 2.0, tw - 12.0, 2.0],
-                    COL_BORDER_SEL,
+                    pal.border_selected,
                     [0.0; 4],
                     0.0,
                     0.0,
@@ -315,7 +367,7 @@ impl AssetBrowser {
                 11.2,
                 if active { 600 } else { 400 },
                 "center",
-                if active { COL_TEXT_BRIGHT } else { COL_MUTED },
+                if active { pal.text_bright } else { pal.muted },
                 pixel_scale,
             );
             self.hits.push(Hit {
@@ -352,9 +404,9 @@ impl AssetBrowser {
                 let active = self.lighting == lv;
                 let hov = point_in_rect(self.pointer[0], self.pointer[1], r);
                 if active {
-                    push_quad(&mut cmds, r, [0.886, 0.937, 0.945, 1.0], [0.0; 4], 0.0, 0.0);
+                    push_quad(&mut cmds, r, pal.card_selected, [0.0; 4], 0.0, 0.0);
                 } else if hov {
-                    push_quad(&mut cmds, r, [0.902, 0.933, 0.929, 1.0], [0.0; 4], 0.0, 0.0);
+                    push_quad(&mut cmds, r, pal.card_hover, [0.0; 4], 0.0, 0.0);
                 }
                 push_text(
                     &mut cmds,
@@ -364,7 +416,7 @@ impl AssetBrowser {
                     10.8,
                     if active { 600 } else { 400 },
                     "center",
-                    if active { COL_TEXT_BRIGHT } else { COL_MUTED },
+                    if active { pal.text_bright } else { pal.muted },
                     pixel_scale,
                 );
                 self.hits.push(Hit {
@@ -383,7 +435,7 @@ impl AssetBrowser {
             let stop_r = [stop_x, ctrl_y, 58.0, 20.0];
             let hov = point_in_rect(self.pointer[0], self.pointer[1], stop_r);
             if hov {
-                push_quad(&mut cmds, stop_r, [0.902, 0.933, 0.929, 1.0], [0.0; 4], 0.0, 0.0);
+                push_quad(&mut cmds, stop_r, pal.card_hover, [0.0; 4], 0.0, 0.0);
             }
             push_text(
                 &mut cmds,
@@ -393,7 +445,7 @@ impl AssetBrowser {
                 10.8,
                 500,
                 "center",
-                COL_TEXT,
+                pal.text,
                 pixel_scale,
             );
             self.hits.push(Hit {
@@ -407,11 +459,11 @@ impl AssetBrowser {
         push_quad(
             &mut cmds,
             search_r,
-            COL_INPUT,
+            pal.input,
             if self.filter_focused {
-                COL_BORDER_SEL
+                pal.border_selected
             } else {
-                COL_BORDER
+                pal.border
             },
             1.0,
             0.0,
@@ -432,9 +484,9 @@ impl AssetBrowser {
             400,
             "left",
             if self.filter_query.is_empty() && !self.filter_focused {
-                COL_MUTED
+                pal.muted
             } else {
-                COL_TEXT_BRIGHT
+                pal.text_bright
             },
             pixel_scale,
         );
@@ -453,7 +505,7 @@ impl AssetBrowser {
                 11.5,
                 500,
                 "center",
-                COL_MUTED,
+                pal.muted,
                 pixel_scale,
             );
             self.hits.push(Hit {
@@ -501,17 +553,17 @@ impl AssetBrowser {
                 let sel = self.selected_id.as_deref() == Some(path.as_str());
                 let hov = point_in_rect(self.pointer[0], self.pointer[1], r);
                 let bg = if sel {
-                    [0.886, 0.937, 0.945, 1.0]
+                    pal.card_selected
                 } else if hov {
-                    COL_CARD_HOV
+                    pal.card_hover
                 } else {
-                    COL_CARD
+                    pal.card
                 };
                 push_quad(
                     &mut cmds,
                     r,
                     bg,
-                    if sel { COL_BORDER_SEL } else { COL_BORDER },
+                    if sel { pal.border_selected } else { pal.border },
                     1.0,
                     0.0,
                 );
@@ -523,7 +575,7 @@ impl AssetBrowser {
                     11.0,
                     if sel { 600 } else { 400 },
                     "left",
-                    if sel { COL_TEXT_BRIGHT } else { COL_TEXT },
+                    if sel { pal.text_bright } else { pal.text },
                     pixel_scale,
                 );
                 self.hits.push(Hit {
@@ -602,12 +654,12 @@ impl AssetBrowser {
                 push_quad(
                     &mut cmds,
                     card_r,
-                    if hov { COL_CARD_HOV } else { COL_CARD },
-                    if sel { COL_BORDER_SEL } else { COL_BORDER },
+                    if hov { pal.card_hover } else { pal.card },
+                    if sel { pal.border_selected } else { pal.border },
                     1.0,
                     0.0,
                 );
-                push_quad(&mut cmds, thumb_r, COL_THUMB_BG, [0.0; 4], 0.0, 0.0);
+                push_quad(&mut cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
 
                 // 按底图层（layers[0]）真实像素宽高比严格等比缩放（零拉伸变形）；
                 // 多层素材（CG 差分 / 立绘）必须等待底图层就绪后才绘制，杜绝异步解码间隙闪出孤立差分零件。
@@ -658,7 +710,7 @@ impl AssetBrowser {
                         10.0,
                         400,
                         "center",
-                        COL_MUTED,
+                        pal.muted,
                         pixel_scale,
                     );
                 }
@@ -671,7 +723,7 @@ impl AssetBrowser {
                     10.5,
                     if sel { 600 } else { 400 },
                     "left",
-                    if sel { COL_TEXT_BRIGHT } else { COL_TEXT },
+                    if sel { pal.text_bright } else { pal.text },
                     pixel_scale,
                 );
 
@@ -703,7 +755,7 @@ impl AssetBrowser {
             push_quad(
                 &mut cmds,
                 [grid_rect[0] + grid_rect[2] - 5.0, ty, 3.0, thumb_h],
-                [0.169, 0.271, 0.247, 0.24],
+                pal.scroll_thumb,
                 [0.0; 4],
                 0.0,
                 0.0,

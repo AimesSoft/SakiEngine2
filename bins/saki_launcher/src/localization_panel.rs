@@ -29,7 +29,7 @@ const PAGE_SIZE: usize = 20;
 const TOOLBAR_H: f32 = 56.0;
 const TOOLBAR_ROW_H: f32 = 28.0;
 
-// 暖纸 + 矿物青 + 0px 建筑线框色板（与 launcher_ui_src/style.css 保持一致）
+// 暖纸 + 矿物青 + 0px 建筑线框色板（与 launcher_ui_src/style.css 保持一致，作为默认值）
 const COL_BG: [f32; 4] = [0.980, 0.973, 0.949, 1.0]; // #FAF8F2
 const COL_BAR: [f32; 4] = [0.957, 0.945, 0.910, 1.0]; // #F4F1E8
 const COL_CARD: [f32; 4] = [0.980, 0.973, 0.949, 1.0]; // #FAF8F2
@@ -41,6 +41,7 @@ const COL_BORDER: [f32; 4] = [0.835, 0.816, 0.765, 1.0]; // #D5D0C3
 const COL_INK: [f32; 4] = [0.169, 0.271, 0.247, 1.0]; // #2B453F
 const COL_ACCENT: [f32; 4] = [0.243, 0.573, 0.659, 1.0]; // #3E92A8
 const COL_ACCENT_DARK: [f32; 4] = [0.173, 0.447, 0.510, 1.0]; // #2C7282
+const COL_ACCENT_HOVER: [f32; 4] = [0.137, 0.361, 0.412, 1.0]; // #235C69
 const COL_TEXT_BRIGHT: [f32; 4] = [0.118, 0.208, 0.188, 1.0]; // #1E3530
 const COL_TEXT: [f32; 4] = [0.286, 0.369, 0.349, 1.0]; // #495E59
 const COL_MUTED: [f32; 4] = [0.478, 0.529, 0.510, 1.0]; // #7A8782
@@ -51,6 +52,64 @@ const COL_WARN_DOT: [f32; 4] = [0.761, 0.482, 0.220, 1.0]; // #C27B38
 const COL_SEL_BG: [f32; 4] = [0.243, 0.573, 0.659, 0.24];
 const COL_IME_BG: [f32; 4] = [0.243, 0.573, 0.659, 0.16];
 const COL_SCROLL_THUMB: [f32; 4] = [0.722, 0.690, 0.612, 1.0]; // #B8B09C
+
+/// 多语言编辑器面板动态色板（默认 Classic Light 暖纸 + 矿物青）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalizationPalette {
+    pub bg: [f32; 4],
+    pub bar: [f32; 4],
+    pub card: [f32; 4],
+    pub card_head: [f32; 4],
+    pub card_exec: [f32; 4],
+    pub hover: [f32; 4],
+    pub sand: [f32; 4],
+    pub border: [f32; 4],
+    pub ink: [f32; 4],
+    pub accent: [f32; 4],
+    pub accent_dark: [f32; 4],
+    pub accent_hover: [f32; 4],
+    pub text_bright: [f32; 4],
+    pub text: [f32; 4],
+    pub muted: [f32; 4],
+    pub surface: [f32; 4],
+    pub on_accent: [f32; 4],
+    pub err_bg: [f32; 4],
+    pub err_text: [f32; 4],
+    pub warn_dot: [f32; 4],
+    pub sel_bg: [f32; 4],
+    pub ime_bg: [f32; 4],
+    pub scroll_thumb: [f32; 4],
+}
+
+impl Default for LocalizationPalette {
+    fn default() -> Self {
+        Self {
+            bg: COL_BG,
+            bar: COL_BAR,
+            card: COL_CARD,
+            card_head: COL_CARD_HEAD,
+            card_exec: COL_CARD_EXEC,
+            hover: COL_HOVER,
+            sand: COL_SAND,
+            border: COL_BORDER,
+            ink: COL_INK,
+            accent: COL_ACCENT,
+            accent_dark: COL_ACCENT_DARK,
+            accent_hover: COL_ACCENT_HOVER,
+            text_bright: COL_TEXT_BRIGHT,
+            text: COL_TEXT,
+            muted: COL_MUTED,
+            surface: COL_WHITE,
+            on_accent: COL_WHITE,
+            err_bg: COL_ERR_BG,
+            err_text: COL_ERR_TEXT,
+            warn_dot: COL_WARN_DOT,
+            sel_bg: COL_SEL_BG,
+            ime_bg: COL_IME_BG,
+            scroll_thumb: COL_SCROLL_THUMB,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocPanelEvent {
@@ -382,6 +441,7 @@ pub struct LocalizationPanel {
     hits: Vec<Hit>,
     status_error: Option<String>,
     status_info: Option<String>,
+    palette: LocalizationPalette,
 }
 
 impl Default for LocalizationPanel {
@@ -429,7 +489,17 @@ impl LocalizationPanel {
             hits: Vec::new(),
             status_error: None,
             status_info: None,
+            palette: LocalizationPalette::default(),
         }
+    }
+
+    pub fn set_palette(&mut self, palette: LocalizationPalette) {
+        self.palette = palette;
+    }
+
+    #[allow(dead_code)]
+    pub fn palette(&self) -> LocalizationPalette {
+        self.palette
     }
 
     /// 扫描指定项目的 `GameScript/` 目录，构建可本地化剧情文件列表、`characters.sks` 角色分组与已使用语种。
@@ -1200,7 +1270,7 @@ impl LocalizationPanel {
         let [rx, ry, rw, rh] = rect;
 
         // 主背景底板
-        push_quad(&mut cmds, rect, COL_BG, [0.0; 4], 0.0);
+        push_quad(&mut cmds, rect, self.palette.bg, [0.0; 4], 0.0);
 
         // 1. 顶部双行工具栏 (56px = 28 + 28)
         self.render_toolbar(&mut cmds, rect, text, pixel_scale);
@@ -1253,10 +1323,10 @@ impl LocalizationPanel {
         pixel_scale: [f32; 2],
     ) {
         let [rx, ry, rw, _] = rect;
-        push_quad(cmds, [rx, ry, rw, TOOLBAR_H], COL_BAR, [0.0; 4], 0.0);
+        push_quad(cmds, [rx, ry, rw, TOOLBAR_H], self.palette.bar, [0.0; 4], 0.0);
         // 第 1 行与第 2 行分隔线 & 工具栏底线
-        push_quad(cmds, [rx, ry + TOOLBAR_ROW_H - 1.0, rw, 1.0], COL_BORDER, [0.0; 4], 0.0);
-        push_quad(cmds, [rx, ry + TOOLBAR_H - 1.0, rw, 1.0], COL_INK, [0.0; 4], 0.0);
+        push_quad(cmds, [rx, ry + TOOLBAR_ROW_H - 1.0, rw, 1.0], self.palette.border, [0.0; 4], 0.0);
+        push_quad(cmds, [rx, ry + TOOLBAR_H - 1.0, rw, 1.0], self.palette.ink, [0.0; 4], 0.0);
 
         // --- 第 1 行：[ 台词 | 角色名 ] 固定入口 + 上下文操作 + 保存 ---
         let row1_y = ry + 3.0;
@@ -1276,20 +1346,20 @@ impl LocalizationPanel {
             cmds,
             seg_story_r,
             if story_active {
-                COL_CARD_EXEC
+                self.palette.card_exec
             } else if story_hov {
-                COL_HOVER
+                self.palette.hover
             } else {
-                COL_SAND
+                self.palette.sand
             },
-            COL_INK,
+            self.palette.ink,
             1.0,
         );
         if story_active {
             push_quad(
                 cmds,
                 [seg_story_r[0], seg_story_r[1], seg_story_r[2], 2.5],
-                COL_ACCENT,
+                self.palette.accent,
                 [0.0; 4],
                 0.0,
             );
@@ -1298,7 +1368,7 @@ impl LocalizationPanel {
             push_quad(
                 cmds,
                 [seg_story_r[0] + 4.0, seg_story_r[1] + 8.5, 4.0, 4.0],
-                COL_WARN_DOT,
+                self.palette.warn_dot,
                 [0.0; 4],
                 0.0,
             );
@@ -1316,7 +1386,7 @@ impl LocalizationPanel {
             10.8,
             if story_active { 600 } else { 500 },
             "center",
-            if story_active { COL_TEXT_BRIGHT } else { COL_TEXT },
+            if story_active { self.palette.text_bright } else { self.palette.text },
             pixel_scale,
             TextRenderOptions::plain(),
         );
@@ -1332,20 +1402,20 @@ impl LocalizationPanel {
             cmds,
             seg_chars_r,
             if chars_active {
-                COL_CARD_EXEC
+                self.palette.card_exec
             } else if chars_hov {
-                COL_HOVER
+                self.palette.hover
             } else {
-                COL_SAND
+                self.palette.sand
             },
-            COL_INK,
+            self.palette.ink,
             1.0,
         );
         if chars_active {
             push_quad(
                 cmds,
                 [seg_chars_r[0], seg_chars_r[1], seg_chars_r[2], 2.5],
-                COL_ACCENT,
+                self.palette.accent,
                 [0.0; 4],
                 0.0,
             );
@@ -1354,7 +1424,7 @@ impl LocalizationPanel {
             push_quad(
                 cmds,
                 [seg_chars_r[0] + 4.0, seg_chars_r[1] + 8.5, 4.0, 4.0],
-                COL_WARN_DOT,
+                self.palette.warn_dot,
                 [0.0; 4],
                 0.0,
             );
@@ -1372,7 +1442,7 @@ impl LocalizationPanel {
             10.8,
             if chars_active { 600 } else { 500 },
             "center",
-            if chars_active { COL_TEXT_BRIGHT } else { COL_TEXT },
+            if chars_active { self.palette.text_bright } else { self.palette.text },
             pixel_scale,
             TextRenderOptions::plain(),
         );
@@ -1413,15 +1483,15 @@ impl LocalizationPanel {
                 push_quad(
                     cmds,
                     file_r,
-                    if dd_open || file_hov { COL_HOVER } else { COL_WHITE },
-                    if dd_open { COL_ACCENT } else { COL_INK },
+                    if dd_open || file_hov { self.palette.hover } else { self.palette.surface },
+                    if dd_open { self.palette.accent } else { self.palette.ink },
                     1.0,
                 );
                 let file_text_x = if cur_file_dirty {
                     push_quad(
                         cmds,
                         [file_r[0] + 7.0, file_r[1] + 8.5, 5.0, 5.0],
-                        COL_WARN_DOT,
+                        self.palette.warn_dot,
                         [0.0; 4],
                         0.0,
                     );
@@ -1442,7 +1512,7 @@ impl LocalizationPanel {
                     11.0,
                     600,
                     "left",
-                    COL_TEXT_BRIGHT,
+                    self.palette.text_bright,
                     pixel_scale,
                     TextRenderOptions::plain(),
                 );
@@ -1458,8 +1528,8 @@ impl LocalizationPanel {
                 push_quad(
                     cmds,
                     locate_r,
-                    if loc_hov { COL_HOVER } else { COL_WHITE },
-                    if has_loc { COL_INK } else { COL_BORDER },
+                    if loc_hov { self.palette.hover } else { self.palette.surface },
+                    if has_loc { self.palette.ink } else { self.palette.border },
                     1.0,
                 );
                 push_text(
@@ -1470,7 +1540,7 @@ impl LocalizationPanel {
                     10.8,
                     if has_loc { 600 } else { 400 },
                     "center",
-                    if has_loc { COL_TEXT_BRIGHT } else { COL_MUTED },
+                    if has_loc { self.palette.text_bright } else { self.palette.muted },
                     pixel_scale,
                     TextRenderOptions::plain(),
                 );
@@ -1490,16 +1560,16 @@ impl LocalizationPanel {
                         cmds,
                         empty_r,
                         if self.show_empty_characters {
-                            COL_CARD_EXEC
+                            self.palette.card_exec
                         } else if empty_hov {
-                            COL_HOVER
+                            self.palette.hover
                         } else {
-                            COL_WHITE
+                            self.palette.surface
                         },
                         if self.show_empty_characters {
-                            COL_ACCENT
+                            self.palette.accent
                         } else {
-                            COL_BORDER
+                            self.palette.border
                         },
                         1.0,
                     );
@@ -1512,9 +1582,9 @@ impl LocalizationPanel {
                         if self.show_empty_characters { 600 } else { 500 },
                         "center",
                         if self.show_empty_characters {
-                            COL_ACCENT_DARK
+                            self.palette.accent_dark
                         } else {
-                            COL_TEXT
+                            self.palette.text
                         },
                         pixel_scale,
                         TextRenderOptions::plain(),
@@ -1546,8 +1616,8 @@ impl LocalizationPanel {
                 push_quad(
                     cmds,
                     info_r,
-                    if info_hov { COL_HOVER } else { COL_WHITE },
-                    if ch_rel.is_some() { COL_INK } else { COL_BORDER },
+                    if info_hov { self.palette.hover } else { self.palette.surface },
+                    if ch_rel.is_some() { self.palette.ink } else { self.palette.border },
                     1.0,
                 );
                 push_text(
@@ -1559,9 +1629,9 @@ impl LocalizationPanel {
                     if ch_rel.is_some() { 600 } else { 400 },
                     "left",
                     if ch_rel.is_some() {
-                        COL_TEXT_BRIGHT
+                        self.palette.text_bright
                     } else {
-                        COL_MUTED
+                        self.palette.muted
                     },
                     pixel_scale,
                     TextRenderOptions::plain(),
@@ -1585,18 +1655,18 @@ impl LocalizationPanel {
         let (save_bg, save_border, save_fg) = if dirty_cnt > 0 {
             (
                 if save_hov {
-                    [0.137, 0.361, 0.412, 1.0]
+                    self.palette.accent_hover
                 } else {
-                    COL_ACCENT_DARK
+                    self.palette.accent_dark
                 },
-                COL_TEXT_BRIGHT,
-                COL_WHITE,
+                self.palette.text_bright,
+                self.palette.on_accent,
             )
         } else {
             (
-                if save_hov { COL_HOVER } else { COL_SAND },
-                COL_BORDER,
-                COL_MUTED,
+                if save_hov { self.palette.hover } else { self.palette.sand },
+                self.palette.border,
+                self.palette.muted,
             )
         };
         push_quad(cmds, save_r, save_bg, save_border, 1.0);
@@ -1634,17 +1704,17 @@ impl LocalizationPanel {
                 cmds,
                 pill_r,
                 if active {
-                    COL_CARD_EXEC
+                    self.palette.card_exec
                 } else if hov {
-                    COL_HOVER
+                    self.palette.hover
                 } else {
-                    COL_SAND
+                    self.palette.sand
                 },
-                if active { COL_INK } else { COL_BORDER },
+                if active { self.palette.ink } else { self.palette.border },
                 1.0,
             );
             if active {
-                push_quad(cmds, [pill_r[0], pill_r[1], 3.0, pill_r[3]], COL_ACCENT, [0.0; 4], 0.0);
+                push_quad(cmds, [pill_r[0], pill_r[1], 3.0, pill_r[3]], self.palette.accent, [0.0; 4], 0.0);
             }
             let short = language_short_label(lang);
             push_text(
@@ -1655,7 +1725,7 @@ impl LocalizationPanel {
                 10.8,
                 if active { 600 } else { 400 },
                 "center",
-                if active { COL_TEXT_BRIGHT } else { COL_MUTED },
+                if active { self.palette.text_bright } else { self.palette.muted },
                 pixel_scale,
                 TextRenderOptions::plain(),
             );
@@ -1674,8 +1744,8 @@ impl LocalizationPanel {
             push_quad(
                 cmds,
                 add_r,
-                if add_open || add_hov { COL_HOVER } else { COL_WHITE },
-                if add_open { COL_ACCENT } else { COL_INK },
+                if add_open || add_hov { self.palette.hover } else { self.palette.surface },
+                if add_open { self.palette.accent } else { self.palette.ink },
                 1.0,
             );
             push_text(
@@ -1686,7 +1756,7 @@ impl LocalizationPanel {
                 10.5,
                 600,
                 "center",
-                COL_TEXT_BRIGHT,
+                self.palette.text_bright,
                 pixel_scale,
                 TextRenderOptions::plain(),
             );
@@ -1721,11 +1791,11 @@ impl LocalizationPanel {
             cmds,
             prev_r,
             if can_prev && point_in_rect(self.pointer[0], self.pointer[1], prev_r) {
-                COL_HOVER
+                self.palette.hover
             } else {
-                COL_WHITE
+                self.palette.surface
             },
-            if can_prev { COL_INK } else { COL_BORDER },
+            if can_prev { self.palette.ink } else { self.palette.border },
             1.0,
         );
         push_text(
@@ -1736,7 +1806,7 @@ impl LocalizationPanel {
             11.0,
             600,
             "center",
-            if can_prev { COL_TEXT_BRIGHT } else { COL_MUTED },
+            if can_prev { self.palette.text_bright } else { self.palette.muted },
             pixel_scale,
             TextRenderOptions::plain(),
         );
@@ -1754,7 +1824,7 @@ impl LocalizationPanel {
             10.8,
             600,
             "center",
-            COL_TEXT,
+            self.palette.text,
             pixel_scale,
             TextRenderOptions::plain(),
         );
@@ -1763,11 +1833,11 @@ impl LocalizationPanel {
             cmds,
             next_r,
             if can_next && point_in_rect(self.pointer[0], self.pointer[1], next_r) {
-                COL_HOVER
+                self.palette.hover
             } else {
-                COL_WHITE
+                self.palette.surface
             },
-            if can_next { COL_INK } else { COL_BORDER },
+            if can_next { self.palette.ink } else { self.palette.border },
             1.0,
         );
         push_text(
@@ -1778,7 +1848,7 @@ impl LocalizationPanel {
             11.0,
             600,
             "center",
-            if can_next { COL_TEXT_BRIGHT } else { COL_MUTED },
+            if can_next { self.palette.text_bright } else { self.palette.muted },
             pixel_scale,
             TextRenderOptions::plain(),
         );
@@ -1813,7 +1883,7 @@ impl LocalizationPanel {
                 11.5,
                 500,
                 "center",
-                COL_MUTED,
+                self.palette.muted,
                 pixel_scale,
                 TextRenderOptions::plain(),
             );
@@ -1894,11 +1964,11 @@ impl LocalizationPanel {
             push_quad(
                 cmds,
                 card_r,
-                COL_CARD,
+                self.palette.card,
                 if is_exec || card_focused {
-                    COL_INK
+                    self.palette.ink
                 } else {
-                    COL_BORDER
+                    self.palette.border
                 },
                 1.0,
             );
@@ -1924,11 +1994,11 @@ impl LocalizationPanel {
                 cmds,
                 head_r,
                 if is_exec {
-                    COL_CARD_EXEC
+                    self.palette.card_exec
                 } else if head_hov {
-                    COL_HOVER
+                    self.palette.hover
                 } else {
-                    COL_CARD_HEAD
+                    self.palette.card_head
                 },
                 [0.0; 4],
                 0.0,
@@ -1936,14 +2006,14 @@ impl LocalizationPanel {
             push_quad(
                 cmds,
                 [card_x + 1.0, cy + header_h - 1.0, card_w - 2.0, 1.0],
-                COL_BORDER,
+                self.palette.border,
                 [0.0; 4],
                 0.0,
             );
 
             // 左侧强调竖条（当前执行句或激活输入卡片）
             if is_exec || card_focused {
-                push_quad(cmds, [card_x, cy, 3.0, card_h], COL_ACCENT, [0.0; 4], 0.0);
+                push_quad(cmds, [card_x, cy, 3.0, card_h], self.palette.accent, [0.0; 4], 0.0);
             }
 
             let kind_tag = match entry.kind {
@@ -1980,7 +2050,7 @@ impl LocalizationPanel {
                 10.8,
                 600,
                 "left",
-                if is_exec { COL_ACCENT_DARK } else { COL_TEXT_BRIGHT },
+                if is_exec { self.palette.accent_dark } else { self.palette.text_bright },
                 pixel_scale,
                 TextRenderOptions::plain(),
             );
@@ -1993,7 +2063,7 @@ impl LocalizationPanel {
                     10.0,
                     600,
                     "right",
-                    COL_ACCENT_DARK,
+                    self.palette.accent_dark,
                     pixel_scale,
                     TextRenderOptions::plain(),
                 );
@@ -2012,8 +2082,8 @@ impl LocalizationPanel {
                 push_quad(
                     cmds,
                     char_btn_r,
-                    if char_btn_hov { COL_CARD_EXEC } else { COL_WHITE },
-                    if char_btn_hov { COL_ACCENT } else { COL_BORDER },
+                    if char_btn_hov { self.palette.card_exec } else { self.palette.surface },
+                    if char_btn_hov { self.palette.accent } else { self.palette.border },
                     1.0,
                 );
                 push_text(
@@ -2024,7 +2094,7 @@ impl LocalizationPanel {
                     9.8,
                     600,
                     "center",
-                    if char_btn_hov { COL_ACCENT_DARK } else { COL_TEXT },
+                    if char_btn_hov { self.palette.accent_dark } else { self.palette.text },
                     pixel_scale,
                     TextRenderOptions::plain(),
                 );
@@ -2045,8 +2115,8 @@ impl LocalizationPanel {
                 push_quad(
                     cmds,
                     badge_r,
-                    if is_default { COL_SAND } else { COL_BAR },
-                    COL_BORDER,
+                    if is_default { self.palette.sand } else { self.palette.bar },
+                    self.palette.border,
                     1.0,
                 );
                 let badge_lbl = format!("{} {}", language_short_label(lang), lang);
@@ -2058,7 +2128,7 @@ impl LocalizationPanel {
                     10.0,
                     if is_default { 600 } else { 500 },
                     "center",
-                    if is_default { COL_TEXT_BRIGHT } else { COL_TEXT },
+                    if is_default { self.palette.text_bright } else { self.palette.text },
                     pixel_scale,
                     TextRenderOptions::plain(),
                 );
@@ -2119,7 +2189,7 @@ impl LocalizationPanel {
                 11.5,
                 500,
                 "center",
-                COL_MUTED,
+                self.palette.muted,
                 pixel_scale,
                 TextRenderOptions::plain(),
             );
@@ -2139,7 +2209,7 @@ impl LocalizationPanel {
                 11.5,
                 500,
                 "center",
-                COL_MUTED,
+                self.palette.muted,
                 pixel_scale,
                 TextRenderOptions::plain(),
             );
@@ -2231,8 +2301,8 @@ impl LocalizationPanel {
             push_quad(
                 cmds,
                 card_r,
-                COL_CARD,
-                if card_focused { COL_INK } else { COL_BORDER },
+                self.palette.card,
+                if card_focused { self.palette.ink } else { self.palette.border },
                 1.0,
             );
 
@@ -2252,19 +2322,19 @@ impl LocalizationPanel {
             push_quad(
                 cmds,
                 head_r,
-                if head_hov { COL_HOVER } else { COL_CARD_HEAD },
+                if head_hov { self.palette.hover } else { self.palette.card_head },
                 [0.0; 4],
                 0.0,
             );
             push_quad(
                 cmds,
                 [card_x + 1.0, cy + header_h - 1.0, card_w - 2.0, 1.0],
-                COL_BORDER,
+                self.palette.border,
                 [0.0; 4],
                 0.0,
             );
             if card_focused {
-                push_quad(cmds, [card_x, cy, 3.0, card_h], COL_ACCENT, [0.0; 4], 0.0);
+                push_quad(cmds, [card_x, cy, 3.0, card_h], self.palette.accent, [0.0; 4], 0.0);
             }
 
             let primary_name = self
@@ -2307,7 +2377,7 @@ impl LocalizationPanel {
                 10.8,
                 600,
                 "left",
-                COL_TEXT_BRIGHT,
+                self.palette.text_bright,
                 pixel_scale,
                 TextRenderOptions::plain(),
             );
@@ -2320,7 +2390,7 @@ impl LocalizationPanel {
                     10.0,
                     600,
                     "right",
-                    COL_ACCENT_DARK,
+                    self.palette.accent_dark,
                     pixel_scale,
                     TextRenderOptions::plain(),
                 );
@@ -2339,16 +2409,16 @@ impl LocalizationPanel {
                     cmds,
                     expand_r,
                     if expanded {
-                        COL_CARD_EXEC
+                        self.palette.card_exec
                     } else if expand_hov {
-                        COL_HOVER
+                        self.palette.hover
                     } else {
-                        COL_WHITE
+                        self.palette.surface
                     },
                     if expanded || expand_hov {
-                        COL_ACCENT
+                        self.palette.accent
                     } else {
-                        COL_BORDER
+                        self.palette.border
                     },
                     1.0,
                 );
@@ -2361,9 +2431,9 @@ impl LocalizationPanel {
                     600,
                     "center",
                     if expanded || expand_hov {
-                        COL_ACCENT_DARK
+                        self.palette.accent_dark
                     } else {
-                        COL_TEXT
+                        self.palette.text
                     },
                     pixel_scale,
                     TextRenderOptions::plain(),
@@ -2386,8 +2456,8 @@ impl LocalizationPanel {
                 push_quad(
                     cmds,
                     badge_r,
-                    if is_default { COL_SAND } else { COL_BAR },
-                    COL_BORDER,
+                    if is_default { self.palette.sand } else { self.palette.bar },
+                    self.palette.border,
                     1.0,
                 );
                 let badge_lbl = format!("{} {}", language_short_label(lang), lang);
@@ -2399,7 +2469,7 @@ impl LocalizationPanel {
                     10.0,
                     if is_default { 600 } else { 500 },
                     "center",
-                    if is_default { COL_TEXT_BRIGHT } else { COL_TEXT },
+                    if is_default { self.palette.text_bright } else { self.palette.text },
                     pixel_scale,
                     TextRenderOptions::plain(),
                 );
@@ -2434,7 +2504,7 @@ impl LocalizationPanel {
 
                 if is_divergent {
                     let diff_r = [box_x + text_box_w + 4.0, ry_row, diff_tag_w, row_h];
-                    push_quad(cmds, diff_r, COL_SAND, COL_WARN_DOT, 1.0);
+                    push_quad(cmds, diff_r, self.palette.sand, self.palette.warn_dot, 1.0);
                     push_text(
                         cmds,
                         text,
@@ -2443,7 +2513,7 @@ impl LocalizationPanel {
                         9.5,
                         600,
                         "center",
-                        COL_WARN_DOT,
+                        self.palette.warn_dot,
                         pixel_scale,
                         TextRenderOptions::plain(),
                     );
@@ -2458,7 +2528,7 @@ impl LocalizationPanel {
                 push_quad(
                     cmds,
                     [inner_x, ry_row, inner_w, 1.0],
-                    COL_BORDER,
+                    self.palette.border,
                     [0.0; 4],
                     0.0,
                 );
@@ -2477,7 +2547,7 @@ impl LocalizationPanel {
                     push_quad(
                         cmds,
                         sub_head_r,
-                        if sub_hov { COL_HOVER } else { COL_SAND },
+                        if sub_hov { self.palette.hover } else { self.palette.sand },
                         [0.0; 4],
                         0.0,
                     );
@@ -2489,7 +2559,7 @@ impl LocalizationPanel {
                         10.0,
                         600,
                         "left",
-                        COL_TEXT,
+                        self.palette.text,
                         pixel_scale,
                         TextRenderOptions::plain(),
                     );
@@ -2502,7 +2572,7 @@ impl LocalizationPanel {
                             9.5,
                             600,
                             "right",
-                            COL_ACCENT_DARK,
+                            self.palette.accent_dark,
                             pixel_scale,
                             TextRenderOptions::plain(),
                         );
@@ -2523,8 +2593,8 @@ impl LocalizationPanel {
                         push_quad(
                             cmds,
                             badge_r,
-                            if is_default { COL_SAND } else { COL_BAR },
-                            COL_BORDER,
+                            if is_default { self.palette.sand } else { self.palette.bar },
+                            self.palette.border,
                             1.0,
                         );
                         let badge_lbl = format!("{} {}", language_short_label(lang), lang);
@@ -2536,7 +2606,7 @@ impl LocalizationPanel {
                             10.0,
                             if is_default { 600 } else { 500 },
                             "center",
-                            if is_default { COL_TEXT_BRIGHT } else { COL_TEXT },
+                            if is_default { self.palette.text_bright } else { self.palette.text },
                             pixel_scale,
                             TextRenderOptions::plain(),
                         );
@@ -2585,14 +2655,14 @@ impl LocalizationPanel {
             self.scrollbar_track_rect = track_r;
             self.scrollbar_thumb_rect = thumb_r;
 
-            push_quad(cmds, track_r, COL_SAND, COL_BORDER, 1.0);
+            push_quad(cmds, track_r, self.palette.sand, self.palette.border, 1.0);
             let thumb_hov = self.dragging_scrollbar
                 || point_in_rect(self.pointer[0], self.pointer[1], thumb_r);
             push_quad(
                 cmds,
                 thumb_r,
-                if thumb_hov { COL_TEXT } else { COL_SCROLL_THUMB },
-                COL_INK,
+                if thumb_hov { self.palette.text } else { self.palette.scroll_thumb },
+                self.palette.ink,
                 1.0,
             );
             self.hits.push(Hit {
@@ -2632,17 +2702,17 @@ impl LocalizationPanel {
         let hov = point_in_rect(self.pointer[0], self.pointer[1], rect);
 
         let border = if has_err {
-            COL_ERR_TEXT
+            self.palette.err_text
         } else if is_focused {
-            COL_ACCENT
+            self.palette.accent
         } else if is_divergent {
-            COL_WARN_DOT
+            self.palette.warn_dot
         } else if hov {
-            COL_INK
+            self.palette.ink
         } else {
-            COL_BORDER
+            self.palette.border
         };
-        let bg = if has_err { COL_ERR_BG } else { COL_WHITE };
+        let bg = if has_err { self.palette.err_bg } else { self.palette.surface };
         push_quad(cmds, rect, bg, border, 1.0);
 
         let inner_clip = intersect_rect(
@@ -2677,7 +2747,7 @@ impl LocalizationPanel {
                     push_quad(
                         cmds,
                         [sx, rect[1] + 3.0, (ex - sx).max(2.0), rect[3] - 6.0],
-                        COL_SEL_BG,
+                        self.palette.sel_bg,
                         [0.0; 4],
                         0.0,
                     );
@@ -2692,7 +2762,7 @@ impl LocalizationPanel {
                         11.0,
                         400,
                         "left",
-                        COL_MUTED,
+                        self.palette.muted,
                         pixel_scale,
                         opts,
                     );
@@ -2705,7 +2775,7 @@ impl LocalizationPanel {
                         11.5,
                         400,
                         "left",
-                        COL_TEXT_BRIGHT,
+                        self.palette.text_bright,
                         pixel_scale,
                         opts,
                     );
@@ -2728,7 +2798,7 @@ impl LocalizationPanel {
                     push_quad(
                         cmds,
                         [caret_x, rect[1] + 2.0, pre_w.max(4.0), rect[3] - 4.0],
-                        COL_IME_BG,
+                        self.palette.ime_bg,
                         [0.0; 4],
                         0.0,
                     );
@@ -2740,14 +2810,14 @@ impl LocalizationPanel {
                         11.5,
                         400,
                         "left",
-                        COL_ACCENT_DARK,
+                        self.palette.accent_dark,
                         pixel_scale,
                         opts,
                     );
                     push_quad(
                         cmds,
                         [caret_x + pre_w, rect[1] + 3.0, 1.5, rect[3] - 6.0],
-                        COL_ACCENT_DARK,
+                        self.palette.accent_dark,
                         [0.0; 4],
                         0.0,
                     );
@@ -2755,7 +2825,7 @@ impl LocalizationPanel {
                     push_quad(
                         cmds,
                         [caret_x, rect[1] + 3.0, 1.5, rect[3] - 6.0],
-                        COL_ACCENT_DARK,
+                        self.palette.accent_dark,
                         [0.0; 4],
                         0.0,
                     );
@@ -2771,9 +2841,9 @@ impl LocalizationPanel {
                 model_val
             };
             let color = if model_val.is_empty() {
-                COL_MUTED
+                self.palette.muted
             } else {
-                COL_TEXT_BRIGHT
+                self.palette.text_bright
             };
             push_text(
                 cmds,
@@ -2815,10 +2885,10 @@ impl LocalizationPanel {
             .or(self.status_info.as_deref())
             .unwrap_or("")
             .to_string();
-        let bg = if is_err { COL_ERR_BG } else { COL_CARD_EXEC };
-        let fg = if is_err { COL_ERR_TEXT } else { COL_ACCENT_DARK };
+        let bg = if is_err { self.palette.err_bg } else { self.palette.card_exec };
+        let fg = if is_err { self.palette.err_text } else { self.palette.accent_dark };
         push_quad(cmds, rect, bg, [0.0; 4], 0.0);
-        push_quad(cmds, [rect[0], rect[1], rect[2], 1.0], COL_INK, [0.0; 4], 0.0);
+        push_quad(cmds, [rect[0], rect[1], rect[2], 1.0], self.palette.ink, [0.0; 4], 0.0);
         push_text(
             cmds,
             text,
@@ -2873,7 +2943,7 @@ impl LocalizationPanel {
                 self.dropdown_max_scroll = (total_h - dd_h).max(0.0);
                 self.dropdown_scroll_y = self.dropdown_scroll_y.clamp(0.0, self.dropdown_max_scroll);
 
-                push_quad(cmds, dd_r, COL_WHITE, COL_INK, 1.0);
+                push_quad(cmds, dd_r, self.palette.surface, self.palette.ink, 1.0);
                 cmds.push(UiDrawCommand::PushClip([
                     dd_r[0] + 1.0,
                     dd_r[1] + 1.0,
@@ -2890,7 +2960,7 @@ impl LocalizationPanel {
                         11.0,
                         400,
                         "left",
-                        COL_MUTED,
+                        self.palette.muted,
                         pixel_scale,
                         TextRenderOptions::plain(),
                     );
@@ -2907,19 +2977,19 @@ impl LocalizationPanel {
                             push_quad(
                                 cmds,
                                 item_r,
-                                if sel { COL_CARD_EXEC } else { COL_HOVER },
+                                if sel { self.palette.card_exec } else { self.palette.hover },
                                 [0.0; 4],
                                 0.0,
                             );
                         }
                         if sel {
-                            push_quad(cmds, [item_r[0], item_r[1], 3.0, row_h], COL_ACCENT, [0.0; 4], 0.0);
+                            push_quad(cmds, [item_r[0], item_r[1], 3.0, row_h], self.palette.accent, [0.0; 4], 0.0);
                         }
                         if idx + 1 < self.files.len() {
                             push_quad(
                                 cmds,
                                 [item_r[0], item_r[1] + row_h - 1.0, item_r[2], 1.0],
-                                COL_BORDER,
+                                self.palette.border,
                                 [0.0; 4],
                                 0.0,
                             );
@@ -2935,7 +3005,7 @@ impl LocalizationPanel {
                             11.0,
                             if sel { 600 } else { 400 },
                             "left",
-                            COL_TEXT_BRIGHT,
+                            self.palette.text_bright,
                             pixel_scale,
                             TextRenderOptions::plain(),
                         );
@@ -2960,19 +3030,19 @@ impl LocalizationPanel {
                 let dd_r = [anchor_x, ry + TOOLBAR_H - 1.0, 162.0, dd_h];
                 self.dropdown_rect = Some(dd_r);
 
-                push_quad(cmds, dd_r, COL_WHITE, COL_INK, 1.0);
+                push_quad(cmds, dd_r, self.palette.surface, self.palette.ink, 1.0);
                 for (i, &tag) in remaining.iter().enumerate() {
                     let y = dd_r[1] + 1.0 + i as f32 * row_h;
                     let item_r = [dd_r[0] + 1.0, y, dd_r[2] - 2.0, row_h];
                     let hov = point_in_rect(self.pointer[0], self.pointer[1], item_r);
                     if hov {
-                        push_quad(cmds, item_r, COL_HOVER, [0.0; 4], 0.0);
+                        push_quad(cmds, item_r, self.palette.hover, [0.0; 4], 0.0);
                     }
                     if i + 1 < remaining.len() {
                         push_quad(
                             cmds,
                             [item_r[0], item_r[1] + row_h - 1.0, item_r[2], 1.0],
-                            COL_BORDER,
+                            self.palette.border,
                             [0.0; 4],
                             0.0,
                         );
@@ -2986,7 +3056,7 @@ impl LocalizationPanel {
                         11.0,
                         500,
                         "left",
-                        COL_TEXT_BRIGHT,
+                        self.palette.text_bright,
                         pixel_scale,
                         TextRenderOptions::plain(),
                     );
@@ -3607,25 +3677,10 @@ fn story_file_rank(rel: &str) -> u8 {
 }
 
 fn collect_sks_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        if p.is_dir() {
-            collect_sks_files(&p, out);
-        } else if p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("sks"))
-        {
-            out.push(p);
-        }
-    }
+    out.extend(saki_script::discover_script_files(
+        dir,
+        saki_script::ScriptFormatFilter::SksOnly,
+    ));
 }
 
 fn parse_speakers_from_file(file: &LocWorkspaceFile) -> BTreeMap<String, LocCharacterSpeaker> {

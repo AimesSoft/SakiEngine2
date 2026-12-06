@@ -1,5 +1,6 @@
 //! 画中画舞台外挂 Chrome、320×180×6 像素网格对话框、分支选项菜单与播控状态指示器。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::{Mutex, OnceLock};
@@ -10,8 +11,8 @@ use saki_vm::UiState;
 
 use crate::pixel_ui::draw_helpers::{
     HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, ease_in_out_cubic, lerp_rgba,
-    parse_hex_rgba, push_glowing_pixel_icon, push_pixel_image, push_pixel_text_styled,
-    push_solid_rect, push_styled_image, with_alpha,
+    parse_hex_rgba, push_glowing_pixel_icon, push_glowing_pixel_icon_with_sigmas, push_pixel_image,
+    push_pixel_text_styled, push_solid_rect, push_styled_image, with_alpha,
 };
 use crate::pixel_ui::l10n::{
     STATUS_WAVE_DOTS, TooltipKey, UiLang, format_top_right_status, read_tag_label,
@@ -285,8 +286,14 @@ pub(crate) fn draw_stage_chrome(
     let hud_font = rt.scene_hud_font_stack(lang);
     let num_font = rt.scene_number_font_stack();
 
-    // 1. 舞台边框（主渲染路径交由 saki_renderer 绘在舞台背景与破框立绘之间，缩略图等离屏场景可选内嵌绘制）
-    if draw_border {
+    // 1. 舞台边框（主渲染路径交由 saki_renderer 绘在舞台背景与破框立绘之间；
+    //    当舞台已存在背景图时对齐 Flutter `DecoratedBox(position: background)` 被不透明背景覆盖的效果，绝不绘制前景白边）
+    let has_stage_bg = !state.video_playing
+        && state
+            .extended
+            .as_ref()
+            .is_some_and(|ext| ext.should_use_stage_viewport());
+    if draw_border && !has_stage_bg {
         let bw = (2.0 * u_scale)
             .clamp(1.5, 6.0)
             .min(frame_rect[2] * 0.5)
@@ -315,7 +322,7 @@ pub(crate) fn draw_stage_chrome(
     ];
 
     // 2. 左上角地点徽标（图标 gui/say/pos.png + VM 解析后的 location_display_text）
-    let loc_text = state.extended.as_ref().and_then(|ext| {
+    let loc_text: Option<&str> = state.extended.as_ref().and_then(|ext| {
         ext.location_display_text
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -324,7 +331,6 @@ pub(crate) fn draw_stage_chrome(
                     .as_deref()
                     .filter(|s| !s.trim().is_empty() && !s.trim().starts_with('#'))
             })
-            .map(str::to_string)
     });
 
     if let Some(loc) = loc_text {
@@ -349,7 +355,7 @@ pub(crate) fn draw_stage_chrome(
         push_pixel_text_styled(
             cmds,
             &mut rt.text,
-            &loc,
+            loc,
             [text_left, hud_top, max_loc_w, hud_h],
             &hud_font,
             hud_font_size,
@@ -367,29 +373,31 @@ pub(crate) fn draw_stage_chrome(
     }
 
     // 3. 右上角状态 HUD（数字与 `%`/`％` 单独用 hud_number 字体栈与强调色，与中文同字号）
-    let status_text = state
+    let status_text: Cow<'_, str> = state
         .extended
         .as_ref()
         .map(|ext| {
             if !ext.status_display_text.trim().is_empty() {
-                ext.status_display_text.clone()
+                Cow::Borrowed(ext.status_display_text.as_str())
             } else {
-                format_top_right_status(
+                Cow::Owned(format_top_right_status(
                     &rt.config.hud,
                     ext.remaining_days,
                     ext.progress_percent,
                     lang,
-                )
+                ))
             }
         })
-        .unwrap_or_else(|| format_top_right_status(&rt.config.hud, None, None, lang));
+        .unwrap_or_else(|| {
+            Cow::Owned(format_top_right_status(&rt.config.hud, None, None, lang))
+        });
 
     if !status_text.is_empty() {
-        let runs = split_status_number_runs(&status_text);
+        let runs = split_status_number_run_slices(&status_text);
         let mut widths = Vec::with_capacity(runs.len());
         let mut total_w = 0.0f32;
-        for (seg, is_num) in &runs {
-            let stack = if *is_num {
+        for &(seg, is_num) in &runs {
+            let stack = if is_num {
                 num_font.as_str()
             } else {
                 hud_font.as_str()
@@ -412,8 +420,8 @@ pub(crate) fn draw_stage_chrome(
         let right_edge = frame_rect[0] + frame_rect[2] + 3.0 * u_scale;
         let mut cur_x = right_edge - total_w.min(max_status_w);
 
-        for ((seg, is_num), seg_w) in runs.iter().zip(widths.iter()) {
-            let (stack, color) = if *is_num {
+        for (&(seg, is_num), &seg_w) in runs.iter().zip(widths.iter()) {
+            let (stack, color) = if is_num {
                 (num_font.as_str(), pal.brand_purple_scroll)
             } else {
                 (hud_font.as_str(), pal.scene_hud_text)
@@ -422,7 +430,7 @@ pub(crate) fn draw_stage_chrome(
                 cmds,
                 &mut rt.text,
                 seg,
-                [cur_x, hud_top, *seg_w + 10.0, hud_h],
+                [cur_x, hud_top, seg_w + 10.0, hud_h],
                 stack,
                 hud_font_size,
                 400,
@@ -436,7 +444,7 @@ pub(crate) fn draw_stage_chrome(
                 rt.pixel_scale,
                 Some(lang.bcp47()),
             );
-            cur_x += *seg_w;
+            cur_x += seg_w;
         }
     }
 
@@ -467,20 +475,38 @@ pub(crate) fn draw_stage_chrome(
     }
 }
 
-/// 将右上角状态文案按半角/全角数字及 `%`/`％` 与普通文字拆分为渲染段。
-pub fn split_status_number_runs(text: &str) -> Vec<(String, bool)> {
-    let mut runs: Vec<(String, bool)> = Vec::new();
-    for ch in text.chars() {
+/// 零分配切分右上角状态文案为半角/全角数字及 `%`/`％` 切片与普通文字切片。
+fn split_status_number_run_slices(text: &str) -> Vec<(&str, bool)> {
+    let mut runs: Vec<(&str, bool)> = Vec::new();
+    let mut start_byte = 0usize;
+    let mut cur_is_num: Option<bool> = None;
+    for (byte_idx, ch) in text.char_indices() {
         let is_num = ch.is_ascii_digit() || matches!(ch, '０'..='９' | '%' | '％');
-        if let Some((buf, last_is_num)) = runs.last_mut() {
-            if *last_is_num == is_num {
-                buf.push(ch);
-                continue;
+        match cur_is_num {
+            Some(prev) if prev == is_num => {}
+            Some(prev) => {
+                runs.push((&text[start_byte..byte_idx], prev));
+                start_byte = byte_idx;
+                cur_is_num = Some(is_num);
+            }
+            None => {
+                start_byte = byte_idx;
+                cur_is_num = Some(is_num);
             }
         }
-        runs.push((ch.to_string(), is_num));
+    }
+    if let Some(prev) = cur_is_num {
+        runs.push((&text[start_byte..], prev));
     }
     runs
+}
+
+/// 将右上角状态文案按半角/全角数字及 `%`/`％` 与普通文字拆分为渲染段。
+pub fn split_status_number_runs(text: &str) -> Vec<(String, bool)> {
+    split_status_number_run_slices(text)
+        .into_iter()
+        .map(|(s, is_num)| (s.to_string(), is_num))
+        .collect()
 }
 
 /// 用 `DialogueExtConfig.protagonist_avatar_template` 将表情标签格式化为头像资源路径。
@@ -700,22 +726,43 @@ pub(crate) fn draw_dialogue_box(
         return;
     }
 
-    // 换句淡入（260ms easeInOut）与滚动状态重置
-    let text_key = format!(
-        "{}::{}::{}",
-        state.dialogue.speaker_id, state.dialogue.speaker, state.dialogue.full_text
-    );
-    if rt.dialogue.last_text_key != text_key {
-        rt.dialogue.last_text_key = text_key;
-        rt.dialogue.fade_in_elapsed = 0.0;
+    // 换句淡入（260ms easeInOut）与滚动状态重置（零分配比对，仅真正换句时才构造 key）
+    let same_dialogue = rt
+        .dialogue
+        .last_text_key
+        .strip_prefix(state.dialogue.speaker_id.as_str())
+        .and_then(|s| s.strip_prefix("::"))
+        .and_then(|s| s.strip_prefix(state.dialogue.speaker.as_str()))
+        .and_then(|s| s.strip_prefix("::"))
+        == Some(state.dialogue.full_text.as_str());
+    if !same_dialogue {
+        rt.dialogue.last_text_key.clear();
+        rt.dialogue.last_text_key.reserve(
+            state.dialogue.speaker_id.len()
+                + state.dialogue.speaker.len()
+                + state.dialogue.full_text.len()
+                + 4,
+        );
+        rt.dialogue.last_text_key.push_str(&state.dialogue.speaker_id);
+        rt.dialogue.last_text_key.push_str("::");
+        rt.dialogue.last_text_key.push_str(&state.dialogue.speaker);
+        rt.dialogue.last_text_key.push_str("::");
+        rt.dialogue.last_text_key.push_str(&state.dialogue.full_text);
+        rt.dialogue.fade_in_elapsed = if state.dialogue.skip_mode { 0.26 } else { 0.0 };
         rt.dialogue.scroll_offset = 0.0;
         rt.dialogue.max_scroll = 0.0;
         rt.dialogue.auto_scroll_chars = 0.0;
         rt.dialogue.last_visible_chars = 0;
+    } else if state.dialogue.skip_mode {
+        rt.dialogue.fade_in_elapsed = 0.26;
     } else {
         rt.dialogue.fade_in_elapsed = (rt.dialogue.fade_in_elapsed + rt.last_dt).min(0.26);
     }
-    let body_fade = ease_in_out_cubic((rt.dialogue.fade_in_elapsed / 0.26).clamp(0.0, 1.0));
+    let body_fade = if state.dialogue.skip_mode {
+        1.0
+    } else {
+        ease_in_out_cubic((rt.dialogue.fade_in_elapsed / 0.26).clamp(0.0, 1.0))
+    };
 
     // 1. 底板 background（受 dialogOpacity 控制）
     let bg_tex = rt.resolve_tex("gui/say/saybox_background.png");
@@ -831,8 +878,8 @@ pub(crate) fn draw_dialogue_box(
         interactive,
     );
 
-    // 播控区 5 颗（auto/skip/pause/other 受锁定控制）
-    draw_dialogue_icon_btn(
+    // 播控区 5 颗（auto/skip/pause/other 受锁定控制；快进/自动播放激活时点亮按钮发光态）
+    draw_dialogue_icon_btn_stateful(
         rt,
         cmds,
         "dlg_auto",
@@ -841,6 +888,7 @@ pub(crate) fn draw_dialogue_box(
         HitAction::DialogueFastForward,
         Some(tooltip(TooltipKey::FastForward, lang)),
         !locked,
+        state.dialogue.skip_mode,
         interactive,
     );
     draw_dialogue_icon_btn(
@@ -859,7 +907,7 @@ pub(crate) fn draw_dialogue_box(
     } else {
         "gui/say/play.png"
     };
-    draw_dialogue_icon_btn(
+    draw_dialogue_icon_btn_stateful(
         rt,
         cmds,
         "dlg_pause",
@@ -868,6 +916,7 @@ pub(crate) fn draw_dialogue_box(
         HitAction::DialogueToggleAuto,
         Some(tooltip(TooltipKey::AutoPlay, lang)),
         !locked,
+        state.dialogue.auto_mode,
         interactive,
     );
     let (lock_asset, lock_tip) = if locked {
@@ -1307,14 +1356,23 @@ fn draw_dialogue_body(
     };
     let base_font_size = 7.0 * grid_scale; // 1080p: 42.0px
     let letter_spacing = 0.025 * grid_scale; // 1080p: 0.15px
+    // 快进模式下绕过逐字打字机进度：首帧即完整显示整句对话正文，杜绝快进期间对话区空白
+    let effective_text: &str = if state.dialogue.skip_mode && !state.dialogue.full_text.is_empty() {
+        state.dialogue.full_text.as_str()
+    } else {
+        state.dialogue.text.as_str()
+    };
+    let effective_done = state.dialogue.typewriter_done || state.dialogue.skip_mode;
 
     // A. cinematic_auto / cinematic_manual：字号 ×1.35，line_height = 1.45，
     //    cinematic_manual 句尾附加行内静态 ` ▾`（U+25BE，不闪烁）
     if matches!(mode, "cinematic_auto" | "cinematic_manual") {
-        let mut display = state.dialogue.text.clone();
-        if mode == "cinematic_manual" && state.dialogue.typewriter_done && !display.is_empty() {
-            display.push_str(" \u{25BE}");
-        }
+        let display: Cow<'_, str> =
+            if mode == "cinematic_manual" && effective_done && !effective_text.is_empty() {
+                Cow::Owned(format!("{effective_text} \u{25BE}"))
+            } else {
+                Cow::Borrowed(effective_text)
+            };
         cmds.push(UiDrawCommand::PushClip(vp));
         push_pixel_text_styled(
             cmds,
@@ -1355,10 +1413,11 @@ fn draw_dialogue_body(
             rt.pixel_scale,
             lang.bcp47(),
         );
-        let mut display = state.dialogue.text.clone();
-        if state.dialogue.typewriter_done && !display.is_empty() {
-            display.push_str(" \u{25BE}");
-        }
+        let display: Cow<'_, str> = if effective_done && !effective_text.is_empty() {
+            Cow::Owned(format!("{effective_text} \u{25BE}"))
+        } else {
+            Cow::Borrowed(effective_text)
+        };
         cmds.push(UiDrawCommand::PushClip(vp));
         push_pixel_text_styled(
             cmds,
@@ -1389,9 +1448,9 @@ fn draw_dialogue_body(
     let scrollbar_gap = 2.0 * grid_scale; // 1080p: 12.0px
     let text_max_w = (vp[2] - scrollbar_w - scrollbar_gap).max(16.0);
 
-    // 超过 3 行时，即使处于瞬间显示模式也按 200 chars/s 渐进显字滚动，防止错过前文
+    // 超过 3 行时，即使处于瞬间显示模式也按 200 chars/s 渐进显字滚动，防止错过前文（快进模式直接全量显示）
     let full_metrics = rt.text.measure_pixel_text_wrapped(
-        &state.dialogue.text,
+        effective_text,
         text_max_w,
         &dlg_font,
         base_font_size,
@@ -1401,37 +1460,50 @@ fn draw_dialogue_body(
         rt.pixel_scale,
         Some(lang.bcp47()),
     );
-    let shown_text: String = if full_metrics.total_height > vp[3] + 1.0
-        && state.dialogue.typewriter_done
+    let total_chars = effective_text.chars().count();
+    let (shown_text, shown_chars): (&str, usize) = if full_metrics.total_height > vp[3] + 1.0
+        && effective_done
         && !state.dialogue.skip_mode
     {
-        let total_chars = state.dialogue.text.chars().count();
         if rt.dialogue.auto_scroll_chars < total_chars as f32 {
             rt.dialogue.auto_scroll_chars =
                 (rt.dialogue.auto_scroll_chars + 200.0 * rt.last_dt).min(total_chars as f32);
         }
         let take_n = (rt.dialogue.auto_scroll_chars.ceil() as usize).clamp(1, total_chars);
-        state.dialogue.text.chars().take(take_n).collect()
+        if take_n >= total_chars {
+            (effective_text, total_chars)
+        } else {
+            let end_byte = effective_text
+                .char_indices()
+                .nth(take_n)
+                .map(|(i, _)| i)
+                .unwrap_or(effective_text.len());
+            (&effective_text[..end_byte], take_n)
+        }
     } else {
-        rt.dialogue.auto_scroll_chars = state.dialogue.text.chars().count() as f32;
-        state.dialogue.text.clone()
+        rt.dialogue.auto_scroll_chars = total_chars as f32;
+        (effective_text, total_chars)
     };
 
-    let cur_metrics = rt.text.measure_pixel_text_wrapped(
-        &shown_text,
-        text_max_w,
-        &dlg_font,
-        base_font_size,
-        400,
-        line_h,
-        letter_spacing,
-        rt.pixel_scale,
-        Some(lang.bcp47()),
-    );
+    let cur_metrics = if shown_text.len() == effective_text.len() {
+        full_metrics
+    } else {
+        rt.text.measure_pixel_text_wrapped(
+            shown_text,
+            text_max_w,
+            &dlg_font,
+            base_font_size,
+            400,
+            line_h,
+            letter_spacing,
+            rt.pixel_scale,
+            Some(lang.bcp47()),
+        )
+    };
     let total_h = cur_metrics.total_height;
     let max_scroll = compute_dialogue_max_scroll(total_h, vp[3]);
-    let grew = shown_text.chars().count() > rt.dialogue.last_visible_chars;
-    rt.dialogue.last_visible_chars = shown_text.chars().count();
+    let grew = shown_chars > rt.dialogue.last_visible_chars;
+    rt.dialogue.last_visible_chars = shown_chars;
     rt.dialogue.content_height = total_h;
     rt.dialogue.viewport_height = vp[3];
     rt.dialogue.max_scroll = max_scroll;
@@ -1452,7 +1524,7 @@ fn draw_dialogue_body(
     let metrics = push_pixel_text_styled(
         cmds,
         &mut rt.text,
-        &shown_text,
+        shown_text,
         text_rect,
         &dlg_font,
         base_font_size,
@@ -1469,10 +1541,7 @@ fn draw_dialogue_body(
     );
 
     // 句尾 CTC 闪烁贴图 gui/say/ctc.png（按 grid_scale 等比缩放：1080p 下 24.5×29.4px，gapX=1.98, offsetY=1.98）
-    if state.dialogue.typewriter_done
-        && !shown_text.is_empty()
-        && shown_text.chars().count() >= state.dialogue.text.chars().count()
-    {
+    if effective_done && !shown_text.is_empty() && shown_chars >= total_chars {
         if let Some([cx, cy, ch]) = metrics.last_caret {
             let phase = (rt.clock / 0.62) % 2.0;
             let ping_pong = if phase <= 1.0 { phase } else { 2.0 - phase };
@@ -1585,13 +1654,41 @@ fn draw_dialogue_icon_btn(
     enabled: bool,
     interactive: bool,
 ) {
+    draw_dialogue_icon_btn_stateful(
+        rt,
+        cmds,
+        id,
+        rect,
+        asset_rel,
+        action,
+        tip,
+        enabled,
+        false,
+        interactive,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dialogue_icon_btn_stateful(
+    rt: &mut PixelUiRuntime,
+    cmds: &mut Vec<UiDrawCommand>,
+    id: &str,
+    rect: [f32; 4],
+    asset_rel: &str,
+    action: HitAction,
+    tip: Option<&str>,
+    enabled: bool,
+    active: bool,
+    interactive: bool,
+) {
     let pal = rt.palette;
     let ht = if enabled { rt.hover_t(id) } else { 0.0 };
-    let glow_col = lerp_rgba(pal.brand_purple_loading, pal.menu_glow_hover, ht);
-    let inner_a = 0.25_f32;
-    let outer_a = 0.1267_f32;
-    let inner_scale = 1.0 + 0.01 * (1.0 + 0.3 * ht) / 3.0;
-    let outer_scale = 1.0 + 0.02 * (1.0 + 0.3 * ht) / 3.0;
+    let visual_t = if active { ht.max(0.85) } else { ht };
+    let glow_col = lerp_rgba(pal.brand_purple_loading, pal.menu_glow_hover, visual_t);
+    let inner_a = if active { 0.36_f32 } else { 0.25_f32 };
+    let outer_a = if active { 0.18_f32 } else { 0.1267_f32 };
+    let inner_scale = 1.0 + 0.01 * (1.0 + 0.3 * visual_t) / 3.0;
+    let outer_scale = 1.0 + 0.02 * (1.0 + 0.3 * visual_t) / 3.0;
     let tex = rt.resolve_tex(asset_rel);
     push_glowing_pixel_icon(
         cmds,
@@ -1700,6 +1797,7 @@ pub(crate) fn draw_branch_choices(
     }
 
     let outline_shadows = [TextShadowSpec::outline(pal.choice_outline, 0.5)];
+    let glow_scale = (options_width / 830.72).clamp(0.5, 2.0);
     let mut cur_y = start_y;
 
     for (idx, (item, (asset_rel, btn_h))) in state.choices.iter().zip(heights.iter()).enumerate() {
@@ -1710,22 +1808,31 @@ pub(crate) fn draw_branch_choices(
         } else {
             rt.hover_t(&btn_id)
         };
+        let stroke_scale = 1.0 + 0.3 * ht; // 原版 MenheraBranchChoiceMenu._hoverStrokeScale = 1.3
         let glow_col = lerp_rgba(pal.choice_glow_default, pal.menu_glow_hover, ht);
         let btn_rect = [start_x, cur_y, options_width, *btn_h];
         let tex = rt.resolve_tex(asset_rel);
-        let inner_scale = 1.0 + 0.01 * (1.0 + 0.3 * ht) / 3.0;
-        let outer_scale = 1.0 + 0.02 * (1.0 + 0.3 * ht) / 3.0;
+        // 对齐原版双层外发光变色与悬停扩张（默认洋红 #FFE639D7 → 悬停浅粉白 #FFEAD5EA，描边 ×1.3）；
+        // 使用显式 sigma（随 stroke_scale 同步放大）并补足浅色悬停态不透明度，避免高 sigma 稀释导致悬停阴影在背景上消失。
+        let inner_scale = 1.0 + (0.004 + 0.004 * ht);
+        let outer_scale = 1.0 + (0.008 + 0.008 * ht);
+        let inner_sigma = 2.0 * stroke_scale * glow_scale;
+        let outer_sigma = 4.4 * stroke_scale * glow_scale;
+        let inner_alpha = 0.36 + 0.46 * ht;
+        let outer_alpha = 0.18 + 0.28 * ht;
 
-        push_glowing_pixel_icon(
+        push_glowing_pixel_icon_with_sigmas(
             cmds,
             btn_rect,
             tex,
             pal.white,
             glow_col,
-            0.2467,
-            0.1133,
+            inner_alpha,
+            outer_alpha,
             inner_scale,
             outer_scale,
+            inner_sigma,
+            outer_sigma,
             Some(false),
         );
 

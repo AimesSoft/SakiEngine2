@@ -861,7 +861,10 @@ mod web_impl {
             } else {
                 1.0
             };
-            (v.master * v.music * gallery_scale).clamp(0.0, 1.0)
+            (saki_audio::perceptual_volume_gain(v.master)
+                * saki_audio::perceptual_volume_gain(v.music)
+                * gallery_scale)
+            .clamp(0.0, 1.0)
         }
 
         fn sync_hold_skip(&mut self) {

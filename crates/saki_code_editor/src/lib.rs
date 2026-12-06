@@ -37,54 +37,63 @@ const HSCROLL_HEIGHT: f32 = 10.0;
 const TEXT_PAD_X: f32 = 8.0;
 const TEXT_PAD_Y: f32 = 6.0;
 const RICH_PREVIEW_SIZE_CLAMP: (f32, f32) = (0.7, 1.35);
+const UNDO_HISTORY_LIMIT: usize = 400;
+const UNDO_COALESCE_WINDOW_MS: u128 = 500;
 
 const fn rgba(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
 }
 
-const TOOLBAR_BG: [f32; 4] = rgba(0xF4, 0xF1, 0xE8, 1.0);
-const TOOLBAR_DIVIDER: [f32; 4] = rgba(0x2B, 0x45, 0x3F, 1.0);
-const TOOLBAR_BTN_BG: [f32; 4] = rgba(0xFA, 0xF8, 0xF2, 1.0);
-const TOOLBAR_BTN_ACTIVE_BG: [f32; 4] = rgba(0xE2, 0xEF, 0xF1, 1.0);
-const TOOLBAR_BTN_HOVER_BG: [f32; 4] = rgba(0xE9, 0xF0, 0xEF, 1.0);
-const TOOLBAR_BTN_ACTIVE_BORDER: [f32; 4] = rgba(0x2C, 0x72, 0x82, 1.0);
-const TOOLBAR_TEXT: [f32; 4] = rgba(0x1E, 0x35, 0x30, 1.0);
-const TOOLBAR_MUTED_TEXT: [f32; 4] = rgba(0x65, 0x72, 0x6D, 1.0);
-const TOOLBAR_ERROR_TEXT: [f32; 4] = rgba(0xA6, 0x42, 0x4B, 1.0);
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorPalette {
+    pub bg: [f32; 4],
+    pub gutter: [f32; 4],
+    pub border: [f32; 4],
+    pub gutter_text: [f32; 4],
+    pub gutter_active: [f32; 4],
+    pub cur_line: [f32; 4],
+    pub exec_line: [f32; 4],
+    pub exec_accent: [f32; 4],
+    pub selection: [f32; 4],
+    pub find_match: [f32; 4],
+    pub find_active: [f32; 4],
+    pub indent_guide: [f32; 4],
+    pub caret: [f32; 4],
+    pub ime_bg: [f32; 4],
+    pub ime_text: [f32; 4],
+    pub scroll_track: [f32; 4],
+    pub scroll_thumb: [f32; 4],
+    pub scroll_thumb_hover: [f32; 4],
+    pub find_bar_bg: [f32; 4],
+    pub find_bar_border: [f32; 4],
+    pub find_btn_bg: [f32; 4],
+    pub find_btn_active_bg: [f32; 4],
+    pub find_text: [f32; 4],
+    pub voice_bg: [f32; 4],
+    pub voice_bg_active: [f32; 4],
+    pub voice_bg_hover: [f32; 4],
+    pub voice_border: [f32; 4],
+    pub voice_border_active: [f32; 4],
+    pub voice_icon: [f32; 4],
+    pub voice_icon_hover: [f32; 4],
+    pub toolbar_bg: [f32; 4],
+    pub toolbar_divider: [f32; 4],
+    pub toolbar_btn_bg: [f32; 4],
+    pub toolbar_btn_active_bg: [f32; 4],
+    pub toolbar_btn_hover_bg: [f32; 4],
+    pub toolbar_btn_disabled_bg: [f32; 4],
+    pub toolbar_btn_active_border: [f32; 4],
+    pub toolbar_text: [f32; 4],
+    pub toolbar_muted_text: [f32; 4],
+    pub toolbar_disabled_text: [f32; 4],
+    pub toolbar_error_text: [f32; 4],
+    pub corner_radius: f32,
+}
 
-#[derive(Debug, Clone, Copy)]
-struct EditorPalette {
-    bg: [f32; 4],
-    gutter: [f32; 4],
-    border: [f32; 4],
-    gutter_text: [f32; 4],
-    gutter_active: [f32; 4],
-    cur_line: [f32; 4],
-    exec_line: [f32; 4],
-    exec_accent: [f32; 4],
-    selection: [f32; 4],
-    find_match: [f32; 4],
-    find_active: [f32; 4],
-    indent_guide: [f32; 4],
-    caret: [f32; 4],
-    ime_bg: [f32; 4],
-    ime_text: [f32; 4],
-    scroll_track: [f32; 4],
-    scroll_thumb: [f32; 4],
-    scroll_thumb_hover: [f32; 4],
-    find_bar_bg: [f32; 4],
-    find_bar_border: [f32; 4],
-    find_btn_bg: [f32; 4],
-    find_btn_active_bg: [f32; 4],
-    find_text: [f32; 4],
-    voice_bg: [f32; 4],
-    voice_bg_active: [f32; 4],
-    voice_bg_hover: [f32; 4],
-    voice_border: [f32; 4],
-    voice_border_active: [f32; 4],
-    voice_icon: [f32; 4],
-    voice_icon_hover: [f32; 4],
-    corner_radius: f32,
+impl EditorPalette {
+    pub fn for_theme(theme: EditorTheme) -> Self {
+        palette(theme)
+    }
 }
 
 fn palette(theme: EditorTheme) -> EditorPalette {
@@ -111,7 +120,7 @@ fn palette(theme: EditorTheme) -> EditorPalette {
             find_bar_bg: [0.10, 0.12, 0.17, 0.97],
             find_bar_border: [0.35, 0.62, 0.96, 0.65],
             find_btn_bg: [0.16, 0.19, 0.26, 1.0],
-            find_btn_active_bg: [0.16, 0.19, 0.26, 1.0],
+            find_btn_active_bg: [0.22, 0.27, 0.36, 1.0],
             find_text: [0.82, 0.82, 0.85, 1.0],
             voice_bg: [0.14, 0.30, 0.25, 0.78],
             voice_bg_active: [0.18, 0.44, 0.34, 0.90],
@@ -120,6 +129,17 @@ fn palette(theme: EditorTheme) -> EditorPalette {
             voice_border_active: [0.44, 0.94, 0.72, 0.95],
             voice_icon: [0.46, 0.95, 0.72, 0.98],
             voice_icon_hover: [1.0, 1.0, 1.0, 1.0],
+            toolbar_bg: rgba(0x25, 0x25, 0x26, 1.0),
+            toolbar_divider: rgba(0x38, 0x38, 0x3B, 1.0),
+            toolbar_btn_bg: rgba(0x2D, 0x2D, 0x30, 1.0),
+            toolbar_btn_active_bg: rgba(0x22, 0x3C, 0x54, 1.0),
+            toolbar_btn_hover_bg: rgba(0x36, 0x36, 0x3A, 1.0),
+            toolbar_btn_disabled_bg: rgba(0x22, 0x22, 0x24, 1.0),
+            toolbar_btn_active_border: rgba(0x4E, 0x8F, 0xD1, 1.0),
+            toolbar_text: rgba(0xDC, 0xDC, 0xE0, 1.0),
+            toolbar_muted_text: rgba(0x8E, 0x90, 0x99, 1.0),
+            toolbar_disabled_text: rgba(0x5A, 0x5C, 0x64, 1.0),
+            toolbar_error_text: rgba(0xF1, 0x7A, 0x7A, 1.0),
             corner_radius: 3.0,
         },
         EditorTheme::Light => EditorPalette {
@@ -153,9 +173,146 @@ fn palette(theme: EditorTheme) -> EditorPalette {
             voice_border_active: rgba(0x2B, 0x5A, 0x31, 1.0),// #2B5A31
             voice_icon: rgba(0x2B, 0x5A, 0x31, 1.0),         // #2B5A31
             voice_icon_hover: rgba(0x2B, 0x5A, 0x31, 1.0),   // #2B5A31
+            toolbar_bg: rgba(0xF4, 0xF1, 0xE8, 1.0),
+            toolbar_divider: rgba(0x2B, 0x45, 0x3F, 1.0),
+            toolbar_btn_bg: rgba(0xFA, 0xF8, 0xF2, 1.0),
+            toolbar_btn_active_bg: rgba(0xE2, 0xEF, 0xF1, 1.0),
+            toolbar_btn_hover_bg: rgba(0xE9, 0xF0, 0xEF, 1.0),
+            toolbar_btn_disabled_bg: rgba(0xEE, 0xEA, 0xDF, 1.0),
+            toolbar_btn_active_border: rgba(0x2C, 0x72, 0x82, 1.0),
+            toolbar_text: rgba(0x1E, 0x35, 0x30, 1.0),
+            toolbar_muted_text: rgba(0x65, 0x72, 0x6D, 1.0),
+            toolbar_disabled_text: rgba(0x9C, 0xA4, 0x9F, 1.0),
+            toolbar_error_text: rgba(0xA6, 0x42, 0x4B, 1.0),
             corner_radius: 0.0,
         },
+        EditorTheme::MisarinLight => EditorPalette {
+            bg: rgba(0xFB, 0xF9, 0xFC, 1.0),
+            gutter: rgba(0xF4, 0xEF, 0xF7, 1.0),
+            border: rgba(0xDF, 0xD5, 0xE6, 1.0),
+            gutter_text: rgba(0x88, 0x7B, 0x96, 1.0),
+            gutter_active: rgba(0x36, 0x26, 0x45, 1.0),
+            cur_line: rgba(0xF4, 0xEA, 0xF5, 1.0),
+            exec_line: rgba(0xF9, 0xE8, 0xF1, 1.0),
+            exec_accent: rgba(0xA3, 0x48, 0x78, 1.0),
+            selection: rgba(0xA3, 0x48, 0x78, 0.20),
+            find_match: rgba(0xC9, 0x7A, 0x4A, 0.24),
+            find_active: rgba(0xC9, 0x7A, 0x4A, 0.45),
+            indent_guide: rgba(0xE8, 0xDF, 0xEE, 1.0),
+            caret: rgba(0xA3, 0x48, 0x78, 1.0),
+            ime_bg: rgba(0xF3, 0xE4, 0xEE, 1.0),
+            ime_text: rgba(0x2D, 0x22, 0x38, 1.0),
+            scroll_track: rgba(0xF2, 0xEC, 0xF6, 1.0),
+            scroll_thumb: rgba(0x6C, 0x52, 0x7D, 0.24),
+            scroll_thumb_hover: rgba(0x6C, 0x52, 0x7D, 0.42),
+            find_bar_bg: rgba(0xF6, 0xF1, 0xF9, 1.0),
+            find_bar_border: rgba(0xB8, 0x9E, 0xC7, 1.0),
+            find_btn_bg: rgba(0xFB, 0xF9, 0xFC, 1.0),
+            find_btn_active_bg: rgba(0xF2, 0xE2, 0xEE, 1.0),
+            find_text: rgba(0x2D, 0x22, 0x38, 1.0),
+            voice_bg: rgba(0xE7, 0xF3, 0xEC, 1.0),
+            voice_bg_active: rgba(0xD3, 0xEB, 0xDE, 1.0),
+            voice_bg_hover: rgba(0xD3, 0xEB, 0xDE, 1.0),
+            voice_border: rgba(0x4C, 0x91, 0x6F, 1.0),
+            voice_border_active: rgba(0x2E, 0x69, 0x4C, 1.0),
+            voice_icon: rgba(0x2E, 0x69, 0x4C, 1.0),
+            voice_icon_hover: rgba(0x2E, 0x69, 0x4C, 1.0),
+            toolbar_bg: rgba(0xF6, 0xF1, 0xF9, 1.0),
+            toolbar_divider: rgba(0xCE, 0xBE, 0xDA, 1.0),
+            toolbar_btn_bg: rgba(0xFB, 0xF9, 0xFC, 1.0),
+            toolbar_btn_active_bg: rgba(0xF2, 0xE2, 0xEE, 1.0),
+            toolbar_btn_hover_bg: rgba(0xF4, 0xEA, 0xF5, 1.0),
+            toolbar_btn_disabled_bg: rgba(0xF1, 0xEB, 0xF5, 1.0),
+            toolbar_btn_active_border: rgba(0xA3, 0x48, 0x78, 1.0),
+            toolbar_text: rgba(0x2D, 0x22, 0x38, 1.0),
+            toolbar_muted_text: rgba(0x74, 0x68, 0x82, 1.0),
+            toolbar_disabled_text: rgba(0xA8, 0x9C, 0xB5, 1.0),
+            toolbar_error_text: rgba(0xB3, 0x47, 0x36, 1.0),
+            corner_radius: 4.0,
+        },
+        EditorTheme::MisarinDark => EditorPalette {
+            bg: rgba(0x1B, 0x18, 0x22, 1.0),
+            gutter: rgba(0x16, 0x13, 0x1C, 1.0),
+            border: rgba(0x34, 0x2D, 0x42, 1.0),
+            gutter_text: rgba(0x77, 0x6C, 0x8A, 1.0),
+            gutter_active: rgba(0xE8, 0xDF, 0xF2, 1.0),
+            cur_line: rgba(0xE6, 0x8A, 0xB8, 0.07),
+            exec_line: rgba(0xE6, 0x8A, 0xB8, 0.15),
+            exec_accent: rgba(0xE6, 0x8A, 0xB8, 0.92),
+            selection: rgba(0x9E, 0x4F, 0x7D, 0.42),
+            find_match: rgba(0xC9, 0x8C, 0x4A, 0.28),
+            find_active: rgba(0xDE, 0x94, 0x48, 0.50),
+            indent_guide: rgba(0xEE, 0xE6, 0xF5, 0.07),
+            caret: rgba(0xF0, 0x8C, 0xBE, 1.0),
+            ime_bg: rgba(0x78, 0x44, 0x6D, 0.48),
+            ime_text: rgba(0xFF, 0xFF, 0xFF, 1.0),
+            scroll_track: rgba(0x15, 0x12, 0x1B, 0.94),
+            scroll_thumb: rgba(0xD8, 0xC8, 0xE8, 0.24),
+            scroll_thumb_hover: rgba(0xD8, 0xC8, 0xE8, 0.44),
+            find_bar_bg: rgba(0x22, 0x1E, 0x2B, 0.97),
+            find_bar_border: rgba(0xB7, 0x8C, 0xE8, 0.65),
+            find_btn_bg: rgba(0x2C, 0x26, 0x38, 1.0),
+            find_btn_active_bg: rgba(0x41, 0x30, 0x4C, 1.0),
+            find_text: rgba(0xEE, 0xE6, 0xF5, 1.0),
+            voice_bg: rgba(0x1D, 0x38, 0x32, 0.84),
+            voice_bg_active: rgba(0x24, 0x4E, 0x43, 0.92),
+            voice_bg_hover: rgba(0x2B, 0x60, 0x52, 0.96),
+            voice_border: rgba(0x52, 0xAD, 0x8C, 0.66),
+            voice_border_active: rgba(0x74, 0xD9, 0xB3, 0.95),
+            voice_icon: rgba(0x88, 0xE6, 0xC3, 0.98),
+            voice_icon_hover: [1.0, 1.0, 1.0, 1.0],
+            toolbar_bg: rgba(0x22, 0x1E, 0x2B, 1.0),
+            toolbar_divider: rgba(0x3B, 0x33, 0x4B, 1.0),
+            toolbar_btn_bg: rgba(0x2B, 0x25, 0x36, 1.0),
+            toolbar_btn_active_bg: rgba(0x44, 0x2D, 0x46, 1.0),
+            toolbar_btn_hover_bg: rgba(0x35, 0x2E, 0x44, 1.0),
+            toolbar_btn_disabled_bg: rgba(0x1F, 0x1B, 0x27, 1.0),
+            toolbar_btn_active_border: rgba(0xE6, 0x8A, 0xB8, 1.0),
+            toolbar_text: rgba(0xEE, 0xE6, 0xF5, 1.0),
+            toolbar_muted_text: rgba(0x9A, 0x8E, 0xAE, 1.0),
+            toolbar_disabled_text: rgba(0x63, 0x58, 0x76, 1.0),
+            toolbar_error_text: rgba(0xF5, 0x82, 0x8E, 1.0),
+            corner_radius: 4.0,
+        },
     }
+}
+
+/// SKS 舞台调试器智能演出编辑指令（遵循「替换当前对话前同类语法，否则在当前对话前插入」规则）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SksStudioEdit {
+    /// 切换当前对话行说话人；`None` 表示切换为旁白（剥离引号前角色前缀）。
+    SwitchSpeaker { char_id: Option<String> },
+    /// 切换角色姿势与差分（说话人匹配则原地改写当前对话行，否则向上替换同演出块内 `show` 或前置插入 `show`）。
+    SwitchExpression {
+        char_id: String,
+        aliases: Vec<String>,
+        pose: Option<String>,
+        expr_layer1: Option<String>,
+        expr_layer2: Option<String>,
+        clear_layer2: bool,
+        default_pos: Option<String>,
+    },
+    /// 切换背景（向上替换同演出块内 `scene`/`movie` 并保留尾部参数，否则在当前对话前插入 `scene`）。
+    SwitchBackground { bg_name: String },
+    /// 切换背景音乐（`None` 表示 `stop music`）。
+    SwitchMusic { music_name: Option<String> },
+    /// 切换 Canvas 特效/覆盖层（`None` 表示 `hide canvas`）。
+    SwitchCanvas { canvas_id: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditCoalesceKind {
+    InsertChar,
+    Backspace,
+    DeleteForward,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LastCoalesceEdit {
+    kind: EditCoalesceKind,
+    cursor_after: usize,
+    lang_view: ScriptLangView,
+    at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +377,9 @@ pub struct RpyCodeEditor {
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     current_rev: u64,
+    next_rev: u64,
     saved_rev: u64,
+    last_coalesce: Option<LastCoalesceEdit>,
 
     pub focused: bool,
     pub ime_preedit: String,
@@ -242,6 +401,7 @@ pub struct RpyCodeEditor {
     last_rect: [f32; 4],
     caret_clock: f32,
     theme: EditorTheme,
+    custom_palette: Option<EditorPalette>,
 
     // 富文本预览与 SKS 单语言投影
     rich_preview: bool,
@@ -249,6 +409,8 @@ pub struct RpyCodeEditor {
     default_script_language: &'static str,
     lang_dropdown_open: bool,
     toolbar_notice: Option<String>,
+    undo_btn_rect: [f32; 4],
+    redo_btn_rect: [f32; 4],
     rich_toggle_rect: [f32; 4],
     lang_dropdown_btn_rect: [f32; 4],
     lang_dropdown_menu_rect: [f32; 4],
@@ -282,7 +444,9 @@ impl RpyCodeEditor {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             current_rev: 0,
+            next_rev: 1,
             saved_rev: 0,
+            last_coalesce: None,
             focused: false,
             ime_preedit: String::new(),
             scroll_y: 0.0,
@@ -303,11 +467,14 @@ impl RpyCodeEditor {
             last_rect: [0.0; 4],
             caret_clock: 0.0,
             theme: EditorTheme::Dark,
+            custom_palette: None,
             rich_preview: false,
             lang_view: ScriptLangView::All,
             default_script_language: DEFAULT_SCRIPT_LANGUAGE,
             lang_dropdown_open: false,
             toolbar_notice: None,
+            undo_btn_rect: [0.0; 4],
+            redo_btn_rect: [0.0; 4],
             rich_toggle_rect: [0.0; 4],
             lang_dropdown_btn_rect: [0.0; 4],
             lang_dropdown_menu_rect: [0.0; 4],
@@ -344,7 +511,9 @@ impl RpyCodeEditor {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.current_rev = 0;
+        self.next_rev = 1;
         self.saved_rev = 0;
+        self.last_coalesce = None;
         self.scroll_y = 0.0;
         self.scroll_x = 0.0;
         self.content_max_width = 0.0;
@@ -382,6 +551,7 @@ impl RpyCodeEditor {
         self.default_script_language = norm;
         if self.is_sks_file() && matches!(self.lang_view, ScriptLangView::Lang(_)) {
             let (cur_line, cur_col) = self.view_char_to_line_col(self.cursor);
+            self.last_coalesce = None;
             self.rebuild_projected_cache();
             self.cursor = self.view_line_col_to_char(cur_line, cur_col);
             self.anchor = None;
@@ -418,6 +588,7 @@ impl RpyCodeEditor {
         self.lang_view = target_view;
         self.lang_dropdown_open = false;
         self.toolbar_notice = None;
+        self.last_coalesce = None;
         self.rebuild_projected_cache();
 
         let new_col = self.reproject_col_on_line(cur_line, old_proj.as_ref(), old_col);
@@ -482,6 +653,49 @@ impl RpyCodeEditor {
         self.theme
     }
 
+    pub fn set_custom_palette(&mut self, custom: Option<EditorPalette>) {
+        self.custom_palette = custom;
+    }
+
+    pub fn custom_palette(&self) -> Option<EditorPalette> {
+        self.custom_palette
+    }
+
+    pub fn active_palette(&self) -> EditorPalette {
+        self.custom_palette.unwrap_or_else(|| palette(self.theme))
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// 检查当前内存文本是否与 `text` 完全一致（自动兼容 CRLF），供外部文件监听去重以避免误清 Undo 栈与滚动位置。
+    pub fn content_equals(&self, text: &str) -> bool {
+        let normalized;
+        let target = if text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            normalized.as_str()
+        } else {
+            text
+        };
+        if self.rope.len_bytes() != target.len() {
+            return false;
+        }
+        let mut offset = 0usize;
+        for chunk in self.rope.chunks() {
+            let end = offset + chunk.len();
+            if target.get(offset..end) != Some(chunk) {
+                return false;
+            }
+            offset = end;
+        }
+        offset == target.len()
+    }
+
     pub fn scroll_x(&self) -> f32 {
         self.scroll_x
     }
@@ -497,6 +711,12 @@ impl RpyCodeEditor {
                 .iter()
                 .any(|(r, _)| point_in_rect(px, py, *r))
         {
+            return true;
+        }
+        if self.can_undo() && point_in_rect(px, py, self.undo_btn_rect) {
+            return true;
+        }
+        if self.can_redo() && point_in_rect(px, py, self.redo_btn_rect) {
             return true;
         }
         if point_in_rect(px, py, self.rich_toggle_rect) {
@@ -560,21 +780,24 @@ impl RpyCodeEditor {
         self.cursor = self.view_line_start_char(line_idx);
         self.anchor = None;
         self.preferred_col = None;
+        self.last_coalesce = None;
         self.need_ensure_cursor_x = true;
         self.ensure_line_visible(line_idx);
     }
 
-    /// 供右侧「舞台调试器」一键把 `.rpy` / `.sks` 指令插入当前光标所在行。
-    /// - `.sks` 文件：采用 0 缩进（若当前行已有缩进则仅继承当前行缩进，不套用 `.rpy` 冒号 `+4` 与默认 `4` 空格规则）。
-    /// - `.rpy` 文件：自动匹配当前上下文缩进（4 空格）。
+    /// 供右侧「舞台调试器」一键把 `.rpy` / `.sks` 指令插入当前行之前（若当前行为空行则直接写入当前行）。
+    /// - 当前行非空时：插入到 `line_start` 之前，并将光标保持锚定在原当前行（即新插入行的下一行），连续插入多条演出指令时始终锚定在同一句当前对话之前。
+    /// - `.sks` 文件：采用 0 缩进（若当前行已有缩进则继承当前行缩进）。
+    /// - `.rpy` 文件：空行默认 4 空格，非空行继承当前行缩进。
+    /// - 返回 1-based 的新插入行行号。
     pub fn insert_script_snippet(&mut self, snippet: &str) -> usize {
-        let clean = snippet.trim();
+        let clean = snippet.trim().replace("\r\n", "\n").replace('\r', "\n");
         if clean.is_empty() {
             return self.cursor_line_col().0;
         }
         self.push_undo_checkpoint();
 
-        let (cur_line_idx, _) = self.view_char_to_line_col(self.cursor);
+        let (cur_line_idx, cur_col) = self.view_char_to_line_col(self.cursor);
         let cur_line_str = self.line_text_no_newline(cur_line_idx);
 
         let cur_indent = leading_spaces(&cur_line_str);
@@ -584,8 +807,6 @@ impl RpyCodeEditor {
             } else {
                 cur_indent
             }
-        } else if cur_line_str.trim_end().ends_with(':') {
-            cur_indent + 4
         } else if cur_line_str.trim().is_empty() {
             cur_indent.max(4)
         } else {
@@ -593,7 +814,7 @@ impl RpyCodeEditor {
         };
         let indent_str = " ".repeat(indent);
 
-        let (insert_line_idx, target_raw_col) = if cur_line_str.trim().is_empty() {
+        let (insert_line_idx, cursor_line_idx, target_col) = if cur_line_str.trim().is_empty() {
             // 当前行本为空行，直接写入该行
             let line_start = self.rope.line_to_char(cur_line_idx);
             let line_end = line_start + cur_line_str.chars().count();
@@ -601,32 +822,420 @@ impl RpyCodeEditor {
                 self.rope.remove(line_start..line_end);
             }
             let formatted = format!("{indent_str}{clean}");
-            let fc = formatted.chars().count();
+            let (end_line_offset, end_col) = cursor_after_replacement(0, 0, &formatted);
             self.rope.insert(line_start, &formatted);
-            (cur_line_idx, fc)
+            (cur_line_idx, cur_line_idx + end_line_offset, end_col)
         } else {
-            // 在当前行末尾换行插入新行
+            // 当前行非空：插入到当前行之前（line_start 处），光标保持锚定在原当前对话行
             let line_start = self.rope.line_to_char(cur_line_idx);
-            let line_end = line_start + cur_line_str.chars().count();
-            let formatted = format!("\n{indent_str}{clean}");
-            let fc = formatted.chars().count().saturating_sub(1);
-            self.rope.insert(line_end, &formatted);
-            (cur_line_idx + 1, fc)
+            let formatted_lines: Vec<String> = clean
+                .split('\n')
+                .map(|l| format!("{indent_str}{l}"))
+                .collect();
+            let inserted_line_count = formatted_lines.len();
+            let formatted = format!("{}\n", formatted_lines.join("\n"));
+            self.rope.insert(line_start, &formatted);
+            (cur_line_idx, cur_line_idx + inserted_line_count, cur_col)
         };
 
         self.anchor = None;
+        self.preferred_col = None;
         self.toolbar_notice = None;
         self.bump_rev();
         self.rebuild_projected_cache();
-        self.cursor = self.view_line_col_to_char(insert_line_idx, target_raw_col);
+        self.cursor = self.view_line_col_to_char(cursor_line_idx, target_col);
         self.recompute_find_matches();
-        self.ensure_line_visible(insert_line_idx);
+        self.measured_max_width_rev = u64::MAX;
+        self.need_ensure_cursor_x = true;
+        self.need_ensure_cursor_y = true;
+        self.ensure_line_visible(cursor_line_idx);
         insert_line_idx + 1
     }
 
     /// `insert_script_snippet` 的 `.rpy` 兼容命名。
     pub fn insert_rpy_snippet(&mut self, snippet: &str) -> usize {
         self.insert_script_snippet(snippet)
+    }
+
+    /// SKS 智能演出编辑（遵循「替换当前对话前同类语法，否则在当前对话前插入」规则）：
+    /// - 编辑前自动压入单步完整 Undo 快照，支持按一次「撤销」完整恢复；
+    /// - 完成后保持光标仍锚定在原当前对话行，连续切换背景/音乐/Canvas/差分不会偏移；
+    /// - 完整兼容单语言投影视图（`ScriptLangView::Lang(...)`）与全部源码视图（`ScriptLangView::All`）。
+    pub fn apply_sks_studio_edit(&mut self, edit: SksStudioEdit) -> bool {
+        let total_lines = self.rope.len_lines().max(1);
+        let (cur_line_idx, orig_col) = self.view_char_to_line_col(self.cursor);
+        let raw_lines: Vec<String> = (0..total_lines)
+            .map(|i| self.line_text_no_newline(i))
+            .collect();
+
+        enum PlannedEdit {
+            ReplaceLine {
+                line_idx: usize,
+                new_text: String,
+                anchor_after: usize,
+            },
+            InsertBeforeLine {
+                line_idx: usize,
+                new_line: String,
+                anchor_after: usize,
+            },
+            InsertAfterLine {
+                line_idx: usize,
+                new_line: String,
+                anchor_after: usize,
+            },
+        }
+
+        let plan: Option<PlannedEdit> = match edit {
+            SksStudioEdit::SwitchSpeaker { char_id } => {
+                let Some(anchor) = find_dialogue_anchor_nearest(&raw_lines, cur_line_idx) else {
+                    return false;
+                };
+                let line = &raw_lines[anchor];
+                let Some(new_text) = rewrite_sks_dialogue_speaker(line, char_id.as_deref()) else {
+                    return false;
+                };
+                if new_text == *line {
+                    return false;
+                }
+                Some(PlannedEdit::ReplaceLine {
+                    line_idx: anchor,
+                    new_text,
+                    anchor_after: anchor,
+                })
+            }
+            SksStudioEdit::SwitchExpression {
+                char_id,
+                aliases,
+                pose,
+                expr_layer1,
+                expr_layer2,
+                clear_layer2,
+                default_pos,
+            } => {
+                let char_id_clean = char_id.trim();
+                if char_id_clean.is_empty() {
+                    return false;
+                }
+                let (anchor, is_dialogue_anchor) =
+                    find_stage_edit_anchor(&raw_lines, cur_line_idx);
+
+                // 情况 1：当前锚定行是对话行，且说话人匹配 char_id 或 aliases -> 原地改写当前对话行
+                if is_dialogue_anchor {
+                    if let Some(speaker) = sks_dialogue_speaker(&raw_lines[anchor]) {
+                        if matches_char_id_or_alias(speaker, char_id_clean, &aliases) {
+                            let Some(new_text) = rewrite_sks_dialogue_expression(
+                                &raw_lines[anchor],
+                                pose.as_deref(),
+                                expr_layer1.as_deref(),
+                                expr_layer2.as_deref(),
+                                clear_layer2,
+                            ) else {
+                                return false;
+                            };
+                            if new_text == raw_lines[anchor] {
+                                return false;
+                            }
+                            return self.commit_sks_studio_replace_line(
+                                anchor,
+                                &new_text,
+                                anchor,
+                                orig_col,
+                            );
+                        }
+                    }
+                }
+
+                // 情况 2：向上扫描同演出命令块内的 `show <char> ...`（遇到对话行或 label/scene/movie/jump/call/menu/endmenu/return 停止）
+                let scan_start = if is_dialogue_anchor {
+                    anchor.checked_sub(1)
+                } else {
+                    Some(anchor)
+                };
+                if let Some(found_idx) = scan_start.and_then(|start| {
+                    scan_upward_in_command_block(&raw_lines, start, true, |line| {
+                        sks_show_target_char(line)
+                            .is_some_and(|c| matches_char_id_or_alias(c, char_id_clean, &aliases))
+                    })
+                }) {
+                    let Some(new_text) = rewrite_sks_show_expression(
+                        &raw_lines[found_idx],
+                        pose.as_deref(),
+                        expr_layer1.as_deref(),
+                        expr_layer2.as_deref(),
+                        clear_layer2,
+                    ) else {
+                        return false;
+                    };
+                    if new_text == raw_lines[found_idx] {
+                        return false;
+                    }
+                    Some(PlannedEdit::ReplaceLine {
+                        line_idx: found_idx,
+                        new_text,
+                        anchor_after: anchor,
+                    })
+                } else {
+                    let indent = leading_whitespace_str(&raw_lines[anchor]);
+                    let new_show = build_sks_new_show_line(
+                        indent,
+                        char_id_clean,
+                        pose.as_deref(),
+                        expr_layer1.as_deref(),
+                        expr_layer2.as_deref(),
+                        clear_layer2,
+                        default_pos.as_deref(),
+                    );
+                    if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
+                        Some(PlannedEdit::ReplaceLine {
+                            line_idx: anchor,
+                            new_text: new_show,
+                            anchor_after: anchor,
+                        })
+                    } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
+                        Some(PlannedEdit::InsertAfterLine {
+                            line_idx: anchor,
+                            new_line: new_show,
+                            anchor_after: anchor + 1,
+                        })
+                    } else {
+                        Some(PlannedEdit::InsertBeforeLine {
+                            line_idx: anchor,
+                            new_line: new_show,
+                            anchor_after: anchor + 1,
+                        })
+                    }
+                }
+            }
+            SksStudioEdit::SwitchBackground { bg_name } => {
+                let bg = bg_name.trim();
+                if bg.is_empty() {
+                    return false;
+                }
+                let (anchor, is_dialogue_anchor) =
+                    find_stage_edit_anchor(&raw_lines, cur_line_idx);
+                let scan_start = if is_dialogue_anchor {
+                    anchor.checked_sub(1)
+                } else {
+                    Some(anchor)
+                };
+                if let Some(found_idx) = scan_start.and_then(|start| {
+                    scan_upward_in_command_block(&raw_lines, start, false, is_sks_scene_or_movie_line)
+                }) {
+                    let new_text = rewrite_sks_scene_or_movie_line(&raw_lines[found_idx], bg);
+                    if new_text == raw_lines[found_idx] {
+                        return false;
+                    }
+                    Some(PlannedEdit::ReplaceLine {
+                        line_idx: found_idx,
+                        new_text,
+                        anchor_after: anchor,
+                    })
+                } else {
+                    let indent = leading_whitespace_str(&raw_lines[anchor]);
+                    let cmd = if is_video_asset_name(bg) {
+                        "movie"
+                    } else {
+                        "scene"
+                    };
+                    let new_line = format!("{indent}{cmd} {bg}");
+                    if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
+                        Some(PlannedEdit::ReplaceLine {
+                            line_idx: anchor,
+                            new_text: new_line,
+                            anchor_after: anchor,
+                        })
+                    } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
+                        Some(PlannedEdit::InsertAfterLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    } else {
+                        Some(PlannedEdit::InsertBeforeLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    }
+                }
+            }
+            SksStudioEdit::SwitchMusic { music_name } => {
+                let stmt = match music_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(name) => format!("play music {name}"),
+                    None => "stop music".to_string(),
+                };
+                let (anchor, is_dialogue_anchor) =
+                    find_stage_edit_anchor(&raw_lines, cur_line_idx);
+                let scan_start = if is_dialogue_anchor {
+                    anchor.checked_sub(1)
+                } else {
+                    Some(anchor)
+                };
+                if let Some(found_idx) = scan_start.and_then(|start| {
+                    scan_upward_in_command_block(&raw_lines, start, false, is_sks_music_line)
+                }) {
+                    let new_text = replace_sks_command_preserving_indent_and_comment(
+                        &raw_lines[found_idx],
+                        &stmt,
+                    );
+                    if new_text == raw_lines[found_idx] {
+                        return false;
+                    }
+                    Some(PlannedEdit::ReplaceLine {
+                        line_idx: found_idx,
+                        new_text,
+                        anchor_after: anchor,
+                    })
+                } else {
+                    let indent = leading_whitespace_str(&raw_lines[anchor]);
+                    let new_line = format!("{indent}{stmt}");
+                    if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
+                        Some(PlannedEdit::ReplaceLine {
+                            line_idx: anchor,
+                            new_text: new_line,
+                            anchor_after: anchor,
+                        })
+                    } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
+                        Some(PlannedEdit::InsertAfterLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    } else {
+                        Some(PlannedEdit::InsertBeforeLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    }
+                }
+            }
+            SksStudioEdit::SwitchCanvas { canvas_id } => {
+                let stmt = match canvas_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(id) => format!("canvas {id}"),
+                    None => "hide canvas".to_string(),
+                };
+                let (anchor, is_dialogue_anchor) =
+                    find_stage_edit_anchor(&raw_lines, cur_line_idx);
+                let scan_start = if is_dialogue_anchor {
+                    anchor.checked_sub(1)
+                } else {
+                    Some(anchor)
+                };
+                if let Some(found_idx) = scan_start.and_then(|start| {
+                    scan_upward_in_command_block(&raw_lines, start, false, is_sks_canvas_line)
+                }) {
+                    let new_text = replace_sks_command_preserving_indent_and_comment(
+                        &raw_lines[found_idx],
+                        &stmt,
+                    );
+                    if new_text == raw_lines[found_idx] {
+                        return false;
+                    }
+                    Some(PlannedEdit::ReplaceLine {
+                        line_idx: found_idx,
+                        new_text,
+                        anchor_after: anchor,
+                    })
+                } else {
+                    let indent = leading_whitespace_str(&raw_lines[anchor]);
+                    let new_line = format!("{indent}{stmt}");
+                    if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
+                        Some(PlannedEdit::ReplaceLine {
+                            line_idx: anchor,
+                            new_text: new_line,
+                            anchor_after: anchor,
+                        })
+                    } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
+                        Some(PlannedEdit::InsertAfterLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    } else {
+                        Some(PlannedEdit::InsertBeforeLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    }
+                }
+            }
+        };
+
+        match plan {
+            Some(PlannedEdit::ReplaceLine {
+                line_idx,
+                new_text,
+                anchor_after,
+            }) => self.commit_sks_studio_replace_line(
+                line_idx,
+                &new_text,
+                anchor_after,
+                orig_col,
+            ),
+            Some(PlannedEdit::InsertBeforeLine {
+                line_idx,
+                new_line,
+                anchor_after,
+            }) => {
+                self.push_undo_checkpoint();
+                let line_start = self.rope.line_to_char(line_idx);
+                let formatted = format!("{new_line}\n");
+                self.rope.insert(line_start, &formatted);
+                self.finish_sks_studio_edit(anchor_after, orig_col);
+                true
+            }
+            Some(PlannedEdit::InsertAfterLine {
+                line_idx,
+                new_line,
+                anchor_after,
+            }) => {
+                self.push_undo_checkpoint();
+                let line_start = self.rope.line_to_char(line_idx);
+                let old_len = self.line_text_no_newline(line_idx).chars().count();
+                let formatted = format!("\n{new_line}");
+                self.rope.insert(line_start + old_len, &formatted);
+                self.finish_sks_studio_edit(anchor_after, 0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn commit_sks_studio_replace_line(
+        &mut self,
+        line_idx: usize,
+        new_text: &str,
+        anchor_after: usize,
+        orig_col: usize,
+    ) -> bool {
+        self.push_undo_checkpoint();
+        let line_start = self.rope.line_to_char(line_idx);
+        let old_len = self.line_text_no_newline(line_idx).chars().count();
+        if old_len > 0 {
+            self.rope.remove(line_start..(line_start + old_len));
+        }
+        if !new_text.is_empty() {
+            self.rope.insert(line_start, new_text);
+        }
+        self.finish_sks_studio_edit(anchor_after, orig_col);
+        true
+    }
+
+    fn finish_sks_studio_edit(&mut self, anchor_line_idx: usize, col: usize) {
+        self.anchor = None;
+        self.preferred_col = None;
+        self.toolbar_notice = None;
+        self.bump_rev();
+        self.rebuild_projected_cache();
+        self.cursor = self.view_line_col_to_char(anchor_line_idx, col);
+        self.recompute_find_matches();
+        self.measured_max_width_rev = u64::MAX;
+        self.need_ensure_cursor_x = true;
+        self.need_ensure_cursor_y = true;
+        self.ensure_line_visible(anchor_line_idx);
     }
 
     pub fn selection_range(&self) -> Option<(usize, usize)> {
@@ -686,7 +1295,14 @@ impl RpyCodeEditor {
             self.insert_text_projected(&clean);
             return;
         }
-        self.push_undo_checkpoint();
+        let can_coalesce = self.selection_range().is_none()
+            && clean.chars().count() == 1
+            && !clean.contains('\n');
+        if can_coalesce {
+            self.push_undo_checkpoint_or_coalesce(EditCoalesceKind::InsertChar);
+        } else {
+            self.push_undo_checkpoint();
+        }
         self.delete_selection_internal();
         let pos = self.cursor.min(self.rope.len_chars());
         self.rope.insert(pos, &clean);
@@ -695,6 +1311,9 @@ impl RpyCodeEditor {
         self.preferred_col = None;
         self.caret_clock = 0.0;
         self.toolbar_notice = None;
+        if can_coalesce {
+            self.record_coalesce(EditCoalesceKind::InsertChar);
+        }
         self.bump_rev();
         self.recompute_find_matches();
         self.need_ensure_cursor_x = true;
@@ -748,13 +1367,21 @@ impl RpyCodeEditor {
         if self.cursor == 0 {
             return;
         }
-        self.push_undo_checkpoint();
         let pos = self.cursor.min(self.rope.len_chars());
+        let deleted_is_newline = self.rope.char(pos - 1) == '\n';
+        if deleted_is_newline {
+            self.push_undo_checkpoint();
+        } else {
+            self.push_undo_checkpoint_or_coalesce(EditCoalesceKind::Backspace);
+        }
         self.rope.remove((pos - 1)..pos);
         self.cursor = pos - 1;
         self.preferred_col = None;
         self.caret_clock = 0.0;
         self.toolbar_notice = None;
+        if !deleted_is_newline {
+            self.record_coalesce(EditCoalesceKind::Backspace);
+        }
         self.bump_rev();
         self.recompute_find_matches();
         self.need_ensure_cursor_x = true;
@@ -778,11 +1405,19 @@ impl RpyCodeEditor {
         if self.cursor >= len {
             return;
         }
-        self.push_undo_checkpoint();
+        let deleted_is_newline = self.rope.char(self.cursor) == '\n';
+        if deleted_is_newline {
+            self.push_undo_checkpoint();
+        } else {
+            self.push_undo_checkpoint_or_coalesce(EditCoalesceKind::DeleteForward);
+        }
         self.rope.remove(self.cursor..(self.cursor + 1));
         self.preferred_col = None;
         self.caret_clock = 0.0;
         self.toolbar_notice = None;
+        if !deleted_is_newline {
+            self.record_coalesce(EditCoalesceKind::DeleteForward);
+        }
         self.bump_rev();
         self.recompute_find_matches();
         self.need_ensure_cursor_x = true;
@@ -883,6 +1518,9 @@ impl RpyCodeEditor {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        self.last_coalesce = None;
+        self.ime_preedit.clear();
+        self.lang_dropdown_open = false;
         let (cur_line, cur_col) = self.view_char_to_line_col(self.cursor);
         self.redo_stack.push(UndoEntry {
             rope: self.rope.clone(),
@@ -908,7 +1546,10 @@ impl RpyCodeEditor {
         self.preferred_col = None;
         self.recompute_find_matches();
         self.measured_max_width_rev = u64::MAX;
+        let (target_line, _) = self.view_char_to_line_col(self.cursor);
+        self.ensure_line_visible(target_line);
         self.need_ensure_cursor_x = true;
+        self.need_ensure_cursor_y = true;
         true
     }
 
@@ -916,7 +1557,13 @@ impl RpyCodeEditor {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
+        self.last_coalesce = None;
+        self.ime_preedit.clear();
+        self.lang_dropdown_open = false;
         let (cur_line, cur_col) = self.view_char_to_line_col(self.cursor);
+        if self.undo_stack.len() >= UNDO_HISTORY_LIMIT {
+            self.undo_stack.remove(0);
+        }
         self.undo_stack.push(UndoEntry {
             rope: self.rope.clone(),
             cursor: self.cursor,
@@ -941,7 +1588,10 @@ impl RpyCodeEditor {
         self.preferred_col = None;
         self.recompute_find_matches();
         self.measured_max_width_rev = u64::MAX;
+        let (target_line, _) = self.view_char_to_line_col(self.cursor);
+        self.ensure_line_visible(target_line);
         self.need_ensure_cursor_x = true;
+        self.need_ensure_cursor_y = true;
         true
     }
 
@@ -1096,6 +1746,18 @@ impl RpyCodeEditor {
         }
 
         // 0.5 顶部 28px 工具栏命中检测
+        if point_in_rect(x, y, self.undo_btn_rect) {
+            self.focused = true;
+            self.find_focused = false;
+            self.undo();
+            return (true, events);
+        }
+        if point_in_rect(x, y, self.redo_btn_rect) {
+            self.focused = true;
+            self.find_focused = false;
+            self.redo();
+            return (true, events);
+        }
         if point_in_rect(x, y, self.rich_toggle_rect) {
             self.set_rich_preview(!self.rich_preview);
             self.focused = true;
@@ -1197,6 +1859,7 @@ impl RpyCodeEditor {
             self.preferred_col = None;
             self.dragging = true;
         }
+        self.last_coalesce = None;
 
         (true, events)
     }
@@ -1270,6 +1933,16 @@ impl RpyCodeEditor {
                 }
                 AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("f") => {
                     self.find_focused = true;
+                }
+                AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("z") => {
+                    if modifiers.shift {
+                        self.redo();
+                    } else {
+                        self.undo();
+                    }
+                }
+                AppKey::Char(ref c) if cmd && c.eq_ignore_ascii_case("y") => {
+                    self.redo();
                 }
                 _ => {}
             }
@@ -1382,6 +2055,8 @@ impl RpyCodeEditor {
         self.find_hits.clear();
         self.voice_hits.clear();
         self.lang_option_hits.clear();
+        self.undo_btn_rect = [0.0; 4];
+        self.redo_btn_rect = [0.0; 4];
         self.rich_toggle_rect = [0.0; 4];
         self.lang_dropdown_btn_rect = [0.0; 4];
         self.lang_dropdown_menu_rect = [0.0; 4];
@@ -1442,7 +2117,7 @@ impl RpyCodeEditor {
         };
 
         // 背景与行号槽底板
-        let pal = palette(self.theme);
+        let pal = self.active_palette();
         push_quad(&mut cmds, rect, pal.bg, pal.border, 1.0, 0.0);
         push_quad(
             &mut cmds,
@@ -1917,38 +2592,110 @@ impl RpyCodeEditor {
             }
         }
 
-        // 5. 顶部 28px 暖纸建筑风工具栏（#F4F1E8 底色、底部 1px #2B453F 分割线、0px 直角）
+        // 5. 顶部 28px 主题化工具栏（接入 EditorPalette，覆盖全部主题且无浅色条残留）
         if toolbar_h >= 12.0 {
             let tb_rect = [rx, ry, rw, toolbar_h];
+            let btn_radius = pal.corner_radius.min(3.0);
             cmds.push(UiDrawCommand::PushClip(tb_rect));
-            push_quad(&mut cmds, tb_rect, TOOLBAR_BG, [0.0; 4], 0.0, 0.0);
+            push_quad(&mut cmds, tb_rect, pal.toolbar_bg, [0.0; 4], 0.0, 0.0);
             push_quad(
                 &mut cmds,
                 [rx, ry + toolbar_h - 1.0, rw, 1.0],
-                TOOLBAR_DIVIDER,
+                pal.toolbar_divider,
                 [0.0; 4],
                 0.0,
                 0.0,
             );
 
-            // 左侧：富文本开关按钮
             let btn_h = (toolbar_h - 8.0).max(12.0);
             let btn_y = ry + (toolbar_h - btn_h) * 0.5;
-            let rich_r = [rx + 8.0, btn_y, 84.0, btn_h];
+            let mut next_x = rx + 8.0;
+
+            // 左侧：撤销 / 重做按钮（带可用/禁用视觉态与命中区）
+            let can_undo = self.can_undo();
+            let undo_r = [next_x, btn_y, 42.0, btn_h];
+            let undo_hovered = can_undo && point_in_rect(self.pointer[0], self.pointer[1], undo_r);
+            let (undo_bg, undo_border, undo_text) = if !can_undo {
+                (
+                    pal.toolbar_btn_disabled_bg,
+                    pal.border,
+                    pal.toolbar_disabled_text,
+                )
+            } else if undo_hovered {
+                (
+                    pal.toolbar_btn_hover_bg,
+                    pal.toolbar_btn_active_border,
+                    pal.toolbar_text,
+                )
+            } else {
+                (pal.toolbar_btn_bg, pal.toolbar_divider, pal.toolbar_text)
+            };
+            push_quad(&mut cmds, undo_r, undo_bg, undo_border, 1.0, btn_radius);
+            push_text(
+                &mut cmds,
+                text,
+                "撤销",
+                undo_r,
+                FONT_UI,
+                11.0,
+                500,
+                "center",
+                undo_text,
+                pixel_scale,
+            );
+            self.undo_btn_rect = undo_r;
+            next_x = undo_r[0] + undo_r[2] + 4.0;
+
+            let can_redo = self.can_redo();
+            let redo_r = [next_x, btn_y, 42.0, btn_h];
+            let redo_hovered = can_redo && point_in_rect(self.pointer[0], self.pointer[1], redo_r);
+            let (redo_bg, redo_border, redo_text) = if !can_redo {
+                (
+                    pal.toolbar_btn_disabled_bg,
+                    pal.border,
+                    pal.toolbar_disabled_text,
+                )
+            } else if redo_hovered {
+                (
+                    pal.toolbar_btn_hover_bg,
+                    pal.toolbar_btn_active_border,
+                    pal.toolbar_text,
+                )
+            } else {
+                (pal.toolbar_btn_bg, pal.toolbar_divider, pal.toolbar_text)
+            };
+            push_quad(&mut cmds, redo_r, redo_bg, redo_border, 1.0, btn_radius);
+            push_text(
+                &mut cmds,
+                text,
+                "重做",
+                redo_r,
+                FONT_UI,
+                11.0,
+                500,
+                "center",
+                redo_text,
+                pixel_scale,
+            );
+            self.redo_btn_rect = redo_r;
+            next_x = redo_r[0] + redo_r[2] + 8.0;
+
+            // 紧邻：富文本开关按钮
+            let rich_r = [next_x, btn_y, 84.0, btn_h];
             let rich_hovered = point_in_rect(self.pointer[0], self.pointer[1], rich_r);
             let rich_bg = if self.rich_preview {
-                TOOLBAR_BTN_ACTIVE_BG
+                pal.toolbar_btn_active_bg
             } else if rich_hovered {
-                TOOLBAR_BTN_HOVER_BG
+                pal.toolbar_btn_hover_bg
             } else {
-                TOOLBAR_BTN_BG
+                pal.toolbar_btn_bg
             };
             let rich_border = if self.rich_preview {
-                TOOLBAR_BTN_ACTIVE_BORDER
+                pal.toolbar_btn_active_border
             } else {
-                TOOLBAR_DIVIDER
+                pal.toolbar_divider
             };
-            push_quad(&mut cmds, rich_r, rich_bg, rich_border, 1.0, 0.0);
+            push_quad(&mut cmds, rich_r, rich_bg, rich_border, 1.0, btn_radius);
             let rich_label = if self.rich_preview {
                 "富文本: 开"
             } else {
@@ -1963,29 +2710,29 @@ impl RpyCodeEditor {
                 11.0,
                 if self.rich_preview { 600 } else { 500 },
                 "center",
-                TOOLBAR_TEXT,
+                pal.toolbar_text,
                 pixel_scale,
             );
             self.rich_toggle_rect = rich_r;
 
             // 紧邻：SKS 语言下拉触发器（仅 .sks 文件显示）
-            let mut next_x = rich_r[0] + rich_r[2] + 8.0;
+            next_x = rich_r[0] + rich_r[2] + 8.0;
             if self.is_sks_file() {
                 let lang_r = [next_x, btn_y, 134.0, btn_h];
                 let lang_hovered = point_in_rect(self.pointer[0], self.pointer[1], lang_r);
                 let lang_bg = if self.lang_dropdown_open {
-                    TOOLBAR_BTN_ACTIVE_BG
+                    pal.toolbar_btn_active_bg
                 } else if lang_hovered {
-                    TOOLBAR_BTN_HOVER_BG
+                    pal.toolbar_btn_hover_bg
                 } else {
-                    TOOLBAR_BTN_BG
+                    pal.toolbar_btn_bg
                 };
                 let lang_border = if self.lang_dropdown_open {
-                    TOOLBAR_BTN_ACTIVE_BORDER
+                    pal.toolbar_btn_active_border
                 } else {
-                    TOOLBAR_DIVIDER
+                    pal.toolbar_divider
                 };
-                push_quad(&mut cmds, lang_r, lang_bg, lang_border, 1.0, 0.0);
+                push_quad(&mut cmds, lang_r, lang_bg, lang_border, 1.0, btn_radius);
                 let lang_label = match self.lang_view {
                     ScriptLangView::Lang(tag) => {
                         format!("{} ({tag}) ▾", language_display_name(tag))
@@ -2001,7 +2748,7 @@ impl RpyCodeEditor {
                     11.0,
                     500,
                     "center",
-                    TOOLBAR_TEXT,
+                    pal.toolbar_text,
                     pixel_scale,
                 );
                 self.lang_dropdown_btn_rect = lang_r;
@@ -2012,11 +2759,11 @@ impl RpyCodeEditor {
             let status_w = (rx + rw - 10.0 - next_x).max(0.0);
             if status_w > 24.0 {
                 let (status_txt, status_col) = if let Some(ref err) = self.toolbar_notice {
-                    (err.as_str(), TOOLBAR_ERROR_TEXT)
+                    (err.as_str(), pal.toolbar_error_text)
                 } else if self.rich_preview {
-                    ("实时富文本 · 光标行展开源码", TOOLBAR_MUTED_TEXT)
+                    ("实时富文本 · 光标行展开源码", pal.toolbar_muted_text)
                 } else {
-                    ("源码直出", TOOLBAR_MUTED_TEXT)
+                    ("源码直出", pal.toolbar_muted_text)
                 };
                 push_text(
                     &mut cmds,
@@ -2050,7 +2797,14 @@ impl RpyCodeEditor {
             let menu_h = options.len() as f32 * row_h;
             let menu_r = [menu_x, menu_y, menu_w, menu_h];
             self.lang_dropdown_menu_rect = menu_r;
-            push_quad(&mut cmds, menu_r, TOOLBAR_BTN_BG, TOOLBAR_DIVIDER, 1.0, 0.0);
+            push_quad(
+                &mut cmds,
+                menu_r,
+                pal.toolbar_btn_bg,
+                pal.toolbar_divider,
+                1.0,
+                pal.corner_radius.min(3.0),
+            );
 
             for (idx, (label, opt_view)) in options.into_iter().enumerate() {
                 let opt_r = [menu_x + 1.0, menu_y + idx as f32 * row_h, menu_w - 2.0, row_h];
@@ -2058,9 +2812,9 @@ impl RpyCodeEditor {
                 let hovered = point_in_rect(self.pointer[0], self.pointer[1], opt_r);
                 if selected || hovered {
                     let bg = if selected {
-                        TOOLBAR_BTN_ACTIVE_BG
+                        pal.toolbar_btn_active_bg
                     } else {
-                        TOOLBAR_BTN_HOVER_BG
+                        pal.toolbar_btn_hover_bg
                     };
                     push_quad(&mut cmds, opt_r, bg, [0.0; 4], 0.0, 0.0);
                 }
@@ -2073,7 +2827,7 @@ impl RpyCodeEditor {
                     11.0,
                     if selected { 600 } else { 400 },
                     "left",
-                    TOOLBAR_TEXT,
+                    pal.toolbar_text,
                     pixel_scale,
                 );
                 self.lang_option_hits.push((opt_r, opt_view));
@@ -2145,6 +2899,7 @@ impl RpyCodeEditor {
     }
 
     fn move_horizontal(&mut self, delta: isize, extend: bool) {
+        self.last_coalesce = None;
         if !extend {
             if let Some((s, e)) = self.selection_range() {
                 self.cursor = if delta < 0 { s } else { e };
@@ -2165,6 +2920,7 @@ impl RpyCodeEditor {
     }
 
     fn move_vertical(&mut self, line_delta: isize, extend: bool) {
+        self.last_coalesce = None;
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cursor);
@@ -2184,6 +2940,7 @@ impl RpyCodeEditor {
     }
 
     fn move_home(&mut self, extend: bool) {
+        self.last_coalesce = None;
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cursor);
@@ -2198,6 +2955,7 @@ impl RpyCodeEditor {
     }
 
     fn move_end(&mut self, extend: bool) {
+        self.last_coalesce = None;
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cursor);
@@ -2229,7 +2987,8 @@ impl RpyCodeEditor {
     }
 
     fn push_undo_checkpoint(&mut self) {
-        if self.undo_stack.len() >= 150 {
+        self.last_coalesce = None;
+        if self.undo_stack.len() >= UNDO_HISTORY_LIMIT {
             self.undo_stack.remove(0);
         }
         let (cursor_line, cursor_col) = self.view_char_to_line_col(self.cursor);
@@ -2245,8 +3004,34 @@ impl RpyCodeEditor {
         self.redo_stack.clear();
     }
 
+    fn push_undo_checkpoint_or_coalesce(&mut self, kind: EditCoalesceKind) {
+        let now = Instant::now();
+        let should_coalesce = !self.undo_stack.is_empty()
+            && self.last_coalesce.is_some_and(|last| {
+                last.kind == kind
+                    && last.cursor_after == self.cursor
+                    && last.lang_view == self.lang_view
+                    && now.duration_since(last.at).as_millis() <= UNDO_COALESCE_WINDOW_MS
+            });
+        if should_coalesce {
+            self.redo_stack.clear();
+        } else {
+            self.push_undo_checkpoint();
+        }
+    }
+
+    fn record_coalesce(&mut self, kind: EditCoalesceKind) {
+        self.last_coalesce = Some(LastCoalesceEdit {
+            kind,
+            cursor_after: self.cursor,
+            lang_view: self.lang_view,
+            at: Instant::now(),
+        });
+    }
+
     fn bump_rev(&mut self) {
-        self.current_rev = self.current_rev.wrapping_add(1);
+        self.current_rev = self.next_rev;
+        self.next_rev = self.next_rev.wrapping_add(1);
     }
 
     fn rebuild_projected_cache(&mut self) {
@@ -2500,6 +3285,7 @@ impl RpyCodeEditor {
         end_col: usize,
         replacement: &str,
         new_cursor_col_after: usize,
+        coalesce: Option<EditCoalesceKind>,
     ) -> bool {
         let Some(target_lang) = self.current_display_language() else {
             return false;
@@ -2517,12 +3303,17 @@ impl RpyCodeEditor {
         let raw_len = raw_line.chars().count();
         let line_raw_start = self.rope.line_to_char(line_idx);
         let has_nl = clean_rep.contains('\n');
+        let effective_coalesce = if has_nl { None } else { coalesce };
 
         // 0. 1:1 直编行（非可本地化行，或视图文本与原始行完全一致、无隐藏语种的纯单语言行）：直接操作 rope，零限制
         if !proj.is_localizable || raw_line == proj.view_text {
             let sc = start_col.min(raw_len);
             let ec = end_col.min(raw_len).max(sc);
-            self.push_undo_checkpoint();
+            if let Some(k) = effective_coalesce {
+                self.push_undo_checkpoint_or_coalesce(k);
+            } else {
+                self.push_undo_checkpoint();
+            }
             if ec > sc {
                 self.rope
                     .remove((line_raw_start + sc)..(line_raw_start + ec));
@@ -2539,6 +3330,9 @@ impl RpyCodeEditor {
                 (line_idx, new_cursor_col_after)
             };
             self.cursor = self.view_line_col_to_char(target_line, target_col);
+            if let Some(k) = effective_coalesce {
+                self.record_coalesce(k);
+            }
             self.anchor = None;
             self.preferred_col = None;
             self.caret_clock = 0.0;
@@ -2558,7 +3352,11 @@ impl RpyCodeEditor {
 
         // 1. 优先无损局部写回 — 前缀区编辑（引号前、不含引号、且非行内换行）
         if ec <= q_open && !clean_rep.contains('"') && (!has_nl || (sc == 0 && ec == 0)) {
-            self.push_undo_checkpoint();
+            if let Some(k) = effective_coalesce {
+                self.push_undo_checkpoint_or_coalesce(k);
+            } else {
+                self.push_undo_checkpoint();
+            }
             if ec > sc {
                 self.rope
                     .remove((line_raw_start + sc)..(line_raw_start + ec));
@@ -2575,6 +3373,9 @@ impl RpyCodeEditor {
                 (line_idx, new_cursor_col_after)
             };
             self.cursor = self.view_line_col_to_char(target_line, target_col);
+            if let Some(k) = effective_coalesce {
+                self.record_coalesce(k);
+            }
             self.anchor = None;
             self.preferred_col = None;
             self.caret_clock = 0.0;
@@ -2594,7 +3395,11 @@ impl RpyCodeEditor {
             let rel_e = ec - (q_close + 1);
             let raw_s = line_raw_start + proj.raw_suffix_start_char + rel_s;
             let raw_e = line_raw_start + proj.raw_suffix_start_char + rel_e;
-            self.push_undo_checkpoint();
+            if let Some(k) = effective_coalesce {
+                self.push_undo_checkpoint_or_coalesce(k);
+            } else {
+                self.push_undo_checkpoint();
+            }
             if raw_e > raw_s {
                 self.rope.remove(raw_s..raw_e);
             }
@@ -2610,6 +3415,9 @@ impl RpyCodeEditor {
                 (line_idx, new_cursor_col_after)
             };
             self.cursor = self.view_line_col_to_char(target_line, target_col);
+            if let Some(k) = effective_coalesce {
+                self.record_coalesce(k);
+            }
             self.anchor = None;
             self.preferred_col = None;
             self.caret_clock = 0.0;
@@ -2649,7 +3457,11 @@ impl RpyCodeEditor {
                             &new_val,
                         ) {
                             Ok(updated_raw_line) => {
-                                self.push_undo_checkpoint();
+                                if let Some(k) = effective_coalesce {
+                                    self.push_undo_checkpoint_or_coalesce(k);
+                                } else {
+                                    self.push_undo_checkpoint();
+                                }
                                 self.rope
                                     .remove(line_raw_start..(line_raw_start + raw_len));
                                 self.rope.insert(line_raw_start, &updated_raw_line);
@@ -2658,6 +3470,9 @@ impl RpyCodeEditor {
                                 self.rebuild_projected_cache();
                                 self.cursor =
                                     self.view_line_col_to_char(line_idx, new_cursor_col_after);
+                                if let Some(k) = effective_coalesce {
+                                    self.record_coalesce(k);
+                                }
                                 self.anchor = None;
                                 self.preferred_col = None;
                                 self.caret_clock = 0.0;
@@ -2677,7 +3492,7 @@ impl RpyCodeEditor {
         }
 
         // 4. 跨边界自由编辑（删改引号、行内回车拆行、插引号、多行粘贴、整行改写等）：
-        //    不再拦截，直接以当前可见文本应用编辑写回 rope，并用 undo checkpoint 保证 Cmd+Z 一键无损还原！
+        //    不再拦截，直接以当前可见文本应用编辑写回 rope，并用独立 undo checkpoint 保证 Cmd+Z 一键无损还原！
         let view_chars: Vec<char> = proj.view_text.chars().collect();
         let mut updated_view = String::new();
         for ch in &view_chars[..sc] {
@@ -2795,7 +3610,9 @@ impl RpyCodeEditor {
         let (start_line, start_col) = self.view_char_to_line_col(sel_s);
         let (end_line, end_col) = self.view_char_to_line_col(sel_e);
         if start_line == end_line {
-            return self.edit_projected_single_line(start_line, start_col, end_col, "", start_col);
+            return self.edit_projected_single_line(
+                start_line, start_col, end_col, "", start_col, None,
+            );
         }
         self.replace_multiline_projected(start_line, start_col, end_line, end_col, "")
     }
@@ -2806,7 +3623,9 @@ impl RpyCodeEditor {
             let (end_line, end_col) = self.view_char_to_line_col(sel_e);
             if start_line == end_line {
                 let new_col = start_col + clean.chars().count();
-                self.edit_projected_single_line(start_line, start_col, end_col, clean, new_col);
+                self.edit_projected_single_line(
+                    start_line, start_col, end_col, clean, new_col, None,
+                );
             } else {
                 self.replace_multiline_projected(start_line, start_col, end_line, end_col, clean);
             }
@@ -2814,7 +3633,9 @@ impl RpyCodeEditor {
         }
         let (line_idx, col) = self.view_char_to_line_col(self.cursor);
         let new_col = col + clean.chars().count();
-        self.edit_projected_single_line(line_idx, col, col, clean, new_col);
+        let coalesce = (clean.chars().count() == 1 && !clean.contains('\n'))
+            .then_some(EditCoalesceKind::InsertChar);
+        self.edit_projected_single_line(line_idx, col, col, clean, new_col, coalesce);
     }
 
     fn insert_newline_projected(&mut self) {
@@ -2833,7 +3654,9 @@ impl RpyCodeEditor {
                 format!("\n{}", " ".repeat(indent))
             };
             if start_line == end_line {
-                self.edit_projected_single_line(start_line, start_col, end_col, &ins, start_col);
+                self.edit_projected_single_line(
+                    start_line, start_col, end_col, &ins, start_col, None,
+                );
             } else {
                 self.replace_multiline_projected(start_line, start_col, end_line, end_col, &ins);
             }
@@ -2852,7 +3675,7 @@ impl RpyCodeEditor {
         } else {
             format!("\n{}", " ".repeat(indent))
         };
-        self.edit_projected_single_line(line_idx, col, col, &ins, col);
+        self.edit_projected_single_line(line_idx, col, col, &ins, col, None);
     }
 
     fn backspace_projected(&mut self) {
@@ -2864,7 +3687,14 @@ impl RpyCodeEditor {
         }
         let (line_idx, col) = self.view_char_to_line_col(self.cursor);
         if col > 0 {
-            self.edit_projected_single_line(line_idx, col - 1, col, "", col - 1);
+            self.edit_projected_single_line(
+                line_idx,
+                col - 1,
+                col,
+                "",
+                col - 1,
+                Some(EditCoalesceKind::Backspace),
+            );
             return;
         }
         if line_idx == 0 {
@@ -2883,7 +3713,14 @@ impl RpyCodeEditor {
         let (line_idx, col) = self.view_char_to_line_col(self.cursor);
         let view_len = self.view_line_char_len(line_idx);
         if col < view_len {
-            self.edit_projected_single_line(line_idx, col, col + 1, "", col);
+            self.edit_projected_single_line(
+                line_idx,
+                col,
+                col + 1,
+                "",
+                col,
+                Some(EditCoalesceKind::DeleteForward),
+            );
             return;
         }
         if line_idx + 1 >= self.rope.len_lines() {
@@ -3225,6 +4062,591 @@ fn push_text_with_opts(
     }
 }
 
+fn leading_whitespace_str(line: &str) -> &str {
+    let trimmed_start = line.len() - line.trim_start().len();
+    &line[..trimmed_start]
+}
+
+fn is_escaped_quote_at(s: &str, byte_idx: usize) -> bool {
+    let bytes = s.as_bytes();
+    let mut backslashes = 0usize;
+    let mut cur = byte_idx;
+    while cur > 0 && bytes[cur - 1] == b'\\' {
+        backslashes += 1;
+        cur -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// 分离 SKS 行的代码部分与行尾 `//` 注释（含注释前空白），忽略引号内的 `//`。
+fn split_sks_inline_comment(line: &str) -> (&str, &str) {
+    let bytes = line.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'"' && !is_escaped_quote_at(line, i) {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let code_end = line[..i].trim_end().len();
+            return (&line[..code_end], &line[code_end..]);
+        }
+        i += 1;
+    }
+    let trimmed_len = line.trim_end().len();
+    (&line[..trimmed_len], &line[trimmed_len..])
+}
+
+fn find_primary_quote_span(code: &str) -> Option<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut first_q = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' && !is_escaped_quote_at(code, idx) {
+            if let Some(start) = first_q {
+                return Some((start, idx));
+            }
+            first_q = Some(idx);
+        }
+    }
+    None
+}
+
+fn is_sks_command_keyword(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "label"
+            | "jump"
+            | "call"
+            | "return"
+            | "menu"
+            | "endmenu"
+            | "scene"
+            | "movie"
+            | "anime"
+            | "canvas"
+            | "show"
+            | "cg"
+            | "hide"
+            | "nvl"
+            | "endnvl"
+            | "nvln"
+            | "endnvln"
+            | "nvlm"
+            | "endnvlm"
+            | "fx"
+            | "play"
+            | "stop"
+            | "voice"
+            | "bool"
+            | "api"
+            | "achievement"
+            | "pause"
+            | "shake"
+            | "__saki_source"
+            | "__saki_source_end"
+    )
+}
+
+fn is_inside_sks_menu(lines: &[String], line_idx: usize) -> bool {
+    let mut i = line_idx;
+    while i > 0 {
+        i -= 1;
+        let trimmed = lines[i].trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+            continue;
+        }
+        let first = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if first == "menu" {
+            return true;
+        }
+        if matches!(first.as_str(), "endmenu" | "label") {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_sks_dialogue_line(lines: &[String], line_idx: usize) -> bool {
+    let Some(line) = lines.get(line_idx) else {
+        return false;
+    };
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+        return false;
+    }
+    let (code, _) = split_sks_inline_comment(line);
+    let Some((first_q, _)) = find_primary_quote_span(code) else {
+        return false;
+    };
+    let before = code[..first_q].trim();
+    if let Some(first_tok) = before.split_whitespace().next() {
+        if is_sks_command_keyword(first_tok) {
+            return false;
+        }
+    }
+    !is_inside_sks_menu(lines, line_idx)
+}
+
+fn is_sks_label_line(line: &str) -> bool {
+    line.trim_start()
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("label"))
+}
+
+fn is_sks_flow_boundary_line(line: &str, include_scene: bool) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+        return false;
+    }
+    let first = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        first.as_str(),
+        "label" | "jump" | "call" | "menu" | "endmenu" | "return"
+    ) {
+        return true;
+    }
+    include_scene && matches!(first.as_str(), "scene" | "movie")
+}
+
+fn is_sks_command_block_boundary(lines: &[String], idx: usize, stop_at_scene: bool) -> bool {
+    is_sks_dialogue_line(lines, idx) || is_sks_flow_boundary_line(&lines[idx], stop_at_scene)
+}
+
+/// 寻找最近的对话行（优先当前行，其次按距离向下/向上查找，同距离优先向下）。
+fn find_dialogue_anchor_nearest(lines: &[String], cur_line_idx: usize) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let cur = cur_line_idx.min(lines.len() - 1);
+    if is_sks_dialogue_line(lines, cur) {
+        return Some(cur);
+    }
+    let max_dist = cur.max(lines.len().saturating_sub(1).saturating_sub(cur));
+    for dist in 1..=max_dist {
+        if let Some(down) = cur.checked_add(dist).filter(|&i| i < lines.len()) {
+            if is_sks_dialogue_line(lines, down) {
+                return Some(down);
+            }
+        }
+        if let Some(up) = cur.checked_sub(dist) {
+            if is_sks_dialogue_line(lines, up) {
+                return Some(up);
+            }
+        }
+    }
+    None
+}
+
+/// 为舞台指令（背景/音乐/Canvas/立绘）确定锚定行：
+/// - 当前行是对话行 -> 直接返回 `(cur, true)`；
+/// - 否则在当前流程块内向下寻找即将执行的对话行 -> 若找到返回 `(dialogue_idx, true)`；
+/// - 若当前块内下方无对话行 -> 返回 `(cur, false)`。
+fn find_stage_edit_anchor(lines: &[String], cur_line_idx: usize) -> (usize, bool) {
+    if lines.is_empty() {
+        return (0, false);
+    }
+    let cur = cur_line_idx.min(lines.len() - 1);
+    if is_sks_dialogue_line(lines, cur) {
+        return (cur, true);
+    }
+    for idx in (cur + 1)..lines.len() {
+        if is_sks_dialogue_line(lines, idx) {
+            return (idx, true);
+        }
+        if is_sks_flow_boundary_line(&lines[idx], false) {
+            break;
+        }
+    }
+    (cur, false)
+}
+
+fn scan_upward_in_command_block<F: Fn(&str) -> bool>(
+    lines: &[String],
+    start_idx: usize,
+    stop_at_scene: bool,
+    matcher: F,
+) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut idx = start_idx.min(lines.len() - 1);
+    loop {
+        if is_sks_command_block_boundary(lines, idx, stop_at_scene) {
+            break;
+        }
+        if matcher(&lines[idx]) {
+            return Some(idx);
+        }
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
+    }
+    None
+}
+
+fn sks_dialogue_speaker(line: &str) -> Option<&str> {
+    let (code, _) = split_sks_inline_comment(line);
+    let (first_q, _) = find_primary_quote_span(code)?;
+    let before = code[..first_q].trim();
+    before.split_whitespace().next()
+}
+
+fn matches_char_id_or_alias(token: &str, char_id: &str, aliases: &[String]) -> bool {
+    token.eq_ignore_ascii_case(char_id) || aliases.iter().any(|a| token.eq_ignore_ascii_case(a))
+}
+
+fn rewrite_sks_dialogue_speaker(line: &str, char_id: Option<&str>) -> Option<String> {
+    let (code, _) = split_sks_inline_comment(line);
+    let (first_q, _) = find_primary_quote_span(code)?;
+    let indent = leading_whitespace_str(line);
+    let quoted_and_after = &line[first_q..];
+    let raw_prefix = &line[indent.len()..first_q];
+
+    match char_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(new_id) => {
+            if raw_prefix.trim().is_empty() {
+                Some(format!("{indent}{new_id} {quoted_and_after}"))
+            } else {
+                let first_tok_len = raw_prefix
+                    .find(|c: char| c.is_whitespace())
+                    .unwrap_or(raw_prefix.len());
+                let rest_prefix = &raw_prefix[first_tok_len..];
+                Some(format!("{indent}{new_id}{rest_prefix}{quoted_and_after}"))
+            }
+        }
+        None => Some(format!("{indent}{quoted_and_after}")),
+    }
+}
+
+fn is_sks_pose_token(token: &str) -> bool {
+    let t = token.trim();
+    !t.is_empty() && t.to_ascii_lowercase().contains("pose")
+}
+
+fn is_sks_char_modifier_kw(token: &str) -> bool {
+    matches!(token.to_ascii_lowercase().as_str(), "at" | "an" | "repeat")
+}
+
+fn merge_sks_pose_and_expr_attrs(
+    existing_attrs: &[&str],
+    pose: Option<&str>,
+    expr_layer1: Option<&str>,
+    expr_layer2: Option<&str>,
+    clear_layer2: bool,
+) -> Vec<String> {
+    let mod_start = existing_attrs
+        .iter()
+        .position(|t| is_sks_char_modifier_kw(t))
+        .unwrap_or(existing_attrs.len());
+    let pre_mod = &existing_attrs[..mod_start];
+    let mod_tokens = &existing_attrs[mod_start..];
+
+    let req_pose = pose.map(str::trim).filter(|s| !s.is_empty());
+    let req_l1 = expr_layer1.map(str::trim).filter(|s| !s.is_empty());
+    let req_l2 = expr_layer2.map(str::trim).filter(|s| !s.is_empty());
+    let overrides_expr = req_l1.is_some() || req_l2.is_some() || clear_layer2;
+
+    let mut existing_pose: Option<String> = None;
+    let mut existing_l1: Option<String> = None;
+    let mut existing_l2: Option<String> = None;
+    let mut existing_clear_l2 = false;
+    let mut extra_tokens: Vec<String> = Vec::new();
+
+    for &tok in pre_mod {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.to_ascii_lowercase().starts_with("api") {
+            extra_tokens.push(t.to_string());
+        } else if t.starts_with('[') && t.ends_with(']') {
+            if !overrides_expr {
+                extra_tokens.push(t.to_string());
+            }
+        } else if let Some(p) = t.strip_prefix("pose:") {
+            if !p.is_empty() {
+                existing_pose = Some(p.to_string());
+            }
+        } else if let Some(e) = t.strip_prefix("expression:") {
+            if !e.is_empty() {
+                let clean = e.trim_start_matches('-');
+                if existing_l1.is_none() {
+                    existing_l1 = Some(clean.to_string());
+                } else if existing_l2.is_none() {
+                    existing_l2 = Some(clean.to_string());
+                }
+            }
+        } else if is_sks_pose_token(t) {
+            existing_pose = Some(t.to_string());
+        } else if t.starts_with("--") {
+            let stripped = t.trim_start_matches('-');
+            if stripped.is_empty()
+                || matches!(
+                    stripped.to_ascii_lowercase().as_str(),
+                    "none" | "clear" | "remove" | "off"
+                )
+            {
+                existing_l2 = None;
+                existing_clear_l2 = true;
+            } else {
+                existing_l2 = Some(stripped.to_string());
+                existing_clear_l2 = false;
+            }
+        } else {
+            let stripped = t.trim_start_matches('-');
+            if !stripped.is_empty() {
+                if existing_l1.is_none() {
+                    existing_l1 = Some(stripped.to_string());
+                } else if existing_l2.is_none() {
+                    existing_l2 = Some(stripped.to_string());
+                }
+            }
+        }
+    }
+
+    let final_pose = req_pose.map(str::to_string).or(existing_pose);
+    let final_l1 = req_l1
+        .map(|s| s.trim_start_matches('-').to_string())
+        .filter(|s| !s.is_empty())
+        .or(existing_l1);
+    let (final_l2, emit_clear_l2) = if clear_layer2 {
+        (None, true)
+    } else if let Some(e2) = req_l2 {
+        let stripped = e2.trim_start_matches('-');
+        if stripped.is_empty()
+            || matches!(
+                stripped.to_ascii_lowercase().as_str(),
+                "none" | "clear" | "remove" | "off"
+            )
+        {
+            (None, true)
+        } else {
+            (Some(stripped.to_string()), false)
+        }
+    } else {
+        (existing_l2, existing_clear_l2)
+    };
+
+    let mut out = Vec::new();
+    if let Some(p) = final_pose {
+        out.push(p);
+    }
+    if let Some(e1) = final_l1 {
+        out.push(e1);
+    }
+    if let Some(e2) = final_l2 {
+        out.push(format!("--{e2}"));
+    } else if emit_clear_l2 {
+        out.push("--none".to_string());
+    }
+    out.extend(extra_tokens);
+    out.extend(mod_tokens.iter().map(|s| (*s).to_string()));
+    out
+}
+
+fn rewrite_sks_dialogue_expression(
+    line: &str,
+    pose: Option<&str>,
+    expr_layer1: Option<&str>,
+    expr_layer2: Option<&str>,
+    clear_layer2: bool,
+) -> Option<String> {
+    let (code, _) = split_sks_inline_comment(line);
+    let (first_q, _) = find_primary_quote_span(code)?;
+    let indent = leading_whitespace_str(line);
+    let quoted_and_after = &line[first_q..];
+    let before = code[..first_q].trim();
+    let tokens: Vec<&str> = before.split_whitespace().collect();
+    let speaker = *tokens.first()?;
+    let merged = merge_sks_pose_and_expr_attrs(
+        &tokens[1..],
+        pose,
+        expr_layer1,
+        expr_layer2,
+        clear_layer2,
+    );
+    if merged.is_empty() {
+        Some(format!("{indent}{speaker} {quoted_and_after}"))
+    } else {
+        Some(format!(
+            "{indent}{speaker} {} {quoted_and_after}",
+            merged.join(" ")
+        ))
+    }
+}
+
+fn sks_show_target_char(line: &str) -> Option<&str> {
+    let (code, _) = split_sks_inline_comment(line);
+    let mut parts = code.trim_start().split_whitespace();
+    let kw = parts.next()?;
+    if !kw.eq_ignore_ascii_case("show") {
+        return None;
+    }
+    let char_tok = parts.next()?;
+    if char_tok.eq_ignore_ascii_case("layer") {
+        return None;
+    }
+    Some(char_tok)
+}
+
+fn rewrite_sks_show_expression(
+    line: &str,
+    pose: Option<&str>,
+    expr_layer1: Option<&str>,
+    expr_layer2: Option<&str>,
+    clear_layer2: bool,
+) -> Option<String> {
+    let indent = leading_whitespace_str(line);
+    let (code, comment) = split_sks_inline_comment(line);
+    let tokens: Vec<&str> = code.trim_start().split_whitespace().collect();
+    if tokens.len() < 2 || !tokens[0].eq_ignore_ascii_case("show") {
+        return None;
+    }
+    let char_tok = tokens[1];
+    let merged = merge_sks_pose_and_expr_attrs(
+        &tokens[2..],
+        pose,
+        expr_layer1,
+        expr_layer2,
+        clear_layer2,
+    );
+    if merged.is_empty() {
+        Some(format!("{indent}show {char_tok}{comment}"))
+    } else {
+        Some(format!("{indent}show {char_tok} {}{comment}", merged.join(" ")))
+    }
+}
+
+fn build_sks_new_show_line(
+    indent: &str,
+    char_id: &str,
+    pose: Option<&str>,
+    expr_layer1: Option<&str>,
+    expr_layer2: Option<&str>,
+    clear_layer2: bool,
+    default_pos: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    parts.push("show".to_string());
+    parts.push(char_id.to_string());
+    let attrs = merge_sks_pose_and_expr_attrs(&[], pose, expr_layer1, expr_layer2, clear_layer2);
+    parts.extend(attrs);
+    if let Some(pos) = default_pos.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push("at".to_string());
+        parts.push(pos.to_string());
+    }
+    format!("{indent}{}", parts.join(" "))
+}
+
+fn is_video_asset_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".mp4")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".avi")
+}
+
+fn is_sks_scene_or_movie_line(line: &str) -> bool {
+    let (code, _) = split_sks_inline_comment(line);
+    code.trim_start()
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("scene") || w.eq_ignore_ascii_case("movie"))
+}
+
+fn is_sks_scene_modifier_kw(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "with" | "timer" | "an" | "repeat" | "fx"
+    )
+}
+
+fn rewrite_sks_scene_or_movie_line(line: &str, bg_name: &str) -> String {
+    let indent = leading_whitespace_str(line);
+    let (code, comment) = split_sks_inline_comment(line);
+    let tokens: Vec<&str> = code.trim_start().split_whitespace().collect();
+    let cmd = if is_video_asset_name(bg_name) {
+        "movie"
+    } else {
+        "scene"
+    };
+    let mut trailing_start = tokens.len();
+    let mut in_bracket = false;
+    for (offset, &tok) in tokens.iter().enumerate().skip(1) {
+        if tok.contains('[') {
+            in_bracket = true;
+        }
+        if !in_bracket && is_sks_scene_modifier_kw(tok) {
+            trailing_start = offset;
+            break;
+        }
+        if tok.contains(']') {
+            in_bracket = false;
+        }
+    }
+    if trailing_start < tokens.len() {
+        format!(
+            "{indent}{cmd} {bg_name} {}{comment}",
+            tokens[trailing_start..].join(" ")
+        )
+    } else {
+        format!("{indent}{cmd} {bg_name}{comment}")
+    }
+}
+
+fn is_sks_music_line(line: &str) -> bool {
+    let (code, _) = split_sks_inline_comment(line);
+    let mut parts = code.trim_start().split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    (first.eq_ignore_ascii_case("play") || first.eq_ignore_ascii_case("stop"))
+        && second.eq_ignore_ascii_case("music")
+}
+
+fn is_sks_canvas_line(line: &str) -> bool {
+    let (code, _) = split_sks_inline_comment(line);
+    let mut parts = code.trim_start().split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("canvas") {
+        return true;
+    }
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("hide") && second.eq_ignore_ascii_case("canvas") {
+        return true;
+    }
+    first.eq_ignore_ascii_case("api")
+        && (second.eq_ignore_ascii_case("canvas.play")
+            || second.eq_ignore_ascii_case("canvas.clear"))
+}
+
+fn replace_sks_command_preserving_indent_and_comment(line: &str, new_stmt: &str) -> String {
+    let indent = leading_whitespace_str(line);
+    let (_, comment) = split_sks_inline_comment(line);
+    format!("{indent}{new_stmt}{comment}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3249,12 +4671,15 @@ mod tests {
         assert!(!ed.is_dirty());
         assert_eq!(ed.line_count(), 4);
 
-        // 跳转行并从舞台调试器插入 .rpy 指令（自动保持 4 空格缩进）
-        ed.goto_line(2);
+        // 跳转第 3 行（对话行）并从舞台调试器前置插入 .rpy 指令（自动保持 4 空格缩进，且光标仍锚定在原对话行）
+        ed.goto_line(3);
         let inserted_line = ed.insert_rpy_snippet("show hero base smile with dissolve");
         assert_eq!(inserted_line, 3);
+        assert_eq!(ed.cursor_line_col().0, 4);
         assert!(ed.is_dirty());
-        assert!(ed.text().contains("    show hero base smile with dissolve\n"));
+        assert!(ed
+            .text()
+            .contains("    show hero base smile with dissolve\n    y \"夜半十一点。\"\n"));
 
         // 撤销 / 重做
         assert!(ed.undo());
@@ -3302,37 +4727,51 @@ mod tests {
         sks_ed.load_from_str(
             None,
             Some("GameScript/labels/start.sks".into()),
-            "label start\n\nscene sky with diss\n",
+            "label start\n\nscene sky with diss\nyk \"你好\"\n",
         );
-        // 1. 在 `label start` 后插入应为 0 缩进
-        sks_ed.goto_line(1);
-        let l1 = sks_ed.insert_script_snippet("x at pose1");
-        assert_eq!(l1, 2);
-        assert!(sks_ed.text().contains("label start\nx at pose1\n"));
+        // 1. 在非空对话行前置插入应为 0 缩进，且光标仍锚定在原对话行
+        sks_ed.goto_line(4);
+        let l1 = sks_ed.insert_script_snippet("show x at pose1");
+        assert_eq!(l1, 4);
+        assert_eq!(sks_ed.cursor_line_col().0, 5);
+        assert!(sks_ed.text().contains("scene sky with diss\nshow x at pose1\nyk \"你好\"\n"));
 
-        // 2. 在空行插入同样保持 0 缩进（不套用 max(4)）
-        sks_ed.goto_line(3);
+        // 连续再插入第二条指令，依然插在同一句当前对话行之前
+        let l1b = sks_ed.insert_script_snippet("play music theme");
+        assert_eq!(l1b, 5);
+        assert_eq!(sks_ed.cursor_line_col().0, 6);
+        assert!(sks_ed
+            .text()
+            .contains("show x at pose1\nplay music theme\nyk \"你好\"\n"));
+
+        // 2. 在空行插入直接写入该行且保持 0 缩进（不套用 max(4)）
+        sks_ed.goto_line(2);
         let l2 = sks_ed.insert_script_snippet("play bgm \"theme.ogg\"");
-        assert_eq!(l2, 3);
-        assert!(sks_ed.text().contains("\nplay bgm \"theme.ogg\"\n"));
+        assert_eq!(l2, 2);
+        assert!(sks_ed.text().contains("label start\nplay bgm \"theme.ogg\"\nscene sky with diss\n"));
         assert!(!sks_ed.text().contains("    play bgm"));
 
-        // 3. `.rpy` 文件保持冒号后 +4 与空行默认 4 空格缩进
+        // 3. `.rpy` 文件在空行默认 4 空格，非空对话行前插继承 4 空格缩进
         let mut rpy_ed = RpyCodeEditor::new();
         rpy_ed.load_from_str(
             None,
             Some("codes/script.rpy".into()),
-            "label start:\n\n    return\n",
+            "label start:\n\n    y \"你好\"\n    return\n",
         );
-        rpy_ed.goto_line(1);
+        rpy_ed.goto_line(2);
         let rl1 = rpy_ed.insert_script_snippet("scene sky with dissolve");
         assert_eq!(rl1, 2);
-        assert!(rpy_ed.text().contains("label start:\n    scene sky with dissolve\n"));
+        assert!(rpy_ed
+            .text()
+            .contains("label start:\n    scene sky with dissolve\n    y \"你好\"\n"));
 
         rpy_ed.goto_line(3);
         let rl2 = rpy_ed.insert_rpy_snippet("show x at center");
         assert_eq!(rl2, 3);
-        assert!(rpy_ed.text().contains("\n    show x at center\n"));
+        assert_eq!(rpy_ed.cursor_line_col().0, 4);
+        assert!(rpy_ed
+            .text()
+            .contains("    scene sky with dissolve\n    show x at center\n    y \"你好\"\n"));
     }
 
     #[test]
@@ -3559,16 +4998,17 @@ mod tests {
             .any(|s| s.kind == syntax::TokenKind::StringLit));
 
         let cmds_off = ed.render(rect, None, &mut text, [1.0, 1.0]);
-        // 验证顶部 28px 工具栏底色 #F4F1E8 与底部 1px #2B453F 分割线存在
+        // 验证顶部 28px 工具栏底色与底部 1px 分割线跟随当前主题调色板（Dark 下无浅色条残留）
+        let dark_pal = palette(EditorTheme::Dark);
         assert!(cmds_off.iter().any(|c| matches!(
             c,
             UiDrawCommand::Quad { rect: r, color, radius, .. }
-                if *r == [0.0, 0.0, 640.0, TOOLBAR_H] && *color == TOOLBAR_BG && *radius == 0.0
+                if *r == [0.0, 0.0, 640.0, TOOLBAR_H] && *color == dark_pal.toolbar_bg && *radius == 0.0
         )));
         assert!(cmds_off.iter().any(|c| matches!(
             c,
             UiDrawCommand::Quad { rect: r, color, .. }
-                if *r == [0.0, TOOLBAR_H - 1.0, 640.0, 1.0] && *color == TOOLBAR_DIVIDER
+                if *r == [0.0, TOOLBAR_H - 1.0, 640.0, 1.0] && *color == dark_pal.toolbar_divider
         )));
         let glyphs_off = count_glyphs_in_code_body(&cmds_off, TOOLBAR_H);
 
@@ -3956,5 +5396,427 @@ mod tests {
         assert_eq!(ed.view_line_text_no_newline(1), "\"前段\"");
         assert_eq!(ed.view_line_text_no_newline(2), "\"后段第一句旁白\"");
         assert_eq!(ed.view_line_text_no_newline(3), "lh \"早安世界\"");
+    }
+
+    #[test]
+    fn undo_redo_history_limit_400_coalescing_scroll_back_toolbar_and_find_focus() {
+        let mut text = TextEngine::new();
+        let mut ed = RpyCodeEditor::new();
+        let mut lines = Vec::new();
+        for i in 1..=80 {
+            lines.push(format!("line_{i:02} \"台词第 {i} 句\""));
+        }
+        let initial = lines.join("\n") + "\n";
+        ed.load_from_str(None, Some("labels/long.sks".into()), &initial);
+        ed.focused = true;
+        assert!(!ed.can_undo());
+        assert!(!ed.can_redo());
+        assert!(ed.content_equals(&initial));
+        assert!(ed.content_equals(&initial.replace('\n', "\r\n")));
+        assert!(!ed.content_equals("different"));
+
+        // 1. 连续 500ms 内单字符键入合并为单步 Undo；超时或换行/粘贴/片段插入强制独立成步
+        ed.goto_line(1);
+        for ch in ["a", "b", "c", "d"] {
+            ed.insert_text(ch);
+        }
+        assert!(ed.can_undo());
+        assert_eq!(ed.undo_stack.len(), 1, "连续单字符键入应合并为 1 步撤销");
+
+        // 模拟超过 500ms 窗口后再次输入：应拆成第 2 步
+        if let Some(last) = ed.last_coalesce.as_mut() {
+            last.at = Instant::now() - std::time::Duration::from_millis(650);
+        }
+        ed.insert_text("e");
+        assert_eq!(ed.undo_stack.len(), 2);
+
+        // 连续退格合并为 1 步
+        ed.backspace();
+        ed.backspace();
+        assert_eq!(ed.undo_stack.len(), 3);
+
+        // 多字符粘贴与换行强制独立成步
+        ed.insert_text("PASTE");
+        assert_eq!(ed.undo_stack.len(), 4);
+        ed.insert_newline();
+        assert_eq!(ed.undo_stack.len(), 5);
+
+        // 撤销 5 步后完全恢复原文
+        for _ in 0..5 {
+            assert!(ed.undo());
+        }
+        assert_eq!(ed.text(), initial);
+        assert!(!ed.can_undo());
+        assert!(ed.can_redo());
+
+        // 2. 撤销/重做到可视区外时，设置 need_ensure_cursor_y 并自动垂直滚回光标所在行
+        let rect = [0.0, 0.0, 480.0, 160.0];
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        ed.goto_line(75);
+        ed.insert_script_snippet("scene bg_night");
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        assert!(ed.scroll_y > 400.0);
+
+        // 手动滚回顶部，远离第 75 行，然后点击顶部工具栏「撤销」按钮
+        ed.scroll_y = 0.0;
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        let rev_before_undo = ed.revision();
+        let undo_r = ed.undo_btn_rect;
+        assert!(undo_r[2] > 0.0 && ed.can_undo());
+        let (consumed, _) = ed.on_pointer_down(
+            undo_r[0] + undo_r[2] * 0.5,
+            undo_r[1] + undo_r[3] * 0.5,
+            &mut text,
+            [1.0, 1.0],
+        );
+        assert!(consumed);
+        assert_ne!(ed.revision(), rev_before_undo);
+        assert!(ed.need_ensure_cursor_y);
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        assert!(
+            ed.scroll_y > 400.0,
+            "撤销回第 75 行后应自动滚回可视区，实际 scroll_y={}",
+            ed.scroll_y
+        );
+
+        // 再次滚回顶部，点击工具栏「重做」按钮，应自动滚回并恢复插入内容
+        ed.scroll_y = 0.0;
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        let redo_r = ed.redo_btn_rect;
+        assert!(redo_r[2] > 0.0 && ed.can_redo());
+        let (consumed_redo, _) = ed.on_pointer_down(
+            redo_r[0] + redo_r[2] * 0.5,
+            redo_r[1] + redo_r[3] * 0.5,
+            &mut text,
+            [1.0, 1.0],
+        );
+        assert!(consumed_redo);
+        assert!(ed.text().contains("scene bg_night"));
+        assert!(ed.need_ensure_cursor_y);
+        let _ = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        assert!(ed.scroll_y > 400.0);
+
+        // 3. find_open && find_focused 时，Cmd+Z / Cmd+Shift+Z / Ctrl+Y 与公开 undo()/redo() 均可直接作用于代码缓冲区
+        ed.open_find();
+        assert!(ed.find_open && ed.find_focused);
+        let cmd_mod = AppModifiers {
+            super_key: true,
+            ..Default::default()
+        };
+        let cmd_shift_mod = AppModifiers {
+            super_key: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_mod = AppModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        ed.on_key(AppKey::Char("z".into()), cmd_mod);
+        assert!(!ed.text().contains("scene bg_night"));
+        ed.on_key(AppKey::Char("z".into()), cmd_shift_mod);
+        assert!(ed.text().contains("scene bg_night"));
+        assert!(ed.undo());
+        assert!(!ed.text().contains("scene bg_night"));
+        ed.on_key(AppKey::Char("y".into()), ctrl_mod);
+        assert!(ed.text().contains("scene bg_night"));
+        ed.close_find();
+
+        // 4. 编辑 -> 保存 -> 撤销 -> 新编辑，is_dirty() 不会因 revision 碰撞而误报 clean
+        let base = std::env::temp_dir().join(format!("saki_undo_rev_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let fpath = base.join("rev.sks");
+        fs::write(&fpath, "label start\n\"A\"\n").unwrap();
+        let mut rev_ed = RpyCodeEditor::new();
+        rev_ed.open_file(fpath.clone(), "labels/rev.sks".into()).unwrap();
+        rev_ed.goto_line(2);
+        rev_ed.insert_script_snippet("scene bg1");
+        assert!(rev_ed.save().unwrap());
+        assert!(!rev_ed.is_dirty());
+        assert!(rev_ed.undo());
+        assert!(rev_ed.is_dirty());
+        rev_ed.insert_script_snippet("scene bg2");
+        assert!(rev_ed.is_dirty(), "撤销后写入不同内容绝不应与 saved_rev 碰撞");
+        let _ = fs::remove_dir_all(&base);
+
+        // 5. 历史上限为 400 步
+        let mut cap_ed = RpyCodeEditor::new();
+        cap_ed.load_from_str(None, Some("labels/cap.sks".into()), "label start\n\"x\"\n");
+        cap_ed.goto_line(2);
+        for i in 0..420 {
+            cap_ed.insert_script_snippet(&format!("// step {i}"));
+        }
+        assert_eq!(cap_ed.undo_stack.len(), UNDO_HISTORY_LIMIT);
+        let mut undone = 0usize;
+        while cap_ed.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, 400);
+    }
+
+    #[test]
+    fn sks_studio_edit_speaker_expression_bg_music_canvas_and_single_lang_projection() {
+        let mut ed = RpyCodeEditor::new();
+        let src = concat!(
+            "label start\n",
+            "scene old_prev with fade\n",
+            "show yk pose1 normal at left\n",
+            "\"上一句旁白\"\n",
+            "scene room_day with diss // 过渡\n",
+            "show yuki pose1 normal at right an bounce repeat 2\n",
+            "lh pose1 calm at left \"/zhs 早上好。/ /en Good morning./\" fuzu\n",
+        );
+        ed.load_from_str(None, Some("GameScript/labels/ch1.sks".into()), src);
+        // 默认开启 zhs 单语言投影视图
+        assert_eq!(ed.lang_view(), ScriptLangView::Lang("zhs"));
+        assert_eq!(
+            ed.view_line_text_no_newline(6),
+            "lh pose1 calm at left \"早上好。\" fuzu"
+        );
+
+        // 锚定在第 7 行（lh 的对话行）
+        ed.goto_line(7);
+
+        // 1. SwitchBackground：向上替换同一块内 `scene room_day with diss // 过渡`，保留尾参数与注释，绝不碰上一句前的 `old_prev`
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchBackground {
+            bg_name: "room_sunset".into(),
+        }));
+        assert_eq!(ed.line_text_no_newline(1), "scene old_prev with fade");
+        assert_eq!(ed.line_text_no_newline(4), "scene room_sunset with diss // 过渡");
+        assert_eq!(ed.cursor_line_col().0, 7, "替换背景后光标应继续锚定在同一句对话行");
+
+        // 连续再切一次背景：依然原地替换，不写两次
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchBackground {
+            bg_name: "room_night".into(),
+        }));
+        assert_eq!(ed.line_text_no_newline(4), "scene room_night with diss // 过渡");
+        assert_eq!(ed.text().matches("scene room_").count(), 1);
+        assert_eq!(ed.cursor_line_col().0, 7);
+
+        // 2. SwitchMusic：当前块内无音乐指令 -> 前插到当前对话前，再切一次原地替换，切 None 变 stop music
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchMusic {
+            music_name: Some("bgm_evening".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(6), "play music bgm_evening");
+        assert_eq!(ed.cursor_line_col().0, 8, "前插音乐后光标自动随原对话行下移 1 行保持锚定");
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchMusic {
+            music_name: Some("bgm_night".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(6), "play music bgm_night");
+        assert_eq!(ed.text().matches("play music ").count(), 1);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchMusic {
+            music_name: None,
+        }));
+        assert_eq!(ed.line_text_no_newline(6), "stop music");
+        assert_eq!(ed.cursor_line_col().0, 8);
+
+        // 3. SwitchCanvas：前插 -> 替换 -> 替换 `api canvas.play` -> hide canvas
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchCanvas {
+            canvas_id: Some("rain_fx".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(7), "canvas rain_fx");
+        assert_eq!(ed.cursor_line_col().0, 9);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchCanvas {
+            canvas_id: Some("snow_fx".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(7), "canvas snow_fx");
+        assert_eq!(ed.text().matches("canvas ").count(), 1);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchCanvas {
+            canvas_id: None,
+        }));
+        assert_eq!(ed.line_text_no_newline(7), "hide canvas");
+        assert_eq!(ed.cursor_line_col().0, 9);
+
+        // 4. SwitchExpression（他人说话时通过别名匹配已有 `show yuki ...`）：原地替换并保留 `at right an bounce repeat 2`，绝不改成 `at center`！
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchExpression {
+            char_id: "yk".into(),
+            aliases: vec!["yuki".into()],
+            pose: Some("pose2".into()),
+            expr_layer1: Some("smile".into()),
+            expr_layer2: Some("blush".into()),
+            clear_layer2: false,
+            default_pos: Some("pose".into()),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(5),
+            "show yuki pose2 smile --blush at right an bounce repeat 2"
+        );
+        assert_eq!(ed.line_text_no_newline(2), "show yk pose1 normal at left");
+        assert!(!ed.line_text_no_newline(5).contains("at center"));
+        assert_eq!(ed.cursor_line_col().0, 9);
+
+        // 5. SwitchExpression（当前块内不存在的角色 `xiaoyao`）：前置插入 `show xiaoyao pose1 happy at pose`，再双击原地更新不写两次
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchExpression {
+            char_id: "xiaoyao".into(),
+            aliases: vec![],
+            pose: Some("pose1".into()),
+            expr_layer1: Some("happy".into()),
+            expr_layer2: None,
+            clear_layer2: false,
+            default_pos: Some("pose".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(8), "show xiaoyao pose1 happy at pose");
+        assert_eq!(ed.cursor_line_col().0, 10);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchExpression {
+            char_id: "xiaoyao".into(),
+            aliases: vec![],
+            pose: None,
+            expr_layer1: Some("wink".into()),
+            expr_layer2: None,
+            clear_layer2: true,
+            default_pos: Some("pose".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(8), "show xiaoyao pose1 wink --none at pose");
+        assert_eq!(ed.text().matches("show xiaoyao ").count(), 1);
+        assert_eq!(ed.cursor_line_col().0, 10);
+
+        // 6. SwitchExpression（当前对话说话人就是 `lh`）：原地改写当前对话行，保留 `at left`、双语文本 `/zhs ... /en .../` 与尾缀 `fuzu`
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchExpression {
+            char_id: "lh".into(),
+            aliases: vec![],
+            pose: Some("pose2".into()),
+            expr_layer1: Some("smile".into()),
+            expr_layer2: Some("sweat".into()),
+            clear_layer2: false,
+            default_pos: Some("pose".into()),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(9),
+            "lh pose2 smile --sweat at left \"/zhs 早上好。/ /en Good morning./\" fuzu"
+        );
+        assert_eq!(
+            ed.view_line_text_no_newline(9),
+            "lh pose2 smile --sweat at left \"早上好。\" fuzu"
+        );
+        assert_eq!(ed.cursor_line_col().0, 10);
+
+        // 7. SwitchSpeaker：换说话人保留 pose/差分/多语种/尾缀；切 None 变旁白；旁白再切回角色
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchSpeaker {
+            char_id: Some("yk".into()),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(9),
+            "yk pose2 smile --sweat at left \"/zhs 早上好。/ /en Good morning./\" fuzu"
+        );
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchSpeaker {
+            char_id: None,
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(9),
+            "\"/zhs 早上好。/ /en Good morning./\" fuzu"
+        );
+        assert_eq!(ed.view_line_text_no_newline(9), "\"早上好。\" fuzu");
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchSpeaker {
+            char_id: Some("lh".into()),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(9),
+            "lh \"/zhs 早上好。/ /en Good morning./\" fuzu"
+        );
+
+        // 单步 Undo 可逐步回退全部智能编辑直到原文
+        assert!(ed.undo());
+        assert_eq!(
+            ed.line_text_no_newline(9),
+            "\"/zhs 早上好。/ /en Good morning./\" fuzu"
+        );
+        while ed.undo() {}
+        assert_eq!(ed.text(), src);
+    }
+
+    #[test]
+    fn sks_studio_edit_stops_show_scan_at_scene_and_replaces_api_canvas() {
+        let mut ed = RpyCodeEditor::new();
+        let src = concat!(
+            "label start\n",
+            "show yk pose1 normal at left\n",
+            "scene bg_hall\n",
+            "api canvas.play intro_fx\n",
+            "\"微风吹过。\"\n",
+        );
+        ed.load_from_str(None, Some("GameScript/labels/s2.sks".into()), src);
+        ed.goto_line(5);
+
+        // SwitchExpression 遇到 `scene bg_hall` 立即停止，不修改第 2 行的 `show yk`，而是在第 5 行前插入新 `show`
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchExpression {
+            char_id: "yk".into(),
+            aliases: vec![],
+            pose: Some("pose2".into()),
+            expr_layer1: Some("angry".into()),
+            expr_layer2: None,
+            clear_layer2: false,
+            default_pos: None,
+        }));
+        assert_eq!(ed.line_text_no_newline(1), "show yk pose1 normal at left");
+        assert_eq!(ed.line_text_no_newline(4), "show yk pose2 angry");
+        assert!(!ed.line_text_no_newline(4).contains("at center"));
+        assert_eq!(ed.cursor_line_col().0, 6);
+
+        // SwitchCanvas 识别并替换 `api canvas.play intro_fx`
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchCanvas {
+            canvas_id: Some("ending_fx".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(3), "canvas ending_fx");
+        assert_eq!(ed.cursor_line_col().0, 6);
+    }
+
+    #[test]
+    fn four_themes_and_custom_palette_drive_toolbar_without_light_bar_residue() {
+        let mut text = TextEngine::new();
+        let mut ed = RpyCodeEditor::new();
+        ed.load_from_str(None, Some("labels/theme.sks".into()), "label start\n\"hello\"\n");
+        let rect = [0.0, 0.0, 500.0, 140.0];
+
+        // 1. Dark 与 MisarinDark 工具栏均为深色底（亮度 < 0.1），无浅色条残留
+        for theme in [EditorTheme::Dark, EditorTheme::MisarinDark] {
+            ed.set_theme(theme);
+            let pal = ed.active_palette();
+            assert!(
+                rel_luminance(pal.toolbar_bg) < 0.1,
+                "{theme:?} 工具栏应为深色底，避免浅色条残留"
+            );
+            let cmds = ed.render(rect, None, &mut text, [1.0, 1.0]);
+            assert!(cmds.iter().any(|c| matches!(
+                c,
+                UiDrawCommand::Quad { rect: r, color, .. }
+                    if *r == [0.0, 0.0, 500.0, TOOLBAR_H] && *color == pal.toolbar_bg
+            )));
+        }
+
+        // 2. MisarinLight 全部 token 颜色在浅底上满足 WCAG AA (>= 4.5) 对比度
+        let misarin_light_pal = EditorPalette::for_theme(EditorTheme::MisarinLight);
+        let ml_bg_lum = rel_luminance(misarin_light_pal.bg);
+        for kind in [
+            syntax::TokenKind::Plain,
+            syntax::TokenKind::Keyword,
+            syntax::TokenKind::Directive,
+            syntax::TokenKind::StringLit,
+            syntax::TokenKind::Comment,
+            syntax::TokenKind::Number,
+            syntax::TokenKind::IdentifierGold,
+            syntax::TokenKind::PythonDollar,
+        ] {
+            let c = kind.color_for(EditorTheme::MisarinLight);
+            let contrast = (ml_bg_lum + 0.05) / (rel_luminance(c) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "MisarinLight {kind:?} 对比度应 >= 4.5，实际 {contrast:.2}"
+            );
+        }
+
+        // 3. set_custom_palette 覆盖生效，传入 None 恢复内置主题
+        let mut custom = EditorPalette::for_theme(EditorTheme::Dark);
+        custom.toolbar_bg = rgba(0x12, 0x34, 0x56, 1.0);
+        ed.set_custom_palette(Some(custom));
+        assert_eq!(ed.custom_palette(), Some(custom));
+        let cmds_custom = ed.render(rect, None, &mut text, [1.0, 1.0]);
+        assert!(cmds_custom.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::Quad { rect: r, color, .. }
+                if *r == [0.0, 0.0, 500.0, TOOLBAR_H] && *color == custom.toolbar_bg
+        )));
+        ed.set_custom_palette(None);
+        assert_eq!(ed.custom_palette(), None);
     }
 }

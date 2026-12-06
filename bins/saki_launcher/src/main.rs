@@ -12,10 +12,12 @@
 mod generated_ui;
 mod asset_browser;
 mod brand;
+mod discovery;
 mod embedded_game;
 mod localization_panel;
 mod menu_bar_ui;
 mod tasks;
+mod theme;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -29,14 +31,14 @@ use anyhow::Result;
 use chrono::Local;
 use saki_app::{
     AppAction, AppController, AppKey, AppMenu, AppMenuBar, AppMenuEntry, AppMenuShortcut,
-    AppModifiers, PointerButton, USES_NATIVE_SYSTEM_MENU_BAR, copy_to_clipboard, open_in_os,
-    paste_from_clipboard, run_app,
+    AppModifiers, PointerButton, USES_NATIVE_SYSTEM_MENU_BAR, copy_to_clipboard,
+    detect_system_dark_mode, open_in_os, paste_from_clipboard, run_app,
 };
 use saki_assets::{AssetStore, ProjectMeta};
-use saki_code_editor::{EditorEvent, EditorTheme, RpyCodeEditor};
+use saki_code_editor::{EditorEvent, EditorTheme, RpyCodeEditor, SksStudioEdit};
 use saki_devtools::{
-    DevToolsAction, DevToolsPanelUi, DevToolsState, DevToolsTheme, SnippetKind,
-    apply_devtools_action, generate_script_snippet, render_devtools_panel,
+    DevTab, DevToolsAction, DevToolsPanelUi, DevToolsState, DevToolsTheme, SnippetKind,
+    StudioEditOp, apply_devtools_action, generate_script_snippet, render_devtools_panel,
 };
 use saki_renderer::{TextureKey, UiDrawCommand, SakiRenderer, ViewportFit, ViewportTransform};
 use saki_scene::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
@@ -53,10 +55,15 @@ use saki_vm::{
 };
 
 use asset_browser::{AssetBrowser, AssetBrowserEvent};
+use discovery::{
+    LauncherDiscoveryContext, current_exe_bundle_resources_dir, discover_projects_with_context,
+    parse_discovery_cli_args,
+};
 use embedded_game::{EmbeddedGameSession, VIEWPORT_TEX_NAME};
 use localization_panel::{LocPanelEvent, LocalizationPanel};
 use menu_bar_ui::{CustomMenuBarUi, TitleBarEvent};
 use tasks::{BackgroundTaskRunner, EnvStatus, TaskEvent};
+use theme::{AppearanceMode, LauncherPrefs, LauncherThemePreset, ResolvedLauncherTheme};
 
 const ALL_EXPORT_TARGETS: &[&str] = &["macos-arm64", "windows-x64", "linux-x64", "web"];
 
@@ -82,6 +89,7 @@ fn summarize_live_preview_error(err: &str) -> String {
 
 struct LauncherApp {
     workspace_root: PathBuf,
+    discovery_ctx: LauncherDiscoveryContext,
     projects: Vec<ProjectMeta>,
     project_icon_cache: BTreeMap<PathBuf, Option<String>>,
     selected_idx: usize,
@@ -102,6 +110,8 @@ struct LauncherApp {
     app_actions: Vec<AppAction>,
     active_backend_name: String,
     status_poll_timer: f32,
+    launcher_prefs: LauncherPrefs,
+    system_is_dark: bool,
 
     // ─── 双轨工具链体检与后台任务 ───
     export_targets: BTreeSet<String>,
@@ -153,10 +163,36 @@ impl LauncherApp {
         auto_start_preview: bool,
         saves_dir_override: Option<PathBuf>,
     ) -> Self {
-        let mut projects = discover_projects(&workspace_root);
+        let discovery_ctx = LauncherDiscoveryContext::for_launcher_root(workspace_root);
+        Self::new_with_discovery(
+            discovery_ctx,
+            ui_runtime,
+            initial_tab,
+            open_workbench_mode,
+            initial_project,
+            auto_start_preview,
+            saves_dir_override,
+        )
+    }
 
-        // 若命令行指定了 --project <路径或名称>，精准定位（若不在发现列表则直接加载）
-        let mut selected_idx = 0usize;
+    fn new_with_discovery(
+        discovery_ctx: LauncherDiscoveryContext,
+        ui_runtime: NativeUiRuntime,
+        initial_tab: Option<String>,
+        open_workbench_mode: bool,
+        initial_project: Option<String>,
+        auto_start_preview: bool,
+        saves_dir_override: Option<PathBuf>,
+    ) -> Self {
+        let discovered = discover_projects_with_context(&discovery_ctx);
+        let workspace_root = discovered.effective_workspace_root;
+        let mut projects = discovered.projects;
+        let loaded_config_path = discovered.loaded_config_path;
+        let discovery_warnings = discovered.warnings;
+
+        // 若命令行指定了 --project <路径或名称>，精准定位（若不在发现列表则直接加载）；
+        // 否则若 saki_launcher.json 配置了 default_project，则初始选中该项目（不强制跳进 workbench）。
+        let mut selected_idx = discovered.default_project_idx.unwrap_or(0usize);
         if let Some(req) = initial_project.as_deref() {
             let req_path = PathBuf::from(req);
             let req_canon = req_path.canonicalize().ok();
@@ -197,13 +233,14 @@ impl LauncherApp {
         let mut export_targets = BTreeSet::new();
         export_targets.insert(default_export_target().to_string());
 
-        let mut dev_ui = DevToolsPanelUi::new();
-        dev_ui.set_theme(DevToolsTheme::Light);
-        let mut code_editor = RpyCodeEditor::new();
-        code_editor.set_theme(EditorTheme::Light);
+        let launcher_prefs = LauncherPrefs::load();
+        let system_is_dark = detect_system_dark_mode();
+        let dev_ui = DevToolsPanelUi::new();
+        let code_editor = RpyCodeEditor::new();
 
         let mut app = Self {
             workspace_root,
+            discovery_ctx,
             projects,
             project_icon_cache: BTreeMap::new(),
             selected_idx,
@@ -221,6 +258,8 @@ impl LauncherApp {
             app_actions: Vec::new(),
             active_backend_name: "Metal".into(),
             status_poll_timer: 0.0,
+            launcher_prefs,
+            system_is_dark,
             export_targets,
             export_pack: true,
             env_status: EnvStatus::default(),
@@ -257,6 +296,12 @@ impl LauncherApp {
         };
 
         app.push_log(&format!("{} 已就绪（原生 GPU 渲染）", brand::BRAND_NAME));
+        if let Some(cfg_path) = loaded_config_path {
+            app.push_log(&format!("已加载启动器配置: {}", cfg_path.display()));
+        }
+        for w in discovery_warnings {
+            app.push_log(&format!("[配置警告] {w}"));
+        }
         if let Some(p) = app.selected_project() {
             app.push_log(&format!(
                 "当前项目: {} ({})",
@@ -267,11 +312,77 @@ impl LauncherApp {
         if auto_start_preview {
             app.start_ui_dev_server();
         }
+        app.apply_launcher_theme();
         if open_wb_immediately {
             app.enter_workbench();
         }
         app.sync_ui_state();
         app
+    }
+
+    fn resolved_theme(&self) -> ResolvedLauncherTheme {
+        self.launcher_prefs.resolve(self.system_is_dark)
+    }
+
+    fn sync_theme_ui_fields(&mut self) {
+        let c = &mut self.ui_state.custom;
+        c.insert(
+            "theme_preset".into(),
+            self.launcher_prefs.theme_preset.as_str().into(),
+        );
+        c.insert(
+            "theme_preset_label".into(),
+            self.launcher_prefs.theme_preset.display_label().into(),
+        );
+        c.insert(
+            "appearance_mode".into(),
+            self.launcher_prefs.appearance_mode.as_str().into(),
+        );
+        c.insert(
+            "appearance_label".into(),
+            self.launcher_prefs.appearance_mode.display_label().into(),
+        );
+    }
+
+    fn apply_launcher_theme(&mut self) {
+        let resolved = self.resolved_theme();
+        self.ui_runtime
+            .set_custom_color_remap(resolved.ui_color_remap());
+        self.custom_menu_ui
+            .set_palette(resolved.menu_bar_palette());
+        self.asset_browser
+            .set_palette(resolved.asset_browser_palette());
+        self.localization_panel
+            .set_palette(resolved.localization_palette());
+        let (ed_theme, dev_theme) = match (resolved.preset, resolved.is_dark) {
+            (LauncherThemePreset::Classic, false) => (EditorTheme::Light, DevToolsTheme::Light),
+            (LauncherThemePreset::Classic, true) => (EditorTheme::Dark, DevToolsTheme::Dark),
+            (LauncherThemePreset::Misarin, false) => {
+                (EditorTheme::MisarinLight, DevToolsTheme::MisarinLight)
+            }
+            (LauncherThemePreset::Misarin, true) => {
+                (EditorTheme::MisarinDark, DevToolsTheme::MisarinDark)
+            }
+        };
+        self.code_editor.set_theme(ed_theme);
+        self.dev_ui.set_theme(dev_theme);
+        self.sync_theme_ui_fields();
+    }
+
+    fn set_theme_preset(&mut self, preset: LauncherThemePreset) {
+        if self.launcher_prefs.theme_preset != preset {
+            self.launcher_prefs.theme_preset = preset;
+            let _ = self.launcher_prefs.save();
+            self.apply_launcher_theme();
+        }
+    }
+
+    fn set_appearance_mode(&mut self, mode: AppearanceMode) {
+        if self.launcher_prefs.appearance_mode != mode {
+            self.launcher_prefs.appearance_mode = mode;
+            let _ = self.launcher_prefs.save();
+            self.apply_launcher_theme();
+        }
     }
 
     fn shows_win_caption_buttons(&self) -> bool {
@@ -371,9 +482,14 @@ impl LauncherApp {
 
     fn map_to_viewport_coords(&self, vx: f32, vy: f32) -> (f32, f32) {
         let vr = self.viewport_rect();
-        let gx = ((vx - vr[0]) / vr[2]) * VIRTUAL_WIDTH;
-        let gy = ((vy - vr[1]) / vr[3]) * VIRTUAL_HEIGHT;
-        (gx.clamp(0.0, VIRTUAL_WIDTH), gy.clamp(0.0, VIRTUAL_HEIGHT))
+        let (lw, lh) = self
+            .game
+            .as_ref()
+            .map(|g| g.logical_size())
+            .unwrap_or((VIRTUAL_WIDTH, VIRTUAL_HEIGHT));
+        let gx = ((vx - vr[0]) / vr[2]) * lw;
+        let gy = ((vy - vr[1]) / vr[3]) * lh;
+        (gx.clamp(0.0, lw), gy.clamp(0.0, lh))
     }
 
     /// 像 Unity Hub / Blockbench 一样独立弹出新的创作工作台窗口进程，不覆盖启动器项目中心。
@@ -409,7 +525,14 @@ impl LauncherApp {
     /// 从独立工作台窗口打开（或新建）项目中心启动器窗口。
     fn spawn_hub_window(&mut self) {
         if let Ok(exe) = env::current_exe() {
-            match Command::new(&exe).spawn() {
+            let mut cmd = Command::new(&exe);
+            if let Some(cfg) = &self.discovery_ctx.cli_config {
+                cmd.arg("--config").arg(cfg);
+            }
+            for root in &self.discovery_ctx.cli_scan_roots {
+                cmd.arg("--scan-root").arg(root);
+            }
+            match cmd.spawn() {
                 Ok(child) => {
                     self.push_log(&format!("已打开启动器项目中心窗口 (PID {})", child.id()));
                     self.show_toast("已打开项目中心窗口");
@@ -762,27 +885,16 @@ impl LauncherApp {
             "edit.undo" => {
                 self.wb_right_tab = "editor".into();
                 self.code_editor.focused = true;
-                let evs = self.code_editor.on_key(
-                    AppKey::Char("z".into()),
-                    AppModifiers {
-                        super_key: true,
-                        ..Default::default()
-                    },
-                );
-                self.handle_editor_events(evs);
+                if self.code_editor.undo() {
+                    self.sync_workbench_ui_fields();
+                }
             }
             "edit.redo" => {
                 self.wb_right_tab = "editor".into();
                 self.code_editor.focused = true;
-                let evs = self.code_editor.on_key(
-                    AppKey::Char("z".into()),
-                    AppModifiers {
-                        super_key: true,
-                        shift: true,
-                        ..Default::default()
-                    },
-                );
-                self.handle_editor_events(evs);
+                if self.code_editor.redo() {
+                    self.sync_workbench_ui_fields();
+                }
             }
             "edit.find" => {
                 self.wb_right_tab = "editor".into();
@@ -818,7 +930,7 @@ impl LauncherApp {
 
             "view.assets" => self.handle_custom_action("wb_right", Some("assets")),
             "view.devtools" => {
-                self.dev_state.tab = saki_devtools::DevTab::Stage;
+                self.dev_state.set_tab(DevTab::Speaker);
             }
             "view.editor" => self.handle_custom_action("wb_right", Some("editor")),
             "view.localization" => self.handle_custom_action("wb_right", Some("localization")),
@@ -915,8 +1027,7 @@ impl LauncherApp {
         self.code_editor.find_focused = false;
         self.asset_browser.filter_focused = false;
         self.localization_panel.clear_focus();
-        self.viewport_focused = false;
-        self.dev_state.var_input_focused = false;
+        self.blur_viewport();
         if let Some(t) = switch_tab {
             self.active_tab = t.to_string();
         }
@@ -939,6 +1050,7 @@ impl LauncherApp {
                 self.code_editor.set_default_script_language(&default_lang);
                 self.localization_panel.load_project(&proj.path, &default_lang);
 
+                self.dev_ui.invalidate_texture_cache();
                 self.dev_state.sync_from_vm(&session.vm);
                 self.asset_browser.sync_from_vm(&session.vm);
                 let exec_loc = session
@@ -974,6 +1086,7 @@ impl LauncherApp {
                 self.sync_editor_live_preview_baseline(true);
             }
             Err(e) => {
+                eprintln!("[saki_launcher] 加载工作台嵌入式会话失败: {e:#}");
                 self.push_log(&format!("加载工作台嵌入式会话失败: {e}"));
                 self.show_toast("加载工作台工程失败，请查看终端日志");
                 self.game = None;
@@ -1103,6 +1216,13 @@ impl LauncherApp {
             self.code_editor.current_disk_path().cloned(),
             self.code_editor.current_rel_path().map(str::to_string),
         ) {
+            // 若磁盘内容与当前内存缓冲完全一致（例如刚执行保存/热重载后 150ms 文件监听器回弹），
+            // 直接跳过重新 open_file，避免清空 Undo/Redo 栈与重置滚动条。
+            if let Ok(disk_content) = fs::read_to_string(&disk) {
+                if self.code_editor.content_equals(&disk_content) {
+                    return;
+                }
+            }
             let (cur_line, _) = self.code_editor.cursor_line_col();
             if self.code_editor.open_file(disk, rel).is_ok() {
                 self.code_editor.goto_line(cur_line);
@@ -1190,7 +1310,7 @@ impl LauncherApp {
                     g.pump_vm_events();
                     if g.paused {
                         g.vm.scene.settle_for_snapshot();
-                        g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                        g.clear_transient_dialogue_transitions();
                     }
                     let default_lang = g.vm.ui.settings.default_script_language.clone();
                     self.dev_state.sync_from_vm(&g.vm);
@@ -1249,8 +1369,7 @@ impl LauncherApp {
         self.code_editor.find_focused = false;
         self.asset_browser.filter_focused = false;
         self.localization_panel.clear_focus();
-        self.dev_state.var_input_focused = false;
-        self.viewport_focused = false;
+        self.blur_viewport();
         if tab == "localization" {
             if let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) {
                 self.localization_panel
@@ -1296,7 +1415,7 @@ impl LauncherApp {
                             } else {
                                 g.vm.scene.active_transition = None;
                             }
-                            g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                            g.clear_transient_dialogue_transitions();
                             g.pump_vm_events();
                             self.dev_state.sync_stage_from_vm(&g.vm);
                             let actual = g
@@ -1352,7 +1471,7 @@ impl LauncherApp {
                                     g.pump_vm_events();
                                     if g.paused {
                                         g.vm.scene.settle_for_snapshot();
-                                        g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                                        g.clear_transient_dialogue_transitions();
                                     }
                                     let default_lang =
                                         g.vm.ui.settings.default_script_language.clone();
@@ -1407,7 +1526,7 @@ impl LauncherApp {
                             g.pump_vm_events();
                             if g.paused {
                                 g.vm.scene.settle_for_snapshot();
-                                g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                                g.clear_transient_dialogue_transitions();
                             }
                             let default_lang = g.vm.ui.settings.default_script_language.clone();
                             self.code_editor.set_default_script_language(&default_lang);
@@ -1461,7 +1580,7 @@ impl LauncherApp {
                         let jumped = self.game.as_mut().and_then(|g| {
                             g.paused = false;
                             if g.vm.jump_to_file_line(&rel, line) {
-                                g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                                g.clear_transient_dialogue_transitions();
                                 g.pump_vm_events();
                                 self.dev_state.sync_stage_from_vm(&g.vm);
                                 let actual = g
@@ -1565,14 +1684,19 @@ impl LauncherApp {
             None => "视口就绪 · 点击画面直接交互".into(),
         };
         c.insert("wb_vp_left".into(), truncate_chars(&vp_left, 44));
+        let (vp_w, vp_h) = self
+            .game
+            .as_ref()
+            .map(|g| g.logical_size())
+            .unwrap_or((VIRTUAL_WIDTH, VIRTUAL_HEIGHT));
         c.insert(
             "wb_vp_status".into(),
-            if paused {
-                "1280×720 · 已暂停"
-            } else {
-                "1280×720 · 实时"
-            }
-            .into(),
+            format!(
+                "{}×{} · {}",
+                vp_w.round() as u32,
+                vp_h.round() as u32,
+                if paused { "已暂停" } else { "实时" }
+            ),
         );
 
         let proj_label = self
@@ -1603,6 +1727,7 @@ impl LauncherApp {
         c.insert("wb_editor_file".into(), editor_file);
 
         // 左侧 Fluent 导航列表数据
+        let accent_col = self.resolved_theme().palette().accent;
         let mut exp_items = Vec::new();
         match self.wb_exp_tab.as_str() {
             "scripts" => {
@@ -1612,15 +1737,15 @@ impl LauncherApp {
                     .map(|g| g.vm.list_script_files())
                     .unwrap_or_default();
                 let files = sort_explorer_script_files(&raw_files);
+                let display_labels = disambiguate_explorer_script_labels(&files);
                 let open_rel = self.code_editor.current_rel_path();
-                for f in files {
+                for (f, short) in files.into_iter().zip(display_labels) {
                     let is_open = open_rel == Some(f.as_str());
                     let is_exec = loc_opt.as_ref().is_some_and(|(af, _, _)| af == &f);
-                    let short = script_display_filename(&f);
                     let label = if is_exec {
-                        format!("▶ {}", truncate_chars(short, 21))
+                        format!("▶ {}", truncate_script_explorer_label(&short, 21))
                     } else {
-                        truncate_chars(short, 23)
+                        truncate_script_explorer_label(&short, 23)
                     };
                     let mut fields = BTreeMap::new();
                     fields.insert("label".into(), label);
@@ -1628,7 +1753,7 @@ impl LauncherApp {
                         id: format!("file:{f}"),
                         fields,
                         selected: is_open,
-                        accent_color: Some([0.243, 0.573, 0.659, 1.0]),
+                        accent_color: Some(accent_col),
                     });
                 }
             }
@@ -1652,7 +1777,7 @@ impl LauncherApp {
                         id: format!("label:{name}"),
                         fields,
                         selected: is_cur,
-                        accent_color: Some([0.243, 0.573, 0.659, 1.0]),
+                        accent_color: Some(accent_col),
                     });
                 }
             }
@@ -1714,6 +1839,7 @@ impl LauncherApp {
     }
 
     fn sync_ui_state(&mut self) {
+        let pal = self.resolved_theme().palette();
         let query = self.search_query.trim().to_ascii_lowercase();
         let projects_snapshot = self.projects.clone();
         let mut proj_items = Vec::new();
@@ -1746,7 +1872,7 @@ impl LauncherApp {
                 id: idx.to_string(),
                 fields,
                 selected: idx == self.selected_idx,
-                accent_color: Some([0.243, 0.573, 0.659, 1.0]),
+                accent_color: Some(pal.accent),
             });
         }
         self.custom_data.lists.insert("projects".into(), proj_items);
@@ -1808,9 +1934,9 @@ impl LauncherApp {
                     fields,
                     selected,
                     accent_color: if selected {
-                        Some([0.722, 0.290, 0.290, 1.0])
+                        Some(pal.danger_fg)
                     } else if row.unlocked {
-                        Some([0.302, 0.561, 0.333, 1.0])
+                        Some(pal.accent)
                     } else {
                         None
                     },
@@ -1841,6 +1967,22 @@ impl LauncherApp {
         c.insert("project_count".into(), self.projects.len().to_string());
         c.insert("active_backend".into(), self.active_backend_name.clone());
         c.insert("launch_backend".into(), self.launch_backend.clone());
+        c.insert(
+            "theme_preset".into(),
+            self.launcher_prefs.theme_preset.as_str().into(),
+        );
+        c.insert(
+            "theme_preset_label".into(),
+            self.launcher_prefs.theme_preset.display_label().into(),
+        );
+        c.insert(
+            "appearance_mode".into(),
+            self.launcher_prefs.appearance_mode.as_str().into(),
+        );
+        c.insert(
+            "appearance_label".into(),
+            self.launcher_prefs.appearance_mode.display_label().into(),
+        );
         c.insert("last_build_result".into(), self.last_build_result.clone());
         c.insert(
             "export_macos".into(),
@@ -2852,6 +2994,19 @@ impl LauncherApp {
                     self.show_toast(&format!("游戏启动后端已设为 {b}"));
                 }
             }
+            "set_theme_classic" => self.set_theme_preset(LauncherThemePreset::Classic),
+            "set_theme_misarin" => self.set_theme_preset(LauncherThemePreset::Misarin),
+            "cycle_theme_preset" => {
+                let next = self.launcher_prefs.theme_preset.next();
+                self.set_theme_preset(next);
+            }
+            "set_appearance_system" => self.set_appearance_mode(AppearanceMode::System),
+            "set_appearance_light" => self.set_appearance_mode(AppearanceMode::Light),
+            "set_appearance_dark" => self.set_appearance_mode(AppearanceMode::Dark),
+            "cycle_appearance" => {
+                let next = self.launcher_prefs.appearance_mode.next();
+                self.set_appearance_mode(next);
+            }
             "new_project" => self.create_new_project(),
             "new_sks_project" => self.create_new_sks_project(),
             "clear_logs" => {
@@ -2903,10 +3058,10 @@ impl LauncherApp {
             }
             "wb_reset_title" => {
                 if let Some(g) = self.game.as_mut() {
-                    g.vm.ui.in_game = false;
-                    g.vm.ui.screen = ActiveScreen::MainMenu;
-                    g.vm.scene = saki_scene::SceneState::default();
-                    g.vm.dev_play_music(None);
+                    self.dev_state.music_preview_original = None;
+                    self.dev_state.canvas_preview_original = None;
+                    g.vm.dev_return_to_title();
+                    g.pump_vm_events();
                     self.last_exec_loc = None;
                     self.localization_panel.set_current_exec_location(None);
                     self.dev_state.sync_stage_from_vm(&g.vm);
@@ -3002,6 +3157,133 @@ impl LauncherApp {
         let mut applied_vm_action = false;
         for act in dev_actions {
             match act {
+                DevToolsAction::ApplyStudioEdit(ref op) => {
+                    if self.wb_right_tab != "editor" {
+                        self.switch_right_tab("editor");
+                    }
+                    // 若编辑器尚未打开当前正在播放的脚本文件（或未修改脏状态时与 VM 对话行同步），先定位到当前对话行再编辑；
+                    // 若用户已在同文件编辑器中将光标停在某句对话上则以当前编辑器光标行为准。
+                    if let Some((vm_file, vm_line, _)) = self
+                        .game
+                        .as_ref()
+                        .and_then(|g| g.vm.current_source_location())
+                    {
+                        let same_file =
+                            self.code_editor.current_rel_path() == Some(vm_file.as_str());
+                        if !same_file {
+                            if self.code_editor.current_rel_path().is_none()
+                                || !self.code_editor.is_dirty()
+                            {
+                                self.open_script_in_editor(&vm_file, Some(vm_line));
+                            }
+                        } else if !self.code_editor.is_dirty()
+                            && self.code_editor.cursor_line_col().0 <= 1
+                            && vm_line > 1
+                        {
+                            self.code_editor.goto_line(vm_line);
+                        }
+                    }
+
+                    // 已正式写入剧本时同步清理对应的临时试听/预览基线
+                    match op {
+                        StudioEditOp::SwitchMusic { .. } => {
+                            self.dev_state.music_preview_original = None;
+                        }
+                        StudioEditOp::SwitchCanvas { .. } => {
+                            self.dev_state.canvas_preview_original = None;
+                        }
+                        _ => {}
+                    }
+
+                    let editor_edit = match op {
+                        StudioEditOp::SwitchSpeaker { char_id } => SksStudioEdit::SwitchSpeaker {
+                            char_id: char_id.clone(),
+                        },
+                        StudioEditOp::SwitchExpression {
+                            char_id,
+                            aliases,
+                            pose,
+                            expr_layer1,
+                            expr_layer2,
+                            clear_layer2,
+                            default_pos,
+                        } => SksStudioEdit::SwitchExpression {
+                            char_id: char_id.clone(),
+                            aliases: aliases.clone(),
+                            pose: pose.clone(),
+                            expr_layer1: expr_layer1.clone(),
+                            expr_layer2: expr_layer2.clone(),
+                            clear_layer2: *clear_layer2,
+                            default_pos: default_pos.clone(),
+                        },
+                        StudioEditOp::SwitchBackground { bg_name } => {
+                            SksStudioEdit::SwitchBackground {
+                                bg_name: bg_name.clone(),
+                            }
+                        }
+                        StudioEditOp::SwitchMusic { music_name } => SksStudioEdit::SwitchMusic {
+                            music_name: music_name.clone(),
+                        },
+                        StudioEditOp::SwitchCanvas { canvas_id } => SksStudioEdit::SwitchCanvas {
+                            canvas_id: canvas_id.clone(),
+                        },
+                    };
+
+                    let edited = if self.code_editor.is_sks_file() {
+                        self.code_editor.apply_sks_studio_edit(editor_edit)
+                    } else {
+                        let snippet = generate_script_snippet(&self.dev_state);
+                        if !snippet.trim().is_empty() {
+                            self.code_editor.insert_script_snippet(&snippet);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+
+                    self.sync_workbench_ui_fields();
+
+                    if edited {
+                        if self.dev_state.insert_auto_reload {
+                            self.dev_state.music_preview_original = None;
+                            self.dev_state.canvas_preview_original = None;
+                            self.save_editor_and_hot_reload();
+                        } else if let Some(g) = self.game.as_mut() {
+                            applied_vm_action = true;
+                            let preview_msg =
+                                apply_devtools_action(&act, &mut g.vm, &mut self.dev_state);
+                            self.show_toast(
+                                preview_msg
+                                    .as_deref()
+                                    .unwrap_or("已改写剧本（按 Cmd+S 保存并热重载）"),
+                            );
+                        } else {
+                            self.show_toast("已改写剧本（按 Cmd+S 保存并热重载）");
+                        }
+                    } else if let Some(g) = self.game.as_mut() {
+                        applied_vm_action = true;
+                        if let Some(msg) =
+                            apply_devtools_action(&act, &mut g.vm, &mut self.dev_state)
+                        {
+                            self.show_toast(&msg);
+                        }
+                    }
+                }
+                DevToolsAction::ReturnToTitle => {
+                    applied_vm_action = true;
+                    if let Some(g) = self.game.as_mut() {
+                        if let Some(msg) =
+                            apply_devtools_action(&act, &mut g.vm, &mut self.dev_state)
+                        {
+                            self.show_toast(&msg);
+                        }
+                    }
+                    self.last_exec_loc = None;
+                    self.localization_panel.set_current_exec_location(None);
+                }
+                DevToolsAction::ToggleAutoReload(enabled) => {
+                    self.dev_state.insert_auto_reload = enabled;
+                }
                 DevToolsAction::CopySnippet(ref s) => {
                     if copy_to_clipboard(s).is_ok() {
                         let ext = if self.dev_state.script_syntax_sks {
@@ -3038,6 +3320,7 @@ impl LauncherApp {
                 }
                 DevToolsAction::HotReload => {
                     renderer.invalidate_file_textures();
+                    self.dev_ui.invalidate_texture_cache();
                     let mut reload_toast = None;
                     let mut new_default_lang = None;
                     if let Some(g) = self.game.as_mut() {
@@ -3126,21 +3409,26 @@ impl LauncherApp {
             let center_rect = self.center_dock_rect();
             let right_rect = self.right_editor_rect();
 
+            let pal = self.resolved_theme().palette();
+
             // 1. 中上 16:9 实时游戏视口（纯净边到边）
             if self.game.is_some() {
                 cmds.push(UiDrawCommand::Quad {
                     rect: vp_rect,
                     uv: [0.0, 0.0, 1.0, 1.0],
                     color: [1.0, 1.0, 1.0, 1.0],
-                    border_color: [0.169, 0.271, 0.247, 1.0],
+                    border_color: pal.border_strong,
                     border_width: 1.0,
                     radius: 0.0,
                     texture: Some(TextureKey::Named(VIEWPORT_TEX_NAME.into())),
                 });
             }
 
-            // 2. 中下专职区：宽屏双列舞台调试器（常驻显示，完整 608×294 高度）
+            // 2. 中下专职区：五大可视化舞台调试器（常驻显示，完整 608×324 高度）
+            // 将缩略图纹理统一路由到后台异步降采样缩略图池（max_dim=512），
+            // 避免 4K 立绘/背景首次切页阻塞主线程，同时解码未完成时保留卡片底色槽不闪白块。
             if let Some(g) = &self.game {
+                let store_arc: Arc<dyn AssetStore> = g.vm.assets.clone();
                 let dev_cmds = render_devtools_panel(
                     &mut self.dev_ui,
                     center_rect,
@@ -3150,7 +3438,48 @@ impl LauncherApp {
                     pixel_scale,
                     true,
                 );
-                cmds.extend(dev_cmds);
+                let mut requested_any_thumb = false;
+                for mut cmd in dev_cmds {
+                    let keep = match &mut cmd {
+                        UiDrawCommand::Quad {
+                            texture: Some(tex_key),
+                            ..
+                        } => match tex_key {
+                            TextureKey::FilePath(path) => {
+                                requested_any_thumb = true;
+                                if let Some(thumb_key) =
+                                    renderer.request_file_thumbnail_async(path, 512)
+                                {
+                                    *tex_key = thumb_key;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            TextureKey::Asset(rel) => {
+                                requested_any_thumb = true;
+                                if let Some(thumb_key) = renderer.request_asset_thumbnail_async(
+                                    Arc::clone(&store_arc),
+                                    rel,
+                                    512,
+                                ) {
+                                    *tex_key = thumb_key;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => true,
+                        },
+                        _ => true,
+                    };
+                    if keep {
+                        cmds.push(cmd);
+                    }
+                }
+                if requested_any_thumb {
+                    renderer.pump_prefetched_textures_budget(4.0);
+                }
             }
 
             // 3. 右侧全高区：竖向 .rpy 剧本编辑器 或 2 列大图「美术素材库」（变量/日志由外壳渲染）
@@ -3243,11 +3572,20 @@ impl AppController for LauncherApp {
         self.custom_menu_ui.is_maximized = maximized;
     }
 
+    fn on_theme_changed(&mut self, is_dark: bool) {
+        if self.system_is_dark != is_dark {
+            self.system_is_dark = is_dark;
+            self.apply_launcher_theme();
+            self.sync_ui_state();
+        }
+    }
+
     fn menu_bar(&self) -> Option<AppMenuBar> {
         Some(self.build_app_menu_bar())
     }
 
     fn on_menu_action(&mut self, action_id: &str) {
+        self.clear_viewport_hold_skip();
         self.dispatch_menu_action(action_id);
     }
 
@@ -3290,17 +3628,13 @@ impl AppController for LauncherApp {
                 && self
                     .game
                     .as_ref()
-                    .is_some_and(|g| g.ui.has_hovered_target()))
+                    .is_some_and(|g| g.has_hovered_target()))
     }
 
     fn on_ready(&mut self, active_backend_name: &str, renderer: &mut SakiRenderer) {
         self.active_backend_name = active_backend_name.to_string();
-        renderer.set_clear_color(wgpu::Color {
-            r: 0.957,
-            g: 0.945,
-            b: 0.910,
-            a: 1.0,
-        });
+        self.apply_launcher_theme();
+        renderer.set_clear_color(self.resolved_theme().palette().clear_color_wgpu());
         renderer.set_active_glyph_atlas(0);
         self.ui_runtime.start_warmup(renderer);
         self.sync_ui_state();
@@ -3366,7 +3700,7 @@ impl AppController for LauncherApp {
                 }
                 TaskEvent::ConvertCompleted { out_dir } => {
                     let prev_selected_path = self.selected_project().map(|p| p.path.clone());
-                    self.projects = discover_projects(&self.workspace_root);
+                    self.projects = discover_projects_with_context(&self.discovery_ctx).projects;
                     let target_path = if self.in_workbench {
                         prev_selected_path
                     } else {
@@ -3490,8 +3824,18 @@ impl AppController for LauncherApp {
             self.sync_ui_state();
         }
 
+        renderer.set_clear_color(self.resolved_theme().palette().clear_color_wgpu());
         let cmds = self.build_full_frame_commands(dt, target_size, renderer);
-        renderer.render_frame(target_view, target_size, None, None, false, &cmds);
+        let asset_store: Option<Arc<dyn AssetStore>> =
+            self.game.as_ref().map(|g| g.vm.assets.clone());
+        renderer.render_frame(
+            target_view,
+            target_size,
+            None,
+            asset_store.as_deref(),
+            false,
+            &cmds,
+        );
     }
 
     fn on_pointer_move(&mut self, vx: f32, vy: f32) {
@@ -3519,6 +3863,8 @@ impl AppController for LauncherApp {
                 if let Some(g) = self.game.as_mut() {
                     g.on_viewport_pointer_move(gx, gy);
                 }
+            } else if let Some(g) = self.game.as_mut() {
+                g.on_viewport_pointer_leave();
             }
         }
     }
@@ -3554,7 +3900,8 @@ impl AppController for LauncherApp {
             let right_rect = self.right_editor_rect();
 
             if button == PointerButton::Left && point_in_rect(vx, vy, center_rect) {
-                self.viewport_focused = false;
+                self.blur_viewport();
+                self.ui_runtime.clear_focus();
                 self.code_editor.focused = false;
                 self.code_editor.find_focused = false;
                 self.asset_browser.filter_focused = false;
@@ -3571,11 +3918,11 @@ impl AppController for LauncherApp {
                 && self.wb_right_tab == "assets"
                 && point_in_rect(vx, vy, right_rect)
             {
-                self.viewport_focused = false;
+                self.blur_viewport();
+                self.ui_runtime.clear_focus();
                 self.code_editor.focused = false;
                 self.code_editor.find_focused = false;
                 self.localization_panel.clear_focus();
-                self.dev_state.var_input_focused = false;
                 let (consumed, ev) = self.asset_browser.on_pointer_down(vx, vy);
                 if let Some(e) = ev {
                     self.handle_asset_browser_event(e);
@@ -3591,11 +3938,11 @@ impl AppController for LauncherApp {
                 && self.wb_right_tab == "localization"
                 && (point_in_rect(vx, vy, right_rect) || self.localization_panel.is_hovered())
             {
-                self.viewport_focused = false;
+                self.blur_viewport();
+                self.ui_runtime.clear_focus();
                 self.code_editor.focused = false;
                 self.code_editor.find_focused = false;
                 self.asset_browser.filter_focused = false;
-                self.dev_state.var_input_focused = false;
                 let (consumed, evs) = self.localization_panel.on_pointer_down(vx, vy);
                 self.handle_loc_panel_events(evs);
                 if consumed {
@@ -3609,11 +3956,12 @@ impl AppController for LauncherApp {
                 && self.wb_right_tab == "editor"
                 && point_in_rect(vx, vy, right_rect)
             {
-                self.viewport_focused = false;
+                self.blur_viewport();
+                self.ui_runtime.clear_focus();
                 self.asset_browser.filter_focused = false;
                 self.localization_panel.clear_focus();
-                self.dev_state.var_input_focused = false;
                 let prev_line = self.code_editor.cursor_line_col().0;
+                let prev_rev = self.code_editor.revision();
                 let (consumed, evs) = self.code_editor.on_pointer_down(
                     vx,
                     vy,
@@ -3624,8 +3972,10 @@ impl AppController for LauncherApp {
                     matches!(e, EditorEvent::JumpToLine(_) | EditorEvent::PlayVoice(_))
                 });
                 self.handle_editor_events(evs);
+                let rev_changed = self.code_editor.revision() != prev_rev;
                 // 点击任意代码行时自动把左侧 16:9 舞台同步预览到该行（所见即所得）
                 let new_line = self.code_editor.cursor_line_col().0;
+                let mut synced_wb_fields = false;
                 if consumed && !has_explicit_or_voice && new_line != prev_line {
                     if let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) {
                         if let Some(g) = self.game.as_mut() {
@@ -3635,7 +3985,7 @@ impl AppController for LauncherApp {
                                 } else {
                                     g.vm.scene.active_transition = None;
                                 }
-                                g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+                                g.clear_transient_dialogue_transitions();
                                 g.pump_vm_events();
                                 self.dev_state.sync_stage_from_vm(&g.vm);
                                 self.last_exec_loc = g
@@ -3647,9 +3997,13 @@ impl AppController for LauncherApp {
                                     self.last_exec_loc.as_ref().map(|(f, l)| (f.as_str(), *l)),
                                 );
                                 self.sync_workbench_ui_fields();
+                                synced_wb_fields = true;
                             }
                         }
                     }
+                }
+                if rev_changed && !synced_wb_fields {
+                    self.sync_workbench_ui_fields();
                 }
                 if consumed {
                     return;
@@ -3661,11 +4015,11 @@ impl AppController for LauncherApp {
 
             if point_in_rect(vx, vy, vp_rect) {
                 self.viewport_focused = true;
+                self.ui_runtime.clear_focus();
                 self.code_editor.focused = false;
                 self.code_editor.find_focused = false;
                 self.asset_browser.filter_focused = false;
                 self.localization_panel.clear_focus();
-                self.dev_state.var_input_focused = false;
                 let (gx, gy) = self.map_to_viewport_coords(vx, vy);
                 if let Some(g) = self.game.as_mut() {
                     g.on_viewport_pointer_down(gx, gy, button);
@@ -3673,7 +4027,7 @@ impl AppController for LauncherApp {
                 }
                 return;
             }
-            self.viewport_focused = false;
+            self.blur_viewport();
         }
 
         if button == PointerButton::Left {
@@ -3685,8 +4039,7 @@ impl AppController for LauncherApp {
                 self.code_editor.find_focused = false;
                 self.asset_browser.filter_focused = false;
                 self.localization_panel.clear_focus();
-                self.dev_state.var_input_focused = false;
-                self.viewport_focused = false;
+                self.blur_viewport();
             } else {
                 let drag_height = if self.in_workbench { 38.0 } else { 56.0 };
                 match self
@@ -3749,6 +4102,7 @@ impl AppController for LauncherApp {
         if self.in_workbench {
             let [mx, my] = self.pointer;
             let vp_rect = self.viewport_rect();
+            let center_rect = self.center_dock_rect();
             let right_rect = self.right_editor_rect();
             if self.wb_right_tab == "assets" && self.asset_browser.on_scroll(delta_y) {
                 return;
@@ -3758,6 +4112,11 @@ impl AppController for LauncherApp {
             }
             if self.wb_right_tab == "editor" && point_in_rect(mx, my, right_rect) {
                 let _ = self.code_editor.on_scroll(delta_y);
+                return;
+            }
+            if point_in_rect(mx, my, center_rect) {
+                self.dev_ui.on_pointer_move(mx, my);
+                let _ = self.dev_ui.on_scroll(delta_y, &mut self.dev_state);
                 return;
             }
             if self.dev_ui.on_scroll(delta_y, &mut self.dev_state) {
@@ -3773,8 +4132,44 @@ impl AppController for LauncherApp {
         self.ui_runtime.on_scroll(delta_y);
     }
 
+    fn on_modifiers_changed(&mut self, modifiers: AppModifiers) {
+        if self.in_workbench {
+            if let Some(g) = self.game.as_mut() {
+                if self.viewport_focused && !self.ui_runtime.is_input_focused() {
+                    g.on_viewport_modifiers_changed(modifiers);
+                } else if g.ctrl_held || g.super_held {
+                    g.on_viewport_focus_lost();
+                }
+            }
+        }
+    }
+
+    fn on_focus_changed(&mut self, focused: bool) {
+        if !focused {
+            self.ui_runtime.cancel_drag();
+            if let Some(g) = self.game.as_mut() {
+                g.on_viewport_focus_lost();
+            }
+        }
+    }
+
+    fn on_cursor_in_window_changed(&mut self, in_window: bool) {
+        if !in_window {
+            if let Some(g) = self.game.as_mut() {
+                g.on_viewport_pointer_leave();
+            }
+        }
+    }
+
     fn on_key(&mut self, key: AppKey, pressed: bool, modifiers: AppModifiers) {
         if !pressed {
+            if self.in_workbench
+                && (self.viewport_focused || matches!(key, AppKey::Control | AppKey::Super))
+            {
+                if let Some(g) = self.game.as_mut() {
+                    g.on_viewport_key_event(key, false, modifiers);
+                }
+            }
             return;
         }
         let cmd = modifiers.super_key || modifiers.ctrl;
@@ -3793,6 +4188,7 @@ impl AppController for LauncherApp {
             && self.asset_browser.filter_focused
             && self.asset_browser.on_key(key.clone())
         {
+            self.clear_viewport_hold_skip();
             return;
         }
 
@@ -3802,7 +4198,6 @@ impl AppController for LauncherApp {
             && (self.localization_panel.is_focused()
                 || (cmd
                     && matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("s"))
-                    && !self.dev_state.var_input_focused
                     && !self.ui_runtime.is_input_focused())
                 || matches!(key, AppKey::Escape))
         {
@@ -3814,34 +4209,35 @@ impl AppController for LauncherApp {
             );
             self.handle_loc_panel_events(evs);
             if consumed {
+                self.clear_viewport_hold_skip();
                 return;
             }
         }
 
         // 工作台聚焦在右侧全高代码编辑器时优先处理
         if self.in_workbench && self.wb_right_tab == "editor" && self.code_editor.focused {
+            let prev_rev = self.code_editor.revision();
             let evs = self.code_editor.on_key(key, modifiers);
             self.handle_editor_events(evs);
+            if self.code_editor.revision() != prev_rev {
+                self.sync_workbench_ui_fields();
+            }
+            self.clear_viewport_hold_skip();
             return;
         }
 
-        // 工作台聚焦在下方舞台调试器变量输入框时优先处理
-        if self.in_workbench && self.dev_state.var_input_focused {
-            match key {
-                AppKey::Backspace => {
-                    self.dev_ui.on_backspace(&mut self.dev_state);
-                }
-                AppKey::Enter => {
-                    if let Some(act) = self.dev_ui.on_enter(&mut self.dev_state) {
-                        self.pending_dev_actions.push(act);
-                    }
-                }
-                AppKey::Escape => {
-                    self.dev_state.var_input_focused = false;
-                }
-                _ => {}
+        // 工作台按下 Esc 且舞台调试器处于音乐试听/Canvas 预览态时，立即还原原 BGM / Canvas
+        if self.in_workbench
+            && matches!(key, AppKey::Escape)
+            && (self.dev_state.music_preview_original.is_some()
+                || self.dev_state.canvas_preview_original.is_some())
+        {
+            let acts = self.dev_ui.on_escape(&mut self.dev_state);
+            if !acts.is_empty() {
+                self.pending_dev_actions.extend(acts);
+                self.clear_viewport_hold_skip();
+                return;
             }
-            return;
         }
 
         // 搜索框聚焦（项目中心搜索 / 工作台对白搜索）
@@ -3864,6 +4260,7 @@ impl AppController for LauncherApp {
                 }
                 _ => {}
             }
+            self.clear_viewport_hold_skip();
             return;
         }
 
@@ -3872,7 +4269,13 @@ impl AppController for LauncherApp {
                 && matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("s"))
                 && self.code_editor.current_rel_path().is_some()
             {
+                self.clear_viewport_hold_skip();
                 self.save_editor_and_hot_reload();
+                return;
+            }
+            if cmd && matches!(&key, AppKey::Char(_)) {
+                // Cmd/Ctrl + 字母快捷键不应维持或误触发游戏区快进
+                self.clear_viewport_hold_skip();
                 return;
             }
             if modifiers.shift
@@ -3885,7 +4288,7 @@ impl AppController for LauncherApp {
             }
             if self.viewport_focused {
                 if let Some(g) = self.game.as_mut() {
-                    g.on_viewport_key(key, modifiers);
+                    g.on_viewport_key_event(key, true, modifiers);
                 }
             }
         }
@@ -3932,6 +4335,23 @@ impl AppController for LauncherApp {
 }
 
 impl LauncherApp {
+    fn blur_viewport(&mut self) {
+        if self.viewport_focused {
+            self.viewport_focused = false;
+            if let Some(g) = self.game.as_mut() {
+                g.on_viewport_focus_lost();
+            }
+        }
+    }
+
+    fn clear_viewport_hold_skip(&mut self) {
+        if let Some(g) = self.game.as_mut() {
+            if g.ctrl_held || g.super_held {
+                g.on_viewport_focus_lost();
+            }
+        }
+    }
+
     fn on_fluent_input_changed(&mut self, model: &str, val: String) {
         if model == "search_query" {
             self.search_query = val;
@@ -4015,6 +4435,107 @@ fn sort_explorer_script_files(files: &[String]) -> Vec<String> {
     out
 }
 
+/// 为左侧脚本栏计算显示名称：
+/// - 文件名唯一时原样返回纯文件名（如 `start.sks`）；
+/// - 多个不同路径拥有相同文件名（不区分大小写）时，计算最短消歧后缀路径（如 `ch1/intro.sks`、`ch2/intro.sks`）。
+fn disambiguate_explorer_script_labels(files: &[String]) -> Vec<String> {
+    let split_segs: Vec<Vec<&str>> = files
+        .iter()
+        .map(|p| {
+            p.split(['/', '\\'])
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect()
+        })
+        .collect();
+
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, p) in files.iter().enumerate() {
+        let key = script_display_filename(p).to_ascii_lowercase();
+        groups.entry(key).or_default().push(idx);
+    }
+
+    let mut labels = vec![String::new(); files.len()];
+    for indices in groups.into_values() {
+        // 检查组内是否存在至少两个不同规范路径
+        let distinct_paths: BTreeSet<String> = indices
+            .iter()
+            .map(|&i| split_segs[i].join("/").to_ascii_lowercase())
+            .collect();
+        if distinct_paths.len() <= 1 {
+            for idx in indices {
+                labels[idx] = script_display_filename(&files[idx]).to_string();
+            }
+            continue;
+        }
+
+        for &idx in &indices {
+            let segs = &split_segs[idx];
+            if segs.len() <= 1 {
+                labels[idx] = script_display_filename(&files[idx]).to_string();
+                continue;
+            }
+            let my_full_lower = segs.join("/").to_ascii_lowercase();
+            let mut chosen = segs.join("/");
+            for k in 2..=segs.len() {
+                let cand = segs[segs.len() - k..].join("/");
+                let cand_lower = cand.to_ascii_lowercase();
+                let collides = indices.iter().any(|&other| {
+                    if other == idx {
+                        return false;
+                    }
+                    let other_segs = &split_segs[other];
+                    if other_segs.join("/").to_ascii_lowercase() == my_full_lower {
+                        return false;
+                    }
+                    let take = k.min(other_segs.len());
+                    other_segs[other_segs.len() - take..]
+                        .join("/")
+                        .to_ascii_lowercase()
+                        == cand_lower
+                });
+                if !collides {
+                    chosen = cand;
+                    break;
+                }
+            }
+            labels[idx] = chosen;
+        }
+    }
+    labels
+}
+
+/// 左侧脚本栏显示名截断：
+/// - 纯文件名沿用尾部截断；
+/// - 消歧路径优先保留完整尾部文件名，对目录前缀做头尾保留式中间省略，确保长路径下既可读又能区分目录。
+fn truncate_script_explorer_label(label: &str, max_chars: usize) -> String {
+    if label.chars().count() <= max_chars {
+        return label.to_string();
+    }
+    let Some((dir_part, file_name)) = label.rsplit_once('/') else {
+        return truncate_chars(label, max_chars);
+    };
+    let file_chars = file_name.chars().count();
+    if file_chars + 2 <= max_chars {
+        let dir_budget = max_chars - file_chars - 2;
+        if dir_budget == 0 {
+            return format!("…/{file_name}");
+        }
+        let dir_vec: Vec<char> = dir_part.chars().collect();
+        if dir_vec.len() <= dir_budget {
+            return format!("{dir_part}/{file_name}");
+        }
+        if dir_budget == 1 {
+            return format!("{}…/{file_name}", dir_vec[0]);
+        }
+        let head_len = (dir_budget + 1) / 2;
+        let tail_len = dir_budget - head_len;
+        let head: String = dir_vec[..head_len].iter().collect();
+        let tail: String = dir_vec[dir_vec.len() - tail_len..].iter().collect();
+        return format!("{head}…{tail}/{file_name}");
+    }
+    truncate_chars(label, max_chars)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -4043,12 +4564,10 @@ fn default_export_target() -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 fn discover_projects(workspace_root: &Path) -> Vec<ProjectMeta> {
-    let mut dirs = vec![workspace_root.join("Examples"), workspace_root.join("Games")];
-    if let Some(parent) = workspace_root.parent() {
-        dirs.push(parent.join("Games"));
-    }
-    ProjectMeta::discover_in(&dirs)
+    let ctx = LauncherDiscoveryContext::for_launcher_root(workspace_root.to_path_buf());
+    discover_projects_with_context(&ctx).projects
 }
 
 fn project_uses_sks(project: &ProjectMeta) -> bool {
@@ -4081,41 +4600,12 @@ fn safe_converted_script_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 fn count_script_files(dir: &Path) -> (usize, usize) {
     let mut rpy = 0;
     let mut sks = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with('.')
-                        || matches!(
-                            name,
-                            "saves"
-                                | "ui_baked"
-                                | "build"
-                                | "windows"
-                                | "macos"
-                                | "linux"
-                                | "web"
-                                | "android"
-                                | "ios"
-                                | "test"
-                                | "tools"
-                        )
-                    {
-                        continue;
-                    }
-                }
-                stack.push(p);
-            } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("rpy") {
-                    rpy += 1;
-                } else if ext.eq_ignore_ascii_case("sks") {
-                    sks += 1;
-                }
+    for p in saki_script::discover_script_files(dir, saki_script::ScriptFormatFilter::All) {
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("rpy") {
+                rpy += 1;
+            } else if ext.eq_ignore_ascii_case("sks") {
+                sks += 1;
             }
         }
     }
@@ -4413,11 +4903,18 @@ fn main() -> Result<()> {
     });
     let open_workbench_mode = args.iter().any(|a| a == "--workbench");
     let auto_start_preview = args.iter().any(|a| a == "--auto-preview");
+    let (cli_config, cli_scan_roots) = parse_discovery_cli_args(&args);
 
-    let (workspace_root, baked_dir, asset_roots) = locate_workspace_and_resources();
+    let (launcher_root, baked_dir, asset_roots) = locate_workspace_and_resources();
+    let discovery_ctx = LauncherDiscoveryContext::from_runtime(
+        launcher_root,
+        cli_config,
+        cli_scan_roots,
+        current_exe_bundle_resources_dir(),
+    );
     let ui_runtime = NativeUiRuntime::load(baked_dir, asset_roots)?;
-    let app = LauncherApp::new(
-        workspace_root,
+    let app = LauncherApp::new_with_discovery(
+        discovery_ctx,
         ui_runtime,
         initial_tab,
         open_workbench_mode,
@@ -4603,7 +5100,9 @@ mod tests {
             g.vm.ui.dialogue.typewriter_done = true;
 
             renderer.set_active_glyph_atlas(1);
-            g.ui.warmup_all_sync((1280, 720), &mut renderer);
+            if let Some(native_ui) = g.native_ui_mut() {
+                native_ui.warmup_all_sync((1280, 720), &mut renderer);
+            }
             for _ in 0..16 {
                 g.tick_and_render_into_viewport(0.05, &mut renderer);
             }
@@ -5268,13 +5767,7 @@ mod tests {
                     rem -= step;
                     g.vm.tick(step);
                     g.pump_vm_events();
-                    last_frame = Some(g.ui.build_frame(
-                        step,
-                        (1280, 720),
-                        &g.vm.ui,
-                        &g.custom_ui,
-                        renderer,
-                    ));
+                    last_frame = g.build_native_frame_for_test(step, (1280, 720), renderer);
                 }
                 let frame = last_frame.unwrap();
                 if let Some(ref d) = out_dir {
@@ -5317,7 +5810,7 @@ mod tests {
         {
             let g = app.game.as_mut().unwrap();
             assert!(g.vm.jump_to_file_line(&squint_script, 27));
-            g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+            g.clear_transient_dialogue_transitions();
         }
         // 预热纹理（首帧让异步解码完成）
         for _ in 0..4 {
@@ -5474,6 +5967,44 @@ mod tests {
     }
 
     #[test]
+    fn explorer_scripts_disambiguate_duplicate_filenames_and_preserve_tail_on_truncate() {
+        let files = sort_explorer_script_files(&[
+            "GameScript/labels/start.sks".to_string(),
+            "GameScript/labels/ch1/intro.sks".to_string(),
+            "GameScript/labels/ch2/intro.sks".to_string(),
+            "GameScript/labels/act1/sub/boss.sks".to_string(),
+            "GameScript/labels/act2/sub/boss.sks".to_string(),
+            "GameScript/configs/characters.sks".to_string(),
+        ]);
+        let labels = disambiguate_explorer_script_labels(&files);
+        let pairs: Vec<(&str, &str)> = files
+            .iter()
+            .zip(labels.iter())
+            .map(|(f, l)| (f.as_str(), l.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("GameScript/labels/start.sks", "start.sks"),
+                ("GameScript/labels/act1/sub/boss.sks", "act1/sub/boss.sks"),
+                ("GameScript/labels/act2/sub/boss.sks", "act2/sub/boss.sks"),
+                ("GameScript/labels/ch1/intro.sks", "ch1/intro.sks"),
+                ("GameScript/labels/ch2/intro.sks", "ch2/intro.sks"),
+                ("GameScript/configs/characters.sks", "characters.sks"),
+            ]
+        );
+
+        // 长路径消歧截断：保留尾部完整文件名且总长度 <= max_chars，并区分不同前缀
+        let t1 = truncate_script_explorer_label("very_long_chapter_01/intro.sks", 23);
+        let t2 = truncate_script_explorer_label("very_long_chapter_02/intro.sks", 23);
+        assert!(t1.chars().count() <= 23);
+        assert!(t2.chars().count() <= 23);
+        assert!(t1.ends_with("/intro.sks"));
+        assert!(t2.ends_with("/intro.sks"));
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
     fn project_uses_sks_detects_gamescript_and_extension_counts() {
         let base = std::env::temp_dir().join(format!("saki_uses_sks_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -5588,13 +6119,9 @@ mod tests {
         {
             let g = app.game.as_mut().unwrap();
             g.vm.scene.settle_for_snapshot();
-            g.ui.clear_transient_dialogue_transitions(&g.vm.ui);
+            g.clear_transient_dialogue_transitions();
             renderer.set_active_glyph_atlas(1);
-            g.ui.warm_screen_textures(
-                g.vm.ui.screen.as_str(),
-                Some(&g.vm.ui),
-                &mut renderer,
-            );
+            g.warm_native_screen_textures_for_test(&mut renderer);
             for _ in 0..12 {
                 g.tick_and_render_into_viewport(0.05, &mut renderer);
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -5727,5 +6254,378 @@ mod tests {
             fs::write(dir.join("v6_wb_sks_localization.png"), &loc_png).unwrap();
         }
         let _ = fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn pixel_pip_workbench_without_html_ui_skips_popup_and_isolates_renderer() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        if find_manifest_path_in_dir(&ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "saki_wb_pixel_pip_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let proj = tmp_root.join("PixelDemo");
+        fs::create_dir_all(proj.join("GameScript/configs")).unwrap();
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("Assets")).unwrap();
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"PixelDemo","display_name":"PixelDemo","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        // 故意不创建 ui_src/ 与 ui_baked/，验证 pixel_pip 工程在工作台完全不依赖声明式 HTML UI
+        fs::write(
+            proj.join("saki.config.json"),
+            r#"{
+              "version": 1,
+              "ui_profile": "pixel_pip",
+              "canvas_size": [1920, 1080],
+              "stage_viewport": [75.96, 88.94, 1768.08, 624.03],
+              "clear_color": [0.070588, 0.0, 0.25098, 1.0],
+              "nearest_sampling": true,
+              "splash": { "enabled": false },
+              "script_extensions": {
+                "popup_interceptors": [
+                  { "kind": "countdown", "label_prefix": "status_popup_" }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            "//label//\nlabel start\nmenu\n\"NO\" status_popup_main_d7_p1_01\n\"NO\" status_popup_main_d7_p1_01\nendmenu\n\nlabel status_popup_main_d7_p1_01\n\"第一句对白\"\n\"第二句对白\"\n",
+        )
+        .unwrap();
+
+        let tmp_saves = tmp_root.join("saves");
+        fs::create_dir_all(&tmp_saves).unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(
+            ws.clone(),
+            ui_runtime,
+            None,
+            true,
+            Some(proj.to_string_lossy().into_owned()),
+            false,
+            Some(tmp_saves),
+        );
+        assert!(app.in_workbench, "应成功进入工作台");
+        let g = app
+            .game
+            .as_ref()
+            .expect("无 ui_src/ui_baked 的 pixel_pip 工程也应成功加载嵌入式会话");
+        assert!(g.uses_pixel_ui(), "应命中原生 PixelUiRuntime 渲染路径");
+        assert_eq!(g.logical_size(), (1920.0, 1080.0));
+        assert!(
+            g.vm.ui.dialogue.visible,
+            "开场弹窗应被工作台预览自动跳过并进入对白 (screen={:?}, choices={:?}, popup={:?}, text={:?})",
+            g.vm.ui.screen,
+            g.vm.ui.choices,
+            g.vm.ui.extended.as_ref().and_then(|e| e.popup.as_ref()),
+            g.vm.ui.dialogue.full_text
+        );
+        assert_eq!(g.vm.ui.dialogue.full_text, "第一句对白");
+
+        // 校验视口中心映射到 1920×1080 逻辑画布中心 (960, 540)
+        let vr = app.viewport_rect();
+        let (gx, gy) = app.map_to_viewport_coords(vr[0] + vr[2] * 0.5, vr[1] + vr[3] * 0.5);
+        assert!((gx - 960.0).abs() < 1.0 && (gy - 540.0).abs() < 1.0);
+
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init renderer");
+        app.on_ready("Metal", &mut renderer);
+
+        {
+            let g = app.game.as_mut().unwrap();
+            g.tick_and_render_into_viewport(0.016, &mut renderer);
+        }
+        // 严格校验离屏渲染结束后启动器主窗口状态零污染
+        assert_eq!(renderer.virtual_canvas_size(), [1280.0, 720.0]);
+        assert!(!renderer.nearest_sampling());
+        assert!(renderer.stage_viewport().is_none());
+        assert!(!renderer.crt_overlay().enabled);
+
+        let cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let png = renderer
+            .render_offscreen_png(1280, 720, None, None, &cmds)
+            .expect("render pixel_pip workbench frame");
+        assert!(png.len() > 20_000);
+
+        // 验证工作台视口键盘交互（Space 推进到下一句对白）
+        {
+            let g = app.game.as_mut().unwrap();
+            g.on_viewport_key(AppKey::Space, AppModifiers::default());
+            g.tick_and_render_into_viewport(0.016, &mut renderer);
+            assert_eq!(g.vm.ui.dialogue.full_text, "第二句对白");
+        }
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn menhera_maiden_real_project_workbench_smoke() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let Ok(raw_proj) = env::var("SAKI_TEST_PIXEL_PIP_PROJECT") else {
+            return;
+        };
+        let proj = PathBuf::from(raw_proj.trim());
+        if !proj.join("GameScript").is_dir()
+            || find_manifest_path_in_dir(&ws.join("launcher_ui_baked")).is_none()
+        {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "saki_wb_menhera_saves_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_saves);
+        fs::create_dir_all(&tmp_saves).unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(
+            ws.clone(),
+            ui_runtime,
+            None,
+            true,
+            Some(proj.to_string_lossy().into_owned()),
+            false,
+            Some(tmp_saves.clone()),
+        );
+        assert!(app.in_workbench && app.game.is_some());
+        {
+            let g = app.game.as_ref().unwrap();
+            assert!(g.uses_pixel_ui());
+            assert!(g.vm.ui.dialogue.visible, "少女蕾进入工作台应自动跳过开场倒计时弹窗进入正文对白");
+            assert!(
+                !g.vm.ui.dialogue.full_text.is_empty(),
+                "首句对白不应为空"
+            );
+        }
+
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init renderer");
+        app.on_ready("Metal", &mut renderer);
+        app.ui_runtime.warmup_all_sync((1280, 720), &mut renderer);
+
+        for _ in 0..8 {
+            if let Some(g) = app.game.as_mut() {
+                g.tick_and_render_into_viewport(0.05, &mut renderer);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(renderer.virtual_canvas_size(), [1280.0, 720.0]);
+        assert!(!renderer.nearest_sampling());
+        assert!(renderer.stage_viewport().is_none());
+        assert!(!renderer.crt_overlay().enabled);
+
+        app.sync_ui_state();
+        let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let wb_png = renderer
+            .render_offscreen_png(1280, 720, None, None, &cmds)
+            .expect("render Menhera-Maiden workbench");
+        assert!(wb_png.len() > 25_000);
+
+        // 验证工作台视口内推进对白正常
+        let first_text = app.game.as_ref().unwrap().vm.ui.dialogue.full_text.clone();
+        {
+            let g = app.game.as_mut().unwrap();
+            g.on_viewport_key(AppKey::Space, AppModifiers::default());
+            g.tick_and_render_into_viewport(0.05, &mut renderer);
+            assert_ne!(
+                g.vm.ui.dialogue.full_text, first_text,
+                "视口按 Space 应推进到下一句对白"
+            );
+        }
+
+        if let Ok(dump_dir) = env::var("SAKI_DUMP_SHOTS_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            let _ = fs::create_dir_all(&dir);
+            fs::write(dir.join("menhera_workbench.png"), &wb_png).unwrap();
+        }
+        let _ = fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn launcher_theme_and_appearance_switching_syncs_all_subsystems() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        if find_manifest_path_in_dir(&ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        // 备份用户已有偏好文件，避免单测污染本机真实配置
+        let prefs_path = LauncherPrefs::prefs_path();
+        let orig_prefs = prefs_path.as_ref().and_then(|p| fs::read(p).ok());
+
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(ws, ui_runtime, None, false, None, false, None);
+
+        app.handle_custom_action("set_theme_classic", None);
+        app.handle_custom_action("set_appearance_system", None);
+        app.on_theme_changed(false);
+        assert_eq!(app.code_editor.theme(), EditorTheme::Light);
+        assert_eq!(
+            app.ui_state.custom.get("theme_preset").map(String::as_str),
+            Some("classic")
+        );
+        assert_eq!(
+            app.ui_state
+                .custom
+                .get("appearance_mode")
+                .map(String::as_str),
+            Some("system")
+        );
+
+        // 操作系统切换深色模式时自动联动
+        app.on_theme_changed(true);
+        assert_eq!(app.code_editor.theme(), EditorTheme::Dark);
+
+        // 切至 MisaRin2 黑白灰 + 强制浅色/深色与循环按钮
+        app.handle_custom_action("set_theme_misarin", None);
+        assert_eq!(app.code_editor.theme(), EditorTheme::MisarinDark);
+        assert_eq!(
+            app.ui_state
+                .custom
+                .get("theme_preset_label")
+                .map(String::as_str),
+            Some("黑白灰")
+        );
+
+        app.handle_custom_action("set_appearance_light", None);
+        assert_eq!(app.code_editor.theme(), EditorTheme::MisarinLight);
+        assert_eq!(
+            app.ui_state
+                .custom
+                .get("appearance_label")
+                .map(String::as_str),
+            Some("浅色")
+        );
+
+        app.handle_custom_action("cycle_appearance", None);
+        assert_eq!(app.code_editor.theme(), EditorTheme::MisarinDark);
+        assert_eq!(
+            app.ui_state
+                .custom
+                .get("appearance_mode")
+                .map(String::as_str),
+            Some("dark")
+        );
+
+        app.handle_custom_action("cycle_theme_preset", None);
+        assert_eq!(app.code_editor.theme(), EditorTheme::Dark);
+
+        // 还原偏好文件
+        if let Some(p) = prefs_path {
+            if let Some(bytes) = orig_prefs {
+                let _ = fs::write(&p, bytes);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    #[test]
+    fn studio_edit_and_reload_if_clean_preserve_undo_redo_stack() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        if find_manifest_path_in_dir(&ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "saki_wb_studio_undo_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let proj = tmp_root.join("undo_demo");
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("GameScript/configs")).unwrap();
+        fs::create_dir_all(proj.join("Assets")).unwrap();
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"undo_demo","display_name":"Undo Demo","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("saki.config.json"),
+            r#"{"version":1,"ui_profile":"pixel_pip","canvas_size":[1920,1080],"splash":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let sks_path = proj.join("GameScript/labels/start.sks");
+        let initial_sks = "//label//\nlabel start\n\"第一句旁白\"\n\"第二句旁白\"\n";
+        fs::write(&sks_path, initial_sks).unwrap();
+
+        let tmp_saves = tmp_root.join("saves");
+        fs::create_dir_all(&tmp_saves).unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(
+            ws,
+            ui_runtime,
+            None,
+            true,
+            Some(proj.to_string_lossy().into_owned()),
+            false,
+            Some(tmp_saves),
+        );
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init renderer");
+        app.on_ready("Metal", &mut renderer);
+
+        assert!(app.code_editor.is_sks_file());
+        app.dev_state.insert_auto_reload = true;
+        app.pending_dev_actions
+            .push(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchBackground {
+                bg_name: "room".into(),
+            }));
+        assert!(app.process_pending_dev_actions(&mut renderer));
+
+        let after_edit = app.code_editor.text();
+        assert!(
+            after_edit.contains("scene room"),
+            "ApplyStudioEdit 应写入 scene room，实际:\n{after_edit}"
+        );
+        assert!(!app.code_editor.is_dirty(), "自动保存热重载后应为干净状态");
+        assert!(app.code_editor.can_undo(), "自动保存后必须保留 Undo 栈");
+
+        // 模拟 150ms 后文件监听器回调触发 reload_open_script_if_clean：内容一致时绝不能清空 Undo 栈
+        app.reload_open_script_if_clean();
+        assert!(
+            app.code_editor.can_undo(),
+            "磁盘内容一致时 reload_open_script_if_clean 不得清空 Undo 栈"
+        );
+
+        // 通过菜单 edit.undo / edit.redo 验证完整撤销/重做闭环
+        app.dispatch_menu_action("edit.undo");
+        assert_eq!(app.code_editor.text(), initial_sks);
+        assert!(app.code_editor.can_redo());
+
+        app.dispatch_menu_action("edit.redo");
+        assert_eq!(app.code_editor.text(), after_edit);
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

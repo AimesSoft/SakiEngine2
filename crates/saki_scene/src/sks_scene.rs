@@ -247,10 +247,11 @@ fn image_ext_priority(ext: &str) -> u8 {
 
 fn audio_ext_priority(ext: &str) -> u8 {
     match ext {
-        "ogg" => 4,
-        "flac" => 3,
-        "wav" => 2,
-        "mp3" => 1,
+        "ogg" => 5,
+        "flac" => 4,
+        "wav" => 3,
+        "mp3" => 2,
+        "m4a" => 1,
         _ => 0,
     }
 }
@@ -1416,6 +1417,7 @@ mod tests {
             sks_resource_id: None,
             sks_pose: None,
             sks_expression: None,
+            sks_pose_id: None,
             pose_tween: None,
             opacity_tween: None,
             auto_lighting_mc: crate::MatrixColor::default(),

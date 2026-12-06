@@ -18,7 +18,10 @@ use saki_assets::{
     build_fingerprint::{RuntimeBuildStamp, extract_runtime_stamp_from_file},
     normalize_asset_path,
 };
-use saki_script::{BytecodeOptions, COMPILED_SCRIPTS_ASSET_PATH, ScriptFile, encode_script_bundle};
+use saki_script::{
+    BytecodeOptions, COMPILED_SCRIPTS_ASSET_PATH, ScriptFile, ScriptFormatFilter,
+    discover_script_files, encode_script_bundle,
+};
 use saki_ui_compiler::{
     BakeOptions, UI_MANIFEST_COMPACT_FILE, bake_ui, find_chrome_binary, find_manifest_path_in_dir,
     load_manifest_from_dir, ui_check,
@@ -334,53 +337,17 @@ pub fn export_project(opts: &ExportOptions) -> Result<ExportReport> {
 }
 
 fn compile_script_dir(base: &Path, dir: &Path, out: &mut Vec<ScriptFile>) -> Result<()> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for p in entries {
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        if p.is_dir() {
-            if matches!(
-                name,
-                "saves"
-                    | "ui_src"
-                    | "ui_generated"
-                    | "build"
-                    | "cache"
-                    | "python-packages"
-                    | "windows"
-                    | "macos"
-                    | "linux"
-                    | "web"
-                    | "android"
-                    | "ios"
-                    | "test"
-                    | "tools"
-            ) {
-                continue;
-            }
-            compile_script_dir(base, &p, out)?;
-        } else {
-            let rel = p
-                .strip_prefix(base)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if saki_script::is_script_path(&rel) {
-                let src = fs::read_to_string(&p)
-                    .with_context(|| format!("读取剧本失败: {}", p.display()))?;
-                let sf = saki_script::parse_script_file(&rel, &src)
-                    .with_context(|| format!("剧本语法错误 ({rel})"))?;
-                out.push(sf);
-            }
-        }
+    for p in discover_script_files(dir, ScriptFormatFilter::All) {
+        let rel = p
+            .strip_prefix(base)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = fs::read_to_string(&p)
+            .with_context(|| format!("读取剧本失败: {}", p.display()))?;
+        let sf = saki_script::parse_script_file(&rel, &src)
+            .with_context(|| format!("剧本语法错误 ({rel})"))?;
+        out.push(sf);
     }
     Ok(())
 }
@@ -456,43 +423,48 @@ fn format_detected_stamp(stamp: Option<&RuntimeBuildStamp>) -> String {
     }
 }
 
-fn collect_runtime_template_candidates(project_dir: &Path, target: ExportTarget) -> Vec<PathBuf> {
+fn collect_runtime_template_candidates_with_context(
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    project_dir: &Path,
+    target: ExportTarget,
+    host_target: ExportTarget,
+) -> Vec<PathBuf> {
     let bin_name = target.runtime_binary_name();
     let tgt_dir = target.dir_name();
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            // 1. 打包在 SakiEngine2.app/Contents/Resources/runtime_templates/<target>/
-            candidates.push(
-                exe_dir
-                    .join("../Resources/runtime_templates")
-                    .join(tgt_dir)
-                    .join(bin_name),
-            );
-            candidates.push(exe_dir.join("runtime_templates").join(tgt_dir).join(bin_name));
-            // 向上查找开发工作区 runtime_templates/
-            for ancestor in exe_dir.ancestors().take(4) {
-                candidates.push(ancestor.join("runtime_templates").join(tgt_dir).join(bin_name));
-            }
+    if let Some(exe_dir) = exe_dir {
+        // 1. 打包在 SakiEngine2.app/Contents/Resources/runtime_templates/<target>/
+        candidates.push(
+            exe_dir
+                .join("../Resources/runtime_templates")
+                .join(tgt_dir)
+                .join(bin_name),
+        );
+        // 2. 便携目录内 SakiEngine2-Windows/runtime_templates/<target>/
+        candidates.push(exe_dir.join("runtime_templates").join(tgt_dir).join(bin_name));
+        // 3. 同平台便携/同级运行时（如 SakiEngine2-Windows/saki_runtime.exe 或 .app/Contents/MacOS/saki_runtime），
+        //    优先级高于外部工作区/父目录，确保开箱即用包不误命中外部陈旧模板。
+        if target == host_target {
+            candidates.push(exe_dir.join(bin_name));
+        }
+        // 4. 向上查找开发工作区 runtime_templates/
+        for ancestor in exe_dir.ancestors().skip(1).take(3) {
+            candidates.push(ancestor.join("runtime_templates").join(tgt_dir).join(bin_name));
         }
     }
 
-    if let Ok(cwd) = env::current_dir() {
+    if let Some(cwd) = cwd {
         candidates.push(cwd.join("runtime_templates").join(tgt_dir).join(bin_name));
     }
     for ancestor in project_dir.ancestors().take(4) {
         candidates.push(ancestor.join("runtime_templates").join(tgt_dir).join(bin_name));
     }
 
-    // 同平台回退：优先复用同级 saki_runtime 或 target/release/saki_runtime
-    if target == ExportTarget::host_default() {
-        if let Ok(exe) = env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                candidates.push(exe_dir.join(bin_name));
-            }
-        }
-        if let Ok(cwd) = env::current_dir() {
+    // 开发期同平台回退：target/release 或 target/debug
+    if target == host_target {
+        if let Some(cwd) = cwd {
             candidates.push(cwd.join("target/release").join(bin_name));
             candidates.push(cwd.join("target/debug").join(bin_name));
         }
@@ -503,6 +475,19 @@ fn collect_runtime_template_candidates(project_dir: &Path, target: ExportTarget)
     }
 
     candidates
+}
+
+fn collect_runtime_template_candidates(project_dir: &Path, target: ExportTarget) -> Vec<PathBuf> {
+    let exe_path = env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(|p| p.parent());
+    let cwd = env::current_dir().ok();
+    collect_runtime_template_candidates_with_context(
+        exe_dir,
+        cwd.as_deref(),
+        project_dir,
+        target,
+        ExportTarget::host_default(),
+    )
 }
 
 fn select_runtime_template_from_candidates(
@@ -879,8 +864,9 @@ fn is_video_extension(path: &Path) -> bool {
 
 fn should_skip_game_dir_entry(rel: &str, path: &Path, is_extra_root: bool) -> bool {
     let first_seg = rel.split('/').next().unwrap_or("");
+    let first_lower = first_seg.to_ascii_lowercase();
     if matches!(
-        first_seg,
+        first_lower.as_str(),
         "saves"
             | "ui_src"
             | "ui_generated"
@@ -890,6 +876,9 @@ fn should_skip_game_dir_entry(rel: &str, path: &Path, is_extra_root: bool) -> bo
             | "steamworks"
             | ".git"
             | "dist"
+            | "engine"
+            | "runtime_templates"
+            | "launcher_ui_baked"
             | "windows"
             | "macos"
             | "linux"
@@ -901,6 +890,22 @@ fn should_skip_game_dir_entry(rel: &str, path: &Path, is_extra_root: bool) -> bo
             | "tools"
     ) {
         return true;
+    }
+    if first_lower.ends_with(".app") {
+        return true;
+    }
+    if rel.eq_ignore_ascii_case("saki_launcher.json") {
+        return true;
+    }
+    if path.is_dir() {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".app"))
+            || path.join("launcher_ui_baked").is_dir()
+        {
+            return true;
+        }
     }
     if is_extra_root && matches!(first_seg, "codes" | "ui_baked") {
         return true;
@@ -2898,6 +2903,139 @@ mod tests {
         assert!(formatted.contains("[MISSING-STAMP]"));
         assert!(formatted.contains("./scripts/cross_build.sh windows-x64 --runtime-only"));
         assert!(formatted.contains("./scripts/cross_build.sh web"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn should_skip_engine_templates_app_bundles_and_portable_launchers() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_skip_engine_dirs_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("engine")).unwrap();
+        fs::create_dir_all(base.join("runtime_templates/windows-x64")).unwrap();
+        fs::create_dir_all(base.join("launcher_ui_baked")).unwrap();
+        fs::create_dir_all(base.join("SakiEngine2.app/Contents/MacOS")).unwrap();
+        fs::create_dir_all(base.join("SakiEngine2-Windows/launcher_ui_baked")).unwrap();
+        fs::create_dir_all(base.join("Assets/images")).unwrap();
+        fs::write(base.join("saki_launcher.json"), "{}").unwrap();
+        fs::write(base.join("Assets/images/bg.png"), b"png").unwrap();
+
+        assert!(should_skip_game_dir_entry("engine", &base.join("engine"), false));
+        assert!(should_skip_game_dir_entry(
+            "runtime_templates",
+            &base.join("runtime_templates"),
+            false
+        ));
+        assert!(should_skip_game_dir_entry(
+            "launcher_ui_baked",
+            &base.join("launcher_ui_baked"),
+            false
+        ));
+        assert!(should_skip_game_dir_entry(
+            "SakiEngine2.app",
+            &base.join("SakiEngine2.app"),
+            false
+        ));
+        assert!(should_skip_game_dir_entry(
+            "SakiEngine2-Windows",
+            &base.join("SakiEngine2-Windows"),
+            false
+        ));
+        assert!(should_skip_game_dir_entry(
+            "saki_launcher.json",
+            &base.join("saki_launcher.json"),
+            false
+        ));
+        assert!(!should_skip_game_dir_entry(
+            "Assets/images/bg.png",
+            &base.join("Assets/images/bg.png"),
+            false
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bundled_macos_app_and_windows_portable_resolve_all_four_targets_directly() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_bundled_tpl_resolve_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let stamp_bytes = make_stamped_dummy_binary(
+            EXPECTED_RUNTIME_VER,
+            EXPECTED_RUNTIME_SRC_HASH,
+            EXPECTED_RUNTIME_GIT_REV,
+        );
+        let proj = base.join("MyGame");
+        fs::create_dir_all(&proj).unwrap();
+
+        // 1. 模拟 macOS SakiEngine2.app 目录结构
+        let app_macos = base.join("SakiEngine2.app/Contents/MacOS");
+        let app_tpl = base.join("SakiEngine2.app/Contents/Resources/runtime_templates");
+        fs::create_dir_all(&app_macos).unwrap();
+        fs::create_dir_all(app_tpl.join("macos-arm64")).unwrap();
+        fs::create_dir_all(app_tpl.join("windows-x64")).unwrap();
+        fs::create_dir_all(app_tpl.join("linux-x64")).unwrap();
+        fs::create_dir_all(app_tpl.join("web/pkg")).unwrap();
+        fs::write(app_tpl.join("macos-arm64/saki_runtime"), &stamp_bytes).unwrap();
+        fs::write(app_tpl.join("windows-x64/saki_runtime.exe"), &stamp_bytes).unwrap();
+        fs::write(app_tpl.join("linux-x64/saki_runtime"), &stamp_bytes).unwrap();
+        fs::write(app_tpl.join("web/pkg/saki_web_runtime_bg.wasm"), &stamp_bytes).unwrap();
+
+        for (target, expected) in [
+            (ExportTarget::MacosArm64, app_tpl.join("macos-arm64/saki_runtime")),
+            (ExportTarget::WindowsX64, app_tpl.join("windows-x64/saki_runtime.exe")),
+            (ExportTarget::LinuxX64, app_tpl.join("linux-x64/saki_runtime")),
+            (ExportTarget::Web, app_tpl.join("web/pkg/saki_web_runtime_bg.wasm")),
+        ] {
+            let cands = collect_runtime_template_candidates_with_context(
+                Some(&app_macos),
+                Some(&base),
+                &proj,
+                target,
+                ExportTarget::MacosArm64,
+            );
+            let sel = select_runtime_template_from_candidates(&cands, target, false).unwrap();
+            assert_eq!(sel.path, expected.canonicalize().unwrap());
+        }
+
+        // 2. 模拟 Windows 便携包 SakiEngine2-Windows（本机同级 saki_runtime.exe + 其余三端内置 runtime_templates/）
+        let win_dir = base.join("SakiEngine2-Windows");
+        let win_tpl = win_dir.join("runtime_templates");
+        fs::create_dir_all(win_tpl.join("macos-arm64")).unwrap();
+        fs::create_dir_all(win_tpl.join("linux-x64")).unwrap();
+        fs::create_dir_all(win_tpl.join("web/pkg")).unwrap();
+        fs::write(win_dir.join("saki_runtime.exe"), &stamp_bytes).unwrap();
+        fs::write(win_tpl.join("macos-arm64/saki_runtime"), &stamp_bytes).unwrap();
+        fs::write(win_tpl.join("linux-x64/saki_runtime"), &stamp_bytes).unwrap();
+        fs::write(win_tpl.join("web/pkg/saki_web_runtime_bg.wasm"), &stamp_bytes).unwrap();
+
+        // 即使外部父目录存在同平台 runtime_templates/windows-x64/，便携包仍应优先命中同级 saki_runtime.exe
+        let outer_win = base.join("runtime_templates/windows-x64");
+        fs::create_dir_all(&outer_win).unwrap();
+        fs::write(outer_win.join("saki_runtime.exe"), &stamp_bytes).unwrap();
+
+        for (target, expected) in [
+            (ExportTarget::WindowsX64, win_dir.join("saki_runtime.exe")),
+            (ExportTarget::MacosArm64, win_tpl.join("macos-arm64/saki_runtime")),
+            (ExportTarget::LinuxX64, win_tpl.join("linux-x64/saki_runtime")),
+            (ExportTarget::Web, win_tpl.join("web/pkg/saki_web_runtime_bg.wasm")),
+        ] {
+            let cands = collect_runtime_template_candidates_with_context(
+                Some(&win_dir),
+                Some(&base),
+                &proj,
+                target,
+                ExportTarget::WindowsX64,
+            );
+            let sel = select_runtime_template_from_candidates(&cands, target, false).unwrap();
+            assert_eq!(sel.path, expected.canonicalize().unwrap());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

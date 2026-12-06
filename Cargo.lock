@@ -3936,6 +3936,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
+ "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -4016,6 +4017,7 @@ dependencies = [
  "notify",
  "saki_assets",
  "saki_renderer",
+ "saki_script",
  "saki_ui_native",
  "saki_vm",
 ]
@@ -4038,6 +4040,7 @@ dependencies = [
  "saki_ui_native",
  "saki_video",
  "saki_vm",
+ "serde",
  "serde_json",
  "wgpu",
 ]
@@ -4147,6 +4150,7 @@ dependencies = [
  "fontique",
  "icu_provider",
  "image",
+ "memmap2",
  "parley",
  "saki_assets",
  "saki_renderer",

@@ -332,7 +332,7 @@ pub struct SettingsState {
     #[serde(default = "default_true")]
     pub punctuation_pause: bool,  // 默认 true
     pub auto_forward_enabled: bool,
-    pub auto_forward_time: f32,   // 1..=30 秒
+    pub auto_forward_time: f32,   // 0.5..=30 秒（默认 1.5 秒，对齐原版 AutoPlayManager）
     pub skip_after_choices: bool,
     pub skip_unseen: bool,
     pub master_volume: f32,
@@ -447,7 +447,7 @@ impl Default for SettingsState {
             dialog_opacity: 0.9,
             punctuation_pause: true,
             auto_forward_enabled: false,
-            auto_forward_time: 15.0,
+            auto_forward_time: 1.5,
             skip_after_choices: false,
             skip_unseen: false,
             master_volume: 1.0,
@@ -1185,7 +1185,14 @@ impl UiState {
                     (self.settings.dialog_opacity * 100.0).round() as i32
                 )
             }
-            "settings.auto_forward_time" => format!("{} 秒", self.settings.auto_forward_time.round() as i32),
+            "settings.auto_forward_time" => {
+                let v = self.settings.auto_forward_time;
+                if (v - v.round()).abs() < 0.05 {
+                    format!("{} 秒", v.round() as i32)
+                } else {
+                    format!("{:.1} 秒", v)
+                }
+            }
             "settings.graphics_backend" => self.settings.graphics_backend.label().into(),
             "settings.active_backend_name" => self.settings.active_backend_name.clone(),
             "settings.tab" => self.settings.settings_tab.clone(),
@@ -1471,6 +1478,7 @@ pub enum UiCommand {
     ToggleAuto,
     ToggleSkip,
     SetHoldSkip(bool),
+    JumpToNextChoice,
     ToggleHideUi,
     QuickSave,
     QuickLoad,
@@ -1978,6 +1986,9 @@ pub fn parse_ui_action(raw: &str) -> Option<UiCommand> {
         "rollback" => Some(UiCommand::Rollback),
         "toggle_auto" => Some(UiCommand::ToggleAuto),
         "toggle_skip" => Some(UiCommand::ToggleSkip),
+        "jump_to_next_choice" | "next_choice" | "skip_to_next_choice" => {
+            Some(UiCommand::JumpToNextChoice)
+        }
         "toggle_hide_ui" => Some(UiCommand::ToggleHideUi),
         "quick_save" => Some(UiCommand::QuickSave),
         "quick_load" => Some(UiCommand::QuickLoad),

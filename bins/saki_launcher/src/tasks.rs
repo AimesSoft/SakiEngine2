@@ -125,70 +125,35 @@ impl BackgroundTaskRunner {
             let mut rpy_count = 0usize;
             let mut sks_count = 0usize;
             let mut err_msg = None;
-            let mut stack = vec![project.game_dir.clone()];
-            while let Some(dir) = stack.pop() {
-                let Ok(rd) = fs::read_dir(&dir) else { continue };
-                let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                paths.sort();
-                for p in paths {
-                    if p.is_dir() {
-                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                            if name.starts_with('.')
-                                || matches!(
-                                    name,
-                                    "saves"
-                                        | "dist"
-                                        | "target"
-                                        | "ui_src"
-                                        | "ui_baked"
-                                        | "ui_generated"
-                                        | "build"
-                                        | "windows"
-                                        | "macos"
-                                        | "linux"
-                                        | "web"
-                                        | "android"
-                                        | "ios"
-                                        | "test"
-                                        | "tools"
-                                )
-                            {
-                                continue;
-                            }
-                        }
-                        stack.push(p);
-                    } else {
-                        let rel = p
-                            .strip_prefix(&project.game_dir)
-                            .unwrap_or(&p)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        if saki_script::is_script_path(&rel) {
-                            match fs::read_to_string(&p)
-                                .map_err(|e| anyhow::anyhow!("{e}"))
-                                .and_then(|src| {
-                                    saki_script::parse_script_file(&rel, &src)
-                                        .map_err(|e| anyhow::anyhow!("{e}"))
-                                }) {
-                                Ok(_) => {
-                                    if rel.to_ascii_lowercase().ends_with(".sks") {
-                                        sks_count += 1;
-                                    } else {
-                                        rpy_count += 1;
-                                    }
-                                }
-                                Err(e) => {
-                                    let msg = format!("[lint] 语法错误 ({rel}): {e}");
-                                    let _ = tx.send(TaskEvent::Log(msg.clone()));
-                                    err_msg = Some(msg);
-                                    break;
-                                }
-                            }
+            let script_paths = saki_script::discover_script_files(
+                &project.game_dir,
+                saki_script::ScriptFormatFilter::All,
+            );
+            for p in script_paths {
+                let rel = p
+                    .strip_prefix(&project.game_dir)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                match fs::read_to_string(&p)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                    .and_then(|src| {
+                        saki_script::parse_script_file(&rel, &src)
+                            .map_err(|e| anyhow::anyhow!("{e}"))
+                    }) {
+                    Ok(_) => {
+                        if rel.to_ascii_lowercase().ends_with(".sks") {
+                            sks_count += 1;
+                        } else {
+                            rpy_count += 1;
                         }
                     }
-                }
-                if err_msg.is_some() {
-                    break;
+                    Err(e) => {
+                        let msg = format!("[lint] 语法错误 ({rel}): {e}");
+                        let _ = tx.send(TaskEvent::Log(msg.clone()));
+                        err_msg = Some(msg);
+                        break;
+                    }
                 }
             }
             if let Some(err) = err_msg {
@@ -764,6 +729,10 @@ fn find_template_hint(workspace_root: &Path, target: &str, bin_name: &str) -> Op
                 dir.join("../Resources/runtime_templates")
                     .join(target)
                     .join(bin_name),
+            ));
+            cands.push((
+                "便携内置模板",
+                dir.join("runtime_templates").join(target).join(bin_name),
             ));
             if target == host_target_dir_name() {
                 cands.push(("同级运行时", dir.join(bin_name)));

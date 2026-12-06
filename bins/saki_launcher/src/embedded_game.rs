@@ -1,33 +1,333 @@
 //! 启动器工作台嵌入式实时游戏会话（60fps 离屏渲染到 `TextureKey::Named("editor_game_view")`）。
 //!
-//! 直接复用 `GameVm` + `NativeUiRuntime` + `liberika` 双路视频 + `ProjectFileWatcher` 全资产热重载，
-//! 并将工作台中央视口的键鼠坐标 1:1 映射到 `1280×720` 游戏逻辑空间。
+//! 直接复用 `GameVm` + `NativeUiRuntime` / `PixelUiRuntime` + `liberika` 多路视频 + `ProjectFileWatcher` 全资产热重载，
+//! 并将工作台中央视口的键鼠坐标 1:1 映射到当前工程的逻辑画布空间（默认 `1280×720`，`pixel_pip` 为 `1920×1080`）。
 
+use std::collections::HashSet;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use saki_app::{AppKey, AppModifiers, PointerButton};
 use saki_assets::{LocalSaveStorage, ProjectMeta};
 use saki_devtools::{AssetChange, DevToolsState, ProjectFileWatcher};
-use saki_renderer::SakiRenderer;
+use saki_renderer::{CrtOverlayParams, SakiRenderer, TextureKey};
 use saki_scene::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use saki_ui_compiler::{
     BakeOptions, bake_ui, find_chrome_binary, find_manifest_path_in_dir, load_manifest_from_dir,
     ui_check,
 };
+use saki_ui_native::pixel_ui::{
+    NATIVE_CURSOR_DP, PixelCrtRequest, PixelCursorKind, PixelGlitchRequest, PixelHostInput,
+    PixelUiRuntime,
+};
 use saki_ui_native::{CustomUiData, NativeUiRuntime};
 use saki_video::{VideoOpenOptions, VideoPlayer, VideoStatus, create_default_video_player};
-use saki_vm::{ActiveScreen, GameVm, UiCommand, UiEvent};
+use saki_vm::{ActiveScreen, GameVm, UiCommand, UiEvent, UiSoundKind};
 
 pub const VIEWPORT_TEX_NAME: &str = "editor_game_view";
+
+const DOUBLE_CLICK_MAX_MS: u128 = 350;
+const DOUBLE_CLICK_MAX_DIST: f32 = 8.0;
+
+pub enum EmbeddedUi {
+    Native(NativeUiRuntime),
+    Pixel(Box<EmbeddedPixelUiHost>),
+}
+
+/// 工作台专用的轻量像素画中画 UI 宿主（复用 `PixelUiRuntime`，不耦合独立无边框窗口壳）。
+pub struct EmbeddedPixelUiHost {
+    pub ui: PixelUiRuntime,
+    bg_video: Box<dyn VideoPlayer>,
+    bg_video_open: bool,
+    bg_video_ready: bool,
+    bg_video_last_seek_at: Option<Instant>,
+    crt_video: Box<dyn VideoPlayer>,
+    crt_video_open: bool,
+    glitch_video: Box<dyn VideoPlayer>,
+    glitch_active: bool,
+    glitch_elapsed: f32,
+    glitch_duration: f32,
+    glitch_last_nonce: u64,
+    glitch_selector: u64,
+    pub active_cursor: PixelCursorKind,
+    pub shift_held: bool,
+    last_left_click: Option<(Instant, [f32; 2])>,
+    synced_save_thumb_keys: HashSet<String>,
+}
+
+impl EmbeddedPixelUiHost {
+    fn new(ui: PixelUiRuntime) -> Self {
+        Self {
+            ui,
+            bg_video: create_default_video_player(),
+            bg_video_open: false,
+            bg_video_ready: false,
+            bg_video_last_seek_at: None,
+            crt_video: create_default_video_player(),
+            crt_video_open: false,
+            glitch_video: create_default_video_player(),
+            glitch_active: false,
+            glitch_elapsed: 0.0,
+            glitch_duration: 0.15,
+            glitch_last_nonce: 0,
+            glitch_selector: 0,
+            active_cursor: PixelCursorKind::Default,
+            shift_held: false,
+            last_left_click: None,
+            synced_save_thumb_keys: HashSet::new(),
+        }
+    }
+
+    fn stop_all_videos(&mut self) {
+        if self.bg_video_open {
+            self.bg_video.stop();
+            self.bg_video_open = false;
+            self.bg_video_ready = false;
+            self.bg_video_last_seek_at = None;
+        }
+        if self.crt_video_open {
+            self.crt_video.stop();
+            self.crt_video_open = false;
+        }
+        if self.glitch_active {
+            self.glitch_video.stop();
+            self.glitch_active = false;
+            self.glitch_elapsed = 0.0;
+        }
+    }
+
+    fn sync_save_thumbnail_textures(&mut self, vm: &GameVm, renderer: &mut SakiRenderer) {
+        let mut pending: Vec<(TextureKey, Vec<u8>)> = Vec::new();
+        for slot in &vm.ui.save_slots {
+            if let Some(png) = &slot.thumbnail_png {
+                if !png.is_empty() {
+                    let key_str = format!("save_thumb://{}:{}", slot.slot_id, slot.timestamp);
+                    if !self.synced_save_thumb_keys.contains(&key_str) {
+                        pending.push((TextureKey::Asset(key_str.clone()), png.clone()));
+                        self.synced_save_thumb_keys.insert(key_str);
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            renderer.prefetch_png_bytes(pending);
+        }
+    }
+
+    fn sync_bg_video(
+        &mut self,
+        vm: &GameVm,
+        renderer: &mut SakiRenderer,
+        want_bg: bool,
+        want_seek: Option<f32>,
+        want_restart: bool,
+        want_paused: bool,
+    ) {
+        if want_bg {
+            let mut just_opened = false;
+            if !self.bg_video_open {
+                if let Some(bg_rel) = self.ui.main_menu_bg_video().map(str::to_string) {
+                    if let Some(path) = resolve_video_disk_path(vm, &bg_rel) {
+                        let opts = VideoOpenOptions {
+                            looping: true,
+                            start_secs: 0.0,
+                            playback_rate: 1.0,
+                            muted: true,
+                        };
+                        if self.bg_video.open_with_options(&path, opts).is_ok() {
+                            let loop_start =
+                                self.ui.config.pixel_ui.main_menu.loop_start_secs.max(0.0);
+                            self.bg_video.set_loop_start_secs(loop_start as f64);
+                            self.bg_video_open = true;
+                            self.bg_video_ready = false;
+                            self.bg_video_last_seek_at = None;
+                            just_opened = true;
+                        }
+                    }
+                }
+            }
+            if self.bg_video_open {
+                if want_paused {
+                    if self.bg_video_ready {
+                        self.bg_video.pause();
+                    }
+                } else {
+                    if matches!(self.bg_video.status(), VideoStatus::Paused) {
+                        self.bg_video.resume();
+                    }
+                    if want_restart && !just_opened {
+                        self.bg_video.seek_secs(0.0);
+                        self.bg_video_last_seek_at = Some(Instant::now());
+                    } else if let Some(target) = want_seek {
+                        let debounced = self
+                            .bg_video_last_seek_at
+                            .is_some_and(|t| t.elapsed().as_millis() < 180);
+                        if !debounced {
+                            self.bg_video.seek_secs(target as f64);
+                            self.bg_video_last_seek_at = Some(Instant::now());
+                        }
+                    }
+                }
+                renderer.set_bg_video_visible(true);
+            }
+        } else if self.bg_video_open {
+            self.bg_video.stop();
+            self.bg_video_open = false;
+            self.bg_video_ready = false;
+            self.bg_video_last_seek_at = None;
+            renderer.clear_bg_video_frame();
+        }
+    }
+
+    fn sync_crt_overlay(
+        &mut self,
+        vm: &GameVm,
+        renderer: &mut SakiRenderer,
+        crt: &PixelCrtRequest,
+    ) {
+        renderer.set_crt_top_inset(0.0);
+        let want_dyn = crt.enabled && crt.dynamic_opacity > 0.001;
+        if !self.ui.is_dragging_slider() {
+            if want_dyn {
+                if !self.crt_video_open {
+                    if let Some(crt_rel) = self.ui.crt_dynamic_video().map(str::to_string) {
+                        if let Some(path) = resolve_video_disk_path(vm, &crt_rel) {
+                            let opts = VideoOpenOptions {
+                                looping: true,
+                                start_secs: 0.0,
+                                playback_rate: 1.0,
+                                muted: true,
+                            };
+                            if self.crt_video.open_with_options(&path, opts).is_ok() {
+                                self.crt_video_open = true;
+                            }
+                        }
+                    }
+                }
+            } else if self.crt_video_open {
+                self.crt_video.stop();
+                self.crt_video_open = false;
+                renderer.clear_crt_video_frame();
+            }
+        }
+
+        if crt.enabled {
+            let mut params = crt.to_renderer_params();
+            if !want_dyn || !self.crt_video_open {
+                params.dynamic_opacity = 0.0;
+            }
+            if params.static_opacity > 0.001 && params.static_texture.is_none() {
+                if let Some(static_tex) = self
+                    .ui
+                    .config
+                    .pixel_ui
+                    .crt
+                    .static_texture
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.static_texture = Some(TextureKey::Asset(static_tex.to_string()));
+                }
+            }
+            renderer.set_crt_overlay(params);
+        } else {
+            renderer.set_crt_overlay(CrtOverlayParams::default());
+        }
+    }
+
+    fn trigger_glitch_video(
+        &mut self,
+        vm: &GameVm,
+        renderer: &mut SakiRenderer,
+        req: &PixelGlitchRequest,
+    ) {
+        if req.nonce != 0 && req.nonce == self.glitch_last_nonce {
+            return;
+        }
+        self.glitch_last_nonce = req.nonce;
+        self.glitch_selector = self.glitch_selector.wrapping_add(1);
+
+        let chosen_rel = if !req.video_path.trim().is_empty() {
+            req.video_path.clone()
+        } else {
+            let candidates = &self.ui.config.pixel_ui.glitch_videos;
+            if candidates.is_empty() {
+                self.glitch_active = false;
+                renderer.set_glitch_video_opacity(0.0);
+                renderer.clear_glitch_video_frame();
+                return;
+            }
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(0);
+            candidates[((self.glitch_selector ^ nanos) as usize) % candidates.len()].clone()
+        };
+
+        let duration_secs = (req.duration_ms as f32 / 1000.0).max(0.05);
+        let playback_rate = req.playback_rate.clamp(0.1, 16.0);
+
+        if let Some(path) = resolve_video_disk_path(vm, &chosen_rel) {
+            let opts = VideoOpenOptions {
+                looping: false,
+                start_secs: 0.0,
+                playback_rate: playback_rate as f64,
+                muted: true,
+            };
+            if self.glitch_video.open_with_options(&path, opts).is_ok() {
+                self.glitch_active = true;
+                self.glitch_elapsed = 0.0;
+                self.glitch_duration = duration_secs;
+                renderer.set_glitch_video_opacity(1.0);
+                return;
+            }
+        }
+        self.glitch_active = false;
+        renderer.set_glitch_video_opacity(0.0);
+        renderer.clear_glitch_video_frame();
+    }
+
+    fn tick_glitch_video(&mut self, dt: f32, renderer: &mut SakiRenderer) {
+        if !self.glitch_active {
+            return;
+        }
+        self.glitch_elapsed += dt;
+        if let Some(frame) = self.glitch_video.poll_video_frame() {
+            renderer.upload_glitch_video_frame(&frame);
+            self.glitch_video.recycle_video_frame(frame);
+        }
+        let _ = self.glitch_video.poll_audio_chunks();
+
+        let status = self.glitch_video.status();
+        let finished = self.glitch_elapsed >= self.glitch_duration
+            || self.glitch_elapsed >= 1.5
+            || matches!(status, VideoStatus::Error)
+            || (matches!(status, VideoStatus::Ended) && self.glitch_elapsed >= 0.03);
+        if finished {
+            self.glitch_video.stop();
+            self.glitch_active = false;
+            self.glitch_elapsed = 0.0;
+            renderer.set_glitch_video_opacity(0.0);
+            renderer.clear_glitch_video_frame();
+        }
+    }
+}
+
+impl Drop for EmbeddedPixelUiHost {
+    fn drop(&mut self) {
+        self.stop_all_videos();
+    }
+}
 
 pub struct EmbeddedGameSession {
     #[allow(dead_code)]
     pub project: ProjectMeta,
     pub vm: GameVm,
-    pub ui: NativeUiRuntime,
+    pub ui: EmbeddedUi,
     pub custom_ui: CustomUiData,
     pub video: Box<dyn VideoPlayer>,
     pub cinematic_video: Box<dyn VideoPlayer>,
@@ -39,6 +339,9 @@ pub struct EmbeddedGameSession {
     pub last_prefetched_pc: Option<(bool, usize)>,
     pub pointer_game: [f32; 2],
     pub last_splash_click: Option<Instant>,
+    pub ctrl_held: bool,
+    pub super_held: bool,
+    hold_skip_sent: bool,
 }
 
 fn is_saki1_migration_disabled() -> bool {
@@ -85,62 +388,174 @@ fn maybe_auto_migrate_saki1_saves(vm: &mut GameVm) {
     }
 }
 
-impl EmbeddedGameSession {
-    pub fn load(project: &ProjectMeta, saves_dir_override: Option<PathBuf>) -> Result<Self> {
-        // 确保纯数据 UI 清单存在（优先复用已有 ui_baked，避免在无 Chrome 机器上阻塞加载）
-        if find_manifest_path_in_dir(&project.ui_baked_dir).is_none()
-            && project.ui_src_dir.is_dir()
-        {
-            let mut extra_roots = vec![project.game_dir.clone(), project.path.clone()];
-            extra_roots.extend(project.extra_asset_roots.clone());
-            let _ = bake_ui(&BakeOptions {
-                ui_src_dir: project.ui_src_dir.clone(),
-                out_baked_dir: project.ui_baked_dir.clone(),
-                out_rs_path: None,
-                extra_asset_roots: extra_roots,
-                use_chrome: find_chrome_binary().is_some(),
-            });
-        } else if project.ui_src_dir.is_dir() && find_chrome_binary().is_some() {
-            if let (Ok(rep), Ok((m, _))) = (
-                ui_check(&project.ui_src_dir),
-                load_manifest_from_dir(&project.ui_baked_dir),
-            ) {
-                if rep.ok && (m.source_hash != rep.source_hash || !m.baked_with_chrome) {
-                    let mut extra_roots = vec![project.game_dir.clone(), project.path.clone()];
-                    extra_roots.extend(project.extra_asset_roots.clone());
-                    if let Err(e) = bake_ui(&BakeOptions {
-                        ui_src_dir: project.ui_src_dir.clone(),
-                        out_baked_dir: project.ui_baked_dir.clone(),
-                        out_rs_path: None,
-                        extra_asset_roots: extra_roots,
-                        use_chrome: true,
-                    }) {
-                        eprintln!(
-                            "[saki_launcher] 重烘嵌入项目 UI 失败 ({}): {e:#}",
-                            project.ui_src_dir.display()
-                        );
-                    }
-                }
+fn app_key_to_pixel_ui_str(key: &AppKey) -> Option<&str> {
+    match key {
+        AppKey::Enter => Some("Enter"),
+        AppKey::Space => Some("Space"),
+        AppKey::Escape => Some("Escape"),
+        AppKey::Backspace => Some("Backspace"),
+        AppKey::Delete => Some("Delete"),
+        AppKey::Tab => Some("Tab"),
+        AppKey::Up => Some("ArrowUp"),
+        AppKey::Down => Some("ArrowDown"),
+        AppKey::Left => Some("ArrowLeft"),
+        AppKey::Right => Some("ArrowRight"),
+        AppKey::Home => Some("Home"),
+        AppKey::End => Some("End"),
+        AppKey::PageUp => Some("PageUp"),
+        AppKey::PageDown => Some("PageDown"),
+        AppKey::F5 => Some("F5"),
+        AppKey::F9 => Some("F9"),
+        AppKey::F11 => Some("F11"),
+        AppKey::F12 => Some("F12"),
+        AppKey::Char(s) => Some(s.as_str()),
+        AppKey::Control | AppKey::Super => None,
+    }
+}
+
+fn play_pixel_ui_sound(vm: &GameVm, sound_key: &str) {
+    if vm.ui.settings.all_muted {
+        return;
+    }
+    let key = sound_key.trim();
+    if key.is_empty() {
+        return;
+    }
+    let played = match key {
+        "ui_click" | "click" | "button" => vm.play_ui_sound(UiSoundKind::Button),
+        "ui_hover" | "hover" => vm.play_ui_sound(UiSoundKind::Hover),
+        "ui_back" | "back" | "switch" => vm.play_ui_sound(UiSoundKind::Switch),
+        "ui_adjust" | "adjust" | "slider" => vm.play_ui_sound(UiSoundKind::Slider),
+        _ => false,
+    };
+    if played {
+        return;
+    }
+    let candidates = [
+        key.to_string(),
+        format!("Assets/{}", key.trim_start_matches('/')),
+        format!("Assets/sound/{key}"),
+        format!("Assets/sound/{key}.mp3"),
+        format!("Assets/sound/{key}.wav"),
+    ];
+    for cand in &candidates {
+        if vm.assets.exists(cand) {
+            let _ = vm
+                .audio
+                .play_ui_sound_from_store(vm.assets.as_ref(), cand, 1.0);
+            return;
+        }
+    }
+}
+
+fn resolve_video_disk_path(vm: &GameVm, rel: &str) -> Option<String> {
+    let trimmed = rel.trim().trim_start_matches('/');
+    let stripped = trimmed
+        .strip_prefix("Assets/")
+        .or_else(|| trimmed.strip_prefix("assets/"))
+        .unwrap_or(trimmed);
+    let candidates = [
+        trimmed.to_string(),
+        format!("Assets/{stripped}"),
+        stripped.to_string(),
+    ];
+
+    for cand in &candidates {
+        if let Some(p) = vm.assets.resolve_disk_path(cand) {
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
             }
         }
+    }
 
+    for cand in &candidates {
+        if let Ok(bytes) = vm.assets.read_bytes(cand) {
+            let cache_dir = std::env::temp_dir().join("saki_pixel_ui_video_cache");
+            let _ = fs::create_dir_all(&cache_dir);
+            let safe_name = cand.replace(['/', '\\', ':'], "_");
+            let out_path = cache_dir.join(safe_name);
+            let need_write = fs::metadata(&out_path)
+                .map(|m| m.len() != bytes.len() as u64)
+                .unwrap_or(true);
+            if !need_write || fs::write(&out_path, &bytes).is_ok() {
+                return Some(out_path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+impl EmbeddedGameSession {
+    pub fn load(project: &ProjectMeta, saves_dir_override: Option<PathBuf>) -> Result<Self> {
         let saves_dir = saves_dir_override.unwrap_or_else(|| project.game_dir.join("saves"));
         let save_storage = Box::new(LocalSaveStorage::new(saves_dir)?);
         let mut vm = GameVm::load_project(project.path.clone(), save_storage)?;
         maybe_auto_migrate_saki1_saves(&mut vm);
 
-        let ui = if find_manifest_path_in_dir(&project.ui_baked_dir).is_some() {
-            let mut asset_roots = vec![
-                project.ui_src_dir.clone(),
-                project.game_dir.clone(),
+        let mut asset_roots = vec![
+            project.ui_src_dir.clone(),
+            project.game_dir.clone(),
+            project.path.clone(),
+        ];
+        asset_roots.extend(project.extra_asset_roots.clone());
+
+        let ui = if vm.project_config.uses_pixel_ui() {
+            // 像素画中画原生界面预设（`ui_profile == "pixel_pip"`）：完全绕过声明式 HTML UI 烘焙与加载
+            let mut pixel_ui = PixelUiRuntime::new(
+                asset_roots,
+                Some(vm.assets.clone()),
                 project.path.clone(),
-            ];
-            asset_roots.extend(project.extra_asset_roots.clone());
-            NativeUiRuntime::load(project.ui_baked_dir.clone(), asset_roots)?
+                Arc::new(vm.project_config.clone()),
+            );
+            // 工作台启动直接进入实时舞台预览，不被开场 2 秒加载页遮挡
+            pixel_ui.dismiss_loading_for_test();
+            EmbeddedUi::Pixel(Box::new(EmbeddedPixelUiHost::new(pixel_ui)))
         } else {
-            let mut u = NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked")?;
-            u.attach_asset_store(vm.assets.clone());
-            u
+            // 标准声明式 UI：确保纯数据 UI 清单存在（优先复用已有 ui_baked，避免在无 Chrome 机器上阻塞加载）
+            if find_manifest_path_in_dir(&project.ui_baked_dir).is_none()
+                && project.ui_src_dir.is_dir()
+            {
+                let mut extra_roots = vec![project.game_dir.clone(), project.path.clone()];
+                extra_roots.extend(project.extra_asset_roots.clone());
+                let _ = bake_ui(&BakeOptions {
+                    ui_src_dir: project.ui_src_dir.clone(),
+                    out_baked_dir: project.ui_baked_dir.clone(),
+                    out_rs_path: None,
+                    extra_asset_roots: extra_roots,
+                    use_chrome: find_chrome_binary().is_some(),
+                });
+            } else if project.ui_src_dir.is_dir() && find_chrome_binary().is_some() {
+                if let (Ok(rep), Ok((m, _))) = (
+                    ui_check(&project.ui_src_dir),
+                    load_manifest_from_dir(&project.ui_baked_dir),
+                ) {
+                    if rep.ok && (m.source_hash != rep.source_hash || !m.baked_with_chrome) {
+                        let mut extra_roots = vec![project.game_dir.clone(), project.path.clone()];
+                        extra_roots.extend(project.extra_asset_roots.clone());
+                        if let Err(e) = bake_ui(&BakeOptions {
+                            ui_src_dir: project.ui_src_dir.clone(),
+                            out_baked_dir: project.ui_baked_dir.clone(),
+                            out_rs_path: None,
+                            extra_asset_roots: extra_roots,
+                            use_chrome: true,
+                        }) {
+                            eprintln!(
+                                "[saki_launcher] 重烘嵌入项目 UI 失败 ({}): {e:#}",
+                                project.ui_src_dir.display()
+                            );
+                        }
+                    }
+                }
+            }
+
+            let native = if find_manifest_path_in_dir(&project.ui_baked_dir).is_some() {
+                NativeUiRuntime::load(project.ui_baked_dir.clone(), asset_roots)?
+            } else {
+                let mut u = NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked")?;
+                u.attach_asset_store(vm.assets.clone());
+                u
+            };
+            EmbeddedUi::Native(native)
         };
 
         let file_watcher = ProjectFileWatcher::start(
@@ -150,6 +565,11 @@ impl EmbeddedGameSession {
             &project.extra_asset_roots,
         )
         .ok();
+
+        let (init_w, init_h) = match &ui {
+            EmbeddedUi::Native(_) => (VIRTUAL_WIDTH, VIRTUAL_HEIGHT),
+            EmbeddedUi::Pixel(p) => p.ui.logical_size(),
+        };
 
         Ok(Self {
             project: project.clone(),
@@ -164,9 +584,71 @@ impl EmbeddedGameSession {
             paused: false,
             pending_commands: Vec::new(),
             last_prefetched_pc: None,
-            pointer_game: [640.0, 360.0],
+            pointer_game: [init_w * 0.5, init_h * 0.5],
             last_splash_click: None,
+            ctrl_held: false,
+            super_held: false,
+            hold_skip_sent: false,
         })
+    }
+
+    pub fn uses_pixel_ui(&self) -> bool {
+        matches!(self.ui, EmbeddedUi::Pixel(_))
+    }
+
+    pub fn logical_size(&self) -> (f32, f32) {
+        match &self.ui {
+            EmbeddedUi::Native(_) => (VIRTUAL_WIDTH, VIRTUAL_HEIGHT),
+            EmbeddedUi::Pixel(p) => p.ui.logical_size(),
+        }
+    }
+
+    pub fn has_hovered_target(&self) -> bool {
+        match &self.ui {
+            EmbeddedUi::Native(ui) => ui.has_hovered_target(),
+            EmbeddedUi::Pixel(p) => p.active_cursor != PixelCursorKind::Default,
+        }
+    }
+
+    pub fn clear_transient_dialogue_transitions(&mut self) {
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => ui.clear_transient_dialogue_transitions(&self.vm.ui),
+            EmbeddedUi::Pixel(p) => {
+                if self.vm.ui.in_game {
+                    p.ui.dismiss_loading_for_test();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn native_ui_mut(&mut self) -> Option<&mut NativeUiRuntime> {
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => Some(ui),
+            EmbeddedUi::Pixel(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn build_native_frame_for_test(
+        &mut self,
+        dt: f32,
+        viewport: (u32, u32),
+        renderer: &mut SakiRenderer,
+    ) -> Option<saki_ui_native::UiFrameOutput> {
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => {
+                Some(ui.build_frame(dt, viewport, &self.vm.ui, &self.custom_ui, renderer))
+            }
+            EmbeddedUi::Pixel(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn warm_native_screen_textures_for_test(&mut self, renderer: &mut SakiRenderer) {
+        if let EmbeddedUi::Native(ui) = &mut self.ui {
+            ui.warm_screen_textures(self.vm.ui.screen.as_str(), Some(&self.vm.ui), renderer);
+        }
     }
 
     pub fn poll_file_watcher(
@@ -213,7 +695,9 @@ impl EmbeddedGameSession {
                     notices.push(msg);
                 }
                 AssetChange::UiSrcChanged(_) => {
-                    notices.push("检测到 ui_src/ 变更（可在「依赖与发布」点击重新烘焙）".into());
+                    if !self.uses_pixel_ui() {
+                        notices.push("检测到 ui_src/ 变更（可在「依赖与发布」点击重新烘焙）".into());
+                    }
                 }
             }
         }
@@ -282,9 +766,14 @@ impl EmbeddedGameSession {
         }
     }
 
-    /// 推进一帧嵌入式游戏并通过独立字形图集槽位 `1` 离屏渲染到 `TextureKey::Named("editor_game_view")`（1280×720）。
+    /// 推进一帧嵌入式游戏并通过独立字形图集槽位 `1` 离屏渲染到 `TextureKey::Named("editor_game_view")`。
     pub fn tick_and_render_into_viewport(&mut self, dt: f32, renderer: &mut SakiRenderer) {
-        self.ui.check_hot_reload(renderer);
+        if let EmbeddedUi::Native(ui) = &mut self.ui {
+            ui.check_hot_reload(renderer);
+        }
+        if let EmbeddedUi::Pixel(p) = &mut self.ui {
+            self.pending_commands.extend(p.ui.take_pending_vm_commands());
+        }
 
         let queued = std::mem::take(&mut self.pending_commands);
         let had_queued = !queued.is_empty();
@@ -294,7 +783,7 @@ impl EmbeddedGameSession {
         self.pump_vm_events();
         if self.paused && had_queued {
             self.vm.scene.settle_for_snapshot();
-            self.ui.clear_transient_dialogue_transitions(&self.vm.ui);
+            self.clear_transient_dialogue_transitions();
         }
 
         let eff_dt = if self.paused { 0.0 } else { dt };
@@ -313,6 +802,7 @@ impl EmbeddedGameSession {
             if self.vm.ui.video_playing || gallery_film_open {
                 if let Some(frame) = self.video.poll_video_frame() {
                     renderer.upload_video_frame(&frame);
+                    self.video.recycle_video_frame(frame);
                 }
                 for chunk in self.video.poll_audio_chunks() {
                     self.vm
@@ -338,12 +828,14 @@ impl EmbeddedGameSession {
             if self.cinematic_active && self.vm.scene.cinematic_video.is_some() {
                 if let Some(frame) = self.cinematic_video.poll_video_frame() {
                     renderer.upload_cinematic_video_frame(&frame);
+                    self.cinematic_video.recycle_video_frame(frame);
                 }
                 let _ = self.cinematic_video.poll_audio_chunks();
             }
 
             self.vm.tick(eff_dt);
             self.pump_vm_events();
+            self.sync_hold_skip();
         }
 
         if self.vm.ui.in_game {
@@ -356,25 +848,192 @@ impl EmbeddedGameSession {
             }
         }
 
-        // 切换到独立字形图集槽位 1，彻底隔离游戏字体与启动器/工作台字体
-        renderer.set_active_glyph_atlas(1);
-        let frame =
-            self.ui
-                .build_frame(eff_dt.max(0.001), (1280, 720), &self.vm.ui, &self.custom_ui, renderer);
-        renderer.render_game_into_named_texture(
-            VIEWPORT_TEX_NAME,
-            (1280, 720),
-            Some(&self.vm.scene),
-            Some(self.vm.assets.as_ref()),
-            self.vm.ui.video_playing,
-            &frame.draw_commands,
-        );
-        renderer.set_active_glyph_atlas(0);
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => {
+                // 切换到独立字形图集槽位 1，彻底隔离游戏字体与启动器/工作台字体
+                renderer.clear_stage_layout_cache();
+                renderer.set_active_glyph_atlas(1);
+                let frame = ui.build_frame(
+                    eff_dt.max(0.001),
+                    (1280, 720),
+                    &self.vm.ui,
+                    &self.custom_ui,
+                    renderer,
+                );
+                renderer.render_game_into_named_texture(
+                    VIEWPORT_TEX_NAME,
+                    (1280, 720),
+                    Some(&self.vm.scene),
+                    Some(self.vm.assets.as_ref()),
+                    self.vm.ui.video_playing,
+                    &frame.draw_commands,
+                );
+                renderer.set_active_glyph_atlas(0);
+            }
+            EmbeddedUi::Pixel(p) => {
+                // 保存启动器主窗口全部共享渲染状态，确保 pixel_pip 离屏渲染对工作台外壳零污染
+                let prev_virtual = renderer.virtual_canvas_size();
+                let prev_nearest = renderer.nearest_sampling();
+                let prev_clear = renderer.clear_color();
+                let prev_stage_vp = renderer.stage_viewport();
+                let prev_stage_backdrop = renderer.stage_backdrop_texture().cloned();
+                let prev_stage_border = renderer.stage_border();
+                let prev_crt = renderer.crt_overlay().clone();
+                let prev_top_inset = renderer.content_top_inset_px();
+
+                let pixel_dt = eff_dt.max(0.001);
+                if !self.paused || p.glitch_active {
+                    p.tick_glitch_video(dt.max(0.001), renderer);
+                }
+                if !self.paused {
+                    if p.bg_video_open {
+                        if let Some(frame) = p.bg_video.poll_video_frame() {
+                            renderer.upload_bg_video_frame(&frame);
+                            p.bg_video.recycle_video_frame(frame);
+                            p.bg_video_ready = true;
+                        }
+                        let _ = p.bg_video.poll_audio_chunks();
+                    }
+                    if p.crt_video_open {
+                        if let Some(frame) = p.crt_video.poll_video_frame() {
+                            renderer.upload_crt_video_frame(&frame);
+                            p.crt_video.recycle_video_frame(frame);
+                        }
+                        let _ = p.crt_video.poll_audio_chunks();
+                    }
+                }
+
+                let (lw, lh) = p.ui.base_logical_size();
+                let offscreen_size = (lw.round().max(1.0) as u32, lh.round().max(1.0) as u32);
+
+                renderer.set_active_glyph_atlas(1);
+                p.ui.set_runtime_logical_size(lw, lh);
+                renderer.set_virtual_canvas_size(lw, lh);
+                self.vm.scene.set_virtual_canvas_size(lw, lh);
+                renderer.set_nearest_sampling(self.vm.project_config.nearest_sampling);
+                renderer.set_clear_color(self.vm.project_config.effective_clear_color());
+                renderer.set_content_top_inset_px(0.0);
+                renderer.clear_top_bar_commands();
+                p.ui.set_cursor_dp_metrics(lw, lh, NATIVE_CURSOR_DP);
+
+                let glitch_progress = if p.glitch_active {
+                    (p.glitch_elapsed / p.glitch_duration.max(0.05)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let bg_pos_secs = if p.bg_video_open {
+                    p.bg_video.position_secs() as f32
+                } else {
+                    0.0
+                };
+                let host_input = PixelHostInput {
+                    bg_video_pos_secs: bg_pos_secs,
+                    bg_video_ready: p.bg_video_ready,
+                    glitch_active: p.glitch_active,
+                    glitch_progress,
+                    // 工作台嵌入式视口固定隐藏独立无边框顶栏与窗口缩放热区
+                    is_fullscreen: true,
+                    is_maximized: false,
+                    window_resize_edge: None,
+                    fps: if dt > 0.0001 {
+                        (1.0 / dt).clamp(1.0, 240.0)
+                    } else {
+                        60.0
+                    },
+                    dt: pixel_dt,
+                    frame_interval_secs: dt.max(0.0),
+                    is_dev_mode: true,
+                    pixel_scale: [1.0, 1.0],
+                    window_scale_factor: 1.0,
+                };
+
+                let mut out = p.ui.build_frame(&self.vm.ui, &host_input);
+                p.active_cursor = out.active_cursor;
+
+                for key in &out.evict_textures {
+                    renderer.evict_texture(key);
+                }
+                for up in p.ui.take_text_uploads() {
+                    renderer.update_glyph_atlas_region(up.x, up.y, up.w, up.h, &up.rgba);
+                }
+                p.sync_save_thumbnail_textures(&self.vm, renderer);
+                renderer.pump_prefetched_textures_budget(5.0);
+
+                renderer.set_stage_backdrop_texture(
+                    out.stage_backdrop_asset
+                        .as_deref()
+                        .map(|path| TextureKey::Asset(path.to_string())),
+                );
+                if let Some((_, border_w)) = out.stage_border {
+                    if out.stage_border_color[3] > 0.001 {
+                        renderer.set_stage_border(Some(out.stage_border_color), border_w);
+                    } else {
+                        renderer.set_stage_border(None, 0.0);
+                    }
+                } else {
+                    renderer.set_stage_border(None, 0.0);
+                }
+                renderer.set_stage_chrome_commands(std::mem::take(&mut out.stage_chrome_commands));
+                let stage_vp = if out.stage_viewport_active {
+                    out.stage_viewport_rect
+                        .or(self.vm.project_config.stage_viewport)
+                } else {
+                    None
+                };
+                renderer.set_stage_viewport(stage_vp);
+
+                p.sync_bg_video(
+                    &self.vm,
+                    renderer,
+                    out.want_bg_video,
+                    out.want_bg_video_seek,
+                    out.want_bg_video_restart,
+                    out.want_bg_video_paused,
+                );
+                if let Some(req) = &out.want_glitch_trigger {
+                    p.trigger_glitch_video(&self.vm, renderer, req);
+                }
+                renderer.set_glitch_video_opacity(if p.glitch_active { 1.0 } else { 0.0 });
+                p.sync_crt_overlay(&self.vm, renderer, &out.crt_params);
+
+                renderer.render_game_into_named_texture(
+                    VIEWPORT_TEX_NAME,
+                    offscreen_size,
+                    Some(&self.vm.scene),
+                    Some(self.vm.assets.as_ref()),
+                    self.vm.ui.video_playing,
+                    &out.commands,
+                );
+
+                // 严格恢复主窗口渲染器状态，防止工作台 UI 缩放错乱或被 CRT/视频覆层污染
+                renderer.set_active_glyph_atlas(0);
+                renderer.set_virtual_canvas_size(prev_virtual[0], prev_virtual[1]);
+                renderer.set_nearest_sampling(prev_nearest);
+                renderer.set_clear_color(prev_clear);
+                renderer.set_stage_viewport(prev_stage_vp);
+                renderer.set_stage_backdrop_texture(prev_stage_backdrop);
+                renderer.set_stage_border(prev_stage_border.0, prev_stage_border.1);
+                renderer.clear_stage_chrome_commands();
+                renderer.set_crt_overlay(prev_crt);
+                renderer.set_crt_top_inset(0.0);
+                renderer.set_bg_video_visible(false);
+                renderer.set_glitch_video_opacity(0.0);
+                renderer.set_content_top_inset_px(prev_top_inset);
+                renderer.clear_top_bar_commands();
+
+                for sfx in &out.sounds {
+                    play_pixel_ui_sound(&self.vm, sfx);
+                }
+                self.pending_commands.extend(out.vm_commands);
+            }
+        }
     }
 
     fn flush_ui_sounds(&mut self) {
-        for sfx in self.ui.take_ui_sounds() {
-            self.vm.play_ui_sound(sfx);
+        if let EmbeddedUi::Native(ui) = &mut self.ui {
+            for sfx in ui.take_ui_sounds() {
+                self.vm.play_ui_sound(sfx);
+            }
         }
     }
 
@@ -383,11 +1042,66 @@ impl EmbeddedGameSession {
         if self.vm.ui.is_splash_blocking() {
             return;
         }
-        let nx = (gx / VIRTUAL_WIDTH) * 2.0 - 1.0;
-        let ny = (gy / VIRTUAL_HEIGHT) * 2.0 - 1.0;
+        let (lw, lh) = self.logical_size();
+        let nx = (gx / lw.max(1.0)) * 2.0 - 1.0;
+        let ny = (gy / lh.max(1.0)) * 2.0 - 1.0;
         self.vm.scene.set_mouse_position(nx, ny);
-        self.ui.on_pointer_move(gx, gy, &mut self.pending_commands);
-        self.flush_ui_sounds();
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => {
+                ui.on_pointer_move(gx, gy, &mut self.pending_commands);
+                self.flush_ui_sounds();
+            }
+            EmbeddedUi::Pixel(p) => {
+                p.ui.set_cursor_in_window(true);
+                p.ui.handle_pointer_move([gx, gy], &self.vm.ui);
+                self.pending_commands.extend(p.ui.take_pending_vm_commands());
+            }
+        }
+    }
+
+    pub fn on_viewport_pointer_leave(&mut self) {
+        if let EmbeddedUi::Pixel(p) = &mut self.ui {
+            p.ui.set_cursor_in_window(false);
+            p.ui.clear_cursor_trail();
+            p.active_cursor = PixelCursorKind::Default;
+        }
+    }
+
+    pub fn sync_hold_skip(&mut self) {
+        let in_dialogue_ctx = self.vm.ui.screen == ActiveScreen::Dialogue
+            && self.vm.ui.confirm.is_none()
+            && !self.vm.ui.video_playing
+            && !self.vm.ui.dialogue.hidden;
+        let want_skip = (self.ctrl_held || self.super_held) && in_dialogue_ctx;
+        if want_skip != self.hold_skip_sent {
+            self.hold_skip_sent = want_skip;
+            self.pending_commands.push(UiCommand::SetHoldSkip(want_skip));
+        }
+    }
+
+    pub fn on_viewport_modifiers_changed(&mut self, modifiers: AppModifiers) {
+        self.ctrl_held = modifiers.ctrl;
+        self.super_held = modifiers.super_key;
+        if let EmbeddedUi::Pixel(p) = &mut self.ui {
+            p.shift_held = modifiers.shift;
+        }
+        self.sync_hold_skip();
+    }
+
+    pub fn on_viewport_focus_lost(&mut self) {
+        self.ctrl_held = false;
+        self.super_held = false;
+        self.hold_skip_sent = false;
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => {
+                ui.cancel_drag();
+            }
+            EmbeddedUi::Pixel(p) => {
+                p.shift_held = false;
+                p.ui.cancel_all_drags();
+            }
+        }
+        self.pending_commands.push(UiCommand::SetHoldSkip(false));
     }
 
     pub fn on_viewport_pointer_down(&mut self, gx: f32, gy: f32, button: PointerButton) {
@@ -405,27 +1119,57 @@ impl EmbeddedGameSession {
             }
             return;
         }
-        match button {
-            PointerButton::Left => {
-                let consumed = self.ui.on_pointer_down(gx, gy, &mut self.pending_commands);
-                self.flush_ui_sounds();
-                if !consumed && self.vm.ui.screen == ActiveScreen::Dialogue {
-                    self.pending_commands.push(UiCommand::Advance);
-                } else if !consumed && self.vm.ui.video_playing {
-                    self.pending_commands.push(UiCommand::SkipVideo);
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => match button {
+                PointerButton::Left => {
+                    let consumed = ui.on_pointer_down(gx, gy, &mut self.pending_commands);
+                    self.flush_ui_sounds();
+                    if !consumed && self.vm.ui.screen == ActiveScreen::Dialogue {
+                        self.pending_commands.push(UiCommand::Advance);
+                    } else if !consumed && self.vm.ui.video_playing {
+                        self.pending_commands.push(UiCommand::SkipVideo);
+                    }
+                }
+                PointerButton::Right => {
+                    if ui.close_open_dropdown() {
+                        return;
+                    }
+                    if self.vm.ui.screen == ActiveScreen::Dialogue {
+                        self.pending_commands.push(UiCommand::ToggleHideUi);
+                    } else if self.vm.ui.screen != ActiveScreen::MainMenu {
+                        self.pending_commands.push(UiCommand::CloseOverlay);
+                    }
+                }
+                PointerButton::Middle => {}
+            },
+            EmbeddedUi::Pixel(p) => {
+                p.ui.set_cursor_in_window(true);
+                match button {
+                    PointerButton::Left => {
+                        let now = Instant::now();
+                        let pos = [gx, gy];
+                        let is_double = p.last_left_click.is_some_and(|(prev_t, prev_pos)| {
+                            now.duration_since(prev_t).as_millis() <= DOUBLE_CLICK_MAX_MS
+                                && (pos[0] - prev_pos[0]).hypot(pos[1] - prev_pos[1])
+                                    <= DOUBLE_CLICK_MAX_DIST
+                        });
+                        if is_double {
+                            p.last_left_click = None;
+                            p.ui.handle_double_click(pos, &self.vm.ui);
+                        } else {
+                            p.last_left_click = Some((now, pos));
+                            p.ui.handle_pointer_down(pos, false, &self.vm.ui);
+                        }
+                        self.pending_commands.extend(p.ui.take_pending_vm_commands());
+                    }
+                    PointerButton::Right => {
+                        p.last_left_click = None;
+                        p.ui.handle_pointer_down([gx, gy], true, &self.vm.ui);
+                        self.pending_commands.extend(p.ui.take_pending_vm_commands());
+                    }
+                    PointerButton::Middle => {}
                 }
             }
-            PointerButton::Right => {
-                if self.ui.close_open_dropdown() {
-                    return;
-                }
-                if self.vm.ui.screen == ActiveScreen::Dialogue {
-                    self.pending_commands.push(UiCommand::ToggleHideUi);
-                } else if self.vm.ui.screen != ActiveScreen::MainMenu {
-                    self.pending_commands.push(UiCommand::CloseOverlay);
-                }
-            }
-            PointerButton::Middle => {}
         }
     }
 
@@ -435,9 +1179,20 @@ impl EmbeddedGameSession {
             return;
         }
         if button == PointerButton::Left {
-            self.ui
-                .on_pointer_up(gx, gy, &self.vm.ui, &mut self.pending_commands);
-            self.flush_ui_sounds();
+            match &mut self.ui {
+                EmbeddedUi::Native(ui) => {
+                    ui.on_pointer_up(gx, gy, &self.vm.ui, &mut self.pending_commands);
+                    self.flush_ui_sounds();
+                }
+                EmbeddedUi::Pixel(p) => {
+                    if gx < 0.0 || gy < 0.0 {
+                        p.ui.cancel_all_drags();
+                    } else {
+                        p.ui.handle_pointer_up([gx, gy], &self.vm.ui);
+                    }
+                    self.pending_commands.extend(p.ui.take_pending_vm_commands());
+                }
+            }
         }
     }
 
@@ -445,53 +1200,212 @@ impl EmbeddedGameSession {
         if self.vm.ui.is_splash_blocking() {
             return;
         }
-        if self.vm.ui.screen == ActiveScreen::Dialogue
-            && self.vm.ui.confirm.is_none()
-            && !self.vm.ui.video_playing
-            && !self.vm.ui.dialogue.hidden
-        {
-            if delta_y > 0.2 {
-                if self.vm.ui.settings.mouse_wheel_mode == "rollback" {
-                    self.pending_commands.push(UiCommand::Rollback);
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => {
+                if self.vm.ui.screen == ActiveScreen::Dialogue
+                    && self.vm.ui.confirm.is_none()
+                    && !self.vm.ui.video_playing
+                    && !self.vm.ui.dialogue.hidden
+                {
+                    if delta_y > 0.2 {
+                        if self.vm.ui.settings.mouse_wheel_mode == "rollback" {
+                            self.pending_commands.push(UiCommand::Rollback);
+                        } else {
+                            self.pending_commands
+                                .push(UiCommand::OpenScreen(ActiveScreen::History));
+                        }
+                    } else if delta_y < -0.2 {
+                        self.pending_commands.push(UiCommand::Advance);
+                    }
                 } else {
-                    self.pending_commands
-                        .push(UiCommand::OpenScreen(ActiveScreen::History));
+                    ui.on_scroll(delta_y);
                 }
-            } else if delta_y < -0.2 {
-                self.pending_commands.push(UiCommand::Advance);
             }
-        } else {
-            self.ui.on_scroll(delta_y);
+            EmbeddedUi::Pixel(p) => {
+                p.ui.handle_scroll(delta_y, &self.vm.ui);
+                self.pending_commands.extend(p.ui.take_pending_vm_commands());
+            }
+        }
+    }
+
+    pub fn on_viewport_key_event(&mut self, key: AppKey, pressed: bool, modifiers: AppModifiers) {
+        match key {
+            AppKey::Control => {
+                self.ctrl_held = pressed;
+                self.sync_hold_skip();
+                return;
+            }
+            AppKey::Super => {
+                self.super_held = pressed;
+                self.sync_hold_skip();
+                return;
+            }
+            _ => {}
+        }
+
+        if !pressed || self.vm.ui.is_splash_blocking() {
+            return;
+        }
+
+        let has_cmd_mod = modifiers.ctrl || modifiers.super_key || modifiers.alt;
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => match key {
+                AppKey::Space | AppKey::Enter if !has_cmd_mod => {
+                    if self.vm.ui.video_playing {
+                        self.pending_commands.push(UiCommand::SkipVideo);
+                    } else if self.vm.ui.confirm.is_some() {
+                        self.pending_commands.push(UiCommand::ConfirmAccept);
+                    } else if self.vm.ui.screen == ActiveScreen::Gallery {
+                        if self.vm.ui.gallery.viewer_kind.as_deref() == Some("film") {
+                            self.pending_commands.push(UiCommand::GalleryFilmTogglePause);
+                        } else if self.vm.ui.gallery.tab == "music" {
+                            self.pending_commands.push(UiCommand::GalleryMusicTogglePause);
+                        }
+                    } else if self.vm.ui.screen == ActiveScreen::Dialogue {
+                        self.pending_commands.push(UiCommand::Advance);
+                    }
+                }
+                AppKey::Left if !has_cmd_mod => {
+                    if self.vm.ui.screen == ActiveScreen::Gallery {
+                        match self.vm.ui.gallery.viewer_kind.as_deref() {
+                            Some("cg" | "background") => {
+                                self.pending_commands.push(UiCommand::GalleryCgDiffDelta(-1));
+                            }
+                            Some("portrait") => {
+                                self.pending_commands
+                                    .push(UiCommand::GalleryStepExpression(-1));
+                            }
+                            Some("film") => {
+                                let dur = self.vm.ui.gallery.film_duration.max(1.0);
+                                let next = ((self.vm.ui.gallery.film_position - 5.0) / dur)
+                                    .clamp(0.0, 1.0);
+                                self.pending_commands.push(UiCommand::GalleryFilmSeek(next));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                AppKey::Right if !has_cmd_mod => {
+                    if self.vm.ui.screen == ActiveScreen::Gallery {
+                        match self.vm.ui.gallery.viewer_kind.as_deref() {
+                            Some("cg" | "background") => {
+                                self.pending_commands.push(UiCommand::GalleryCgDiffDelta(1));
+                            }
+                            Some("portrait") => {
+                                self.pending_commands
+                                    .push(UiCommand::GalleryStepExpression(1));
+                            }
+                            Some("film") => {
+                                let dur = self.vm.ui.gallery.film_duration.max(1.0);
+                                let next = ((self.vm.ui.gallery.film_position + 5.0) / dur)
+                                    .clamp(0.0, 1.0);
+                                self.pending_commands.push(UiCommand::GalleryFilmSeek(next));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                AppKey::Down if !has_cmd_mod => {
+                    if self.vm.ui.confirm.is_some() || self.vm.ui.video_playing {
+                        return;
+                    }
+                    if self.vm.ui.screen == ActiveScreen::Dialogue {
+                        self.pending_commands.push(UiCommand::Advance);
+                    } else {
+                        ui.on_scroll_first(-2.5);
+                    }
+                }
+                AppKey::Up if !has_cmd_mod => {
+                    if self.vm.ui.confirm.is_some() || self.vm.ui.video_playing {
+                        return;
+                    }
+                    if self.vm.ui.screen == ActiveScreen::Dialogue {
+                        if self.vm.ui.settings.mouse_wheel_mode == "history" {
+                            self.pending_commands
+                                .push(UiCommand::OpenScreen(ActiveScreen::History));
+                        } else {
+                            self.pending_commands.push(UiCommand::Rollback);
+                        }
+                    } else {
+                        ui.on_scroll_first(2.5);
+                    }
+                }
+                AppKey::PageUp if !has_cmd_mod => {
+                    if self.vm.ui.screen == ActiveScreen::Dialogue
+                        && self.vm.ui.confirm.is_none()
+                        && !self.vm.ui.video_playing
+                    {
+                        self.pending_commands.push(UiCommand::Rollback);
+                    }
+                }
+                AppKey::Tab if !has_cmd_mod => {
+                    if self.vm.ui.screen == ActiveScreen::Dialogue
+                        && self.vm.ui.confirm.is_none()
+                        && !self.vm.ui.video_playing
+                    {
+                        self.pending_commands.push(UiCommand::ToggleSkip);
+                    }
+                }
+                AppKey::Escape => {
+                    if ui.close_open_dropdown() {
+                        return;
+                    }
+                    if self.vm.ui.video_playing {
+                        self.pending_commands.push(UiCommand::SkipVideo);
+                    } else if self.vm.ui.confirm.is_some() {
+                        self.pending_commands.push(UiCommand::ConfirmCancel);
+                    } else if self.vm.ui.screen == ActiveScreen::Dialogue {
+                        self.pending_commands
+                            .push(UiCommand::OpenScreen(ActiveScreen::Settings));
+                    } else if self.vm.ui.screen != ActiveScreen::MainMenu {
+                        self.pending_commands.push(UiCommand::CloseOverlay);
+                    }
+                }
+                AppKey::F5 => {
+                    if self.vm.ui.in_game {
+                        self.pending_commands.push(UiCommand::QuickSave);
+                    }
+                }
+                AppKey::F9 => {
+                    self.pending_commands.push(UiCommand::QuickLoad);
+                }
+                AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("h") => {
+                    if self.vm.ui.screen == ActiveScreen::Dialogue {
+                        self.pending_commands.push(UiCommand::ToggleHideUi);
+                    } else if self.vm.ui.screen == ActiveScreen::Gallery
+                        && self.vm.ui.gallery.viewer_kind.is_some()
+                    {
+                        self.pending_commands.push(UiCommand::GalleryToggleViewerUi);
+                    }
+                }
+                _ => {}
+            },
+            EmbeddedUi::Pixel(p) => {
+                if has_cmd_mod {
+                    return;
+                }
+                let shift = modifiers.shift || p.shift_held;
+                match key {
+                    AppKey::F5 => {
+                        if self.vm.ui.in_game {
+                            self.pending_commands.push(UiCommand::QuickSave);
+                        }
+                    }
+                    AppKey::F9 => {
+                        self.pending_commands.push(UiCommand::QuickLoad);
+                    }
+                    _ => {
+                        if let Some(key_str) = app_key_to_pixel_ui_str(&key) {
+                            p.ui.handle_key_down(key_str, shift, &self.vm.ui, true);
+                            self.pending_commands.extend(p.ui.take_pending_vm_commands());
+                        }
+                    }
+                }
+            }
         }
     }
 
     pub fn on_viewport_key(&mut self, key: AppKey, modifiers: AppModifiers) {
-        if modifiers.ctrl || modifiers.super_key || modifiers.alt || self.vm.ui.is_splash_blocking()
-        {
-            return;
-        }
-        match key {
-            AppKey::Space | AppKey::Enter | AppKey::Down => {
-                if self.vm.ui.screen == ActiveScreen::Dialogue {
-                    self.pending_commands.push(UiCommand::Advance);
-                }
-            }
-            AppKey::Up | AppKey::PageUp => {
-                if self.vm.ui.screen == ActiveScreen::Dialogue {
-                    self.pending_commands.push(UiCommand::Rollback);
-                }
-            }
-            AppKey::Escape => {
-                if self.ui.close_open_dropdown() {
-                    return;
-                }
-                if self.vm.ui.screen != ActiveScreen::MainMenu
-                    && self.vm.ui.screen != ActiveScreen::Dialogue
-                {
-                    self.pending_commands.push(UiCommand::CloseOverlay);
-                }
-            }
-            _ => {}
-        }
+        self.on_viewport_key_event(key, true, modifiers);
     }
 }

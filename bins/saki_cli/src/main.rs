@@ -17,7 +17,8 @@ use saki_assets::{LocalSaveStorage, MemorySaveStorage, ProjectMeta, SaveStorage}
 use saki_legacy_save::{DiscoveredSaki1SaveDir, Saki1GameIdentity, discover_saki1_save_dirs};
 use saki_script::{
     ConvertOptions, ConvertOutput, ConvertSeverity, ConvertTarget, ScriptFormat,
-    convert_project_dir, convert_project_dir_to_memory, convert_script_text, detect_script_format,
+    ScriptFormatFilter, convert_project_dir, convert_project_dir_to_memory, convert_script_text,
+    discover_script_files,
 };
 use saki_ui_compiler::{
     BakeOptions, UI_MANIFEST_COMPACT_FILE, UiDevServerHandle, bake_ui, build_ai_handoff_prompt,
@@ -426,53 +427,16 @@ fn lint_script_dir(
     only: Option<ScriptFormat>,
     count: &mut usize,
 ) -> Result<()> {
-    const SKIP_DIRS: &[&str] = &[
-        ".git",
-        ".saki_cache",
-        "target",
-        "build",
-        "dist",
-        "saves",
-        "ui_baked",
-        "ui_src",
-        "web",
-        "windows",
-        "macos",
-        "linux",
-        "android",
-        "ios",
-        "test",
-        "tools",
-    ];
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with('.') || SKIP_DIRS.contains(&name) {
-                    continue;
-                }
-            }
-            lint_script_dir(base, &p, only, count)?;
-        } else {
-            let rel = p
-                .strip_prefix(base)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let Some(fmt) = detect_script_format(&rel) else {
-                continue;
-            };
-            if only.is_some_and(|want| want != fmt) {
-                continue;
-            }
-            let src = fs::read_to_string(&p)?;
-            saki_script::parse_script_file(&rel, &src)?;
-            *count += 1;
-        }
+    let filter = ScriptFormatFilter::from_optional_format(only);
+    for p in discover_script_files(dir, filter) {
+        let rel = p
+            .strip_prefix(base)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = fs::read_to_string(&p)?;
+        saki_script::parse_script_file(&rel, &src)?;
+        *count += 1;
     }
     Ok(())
 }

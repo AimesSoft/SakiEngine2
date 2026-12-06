@@ -99,6 +99,16 @@ fn root_render_ctx(
 }
 
 impl NativeUiRuntime {
+    /// 设置运行期声明式 UI 语义色重映射表（传 `None` 恢复原烘焙样式配色）。
+    pub fn set_custom_color_remap(&mut self, remap: Option<crate::CustomColorRemap>) {
+        self.custom_color_remap = remap;
+    }
+
+    /// 获取当前已激活的运行期自定义色表重映射配置。
+    pub fn custom_color_remap(&self) -> Option<&crate::CustomColorRemap> {
+        self.custom_color_remap.as_ref()
+    }
+
     /// 每帧更新进/出转场、分页错峰动效、悬停插值、鼠标追随柔光与粒子，生成全部 `UiDrawCommand`。
     pub fn build_frame(
         &mut self,
@@ -144,6 +154,11 @@ impl NativeUiRuntime {
         // 8. 将本帧新增字形上传至 GPU 2048×2048 图集
         for up in self.text.take_uploads() {
             renderer.update_glyph_atlas_region(up.x, up.y, up.w, up.h, &up.rgba);
+        }
+
+        // 9. 应用运行期自定义主题色表重映射（如启动器深色 / Misarin 黑白灰模式）
+        if let Some(remap) = &self.custom_color_remap {
+            remap.apply_to_draw_commands(&mut cmds);
         }
 
         UiFrameOutput {

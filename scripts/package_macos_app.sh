@@ -18,6 +18,7 @@ STEAM_DIR="${SAKI_STEAM_PREBUILT_DIR:-$ROOT/native_steam/prebuilt}"
 OUT_DIR="$ROOT"
 DO_BUILD=0
 STRICT_TEMPLATES=0
+SKIP_CROSS_TEMPLATES=0
 
 usage() {
   cat << 'EOF'
@@ -35,6 +36,7 @@ usage() {
   --out-dir <dir>         输出目录（默认: 仓库根目录，输出 $OUT_DIR/${SAKI_BRAND_NAME}.app）
   --build                 打包前自动携带全部 SAKI_BRAND_* 执行 cargo build --release 并烘焙启动器 UI
   --strict-templates      严格校验 runtime_templates/*，存在任何过期或无指纹模板时立即中止打包
+  --skip-cross-templates  跳过自动补齐跨平台导出模板（默认会自动检查并补齐 windows-x64 / linux-x64 / web，仅本地快速调试时使用）
   -h, --help              显示此帮助信息
 EOF
 }
@@ -92,6 +94,8 @@ while [ "$#" -gt 0 ]; do
       DO_BUILD=1; shift ;;
     --strict-templates)
       STRICT_TEMPLATES=1; shift ;;
+    --skip-cross-templates)
+      SKIP_CROSS_TEMPLATES=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -253,7 +257,62 @@ cp "$RELEASE_DIR/saki_runtime" "$ROOT/runtime_templates/macos-arm64/saki_runtime
 chmod +x "$ROOT/runtime_templates/macos-arm64/saki_runtime"
 echo "[package] 已同步本机运行时模板 -> $ROOT/runtime_templates/macos-arm64/saki_runtime"
 
-# 若工作区 runtime_templates/ 下存在跨平台模板（如 windows-x64 / linux-x64 / web），校验构建指纹并打入发布包
+run_cross_template_build() {
+  local tgt="$1"
+  (
+    cd "$ROOT"
+    export SAKI_APP_BUNDLE=""
+    export SAKI_BRAND_NAME="$BRAND_NAME"
+    export SAKI_BRAND_STUDIO_NAME="$BRAND_STUDIO_NAME"
+    export SAKI_BRAND_BUNDLE_ID="$BRAND_BUNDLE_ID"
+    export SAKI_BRAND_VERSION="$BRAND_VERSION"
+    export SAKI_BRAND_ABOUT="$BRAND_ABOUT"
+    if [ -n "$PNG_ICON_FOR_BUILD" ]; then
+      export SAKI_BRAND_ICON="$PNG_ICON_FOR_BUILD"
+    else
+      unset SAKI_BRAND_ICON || true
+    fi
+    if [ "$tgt" = "web" ]; then
+      "$ROOT/scripts/cross_build.sh" web
+    else
+      "$ROOT/scripts/cross_build.sh" "$tgt" --runtime-only
+    fi
+  )
+}
+
+template_is_fresh() {
+  local tgt="$1"
+  local tgt_dir="$ROOT/runtime_templates/$tgt"
+  [ -d "$tgt_dir" ] || return 1
+  if [ "$tgt" = "web" ]; then
+    [ -f "$tgt_dir/index.html" ] && [ -f "$tgt_dir/saki_web.js" ] && [ -f "$tgt_dir/audio_worklet.js" ] || return 1
+  fi
+  "$RELEASE_DIR/saki_cli" verify-template "$tgt_dir" >/dev/null 2>&1
+}
+
+# 默认自动补齐开箱即用全平台跨平台导出模板（windows-x64 / linux-x64 / web），确保打包即全端可用
+REQUIRED_CROSS_TARGETS=("windows-x64" "linux-x64" "web")
+if [ "$SKIP_CROSS_TEMPLATES" -eq 0 ]; then
+  echo "[package] 检查并自动补齐全平台跨平台导出模板 (${REQUIRED_CROSS_TARGETS[*]})..."
+  for tgt_name in "${REQUIRED_CROSS_TARGETS[@]}"; do
+    if template_is_fresh "$tgt_name"; then
+      echo "[package] 运行时模板已是最新: ${tgt_name}"
+    else
+      echo "[package] 跨平台运行时模板 '${tgt_name}' 缺失或已过期，正在自动调用 cross_build.sh 补齐..."
+      run_cross_template_build "$tgt_name"
+      if ! template_is_fresh "$tgt_name"; then
+        echo "[package] 错误: 自动构建跨平台模板 '${tgt_name}' 后指纹校验仍未通过！" >&2
+        "$RELEASE_DIR/saki_cli" verify-template "$ROOT/runtime_templates/$tgt_name" >&2 || true
+        exit 1
+      fi
+      echo "[package] 跨平台运行时模板自动补齐并校验通过: ${tgt_name}"
+    fi
+  done
+else
+  echo "[package] 已启用 --skip-cross-templates，跳过自动补齐跨平台模板（仅打入当前已存在模板）。"
+fi
+
+# 校验并打入工作区 runtime_templates/ 下所有跨平台模板（含必选三端与可选扩展目标如 macos-x64）
 STALE_TEMPLATES=()
 if [ -d "$ROOT/runtime_templates" ]; then
   for tgt_dir in "$ROOT/runtime_templates"/*; do
@@ -274,6 +333,7 @@ if [ -d "$ROOT/runtime_templates" ]; then
         echo "==================================================================" >&2
         STALE_TEMPLATES+=("$tgt_name")
       fi
+      rm -rf "$APP/Contents/Resources/runtime_templates/$tgt_name"
       cp -R "$tgt_dir" "$APP/Contents/Resources/runtime_templates/$tgt_name"
     fi
   done
@@ -282,6 +342,11 @@ fi
 if [ "$STRICT_TEMPLATES" -eq 1 ] && [ "${#STALE_TEMPLATES[@]}" -gt 0 ]; then
   echo "[package] 错误: 已启用 --strict-templates，检测到过期/无指纹模板 (${STALE_TEMPLATES[*]})，已中止打包。" >&2
   exit 1
+fi
+
+if [ "$SKIP_CROSS_TEMPLATES" -eq 0 ]; then
+  echo "[package] 全平台内置运行时模板最终校验:"
+  "$RELEASE_DIR/saki_cli" verify-template "$APP/Contents/Resources/runtime_templates"
 fi
 
 cp -R "$ROOT/launcher_ui_baked" "$APP/Contents/Resources/launcher_ui_baked"

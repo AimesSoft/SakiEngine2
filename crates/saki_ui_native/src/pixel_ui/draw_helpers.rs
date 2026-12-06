@@ -353,7 +353,7 @@ pub enum HitAction {
     // 顶部自定义窗口标题栏
     TopBarDrag,
     TopBarMinimize,
-    TopBarToggleFullscreen,
+    TopBarToggleMaximize,
     TopBarClose,
     WindowResizeEdge(ResizeEdge),
 
@@ -442,16 +442,18 @@ pub struct PixelHitRegion {
 }
 
 impl PixelHitRegion {
-    pub fn contains(&self, pos: [f32; 2]) -> bool {
-        if !self.enabled {
-            return false;
-        }
+    /// 仅判断点是否落在该控件的几何矩形与裁剪区域内（不检查 `enabled`，用于禁用控件拦截点击穿透）。
+    pub fn contains_geometry(&self, pos: [f32; 2]) -> bool {
         if let Some(clip) = self.clip {
             if !point_in_rect(pos, clip) {
                 return false;
             }
         }
         point_in_rect(pos, self.rect)
+    }
+
+    pub fn contains(&self, pos: [f32; 2]) -> bool {
+        self.enabled && self.contains_geometry(pos)
     }
 }
 
@@ -894,15 +896,36 @@ pub fn push_pixel_text_styled(
         return metrics;
     }
 
-    let layers: Vec<PixelTextShadowLayer> = shadows
-        .iter()
-        .map(|sh| PixelTextShadowLayer {
-            color: sh.color,
-            offset: sh.offset,
-            blur: sh.blur,
-            spread: sh.spread,
-        })
-        .collect();
+    const ZERO_LAYER: PixelTextShadowLayer = PixelTextShadowLayer {
+        color: [0.0; 4],
+        offset: [0.0; 2],
+        blur: 0.0,
+        spread: 0.0,
+    };
+    let mut stack_layers = [ZERO_LAYER; 8];
+    let mut heap_layers: Vec<PixelTextShadowLayer> = Vec::new();
+    let layers_slice: &[PixelTextShadowLayer] = if shadows.len() <= stack_layers.len() {
+        for (dst, sh) in stack_layers.iter_mut().zip(shadows.iter()) {
+            *dst = PixelTextShadowLayer {
+                color: sh.color,
+                offset: sh.offset,
+                blur: sh.blur,
+                spread: sh.spread,
+            };
+        }
+        &stack_layers[..shadows.len()]
+    } else {
+        heap_layers.reserve(shadows.len());
+        for sh in shadows {
+            heap_layers.push(PixelTextShadowLayer {
+                color: sh.color,
+                offset: sh.offset,
+                blur: sh.blur,
+                spread: sh.spread,
+            });
+        }
+        &heap_layers
+    };
     let (shadow_runs, fg_quads, metrics) = text_engine.layout_pixel_text_with_shadows(
         text,
         rect,
@@ -913,7 +936,7 @@ pub fn push_pixel_text_styled(
         letter_spacing,
         text_align,
         color,
-        &layers,
+        layers_slice,
         v_center,
         no_wrap,
         pixel_scale,

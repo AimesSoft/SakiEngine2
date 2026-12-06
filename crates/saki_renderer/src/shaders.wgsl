@@ -19,9 +19,10 @@ struct QuadUniform {
     //  5=vertical_gradient, 6=vignette, 7=texture_blur, 8=wipe/web_clear, 9=pixelate, 10=snow_mosaic_quad, 11=silhouette)
     // params.w = extra (char_blur / state_blend_t / legacy rotation / progress)
     params: vec4<f32>,
-    // color_adj: x=brightness, y=contrast, z=saturation, w=has_texture (0/1)
+    // color_adj: x=brightness, y=contrast, z=saturation, w=tex_mode (0=无纹理, 1=普通采样, 2=Sharp-Bilinear抗闪烁采样)
     color_adj: vec4<f32>,
-    // aux: x=anchor_u, y=anchor_v, z=rotation_rad, w=mask_reveal (mode=9 时存舞台 UV 范围 [u0,v0,u1,v1])
+    // aux: x=anchor_u, y=anchor_v, z=rotation_rad, w=mask_reveal
+    // (mode=1 字形图集时: x=uv_scale_x, y=uv_scale_y, w=is_r8_glyph 0/1; mode=9 时存舞台 UV 范围 [u0,v0,u1,v1])
     aux: vec4<f32>,
 };
 
@@ -110,6 +111,41 @@ fn clamp_half_texel(uv: vec2<f32>, dims: vec2<u32>) -> vec2<f32> {
     let fdims = max(vec2<f32>(dims), vec2<f32>(1.0));
     let half_texel = vec2<f32>(0.5) / fdims;
     return clamp(uv, half_texel, vec2<f32>(1.0) - half_texel);
+}
+
+fn sharp_bilinear_uv(
+    uv: vec2<f32>,
+    uv_dx: vec2<f32>,
+    uv_dy: vec2<f32>,
+    dims: vec2<u32>,
+    uv_min: vec2<f32>,
+    uv_max: vec2<f32>,
+) -> vec2<f32> {
+    let tex_dims = max(vec2<f32>(dims), vec2<f32>(1.0));
+    let texel = uv * tex_dims;
+    // 将纹素中心 (i + 0.5) 对齐到整数位，使纹素间边界 (i + 1.0) 落在小数位 0.5：
+    // 纹素内部 100% 锁定在精确中心 (i + 0.5) 保持原始像素锐度，仅跨越像素边界的 1px 接缝做面积加权抗闪烁过渡；
+    // 缩小显示 (fw >= 1.0) 时自然退化为标准双线性采样。
+    let shifted = texel - vec2<f32>(0.5);
+    let base = floor(shifted);
+    let frac_c = shifted - base;
+    // 数学等价于 fwidth(texel)，且复用一致控制流顶部的显式导数，100% 满足 WebGPU/Naga 一致性分析
+    let fw = clamp(
+        abs(uv_dx * tex_dims) + abs(uv_dy * tex_dims),
+        vec2<f32>(1e-4),
+        vec2<f32>(1.0),
+    );
+    let t = clamp(
+        (frac_c - vec2<f32>(0.5)) / fw + vec2<f32>(0.5),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let smooth_t = base + vec2<f32>(0.5) + t;
+    let half_texel = vec2<f32>(0.5) / tex_dims;
+    let lo = min(uv_min, uv_max) + half_texel;
+    let hi = max(uv_min, uv_max) - half_texel;
+    let mid = (uv_min + uv_max) * 0.5;
+    return clamp(smooth_t / tex_dims, min(lo, mid), max(hi, mid));
 }
 
 fn apply_premul_silhouette(orig_pm: vec4<f32>, sil: vec4<f32>, mask_reveal: f32) -> vec4<f32> {
@@ -221,12 +257,14 @@ fn sample_glyph_alpha_clamped(
     uv_dx: vec2<f32>,
     uv_dy: vec2<f32>,
     uv_bounds: vec4<f32>,
+    is_r8: bool,
 ) -> f32 {
     let has_bounds = uv_bounds.z > uv_bounds.x && uv_bounds.w > uv_bounds.y;
     let clamped = select(uv, clamp(uv, uv_bounds.xy, uv_bounds.zw), has_bounds);
     let inside = !has_bounds
         || (uv.x >= uv_bounds.x && uv.x <= uv_bounds.z && uv.y >= uv_bounds.y && uv.y <= uv_bounds.w);
-    let a = textureSampleGrad(tex, smp, clamped, uv_dx, uv_dy).a;
+    let s = textureSampleGrad(tex, smp, clamped, uv_dx, uv_dy);
+    let a = select(s.a, s.r, is_r8);
     return select(0.0, a, inside);
 }
 
@@ -249,7 +287,19 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     if (mode == 0) {
         // 普通纹理或纯色圆角矩形（全部纹理与渲染目标统一采用预乘 Alpha，彻底消除双线性缩放/移动时的透明边缘分割线）
         if (u_quad.color_adj.w > 0.5) {
-            let tex = textureSampleGrad(t_primary, s_linear, in.uv, uv_dx, uv_dy);
+            let sample_uv = select(
+                in.uv,
+                sharp_bilinear_uv(
+                    in.uv,
+                    uv_dx,
+                    uv_dy,
+                    textureDimensions(t_primary, 0),
+                    u_quad.uv_rect.xy,
+                    u_quad.uv_rect.zw,
+                ),
+                u_quad.color_adj.w > 1.5,
+            );
+            let tex = textureSampleGrad(t_primary, s_linear, sample_uv, uv_dx, uv_dy);
             let has_cm = abs(u_quad.color_adj.x) > 0.0001
                 || abs(u_quad.color_adj.y - 1.0) > 0.0001
                 || abs(u_quad.color_adj.z - 1.0) > 0.0001;
@@ -263,22 +313,25 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
             out_col = vec4<f32>(col.rgb * col.a, col.a);
         }
     } else if (mode == 1) {
-        // 字形图集（1:1 物理像素对齐采样 + 9-tap 各向同性高斯柔光/模糊显现 + 防图集邻字渗色 + sRGB 笔画对比度补偿）
-        var cov = textureSampleGrad(t_primary, s_linear, in.uv, uv_dx, uv_dy).a;
+        // 字形图集（兼容 R8Unorm 单通道主图集与 Rgba8Unorm 备用图集 + 9-tap 各向同性高斯柔光 + 防邻字渗色）
+        let is_r8 = u_quad.aux.w > 0.5;
+        let s0 = textureSampleGrad(t_primary, s_linear, in.uv, uv_dx, uv_dy);
+        var cov = select(s0.a, s0.r, is_r8);
         if (extra > 0.01) {
-            let off = vec2<f32>(extra * 0.0014, extra * 0.0014);
+            let uv_sc = select(vec2<f32>(1.0), u_quad.aux.xy, u_quad.aux.x > 0.01 && u_quad.aux.y > 0.01);
+            let off = vec2<f32>(extra * 0.0014, extra * 0.0014) * uv_sc;
             let diag = off * 0.70710678;
             let bounds = u_quad.border_color;
             cov = (
                 cov * 0.24 +
-                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds) * 0.12 +
-                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv - vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds) * 0.12 +
-                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds) * 0.12 +
-                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv - vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds) * 0.12 +
-                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(diag.x, diag.y), uv_dx, uv_dy, bounds) * 0.07 +
-                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(-diag.x, diag.y), uv_dx, uv_dy, bounds) * 0.07 +
-                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07 +
-                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(-diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds, is_r8) * 0.12 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv - vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds, is_r8) * 0.12 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds, is_r8) * 0.12 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv - vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds, is_r8) * 0.12 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(diag.x, diag.y), uv_dx, uv_dy, bounds, is_r8) * 0.07 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(-diag.x, diag.y), uv_dx, uv_dy, bounds, is_r8) * 0.07 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(diag.x, -diag.y), uv_dx, uv_dy, bounds, is_r8) * 0.07 +
+                sample_glyph_alpha_clamped(t_primary, s_linear, in.uv + vec2<f32>(-diag.x, -diag.y), uv_dx, uv_dy, bounds, is_r8) * 0.07
             );
         } else if (extra >= -0.01) {
             // 非 sRGB Surface 上白字黑底做 CoreText 级伽马提亮，避免细笔画发虚发灰
@@ -300,9 +353,20 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
         let mixed_rgb = mix(bg.rgb, col.rgb, col.a);
         out_col = vec4<f32>(mixed_rgb * mask_a, mask_a);
     } else if (mode == 3) {
-        // StateBlend / Dissolve：半像素内缩防渗色 + 预乘纹理间线性混合 + 可选色彩矩阵与剪影蒙版
-        let uv_a = clamp_half_texel(in.uv, textureDimensions(t_primary));
-        let uv_b = clamp_half_texel(in.uv, textureDimensions(t_secondary));
+        // StateBlend / Dissolve：半像素内缩防渗色（支持 Sharp-Bilinear 像素抗闪烁）+ 预乘纹理间线性混合 + 可选色彩矩阵与剪影蒙版
+        let dims_a = textureDimensions(t_primary, 0);
+        let dims_b = textureDimensions(t_secondary, 0);
+        let use_sharp = u_quad.color_adj.w > 1.5;
+        let uv_a = select(
+            clamp_half_texel(in.uv, dims_a),
+            sharp_bilinear_uv(in.uv, uv_dx, uv_dy, dims_a, u_quad.uv_rect.xy, u_quad.uv_rect.zw),
+            use_sharp,
+        );
+        let uv_b = select(
+            clamp_half_texel(in.uv, dims_b),
+            sharp_bilinear_uv(in.uv, uv_dx, uv_dy, dims_b, u_quad.uv_rect.xy, u_quad.uv_rect.zw),
+            use_sharp,
+        );
         let a = textureSampleGrad(t_primary, s_linear, uv_a, uv_dx, uv_dy);
         let b = textureSampleGrad(t_secondary, s_linear, uv_b, uv_dx, uv_dy);
         var m = mix(a, b, clamp(extra, 0.0, 1.0));
@@ -449,7 +513,19 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     } else if (mode == 11) {
         // Silhouette：纯色剪影与去蒙版（border_color = 剪影色 RGBA，aux.w = mask_reveal 0..1）
         if (u_quad.color_adj.w > 0.5) {
-            let tex = textureSampleGrad(t_primary, s_linear, in.uv, uv_dx, uv_dy);
+            let sample_uv = select(
+                in.uv,
+                sharp_bilinear_uv(
+                    in.uv,
+                    uv_dx,
+                    uv_dy,
+                    textureDimensions(t_primary, 0),
+                    u_quad.uv_rect.xy,
+                    u_quad.uv_rect.zw,
+                ),
+                u_quad.color_adj.w > 1.5,
+            );
+            let tex = textureSampleGrad(t_primary, s_linear, sample_uv, uv_dx, uv_dy);
             let has_cm = abs(u_quad.color_adj.x) > 0.0001
                 || abs(u_quad.color_adj.y - 1.0) > 0.0001
                 || abs(u_quad.color_adj.z - 1.0) > 0.0001;
@@ -830,7 +906,19 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
 
     if (mode == 0) {
         if (in.color_adj.w > 0.5) {
-            let tex = textureSampleGrad(t_inst_primary, s_inst, in.uv, uv_dx, uv_dy);
+            let sample_uv = select(
+                in.uv,
+                sharp_bilinear_uv(
+                    in.uv,
+                    uv_dx,
+                    uv_dy,
+                    textureDimensions(t_inst_primary, 0),
+                    vec2<f32>(0.0),
+                    vec2<f32>(1.0),
+                ),
+                in.color_adj.w > 1.5,
+            );
+            let tex = textureSampleGrad(t_inst_primary, s_inst, sample_uv, uv_dx, uv_dy);
             let has_cm = abs(in.color_adj.x) > 0.0001
                 || abs(in.color_adj.y - 1.0) > 0.0001
                 || abs(in.color_adj.z - 1.0) > 0.0001;
@@ -844,21 +932,24 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
             out_col = vec4<f32>(col.rgb * col.a, col.a);
         }
     } else if (mode == 1) {
-        var cov = textureSampleGrad(t_inst_primary, s_inst, in.uv, uv_dx, uv_dy).a;
+        let is_r8 = in.aux.w > 0.5;
+        let s0 = textureSampleGrad(t_inst_primary, s_inst, in.uv, uv_dx, uv_dy);
+        var cov = select(s0.a, s0.r, is_r8);
         if (extra > 0.01) {
-            let off = vec2<f32>(extra * 0.0014, extra * 0.0014);
+            let uv_sc = select(vec2<f32>(1.0), in.aux.xy, in.aux.x > 0.01 && in.aux.y > 0.01);
+            let off = vec2<f32>(extra * 0.0014, extra * 0.0014) * uv_sc;
             let diag = off * 0.70710678;
             let bounds = in.border_color;
             cov = (
                 cov * 0.24 +
-                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds) * 0.12 +
-                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv - vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds) * 0.12 +
-                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds) * 0.12 +
-                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv - vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds) * 0.12 +
-                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(diag.x, diag.y), uv_dx, uv_dy, bounds) * 0.07 +
-                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(-diag.x, diag.y), uv_dx, uv_dy, bounds) * 0.07 +
-                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07 +
-                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(-diag.x, -diag.y), uv_dx, uv_dy, bounds) * 0.07
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds, is_r8) * 0.12 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv - vec2<f32>(off.x, 0.0), uv_dx, uv_dy, bounds, is_r8) * 0.12 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds, is_r8) * 0.12 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv - vec2<f32>(0.0, off.y), uv_dx, uv_dy, bounds, is_r8) * 0.12 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(diag.x, diag.y), uv_dx, uv_dy, bounds, is_r8) * 0.07 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(-diag.x, diag.y), uv_dx, uv_dy, bounds, is_r8) * 0.07 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(diag.x, -diag.y), uv_dx, uv_dy, bounds, is_r8) * 0.07 +
+                sample_glyph_alpha_clamped(t_inst_primary, s_inst, in.uv + vec2<f32>(-diag.x, -diag.y), uv_dx, uv_dy, bounds, is_r8) * 0.07
             );
         } else if (extra >= -0.01) {
             let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -877,8 +968,19 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
         let mixed_rgb = mix(bg.rgb, col.rgb, col.a);
         out_col = vec4<f32>(mixed_rgb * mask_a, mask_a);
     } else if (mode == 3) {
-        let uv_a = clamp_half_texel(in.uv, textureDimensions(t_inst_primary));
-        let uv_b = clamp_half_texel(in.uv, textureDimensions(t_inst_secondary));
+        let dims_a = textureDimensions(t_inst_primary, 0);
+        let dims_b = textureDimensions(t_inst_secondary, 0);
+        let use_sharp = in.color_adj.w > 1.5;
+        let uv_a = select(
+            clamp_half_texel(in.uv, dims_a),
+            sharp_bilinear_uv(in.uv, uv_dx, uv_dy, dims_a, vec2<f32>(0.0), vec2<f32>(1.0)),
+            use_sharp,
+        );
+        let uv_b = select(
+            clamp_half_texel(in.uv, dims_b),
+            sharp_bilinear_uv(in.uv, uv_dx, uv_dy, dims_b, vec2<f32>(0.0), vec2<f32>(1.0)),
+            use_sharp,
+        );
         let a = textureSampleGrad(t_inst_primary, s_inst, uv_a, uv_dx, uv_dy);
         let b = textureSampleGrad(t_inst_secondary, s_inst, uv_b, uv_dx, uv_dy);
         var m = mix(a, b, clamp(extra, 0.0, 1.0));
@@ -941,7 +1043,19 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
     } else if (mode == 11) {
         // Silhouette（实例化 UI / 立绘剪影与去蒙版）
         if (in.color_adj.w > 0.5) {
-            let tex = textureSampleGrad(t_inst_primary, s_inst, in.uv, uv_dx, uv_dy);
+            let sample_uv = select(
+                in.uv,
+                sharp_bilinear_uv(
+                    in.uv,
+                    uv_dx,
+                    uv_dy,
+                    textureDimensions(t_inst_primary, 0),
+                    vec2<f32>(0.0),
+                    vec2<f32>(1.0),
+                ),
+                in.color_adj.w > 1.5,
+            );
+            let tex = textureSampleGrad(t_inst_primary, s_inst, sample_uv, uv_dx, uv_dy);
             let has_cm = abs(in.color_adj.x) > 0.0001
                 || abs(in.color_adj.y - 1.0) > 0.0001
                 || abs(in.color_adj.z - 1.0) > 0.0001;
@@ -996,9 +1110,28 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
         }
         let a = col.a * acc;
         out_col = vec4<f32>(col.rgb * a, a);
+    } else if (mode == 13) {
+        // Wipe：SKS 旋转扇形擦除遮罩（位于 Pass 3 全内容区最顶层，覆盖场景与 UI，不遮挡 Pass 5 顶栏）
+        let p = clamp(extra, 0.0, 1.0);
+        let d = in.uv - vec2<f32>(0.5, 0.5);
+        var ang = atan2(d.y, d.x) + 1.5707963;
+        if (ang < 0.0) {
+            ang = ang + 6.2831853;
+        }
+        let norm_ang = ang / 6.2831853;
+        var mask = 0.0;
+        if (p < 0.5) {
+            let sweep = p * 2.0;
+            mask = 1.0 - smoothstep(sweep - 0.015, sweep + 0.015, norm_ang);
+        } else {
+            let sweep = (p - 0.5) * 2.0;
+            mask = smoothstep(sweep - 0.015, sweep + 0.015, norm_ang);
+        }
+        let a = col.a * clamp(mask, 0.0, 1.0);
+        out_col = vec4<f32>(col.rgb * a, a);
     }
 
-    if (mode != 1 && mode != 3 && mode != 4 && mode != 5 && mode != 6 && mode != 11 && mode != 12 && (radius > 0.01 || border_w > 0.01)) {
+    if (mode != 1 && mode != 3 && mode != 4 && mode != 5 && mode != 6 && mode != 11 && mode != 12 && mode != 13 && (radius > 0.01 || border_w > 0.01)) {
         let half_size = in.rect_size * 0.5;
         let d = sd_rounded_box(in.local_px - half_size, half_size, radius);
         let aa = 1.0;
@@ -1033,6 +1166,7 @@ struct DissolveUniform {
     color_adj: vec4<f32>,     // x=brightness, y=contrast, z=saturation, w=progress (0..1)
     silhouette: vec4<f32>,    // 剪影 RGBA（alpha<=0 表示不启用）
     aux: vec4<f32>,           // x=anchor_u, y=anchor_v, z=rotation_rad, w=mask_reveal
+    flags: vec4<f32>,         // x=sharp_bilinear (0/1), y/z/w=reserved
 };
 
 @group(1) @binding(0)
@@ -1096,8 +1230,19 @@ fn fs_dissolve(in: DissolveOut) -> @location(0) vec4<f32> {
     let inside_from = from_norm.x >= 0.0 && from_norm.x <= 1.0 && from_norm.y >= 0.0 && from_norm.y <= 1.0;
     let inside_to = to_norm.x >= 0.0 && to_norm.x <= 1.0 && to_norm.y >= 0.0 && to_norm.y <= 1.0;
 
-    let from_uv = clamp_half_texel(from_uv_raw, textureDimensions(t_dissolve_from));
-    let to_uv = clamp_half_texel(to_uv_raw, textureDimensions(t_dissolve_to));
+    let from_dims = textureDimensions(t_dissolve_from, 0);
+    let to_dims = textureDimensions(t_dissolve_to, 0);
+    let use_sharp = u_dissolve.flags.x > 0.5;
+    let from_uv = select(
+        clamp_half_texel(from_uv_raw, from_dims),
+        sharp_bilinear_uv(from_uv_raw, from_dx, from_dy, from_dims, u_dissolve.from_uv.xy, u_dissolve.from_uv.zw),
+        use_sharp,
+    );
+    let to_uv = select(
+        clamp_half_texel(to_uv_raw, to_dims),
+        sharp_bilinear_uv(to_uv_raw, to_dx, to_dy, to_dims, u_dissolve.to_uv.xy, u_dissolve.to_uv.zw),
+        use_sharp,
+    );
 
     var from_col = vec4<f32>(0.0);
     if (inside_from) {
@@ -1296,7 +1441,9 @@ fn fs_scene_filter(in: FullscreenOut) -> @location(0) vec4<f32> {
 // ==================== 10. 故障转场黑底抠像视频着色器（黑底亮度抠像滤镜） ====================
 
 struct GlitchVideoUniform {
-    // uv_xform: (uv_scale_x, uv_scale_y, uv_off_x, uv_off_y)
+    // rect: (x, y, w, h) 目标矩形（虚拟像素坐标，经 u_screen.transform 映射到物理像素）
+    rect: vec4<f32>,
+    // uv_xform: (uv_scale_x, uv_scale_y, uv_off_x, uv_off_y) 目标矩形内 BoxFit.cover 居中 UV
     uv_xform: vec4<f32>,
     // params: (opacity, is_rgba_mode, 0, 0)
     params: vec4<f32>,
@@ -1304,14 +1451,36 @@ struct GlitchVideoUniform {
     color_params: vec4<f32>,
 };
 
-@group(0) @binding(0)
+@group(1) @binding(0)
 var<uniform> u_glitch: GlitchVideoUniform;
-@group(0) @binding(1)
+@group(1) @binding(1)
 var t_glitch_y: texture_2d<f32>;
-@group(0) @binding(2)
+@group(1) @binding(2)
 var t_glitch_uv: texture_2d<f32>;
-@group(0) @binding(3)
+@group(1) @binding(3)
 var s_glitch: sampler;
+
+@vertex
+fn vs_glitch_video(@builtin(vertex_index) vid: u32) -> FullscreenOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0)
+    );
+    let c = corners[vid];
+    let px = u_glitch.rect.xy + c * u_glitch.rect.zw;
+    let uv_x = px.x * u_screen.transform.x + u_screen.transform.z;
+    let uv_y = px.y * u_screen.transform.y + u_screen.transform.w;
+    let ndc_x = uv_x * 2.0 - 1.0;
+    let ndc_y = 1.0 - uv_y * 2.0;
+    var out: FullscreenOut;
+    out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = c;
+    return out;
+}
 
 @fragment
 fn fs_glitch_video(in: FullscreenOut) -> @location(0) vec4<f32> {

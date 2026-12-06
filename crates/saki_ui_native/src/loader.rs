@@ -318,6 +318,7 @@ impl NativeUiRuntime {
             theme_blend_t: 0.0,
             theme_icon_elapsed: THEME_ICON_SECS,
             theme_icon_to_dark: false,
+            custom_color_remap: None,
             textures_prefetched: false,
             warmed_texture_screens: HashSet::new(),
             warmed_glyph_screens: HashSet::new(),

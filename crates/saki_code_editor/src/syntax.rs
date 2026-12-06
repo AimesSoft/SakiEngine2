@@ -5,6 +5,8 @@ pub enum EditorTheme {
     #[default]
     Dark,
     Light,
+    MisarinLight,
+    MisarinDark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,26 @@ impl TokenKind {
                 Self::Number => rgb(0xA6, 0x42, 0x4B),         // #A6424B 矿物砖红：数字 / 十六进制颜色
                 Self::IdentifierGold => rgb(0x8F, 0x57, 0x1E), // #8F571E 暖赭棕：label 名 / 角色 tag
                 Self::PythonDollar => rgb(0x2C, 0x72, 0x82),   // #2C7282 深矿物青：$ 内联 Python / [...] 标记
+            },
+            EditorTheme::MisarinLight => match self {
+                Self::Plain => rgb(0x2D, 0x22, 0x38),          // #2D2238 深莓紫黑：普通文本
+                Self::Keyword => rgb(0x9E, 0x35, 0x6C),        // #9E356C 玫瑰莓红：流程关键字
+                Self::Directive => rgb(0x65, 0x46, 0x99),      // #654699 紫罗兰：舞台指令
+                Self::StringLit => rgb(0x2E, 0x70, 0x56),      // #2E7056 深翠绿：对白字符串
+                Self::Comment => rgb(0x74, 0x68, 0x82),        // #746882 雾灰紫：注释
+                Self::Number => rgb(0xB3, 0x47, 0x36),         // #B34736 暖珊瑚红：数字 / 颜色
+                Self::IdentifierGold => rgb(0x8C, 0x52, 0x1A), // #8C521A 琥珀棕：角色 / label
+                Self::PythonDollar => rgb(0x2A, 0x6D, 0x8F),   // #2A6D8F 钴青：[...] 富文本标记
+            },
+            EditorTheme::MisarinDark => match self {
+                Self::Plain => rgb(0xEE, 0xE6, 0xF5),          // #EEE6F5 柔紫白：普通文本
+                Self::Keyword => rgb(0xF0, 0x8C, 0xBE),        // #F08CBE 樱粉：流程关键字
+                Self::Directive => rgb(0xB9, 0x9A, 0xF5),      // #B99AF5 薰衣草紫：舞台指令
+                Self::StringLit => rgb(0x9C, 0xDC, 0xAA),      // #9CDCAA 薄荷嫩绿：对白字符串
+                Self::Comment => rgb(0x85, 0x79, 0x99),        // #857999 暮灰紫：注释
+                Self::Number => rgb(0xF7, 0xA8, 0x7C),         // #F7A87C 柔杏橙：数字 / 颜色
+                Self::IdentifierGold => rgb(0xF6, 0xD2, 0x86), // #F6D286 香槟金：角色 / label
+                Self::PythonDollar => rgb(0x7D, 0xD6, 0xE3),   // #7DD6E3 冰青：[...] 富文本标记
             },
         }
     }

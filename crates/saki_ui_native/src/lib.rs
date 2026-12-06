@@ -23,6 +23,7 @@ mod widgets;
 mod tests;
 
 pub(crate) use loader::canonical_font_alias;
+pub use theme::CustomColorRemap;
 pub use types::{CustomListItem, CustomUiData, UiFrameOutput};
 
 use std::collections::{HashMap, HashSet};
@@ -154,6 +155,7 @@ pub struct NativeUiRuntime {
     theme_blend_t: f32,
     theme_icon_elapsed: f32,
     theme_icon_to_dark: bool,
+    custom_color_remap: Option<CustomColorRemap>,
 
     textures_prefetched: bool,
     warmed_texture_screens: HashSet<String>,

@@ -329,6 +329,12 @@ impl NativeUiRuntime {
         self.focused_input_model.is_some()
     }
 
+    /// 清除当前输入框焦点与未提交的 IME 预编辑文本（供点击游戏视口等非 NativeUi 区域时调用）。
+    pub fn clear_focus(&mut self) {
+        self.focused_input_model = None;
+        self.ime_preedit.clear();
+    }
+
     pub(crate) fn hit_test(&self, x: f32, y: f32) -> Option<&HitTarget> {
         self.hit_targets.iter().rev().find(|t| {
             let in_clip = t.clip.map(|c| point_in_rect(x, y, c)).unwrap_or(true);
@@ -396,4 +402,26 @@ fn is_switch_target(hit: &HitTarget) -> bool {
             || act.starts_with("set_backend:");
     }
     false
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn clear_focus_resets_focused_input_and_ime_preedit() {
+        let mut ui = NativeUiRuntime::empty(Vec::new());
+        let mut custom = CustomUiData::default();
+        ui.focused_input_model = Some("wb_search_query".into());
+        ui.on_ime_preedit("ni");
+        assert!(ui.is_input_focused());
+
+        ui.clear_focus();
+        assert!(!ui.is_input_focused());
+        assert!(ui.ime_preedit.is_empty());
+        assert!(
+            ui.on_text_input("hello", &mut custom).is_none(),
+            "清除焦点后文本输入不应再被旧输入框吞掉"
+        );
+    }
 }

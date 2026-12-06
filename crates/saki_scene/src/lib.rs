@@ -596,6 +596,9 @@ pub struct SceneObject {
     pub sks_pose: Option<String>,
     #[serde(default)]
     pub sks_expression: Option<String>,
+    /// SKS 角色当前生效的定位姿势 ID（来自 `poses.sks`，如 `"pose"` / `"auto_pose"` / `"left"`）
+    #[serde(default)]
+    pub sks_pose_id: Option<String>,
     #[serde(default)]
     pub pose_tween: Option<PoseTween>,
     #[serde(default)]
@@ -2578,6 +2581,7 @@ impl SceneState {
                 sks_resource_id: None,
                 sks_pose: None,
                 sks_expression: None,
+                sks_pose_id: None,
                 pose_tween: None,
                 opacity_tween: None,
                 auto_lighting_mc: MatrixColor::default(),
@@ -2787,6 +2791,7 @@ impl SceneState {
                 sks_resource_id: None,
                 sks_pose: None,
                 sks_expression: None,
+                sks_pose_id: None,
                 pose_tween: None,
                 opacity_tween: None,
                 auto_lighting_mc: MatrixColor::default(),
@@ -2808,48 +2813,29 @@ impl SceneState {
         let Some(objs) = self.layers.get("master") else {
             return (false, false, None);
         };
-        let has_cg = objs.iter().any(|o| !o.hiding && o.is_cg);
-        let is_bg_obj = |o: &&SceneObject| {
-            !o.hiding && !o.is_cg && (o.is_scene_bg || o.tag == "bg" || o.tag.starts_with("bg_"))
-        };
-        let primary_bg = objs
-            .iter()
-            .find(|o| is_bg_obj(o) && o.tag == "bg")
-            .or_else(|| objs.iter().find(|o| is_bg_obj(o)));
-        let has_bg = primary_bg.is_some();
-        let bg_name = primary_bg.and_then(|o| {
-            if !o.attributes.is_empty() && (o.tag == "bg" || o.tag.starts_with("bg_")) {
-                let joined = o.attributes.join(" ").trim().to_ascii_lowercase();
-                if !joined.is_empty() {
-                    return Some(joined);
+        inspect_sks_layers_info(objs)
+    }
+
+    /// 返回当前视觉帧应展示的 `master` 图层切片：
+    /// 当存在活跃转场且处于旧场景展示阶段（`render_old_scene_only == true`）且保留了 `from_layers` 时返回旧图层，
+    /// 否则返回当前 `layers["master"]`。
+    pub fn visual_master_layers(&self) -> Option<&[SceneObject]> {
+        if self.transition_effects().render_old_scene_only {
+            if let Some(tr) = &self.active_transition {
+                if let Some(from) = &tr.from_layers {
+                    return from.get("master").map(Vec::as_slice);
                 }
+                return None;
             }
-            if let Some(first_layer) = o.layers.first() {
-                if let LayerSource::Image(path) = &first_layer.source {
-                    if let Some(stem) = std::path::Path::new(path)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                    {
-                        let norm = stem.trim().to_ascii_lowercase();
-                        if !norm.is_empty() {
-                            return Some(norm);
-                        }
-                    }
-                }
-            }
-            if !o.attributes.is_empty() {
-                let joined = o.attributes.join(" ").trim().to_ascii_lowercase();
-                if !joined.is_empty() {
-                    return Some(joined);
-                }
-            }
-            if o.tag != "bg" && !o.tag.starts_with("bg_") {
-                Some(o.tag.trim().to_ascii_lowercase())
-            } else {
-                None
-            }
-        });
-        (has_bg, has_cg, bg_name)
+        }
+        self.layers.get("master").map(Vec::as_slice)
+    }
+
+    /// 判断当前 `master` 图层是否为需要 25.5:9 画中画裁剪的普通非 CG 背景图场景。
+    pub fn has_pip_stage_background(&self) -> bool {
+        self.layers
+            .get("master")
+            .is_some_and(|objs| layers_have_pip_stage_background(objs))
     }
 
     /// SKS `show` 命令或角色对白行内隐式立绘更新：支持 `characters.sks` 别名、`slot:`、`poses.sks`、`anchor=auto` 智能分布与两层差分保留。
@@ -2913,6 +2899,27 @@ impl SceneState {
 
         let canvas_size = self.virtual_canvas_size;
         let pose_id = position.or(def_pose_id.as_deref());
+        let fallback_default_pose_id = || -> Option<String> {
+            def_pose_id.clone().or_else(|| {
+                if catalog.sks_poses.contains_key("auto_pose") {
+                    Some("auto_pose".to_string())
+                } else if catalog.sks_poses.contains_key("pose") {
+                    Some("pose".to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        let resolved_pose_id: Option<String> = if let Some(p) = position {
+            Some(p.to_string())
+        } else if let Some(idx) = existing_idx {
+            objs[idx]
+                .sks_pose_id
+                .clone()
+                .or_else(fallback_default_pose_id)
+        } else {
+            fallback_default_pose_id()
+        };
         let (mut transform, mut auto_position) = if let Some(pid) = pose_id {
             if let Some(pdecl) = catalog.sks_poses.get(pid) {
                 sks_pose_to_transform_for_canvas(pdecl, canvas_size)
@@ -3025,6 +3032,7 @@ impl SceneState {
             objs[idx].sks_resource_id = Some(resource_id);
             objs[idx].sks_pose = final_pose;
             objs[idx].sks_expression = final_expr;
+            objs[idx].sks_pose_id = resolved_pose_id;
             objs[idx].auto_lighting_mc = MatrixColor::default();
         } else {
             let runner = eff_anim
@@ -3067,6 +3075,7 @@ impl SceneState {
                 sks_resource_id: Some(resource_id),
                 sks_pose: final_pose,
                 sks_expression: final_expr,
+                sks_pose_id: resolved_pose_id,
                 pose_tween: None,
                 opacity_tween: Some(OpacityTween {
                     from: 0.0,
@@ -3211,6 +3220,7 @@ impl SceneState {
                 sks_resource_id: Some(resource_id),
                 sks_pose: final_pose,
                 sks_expression: final_expr,
+                sks_pose_id: None,
                 pose_tween: None,
                 opacity_tween: None,
                 auto_lighting_mc: MatrixColor::default(),
@@ -3722,6 +3732,129 @@ pub struct TransitionFrameEffects {
     pub blink_progress: f32,
     /// SKS 像素化转场进度 (0..=1，0 表示未启用)
     pub pixel_progress: f32,
+}
+
+/// 判断资产名或属性名是否表示全屏 CG（`cg<数字>...`，兼容带目录路径与扩展名）。
+pub fn is_cg_asset_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let file = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s).trim();
+    let lower = stem.to_ascii_lowercase();
+    lower.starts_with("cg") && lower.len() >= 3 && lower.as_bytes()[2].is_ascii_digit()
+}
+
+/// 判断单个场景对象是否属于全屏 CG（显式 `is_cg == true`，或作为背景加载了 `cg<数字>` 资产）。
+pub fn is_cg_scene_object(o: &SceneObject) -> bool {
+    if o.hiding {
+        return false;
+    }
+    if o.is_cg {
+        return true;
+    }
+    if o.is_scene_bg || o.tag == "bg" || o.tag.starts_with("bg_") {
+        if o.attributes.iter().any(|a| is_cg_asset_name(a)) {
+            return true;
+        }
+        if o.layers.iter().any(|l| match &l.source {
+            LayerSource::Image(p) => is_cg_asset_name(p),
+            _ => false,
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断给定图层对象切片中是否存在未隐藏的 CG 对象。
+pub fn layers_have_cg(objs: &[SceneObject]) -> bool {
+    objs.iter().any(is_cg_scene_object)
+}
+
+/// 从给定图层对象切片推导 `(has_bg, has_cg, bg_name)`（供当前图层与转场旧快照复用）。
+pub fn inspect_sks_layers_info(objs: &[SceneObject]) -> (bool, bool, Option<String>) {
+    let has_cg = objs.iter().any(|o| !o.hiding && o.is_cg);
+    let is_bg_obj = |o: &&SceneObject| {
+        !o.hiding && !o.is_cg && (o.is_scene_bg || o.tag == "bg" || o.tag.starts_with("bg_"))
+    };
+    let primary_bg = objs
+        .iter()
+        .find(|o| is_bg_obj(o) && o.tag == "bg")
+        .or_else(|| objs.iter().find(|o| is_bg_obj(o)));
+    let has_bg = primary_bg.is_some();
+    let bg_name = primary_bg.and_then(|o| {
+        if !o.attributes.is_empty() && (o.tag == "bg" || o.tag.starts_with("bg_")) {
+            let joined = o.attributes.join(" ").trim().to_ascii_lowercase();
+            if !joined.is_empty() {
+                return Some(joined);
+            }
+        }
+        if let Some(first_layer) = o.layers.first() {
+            if let LayerSource::Image(path) = &first_layer.source {
+                if let Some(stem) = std::path::Path::new(path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                {
+                    let norm = stem.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        return Some(norm);
+                    }
+                }
+            }
+        }
+        if !o.attributes.is_empty() {
+            let joined = o.attributes.join(" ").trim().to_ascii_lowercase();
+            if !joined.is_empty() {
+                return Some(joined);
+            }
+        }
+        if o.tag != "bg" && !o.tag.starts_with("bg_") {
+            Some(o.tag.trim().to_ascii_lowercase())
+        } else {
+            None
+        }
+    });
+    (has_bg, has_cg, bg_name)
+}
+
+/// 判断给定图层对象切片是否为需要 25.5:9 画中画裁剪的「普通背景图场景」：
+/// - 存在激活 CG -> `false`（全画布展示）；
+/// - 仅纯色背景（`LayerSource::Solid` 或 `#RRGGBB`）或无背景 -> `false`（全画布展示）；
+/// - 存在普通非 CG 背景图 -> `true`。
+pub fn layers_have_pip_stage_background(objs: &[SceneObject]) -> bool {
+    if layers_have_cg(objs) {
+        return false;
+    }
+    let is_bg_obj = |o: &&SceneObject| {
+        !o.hiding && !o.is_cg && (o.is_scene_bg || o.tag == "bg" || o.tag.starts_with("bg_"))
+    };
+    for o in objs.iter().filter(is_bg_obj) {
+        if !o.layers.is_empty() {
+            let has_image = o.layers.iter().any(|l| {
+                matches!(&l.source, LayerSource::Image(p) if !p.trim().is_empty())
+            });
+            if has_image {
+                return true;
+            }
+            continue;
+        }
+        let attr_name = o
+            .attributes
+            .first()
+            .map(String::as_str)
+            .unwrap_or(o.tag.as_str())
+            .trim();
+        if !attr_name.is_empty()
+            && !attr_name.starts_with('#')
+            && parse_hex_color(attr_name).is_none()
+            && !is_cg_asset_name(attr_name)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn object_lighting_identity_keys(obj: &SceneObject) -> Vec<String> {
@@ -5691,5 +5824,70 @@ mod tests {
         let mut r_obj = night_hero.clone();
         r_obj.tag = "yuman".into();
         assert!(!scene.should_apply_auto_lighting_to_object(&r_obj, &catalog));
+    }
+
+    #[test]
+    fn sks_show_records_and_preserves_sks_pose_id() {
+        let mut catalog = DisplayableCatalog::default();
+        catalog.sks_poses.insert(
+            "center".into(),
+            SksPoseDecl {
+                id: "center".into(),
+                scale: 0.0,
+                xcenter: 0.5,
+                ycenter: 1.0,
+                anchor: "bottomCenter".into(),
+            },
+        );
+        catalog.sks_poses.insert(
+            "pose".into(),
+            SksPoseDecl {
+                id: "pose".into(),
+                scale: 1.3,
+                xcenter: 0.5,
+                ycenter: 0.7,
+                anchor: "center".into(),
+            },
+        );
+        catalog.sks_poses.insert(
+            "left".into(),
+            SksPoseDecl {
+                id: "left".into(),
+                scale: 1.2,
+                xcenter: 0.25,
+                ycenter: 0.7,
+                anchor: "center".into(),
+            },
+        );
+        catalog.sks_characters.insert(
+            "aru".into(),
+            SksCharacterDecl {
+                id: "aru".into(),
+                display_name: "阿尔".into(),
+                resource_id: "aru".into(),
+                default_pose_id: Some("pose".into()),
+                slot_id: None,
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+
+        let mut scene = SceneState::default();
+        let mut ctx = MapEvalContext::default();
+
+        // 1. 首次出场未显式传 position -> 记录默认 default_pose_id ("pose")
+        scene.apply_sks_show("aru", Some("pose1"), Some("happy"), None, None, None, &catalog, &mut ctx);
+        let obj = scene.layers["master"].iter().find(|o| o.tag == "aru").unwrap();
+        assert_eq!(obj.sks_pose_id.as_deref(), Some("pose"));
+
+        // 2. 显式切到 left -> 更新 sks_pose_id = Some("left")
+        scene.apply_sks_show("aru", Some("pose1"), Some("sad"), Some("left"), None, None, &catalog, &mut ctx);
+        let obj = scene.layers["master"].iter().find(|o| o.tag == "aru").unwrap();
+        assert_eq!(obj.sks_pose_id.as_deref(), Some("left"));
+
+        // 3. 在场角色仅切换差分且 position=None -> 必须保留原有 sks_pose_id ("left")
+        scene.apply_sks_show("aru", None, Some("happy"), None, None, None, &catalog, &mut ctx);
+        let obj = scene.layers["master"].iter().find(|o| o.tag == "aru").unwrap();
+        assert_eq!(obj.sks_pose_id.as_deref(), Some("left"));
     }
 }

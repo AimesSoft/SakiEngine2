@@ -195,6 +195,26 @@ pub fn read_save_slot(storage: &dyn SaveStorage, slot_id: &str) -> Result<Loaded
     read_save_slot_with_cg_tags(storage, slot_id, &[])
 }
 
+pub fn save_slot_exists(storage: &dyn SaveStorage, slot_id: &str) -> bool {
+    if slot_id.ends_with(".sakisav") || slot_id.ends_with(".save") {
+        return storage.read_file(slot_id).is_ok();
+    }
+    let normal = format!("{slot_id}.save");
+    if storage.read_file(&normal).is_ok() {
+        return true;
+    }
+    let legacy = format!("{slot_id}-LT1.save");
+    if storage.read_file(&legacy).is_ok() {
+        return true;
+    }
+    if let Some(saki1_file) = saki1_slot_filename_for_page_slot(slot_id) {
+        if storage.read_file(&saki1_file).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn read_save_slot_with_cg_tags(
     storage: &dyn SaveStorage,
     slot_id: &str,
@@ -423,6 +443,24 @@ pub fn list_page_slots_cached(
     locked_slots: &HashSet<String>,
     cache: &mut HashMap<String, (SaveSlotFileStamp, SaveSlotInfo)>,
 ) -> Vec<SaveSlotInfo> {
+    list_page_slots_cached_with_thumbnails(
+        storage,
+        page,
+        slots_per_page,
+        locked_slots,
+        cache,
+        true,
+    )
+}
+
+pub fn list_page_slots_cached_with_thumbnails(
+    storage: &dyn SaveStorage,
+    page: usize,
+    slots_per_page: usize,
+    locked_slots: &HashSet<String>,
+    cache: &mut HashMap<String, (SaveSlotFileStamp, SaveSlotInfo)>,
+    include_thumbnails: bool,
+) -> Vec<SaveSlotInfo> {
     let count = slots_per_page.max(1);
     let mut slots = Vec::with_capacity(count);
     let existing: HashSet<String> = storage.list_files().unwrap_or_default().into_iter().collect();
@@ -456,6 +494,9 @@ pub fn list_page_slots_cached(
                 if let Some((cached_stamp, cached_info)) = cache.get(fname) {
                     if *cached_stamp == st {
                         let mut reused = cached_info.clone();
+                        if !include_thumbnails {
+                            reused.thumbnail_png = None;
+                        }
                         reused.slot_id = slot_id;
                         reused.page = page;
                         reused.index_in_page = idx;
@@ -545,12 +586,14 @@ pub fn list_page_slots_cached(
                             normalize_save_excerpt(&cleaned)
                         };
                         info.timestamp = format_epoch_ms_timestamp(saki1.save_time_ms);
-                        if let Some(png) = saki1.screenshot_png {
-                            if !png.is_empty() {
-                                let hash = fnv1a_64(&png);
-                                info.thumbnail_path =
-                                    Some(format!("save_thumb://{slot_id}#{hash:016x}"));
-                                info.thumbnail_png = Some(png);
+                        if include_thumbnails {
+                            if let Some(png) = saki1.screenshot_png {
+                                if !png.is_empty() {
+                                    let hash = fnv1a_64(&png);
+                                    info.thumbnail_path =
+                                        Some(format!("save_thumb://{slot_id}#{hash:016x}"));
+                                    info.thumbnail_png = Some(png);
+                                }
                             }
                         }
                     }
@@ -573,19 +616,24 @@ pub fn list_page_slots_cached(
                             }
                         }
                     }
-                    if let Ok(mut shot_f) = zip.by_name("screenshot.png") {
-                        let mut png = Vec::new();
-                        if shot_f.read_to_end(&mut png).is_ok() && !png.is_empty() {
-                            let hash = fnv1a_64(&png);
-                            info.thumbnail_path =
-                                Some(format!("save_thumb://{slot_id}#{hash:016x}"));
-                            info.thumbnail_png = Some(png);
+                    if include_thumbnails {
+                        if let Ok(mut shot_f) = zip.by_name("screenshot.png") {
+                            let mut png = Vec::new();
+                            if shot_f.read_to_end(&mut png).is_ok() && !png.is_empty() {
+                                let hash = fnv1a_64(&png);
+                                info.thumbnail_path =
+                                    Some(format!("save_thumb://{slot_id}#{hash:016x}"));
+                                info.thumbnail_png = Some(png);
+                            }
                         }
                     }
                 }
             }
-            if let Some(st) = stamp {
-                cache.insert(fname.to_string(), (st, info.clone()));
+            // 仅在加载完整缩略图时写入带图缓存，避免无图元数据扫描污染后续按需加载
+            if include_thumbnails {
+                if let Some(st) = stamp {
+                    cache.insert(fname.to_string(), (st, info.clone()));
+                }
             }
             slots.push(info);
         } else {

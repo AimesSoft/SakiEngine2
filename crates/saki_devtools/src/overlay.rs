@@ -2,22 +2,35 @@
 //!
 //! 同一套 `DevToolsPanelUi` 同时驱动：
 //! 1. 独立运行时（`saki_runtime`）中按 `F12` / `Shift+D` 呼出的右侧毛玻璃调试抽屉；
-//! 2. 启动器（`saki_launcher`）Unity 式工作台右侧的「舞台调试器」检查面板。
+//! 2. 启动器（`saki_launcher`）工作台右下角的五大可视化预览面板（当前角色 / 差分 / 背景 / 音乐 / Canvas + 日志）。
+
+use std::collections::HashMap;
+use std::time::Instant;
 
 use saki_renderer::{TextureKey, UiDrawCommand};
 use saki_ui_native::text::TextEngine;
-use saki_vm::GameVm;
+use saki_vm::{CanvasCatalogInfo, GameVm};
 
-use crate::state::{DevTab, DevToolsAction, DevToolsState, SnippetKind, generate_script_snippet};
+use crate::state::{
+    DevTab, DevToolsAction, DevToolsState, SnippetKind, StudioEditOp, generate_script_snippet,
+};
 
-/// 调试面板配色主题。
-///
-/// 游戏内 `F12` 浮窗默认使用 `Dark`；启动器工作台可切换为暖纸+莫兰迪矿物青浅色主题 `Light`。
+/// 同一卡片双击判定阈值（毫秒）。
+const DOUBLE_CLICK_MS: u128 = 420;
+
+/// 立绘头像/差分卡片统一顶部居中裁切 UV（聚焦头肩与面部，避免拉伸）。
+const PORTRAIT_CROP_UV: [f32; 4] = [0.14, 0.02, 0.86, 0.40];
+
+/// 调试面板四套配色主题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DevToolsTheme {
     #[default]
     Dark,
     Light,
+    /// MisaRin2 浅色黑白灰（`#ECECEF / #F4F4F6 / #18181C / #F8F8FA / #BCBCC6`）
+    MisarinLight,
+    /// MisaRin2 深色黑白灰（`#282828 / #323232 / #3A3A3A / #EAEAEA / #1E1E1E / #565656`）
+    MisarinDark,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -27,8 +40,9 @@ struct DevToolsPalette {
     bg_tab_bar: [f32; 4],
     bg_footer: [f32; 4],
     card: [f32; 4],
+    card_hov: [f32; 4],
+    thumb_bg: [f32; 4],
     code_bg: [f32; 4],
-    input_bg: [f32; 4],
     border: [f32; 4],
     border_strong: [f32; 4],
     text: [f32; 4],
@@ -38,26 +52,20 @@ struct DevToolsPalette {
     accent: [f32; 4],
     accent_hov: [f32; 4],
     accent_border: [f32; 4],
-    accent_btn_border: [f32; 4],
     accent_text: [f32; 4],
-    seg_active_border: [f32; 4],
-    seg_active_border_w: f32,
     primary: [f32; 4],
     primary_hov: [f32; 4],
     primary_border: [f32; 4],
     primary_text: [f32; 4],
-    gold_bg: [f32; 4],
-    gold_border: [f32; 4],
     btn: [f32; 4],
     btn_hov: [f32; 4],
     danger: [f32; 4],
     danger_hov: [f32; 4],
     danger_border: [f32; 4],
     danger_text: [f32; 4],
-    danger_text_hov: [f32; 4],
     tab_hover: [f32; 4],
-    seg_hover: [f32; 4],
     scrollbar: [f32; 4],
+    active_dot: [f32; 4],
     checkbox_dot: [f32; 4],
     corner_radius: f32,
 }
@@ -65,88 +73,160 @@ struct DevToolsPalette {
 fn palette(theme: DevToolsTheme) -> DevToolsPalette {
     match theme {
         DevToolsTheme::Dark => DevToolsPalette {
-            // VS Code Dark Modern + Godot Inspector 护眼扁平色板（低对比、无底噪、零刺眼蓝块）
             bg_drawer: [0.102, 0.102, 0.108, 0.94],
-            bg_panel: [0.094, 0.094, 0.098, 1.0], // #181818
+            bg_panel: [0.094, 0.094, 0.098, 1.0],
             bg_tab_bar: [0.094, 0.094, 0.098, 1.0],
             bg_footer: [0.082, 0.082, 0.086, 1.0],
-            card: [0.145, 0.145, 0.150, 1.0], // #252526 一体化属性槽底
+            card: [0.145, 0.145, 0.150, 1.0],
+            card_hov: [0.185, 0.188, 0.200, 1.0],
+            thumb_bg: [0.114, 0.114, 0.120, 1.0],
             code_bg: [0.118, 0.118, 0.124, 1.0],
-            input_bg: [0.05, 0.06, 0.085, 1.0],
-            border: [0.185, 0.185, 0.195, 1.0], // #2f2f32 极淡细边
+            border: [0.185, 0.185, 0.195, 1.0],
             border_strong: [0.24, 0.24, 0.255, 1.0],
-            text: [0.82, 0.82, 0.84, 1.0], // #d1d1d6 护眼柔白
+            text: [0.82, 0.82, 0.84, 1.0],
             text_bright: [0.94, 0.94, 0.95, 1.0],
-            muted: [0.55, 0.55, 0.58, 1.0], // #8c8c94
+            muted: [0.55, 0.55, 0.58, 1.0],
             code: [0.62, 0.81, 0.96, 1.0],
-            accent: [0.22, 0.225, 0.245, 1.0], // 低调选中灰（绝不刺眼）
-            accent_hov: [0.27, 0.275, 0.30, 1.0],
-            accent_border: [0.216, 0.580, 1.0, 0.92], // #3794ff 仅用于 2px 细指示线
-            accent_btn_border: [0.185, 0.185, 0.195, 1.0],
+            accent: [0.19, 0.22, 0.26, 1.0],
+            accent_hov: [0.23, 0.27, 0.32, 1.0],
+            accent_border: [0.216, 0.580, 1.0, 0.95],
             accent_text: [0.94, 0.94, 0.95, 1.0],
-            seg_active_border: [0.0; 4],
-            seg_active_border_w: 0.0,
-            primary: [0.055, 0.388, 0.612, 1.0], // #0e639c VS Code 克制主蓝
-            primary_hov: [0.067, 0.467, 0.733, 1.0], // #1177bb
+            primary: [0.055, 0.388, 0.612, 1.0],
+            primary_hov: [0.067, 0.467, 0.733, 1.0],
             primary_border: [0.12, 0.48, 0.74, 1.0],
             primary_text: [0.94, 0.94, 0.95, 1.0],
-            gold_bg: [0.19, 0.20, 0.22, 1.0],
-            gold_border: [0.216, 0.580, 1.0, 0.65],
-            btn: [0.165, 0.165, 0.173, 1.0], // #2a2a2c 扁平微灰
+            btn: [0.165, 0.165, 0.173, 1.0],
             btn_hov: [0.215, 0.218, 0.230, 1.0],
             danger: [0.165, 0.165, 0.173, 1.0],
             danger_hov: [0.34, 0.16, 0.16, 1.0],
             danger_border: [0.26, 0.20, 0.20, 1.0],
-            danger_text: [0.82, 0.82, 0.84, 1.0],
-            danger_text_hov: [0.94, 0.94, 0.95, 1.0],
+            danger_text: [0.88, 0.60, 0.60, 1.0],
             tab_hover: [1.0, 1.0, 1.0, 0.04],
-            seg_hover: [1.0, 1.0, 1.0, 0.05],
             scrollbar: [1.0, 1.0, 1.0, 0.24],
-            checkbox_dot: [0.82, 0.82, 0.84, 1.0],
+            active_dot: [0.29, 0.78, 0.52, 1.0],
+            checkbox_dot: [0.88, 0.88, 0.90, 1.0],
             corner_radius: 2.0,
         },
         DevToolsTheme::Light => DevToolsPalette {
-            // 暖纸 + 莫兰迪矿物青 + 0px 锐利直角浅色主题
+            // 暖纸 + 莫兰迪矿物青 + 0px 锐利直角
             bg_drawer: [0.957, 0.945, 0.910, 0.96],       // #F4F1E8
             bg_panel: [0.957, 0.945, 0.910, 1.0],         // #F4F1E8
             bg_tab_bar: [0.957, 0.945, 0.910, 1.0],       // #F4F1E8
             bg_footer: [0.957, 0.945, 0.910, 1.0],        // #F4F1E8
             card: [0.980, 0.973, 0.949, 1.0],             // #FAF8F2
+            card_hov: [0.902, 0.933, 0.929, 1.0],         // #E6EEED
+            thumb_bg: [0.937, 0.925, 0.886, 1.0],         // #EFECE2
             code_bg: [0.933, 0.910, 0.847, 1.0],          // #EEE8D8
-            input_bg: [0.980, 0.973, 0.949, 1.0],         // #FAF8F2
-            border: [0.835, 0.816, 0.765, 1.0],           // #D5D0C3 内部分割暖石线
-            border_strong: [0.169, 0.271, 0.247, 1.0],    // #2B453F 主框架边框
-            text: [0.118, 0.208, 0.188, 1.0],             // #1E3530 主文字
+            border: [0.835, 0.816, 0.765, 1.0],           // #D5D0C3
+            border_strong: [0.169, 0.271, 0.247, 1.0],    // #2B453F
+            text: [0.118, 0.208, 0.188, 1.0],             // #1E3530
             text_bright: [0.118, 0.208, 0.188, 1.0],      // #1E3530
-            muted: [0.286, 0.369, 0.349, 1.0],            // #495E59 次要文字
-            code: [0.137, 0.361, 0.412, 1.0],             // #235C69 深青代码字
-            accent: [0.886, 0.937, 0.945, 1.0],           // #E2EFF1 高亮选中底
+            muted: [0.286, 0.369, 0.349, 1.0],            // #495E59
+            code: [0.137, 0.361, 0.412, 1.0],             // #235C69
+            accent: [0.886, 0.937, 0.945, 1.0],           // #E2EFF1
             accent_hov: [0.808, 0.894, 0.906, 1.0],       // #CEE4E7
             accent_border: [0.243, 0.573, 0.659, 1.0],    // #3E92A8
-            accent_btn_border: [0.243, 0.573, 0.659, 1.0], // #3E92A8
-            accent_text: [0.137, 0.361, 0.412, 1.0],      // #235C69 深青字
-            seg_active_border: [0.243, 0.573, 0.659, 1.0], // #3E92A8
-            seg_active_border_w: 1.0,
-            primary: [0.173, 0.447, 0.510, 1.0],          // #2C7282 主 CTA
+            accent_text: [0.137, 0.361, 0.412, 1.0],      // #235C69
+            primary: [0.173, 0.447, 0.510, 1.0],          // #2C7282
             primary_hov: [0.137, 0.361, 0.412, 1.0],      // #235C69
             primary_border: [0.118, 0.208, 0.188, 1.0],   // #1E3530
-            primary_text: [0.980, 0.973, 0.949, 1.0],     // #FAF8F2 纯暖白字
-            gold_bg: [0.886, 0.937, 0.945, 1.0],          // #E2EFF1
-            gold_border: [0.243, 0.573, 0.659, 0.85],     // #3E92A8
+            primary_text: [0.980, 0.973, 0.949, 1.0],     // #FAF8F2
             btn: [0.980, 0.973, 0.949, 1.0],              // #FAF8F2
             btn_hov: [0.902, 0.933, 0.929, 1.0],          // #E6EEED
             danger: [0.965, 0.902, 0.902, 1.0],           // #F6E6E6
             danger_hov: [0.933, 0.835, 0.835, 1.0],       // #EED5D5
             danger_border: [0.722, 0.290, 0.290, 1.0],    // #B84A4A
             danger_text: [0.722, 0.290, 0.290, 1.0],      // #B84A4A
-            danger_text_hov: [0.580, 0.196, 0.196, 1.0],  // #943232
             tab_hover: [0.902, 0.933, 0.929, 1.0],        // #E6EEED
-            seg_hover: [0.902, 0.933, 0.929, 1.0],        // #E6EEED
-            scrollbar: [0.169, 0.271, 0.247, 0.24],       // rgba(43, 69, 63, 0.24)
-            checkbox_dot: [0.980, 0.973, 0.949, 1.0],     // #FAF8F2
+            scrollbar: [0.169, 0.271, 0.247, 0.24],
+            active_dot: [0.173, 0.561, 0.451, 1.0],
+            checkbox_dot: [0.980, 0.973, 0.949, 1.0],
             corner_radius: 0.0,
         },
+        DevToolsTheme::MisarinLight => DevToolsPalette {
+            // MisaRin2 精确浅色黑白灰：#ECECEF / #F4F4F6 / #18181C / #F8F8FA / #BCBCC6
+            bg_drawer: [0.925, 0.925, 0.937, 0.96],       // #ECECEF
+            bg_panel: [0.925, 0.925, 0.937, 1.0],         // #ECECEF
+            bg_tab_bar: [0.957, 0.957, 0.965, 1.0],       // #F4F4F6
+            bg_footer: [0.957, 0.957, 0.965, 1.0],        // #F4F4F6
+            card: [0.973, 0.973, 0.980, 1.0],             // #F8F8FA
+            card_hov: [0.957, 0.957, 0.965, 1.0],         // #F4F4F6
+            thumb_bg: [0.925, 0.925, 0.937, 1.0],         // #ECECEF
+            code_bg: [0.973, 0.973, 0.980, 1.0],          // #F8F8FA
+            border: [0.737, 0.737, 0.776, 1.0],           // #BCBCC6
+            border_strong: [0.094, 0.094, 0.110, 1.0],    // #18181C
+            text: [0.094, 0.094, 0.110, 1.0],             // #18181C
+            text_bright: [0.094, 0.094, 0.110, 1.0],      // #18181C
+            muted: [0.369, 0.369, 0.408, 1.0],            // #5E5E68
+            code: [0.094, 0.094, 0.110, 1.0],             // #18181C
+            accent: [0.875, 0.875, 0.898, 1.0],           // #DFDFE5
+            accent_hov: [0.835, 0.835, 0.867, 1.0],       // #D5D5DD
+            accent_border: [0.094, 0.094, 0.110, 1.0],    // #18181C
+            accent_text: [0.094, 0.094, 0.110, 1.0],      // #18181C
+            primary: [0.094, 0.094, 0.110, 1.0],          // #18181C
+            primary_hov: [0.180, 0.180, 0.208, 1.0],      // #2E2E35
+            primary_border: [0.094, 0.094, 0.110, 1.0],   // #18181C
+            primary_text: [0.973, 0.973, 0.980, 1.0],     // #F8F8FA
+            btn: [0.973, 0.973, 0.980, 1.0],              // #F8F8FA
+            btn_hov: [0.925, 0.925, 0.937, 1.0],          // #ECECEF
+            danger: [0.957, 0.957, 0.965, 1.0],           // #F4F4F6
+            danger_hov: [0.898, 0.898, 0.914, 1.0],
+            danger_border: [0.737, 0.737, 0.776, 1.0],    // #BCBCC6
+            danger_text: [0.094, 0.094, 0.110, 1.0],      // #18181C
+            tab_hover: [0.925, 0.925, 0.937, 1.0],        // #ECECEF
+            scrollbar: [0.094, 0.094, 0.110, 0.24],
+            active_dot: [0.094, 0.094, 0.110, 1.0],       // #18181C
+            checkbox_dot: [0.973, 0.973, 0.980, 1.0],     // #F8F8FA
+            corner_radius: 3.0,
+        },
+        DevToolsTheme::MisarinDark => DevToolsPalette {
+            // MisaRin2 精确深色黑白灰：#282828 / #323232 / #3A3A3A / #EAEAEA / #1E1E1E / #565656
+            bg_drawer: [0.157, 0.157, 0.157, 0.96],       // #282828
+            bg_panel: [0.157, 0.157, 0.157, 1.0],         // #282828
+            bg_tab_bar: [0.196, 0.196, 0.196, 1.0],       // #323232
+            bg_footer: [0.196, 0.196, 0.196, 1.0],        // #323232
+            card: [0.196, 0.196, 0.196, 1.0],             // #323232
+            card_hov: [0.227, 0.227, 0.227, 1.0],         // #3A3A3A
+            thumb_bg: [0.118, 0.118, 0.118, 1.0],         // #1E1E1E
+            code_bg: [0.118, 0.118, 0.118, 1.0],          // #1E1E1E
+            border: [0.337, 0.337, 0.337, 1.0],           // #565656
+            border_strong: [0.918, 0.918, 0.918, 0.80],   // #EAEAEA
+            text: [0.918, 0.918, 0.918, 1.0],             // #EAEAEA
+            text_bright: [0.918, 0.918, 0.918, 1.0],      // #EAEAEA
+            muted: [0.620, 0.620, 0.620, 1.0],            // #9E9E9E
+            code: [0.918, 0.918, 0.918, 1.0],             // #EAEAEA
+            accent: [0.227, 0.227, 0.227, 1.0],           // #3A3A3A
+            accent_hov: [0.275, 0.275, 0.275, 1.0],       // #464646
+            accent_border: [0.918, 0.918, 0.918, 0.92],   // #EAEAEA
+            accent_text: [0.918, 0.918, 0.918, 1.0],      // #EAEAEA
+            primary: [0.918, 0.918, 0.918, 1.0],          // #EAEAEA
+            primary_hov: [0.820, 0.820, 0.820, 1.0],
+            primary_border: [0.918, 0.918, 0.918, 1.0],   // #EAEAEA
+            primary_text: [0.118, 0.118, 0.118, 1.0],     // #1E1E1E
+            btn: [0.196, 0.196, 0.196, 1.0],              // #323232
+            btn_hov: [0.227, 0.227, 0.227, 1.0],          // #3A3A3A
+            danger: [0.196, 0.196, 0.196, 1.0],           // #323232
+            danger_hov: [0.227, 0.227, 0.227, 1.0],       // #3A3A3A
+            danger_border: [0.337, 0.337, 0.337, 1.0],    // #565656
+            danger_text: [0.918, 0.918, 0.918, 1.0],      // #EAEAEA
+            tab_hover: [0.227, 0.227, 0.227, 1.0],        // #3A3A3A
+            scrollbar: [0.918, 0.918, 0.918, 0.28],
+            active_dot: [0.918, 0.918, 0.918, 1.0],       // #EAEAEA
+            checkbox_dot: [0.118, 0.118, 0.118, 1.0],     // #1E1E1E
+            corner_radius: 3.0,
+        },
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DoubleClickTarget {
+    Speaker(Option<String>),
+    ExprLayer1(String),
+    ExprLayer2(String),
+    ClearLayer2,
+    Background(usize),
+    Music(Option<usize>),
+    Canvas(Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -154,30 +234,18 @@ enum HitAction {
     SwitchTab(DevTab),
     CloseDrawer,
     HotReload,
-    CycleChar(isize),
-    CycleCharGroup(String, isize),
-    ToggleExtra(String),
-    SetPosition(String),
-    SetTransition(String),
-    ApplyChar,
-    ClearAllChars,
-    CycleBg(isize),
-    SetLighting(String),
-    #[allow(dead_code)]
-    ApplyBg,
-    CycleCgGroup(isize),
-    CycleCgVariant(isize),
-    ApplyCg,
-    ApplyCinematic(Option<String>),
-    SelectAndPlayMusic(usize),
-    StopMusic,
-    JumpLabel(String),
-    SelectVar(String, String),
-    FocusVarInput,
-    CommitVarEdit,
+    PickSpeaker(Option<String>),
+    CycleExprChar(isize),
+    SelectPose(String, usize),
+    PickExprLayer1(String, usize, String),
+    PickExprLayer2(String),
+    ClearExprLayer2,
+    PickBackground(usize),
+    PickMusic(Option<usize>),
+    PickCanvas(Option<String>),
     ClearLogs,
     CopySnippet,
-    InsertSnippet,
+    InsertCurrentLine,
     ToggleInsertAutoReload,
 }
 
@@ -198,6 +266,9 @@ pub struct DevToolsPanelUi {
     pointer: [f32; 2],
     hits: Vec<HitRegion>,
     hovered_idx: Option<usize>,
+    last_click: Option<(DoubleClickTarget, Instant)>,
+    last_layer2_toggle_added: bool,
+    tex_key_cache: HashMap<String, TextureKey>,
 }
 
 impl DevToolsPanelUi {
@@ -207,6 +278,10 @@ impl DevToolsPanelUi {
 
     pub fn set_theme(&mut self, theme: DevToolsTheme) {
         self.theme = theme;
+    }
+
+    pub fn invalidate_texture_cache(&mut self) {
+        self.tex_key_cache.clear();
     }
 
     pub fn contains_point(&self, x: f32, y: f32) -> bool {
@@ -228,8 +303,34 @@ impl DevToolsPanelUi {
         }
         let ti = state.tab_index();
         state.scroll_offsets[ti] =
-            (state.scroll_offsets[ti] - delta_y * 32.0).clamp(0.0, self.body_max_scroll);
+            (state.scroll_offsets[ti] - delta_y * 36.0).clamp(0.0, self.body_max_scroll);
         true
+    }
+
+    /// 按下 Esc 取消正在进行的音乐试听或 Canvas 实时预览并还原原始状态。
+    pub fn on_escape(&mut self, state: &mut DevToolsState) -> Vec<DevToolsAction> {
+        let mut actions = Vec::new();
+        if state.music_preview_original.is_some() {
+            actions.push(DevToolsAction::RestoreMusicPreview);
+        }
+        if state.canvas_preview_original.is_some() {
+            actions.push(DevToolsAction::RestoreCanvasPreview);
+        }
+        self.last_click = None;
+        actions
+    }
+
+    /// 内部双击判定：同一卡片间隔 ≤ 420ms 返回 `true` 并清空记录。
+    fn check_double_click(&mut self, target: DoubleClickTarget) -> bool {
+        let now = Instant::now();
+        if let Some((prev, prev_at)) = &self.last_click {
+            if prev == &target && now.duration_since(*prev_at).as_millis() <= DOUBLE_CLICK_MS {
+                self.last_click = None;
+                return true;
+            }
+        }
+        self.last_click = Some((target, now));
+        false
     }
 
     /// 处理左键点击，返回 `(是否被面板消费, 触发的调试命令列表)`。
@@ -241,228 +342,242 @@ impl DevToolsPanelUi {
     ) -> (bool, Vec<DevToolsAction>) {
         self.pointer = [x, y];
         if !point_in_rect(x, y, self.panel_rect) {
-            state.var_input_focused = false;
             return (false, Vec::new());
         }
         let mut actions = Vec::new();
         let Some(idx) = self.hit_index(x, y) else {
-            state.var_input_focused = false;
             return (true, actions);
         };
         let hit = self.hits[idx].action.clone();
-        if !matches!(hit, HitAction::FocusVarInput) {
-            state.var_input_focused = false;
-        }
         match hit {
-            HitAction::SwitchTab(t) => {
-                state.tab = t;
+            HitAction::SwitchTab(next_tab) => {
+                let prev_tab = state.tab;
+                if prev_tab != next_tab {
+                    if prev_tab == DevTab::Music && state.music_preview_original.is_some() {
+                        actions.push(DevToolsAction::RestoreMusicPreview);
+                    }
+                    if prev_tab == DevTab::Canvas && state.canvas_preview_original.is_some() {
+                        actions.push(DevToolsAction::RestoreCanvasPreview);
+                    }
+                    self.last_click = None;
+                    state.set_tab(next_tab);
+                }
             }
             HitAction::CloseDrawer => {
+                if state.music_preview_original.is_some() {
+                    actions.push(DevToolsAction::RestoreMusicPreview);
+                }
+                if state.canvas_preview_original.is_some() {
+                    actions.push(DevToolsAction::RestoreCanvasPreview);
+                }
                 state.open = false;
                 actions.push(DevToolsAction::CloseDrawer);
             }
             HitAction::HotReload => {
+                self.tex_key_cache.clear();
                 actions.push(DevToolsAction::HotReload);
             }
-            HitAction::CycleChar(delta) => {
+            HitAction::PickSpeaker(char_id) => {
+                state.selected_speaker_id = char_id.clone();
+                state.snippet_kind = SnippetKind::Speaker;
+                if self.check_double_click(DoubleClickTarget::Speaker(char_id.clone())) {
+                    actions.push(DevToolsAction::ApplyStudioEdit(
+                        StudioEditOp::SwitchSpeaker { char_id },
+                    ));
+                }
+            }
+            HitAction::CycleExprChar(delta) => {
                 if !state.characters.is_empty() {
                     let len = state.characters.len() as isize;
                     state.char_idx = (state.char_idx as isize + delta).rem_euclid(len) as usize;
+                    state.char_manual_override = true;
                     state.normalize_char_group_selections();
+                    if state.script_syntax_sks {
+                        state.char_position = state.default_pose_for_active_char().to_string();
+                    }
                     state.snippet_kind = SnippetKind::Character;
+                    self.last_click = None;
+                }
+            }
+            HitAction::SelectPose(gname, pidx) => {
+                state.char_group_selections.insert(gname, pidx);
+                state.snippet_kind = SnippetKind::Character;
+                self.last_click = None;
+                if let Some(tag) = state.active_character_tag().map(str::to_string) {
+                    let pos = if state.script_syntax_sks {
+                        state.effective_sks_pose_id_for_active_char()
+                    } else {
+                        state.char_position.clone()
+                    };
+                    actions.push(DevToolsAction::ApplyCharacter {
+                        tag,
+                        attrs: state.active_character_attrs(),
+                        position: pos,
+                        transition: "none".into(),
+                    });
+                }
+            }
+            HitAction::PickExprLayer1(gname, eidx, expr_name) => {
+                state.char_group_selections.insert(gname, eidx);
+                state.snippet_kind = SnippetKind::Character;
+                let is_dbl = self.check_double_click(DoubleClickTarget::ExprLayer1(expr_name));
+                if is_dbl {
+                    if let Some(op) = state.build_expression_edit_op(false) {
+                        actions.push(DevToolsAction::ApplyStudioEdit(op));
+                    }
+                } else if let Some(tag) = state.active_character_tag().map(str::to_string) {
+                    let pos = if state.script_syntax_sks {
+                        state.effective_sks_pose_id_for_active_char()
+                    } else {
+                        state.char_position.clone()
+                    };
+                    actions.push(DevToolsAction::ApplyCharacter {
+                        tag,
+                        attrs: state.active_character_attrs(),
+                        position: pos,
+                        transition: "none".into(),
+                    });
+                }
+            }
+            HitAction::PickExprLayer2(overlay) => {
+                state.snippet_kind = SnippetKind::Character;
+                let is_dbl =
+                    self.check_double_click(DoubleClickTarget::ExprLayer2(overlay.clone()));
+                if is_dbl {
+                    // 双击沿用第一次点击后的开关结果，避免第二次点击把刚叠加的层反选掉
+                    let clear_l2 = !self.last_layer2_toggle_added;
+                    if let Some(op) = state.build_expression_edit_op(clear_l2) {
+                        actions.push(DevToolsAction::ApplyStudioEdit(op));
+                    }
+                } else {
+                    let added = if state.char_standalone_selected.contains(&overlay) {
+                        state.char_standalone_selected.remove(&overlay);
+                        false
+                    } else {
+                        // SKS 第二层叠加差分单选互斥
+                        if state.script_syntax_sks {
+                            state.char_standalone_selected.clear();
+                        }
+                        state.char_standalone_selected.insert(overlay);
+                        true
+                    };
+                    self.last_layer2_toggle_added = added;
                     if let Some(tag) = state.active_character_tag().map(str::to_string) {
+                        let pos = if state.script_syntax_sks {
+                            state.effective_sks_pose_id_for_active_char()
+                        } else {
+                            state.char_position.clone()
+                        };
                         actions.push(DevToolsAction::ApplyCharacter {
                             tag,
                             attrs: state.active_character_attrs(),
-                            position: state.char_position.clone(),
-                            transition: state.transition.clone(),
+                            position: pos,
+                            transition: "none".into(),
                         });
                     }
                 }
             }
-            HitAction::CycleCharGroup(gname, delta) => {
-                if let Some(ch) = state.characters.get(state.char_idx) {
-                    if let Some((_, attrs)) = ch.groups.iter().find(|(g, _)| g == &gname) {
-                        if !attrs.is_empty() {
-                            let cur = state.char_group_selections.get(&gname).copied().unwrap_or(0);
-                            let next =
-                                (cur as isize + delta).rem_euclid(attrs.len() as isize) as usize;
-                            state.char_group_selections.insert(gname, next);
-                            state.snippet_kind = SnippetKind::Character;
-                            if let Some(tag) = state.active_character_tag().map(str::to_string) {
-                                actions.push(DevToolsAction::ApplyCharacter {
-                                    tag,
-                                    attrs: state.active_character_attrs(),
-                                    position: state.char_position.clone(),
-                                    transition: state.transition.clone(),
-                                });
+            HitAction::ClearExprLayer2 => {
+                state.char_standalone_selected.clear();
+                state.snippet_kind = SnippetKind::Character;
+                let is_dbl = self.check_double_click(DoubleClickTarget::ClearLayer2);
+                if is_dbl {
+                    if let Some(op) = state.build_expression_edit_op(true) {
+                        actions.push(DevToolsAction::ApplyStudioEdit(op));
+                    }
+                } else if let Some(tag) = state.active_character_tag().map(str::to_string) {
+                    let pos = if state.script_syntax_sks {
+                        state.effective_sks_pose_id_for_active_char()
+                    } else {
+                        state.char_position.clone()
+                    };
+                    actions.push(DevToolsAction::ApplyCharacter {
+                        tag,
+                        attrs: state.active_character_attrs(),
+                        position: pos,
+                        transition: "none".into(),
+                    });
+                }
+            }
+            HitAction::PickBackground(bidx) => {
+                if bidx < state.backgrounds.len() {
+                    state.bg_idx = bidx;
+                    state.snippet_kind = SnippetKind::Background;
+                    let raw_name = state.backgrounds[bidx].clone();
+                    let clean_name = raw_name
+                        .strip_prefix("bg ")
+                        .unwrap_or(&raw_name)
+                        .to_string();
+                    let low = raw_name.to_ascii_lowercase();
+                    state.bg_lighting = if low.ends_with("-yuu") || low.ends_with(" dusk") {
+                        "dusk".into()
+                    } else if low.ends_with("-yoru") || low.ends_with(" night") {
+                        "night".into()
+                    } else {
+                        "none".into()
+                    };
+                    if self.check_double_click(DoubleClickTarget::Background(bidx)) {
+                        actions.push(DevToolsAction::ApplyStudioEdit(
+                            StudioEditOp::SwitchBackground {
+                                bg_name: clean_name,
+                            },
+                        ));
+                    } else {
+                        actions.push(DevToolsAction::ApplyBackground {
+                            name: raw_name,
+                            lighting: state.bg_lighting.clone(),
+                            transition: "none".into(),
+                        });
+                    }
+                }
+            }
+            HitAction::PickMusic(midx_opt) => {
+                state.snippet_kind = SnippetKind::Music;
+                match midx_opt {
+                    None => {
+                        state.music_stop_selected = true;
+                        if self.check_double_click(DoubleClickTarget::Music(None)) {
+                            state.music_preview_original = None;
+                            actions.push(DevToolsAction::ApplyStudioEdit(
+                                StudioEditOp::SwitchMusic { music_name: None },
+                            ));
+                        } else {
+                            actions.push(DevToolsAction::PreviewMusic(None));
+                        }
+                    }
+                    Some(midx) => {
+                        if let Some((path, _)) = state.music_tracks.get(midx).cloned() {
+                            state.music_idx = midx;
+                            state.music_stop_selected = false;
+                            if self.check_double_click(DoubleClickTarget::Music(Some(midx))) {
+                                state.music_preview_original = None;
+                                let stem = std::path::Path::new(&path)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&path)
+                                    .to_string();
+                                actions.push(DevToolsAction::ApplyStudioEdit(
+                                    StudioEditOp::SwitchMusic {
+                                        music_name: Some(stem),
+                                    },
+                                ));
+                            } else {
+                                actions.push(DevToolsAction::PreviewMusic(Some(path)));
                             }
                         }
                     }
                 }
             }
-            HitAction::ToggleExtra(extra) => {
-                if !state.char_standalone_selected.remove(&extra) {
-                    state.char_standalone_selected.insert(extra);
-                }
-                state.snippet_kind = SnippetKind::Character;
-                if let Some(tag) = state.active_character_tag().map(str::to_string) {
-                    actions.push(DevToolsAction::ApplyCharacter {
-                        tag,
-                        attrs: state.active_character_attrs(),
-                        position: state.char_position.clone(),
-                        transition: state.transition.clone(),
-                    });
-                }
-            }
-            HitAction::SetPosition(pos) => {
-                state.char_position = pos;
-                state.snippet_kind = SnippetKind::Character;
-                if let Some(tag) = state.active_character_tag().map(str::to_string) {
-                    actions.push(DevToolsAction::ApplyCharacter {
-                        tag,
-                        attrs: state.active_character_attrs(),
-                        position: state.char_position.clone(),
-                        transition: state.transition.clone(),
-                    });
-                }
-            }
-            HitAction::SetTransition(tr) => {
-                state.transition = tr;
-            }
-            HitAction::ApplyChar => {
-                state.snippet_kind = SnippetKind::Character;
-                if let Some(tag) = state.active_character_tag().map(str::to_string) {
-                    actions.push(DevToolsAction::ApplyCharacter {
-                        tag,
-                        attrs: state.active_character_attrs(),
-                        position: state.char_position.clone(),
-                        transition: state.transition.clone(),
-                    });
-                }
-            }
-            HitAction::ClearAllChars => {
-                actions.push(DevToolsAction::ClearCharacter(None));
-            }
-            HitAction::CycleBg(delta) => {
-                if !state.backgrounds.is_empty() {
-                    let len = state.backgrounds.len() as isize;
-                    state.bg_idx = (state.bg_idx as isize + delta).rem_euclid(len) as usize;
-                    state.snippet_kind = SnippetKind::Background;
-                    if let Some(name) = state.active_background_name().map(str::to_string) {
-                        let low = name.to_ascii_lowercase();
-                        state.bg_lighting = if low.ends_with("-yuu") || low.ends_with(" dusk") {
-                            "dusk".into()
-                        } else if low.ends_with("-yoru") || low.ends_with(" night") {
-                            "night".into()
-                        } else {
-                            "none".into()
-                        };
-                        actions.push(DevToolsAction::ApplyBackground {
-                            name,
-                            lighting: state.bg_lighting.clone(),
-                            transition: state.transition.clone(),
-                        });
-                    }
-                }
-            }
-            HitAction::SetLighting(l) => {
-                state.bg_lighting = l;
-                state.snippet_kind = SnippetKind::Background;
-                if let Some(name) = state.active_background_name().map(str::to_string) {
-                    actions.push(DevToolsAction::ApplyBackground {
-                        name,
-                        lighting: state.bg_lighting.clone(),
-                        transition: state.transition.clone(),
-                    });
-                }
-            }
-            HitAction::ApplyBg => {
-                state.snippet_kind = SnippetKind::Background;
-                if let Some(name) = state.active_background_name().map(str::to_string) {
-                    actions.push(DevToolsAction::ApplyBackground {
-                        name,
-                        lighting: state.bg_lighting.clone(),
-                        transition: state.transition.clone(),
-                    });
-                }
-            }
-            HitAction::CycleCgGroup(delta) => {
-                if !state.cgs.is_empty() {
-                    let len = state.cgs.len() as isize;
-                    state.cg_group_idx =
-                        (state.cg_group_idx as isize + delta).rem_euclid(len) as usize;
-                    state.cg_variant_idx = 0;
-                    state.snippet_kind = SnippetKind::Cg;
-                    if let Some(name) = state.active_cg_name().map(str::to_string) {
-                        actions.push(DevToolsAction::ApplyCg {
-                            name,
-                            transition: state.transition.clone(),
-                        });
-                    }
-                }
-            }
-            HitAction::CycleCgVariant(delta) => {
-                if let Some((_, vars)) = state.cgs.get(state.cg_group_idx) {
-                    if !vars.is_empty() {
-                        let len = vars.len() as isize;
-                        state.cg_variant_idx =
-                            (state.cg_variant_idx as isize + delta).rem_euclid(len) as usize;
-                        state.snippet_kind = SnippetKind::Cg;
-                        if let Some(name) = state.active_cg_name().map(str::to_string) {
-                            actions.push(DevToolsAction::ApplyCg {
-                                name,
-                                transition: state.transition.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            HitAction::ApplyCg => {
-                state.snippet_kind = SnippetKind::Cg;
-                if let Some(name) = state.active_cg_name().map(str::to_string) {
-                    actions.push(DevToolsAction::ApplyCg {
-                        name,
-                        transition: state.transition.clone(),
-                    });
-                }
-            }
-            HitAction::ApplyCinematic(clip) => {
-                state.active_cinematic = clip.clone();
-                state.snippet_kind = SnippetKind::Cinematic;
-                actions.push(DevToolsAction::ApplyCinematic {
-                    clip_id: clip,
-                    opacity: state.cinematic_opacity,
-                });
-            }
-            HitAction::SelectAndPlayMusic(midx) => {
-                if let Some((path, _)) = state.music_tracks.get(midx) {
-                    state.music_idx = midx;
-                    state.snippet_kind = SnippetKind::Music;
-                    actions.push(DevToolsAction::PlayMusic(path.clone()));
-                }
-            }
-            HitAction::StopMusic => {
-                state.snippet_kind = SnippetKind::Music;
-                actions.push(DevToolsAction::StopMusic);
-            }
-            HitAction::JumpLabel(lbl) => {
-                actions.push(DevToolsAction::JumpLabel(lbl));
-            }
-            HitAction::SelectVar(k, v) => {
-                state.selected_var_key = Some(k);
-                state.var_edit_buf = v;
-                state.var_input_focused = true;
-            }
-            HitAction::FocusVarInput => {
-                state.var_input_focused = true;
-            }
-            HitAction::CommitVarEdit => {
-                if let Some(key) = state.selected_var_key.clone() {
-                    actions.push(DevToolsAction::SetVar {
-                        key,
-                        value: state.var_edit_buf.clone(),
-                    });
+            HitAction::PickCanvas(cid_opt) => {
+                state.selected_canvas_id = cid_opt.clone();
+                state.snippet_kind = SnippetKind::Canvas;
+                if self.check_double_click(DoubleClickTarget::Canvas(cid_opt.clone())) {
+                    state.canvas_preview_original = None;
+                    actions.push(DevToolsAction::ApplyStudioEdit(
+                        StudioEditOp::SwitchCanvas { canvas_id: cid_opt },
+                    ));
+                } else {
+                    actions.push(DevToolsAction::PreviewCanvas(cid_opt));
                 }
             }
             HitAction::ClearLogs => {
@@ -471,45 +586,47 @@ impl DevToolsPanelUi {
             HitAction::CopySnippet => {
                 actions.push(DevToolsAction::CopySnippet(generate_script_snippet(state)));
             }
-            HitAction::InsertSnippet => {
-                actions.push(DevToolsAction::InsertSnippet {
-                    snippet: generate_script_snippet(state),
-                    auto_save_reload: state.insert_auto_reload,
-                });
+            HitAction::InsertCurrentLine => {
+                if state.script_syntax_sks {
+                    if let Some(op) = state.current_studio_edit_op() {
+                        if matches!(op, StudioEditOp::SwitchMusic { .. }) {
+                            state.music_preview_original = None;
+                        }
+                        if matches!(op, StudioEditOp::SwitchCanvas { .. }) {
+                            state.canvas_preview_original = None;
+                        }
+                        actions.push(DevToolsAction::ApplyStudioEdit(op));
+                    } else {
+                        actions.push(DevToolsAction::InsertSnippet {
+                            snippet: generate_script_snippet(state),
+                            auto_save_reload: state.insert_auto_reload,
+                        });
+                    }
+                } else {
+                    actions.push(DevToolsAction::InsertSnippet {
+                        snippet: generate_script_snippet(state),
+                        auto_save_reload: state.insert_auto_reload,
+                    });
+                }
             }
             HitAction::ToggleInsertAutoReload => {
                 state.insert_auto_reload = !state.insert_auto_reload;
+                actions.push(DevToolsAction::ToggleAutoReload(state.insert_auto_reload));
             }
         }
         (true, actions)
     }
 
-    pub fn on_text_commit(&self, text: &str, state: &mut DevToolsState) -> bool {
-        if !state.var_input_focused {
-            return false;
-        }
-        state.var_edit_buf.push_str(text);
-        true
+    pub fn on_text_commit(&self, _text: &str, _state: &mut DevToolsState) -> bool {
+        false
     }
 
-    pub fn on_backspace(&self, state: &mut DevToolsState) -> bool {
-        if !state.var_input_focused {
-            return false;
-        }
-        state.var_edit_buf.pop();
-        true
+    pub fn on_backspace(&self, _state: &mut DevToolsState) -> bool {
+        false
     }
 
-    pub fn on_enter(&self, state: &mut DevToolsState) -> Option<DevToolsAction> {
-        if !state.var_input_focused {
-            return None;
-        }
-        let key = state.selected_var_key.clone()?;
-        state.var_input_focused = false;
-        Some(DevToolsAction::SetVar {
-            key,
-            value: state.var_edit_buf.clone(),
-        })
+    pub fn on_enter(&self, _state: &mut DevToolsState) -> Option<DevToolsAction> {
+        None
     }
 
     fn hit_index(&self, x: f32, y: f32) -> Option<usize> {
@@ -523,7 +640,34 @@ impl DevToolsPanelUi {
         })
     }
 
-    /// 渲染游戏内 `F12` 右侧毛玻璃调试抽屉（宽度 380px，贴右边缘）。
+    /// 解析逻辑图片资源路径为 GPU `TextureKey`（带内存缓存，零逐帧磁盘 stat）。
+    /// 优先转为真实绝对路径 `TextureKey::FilePath`（确保启动器 `store=None` 与独立运行时皆可真实渲染缩略图）；
+    /// 打包只读模式回退 `TextureKey::Asset`。
+    fn resolve_thumb_key(&mut self, vm: &GameVm, rel_path: &str) -> TextureKey {
+        if let Some(cached) = self.tex_key_cache.get(rel_path) {
+            return cached.clone();
+        }
+        if self.tex_key_cache.len() > 1024 {
+            self.tex_key_cache.clear();
+        }
+        let cleaned = rel_path.trim().trim_start_matches('/');
+        let key = vm
+            .assets
+            .resolve_disk_path(cleaned)
+            .or_else(|| {
+                if !cleaned.to_ascii_lowercase().starts_with("assets/") {
+                    vm.assets.resolve_disk_path(&format!("Assets/{cleaned}"))
+                } else {
+                    None
+                }
+            })
+            .map(|p| TextureKey::FilePath(p.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| TextureKey::Asset(cleaned.to_string()));
+        self.tex_key_cache.insert(rel_path.to_string(), key.clone());
+        key
+    }
+
+    /// 渲染游戏内 `F12` 右侧毛玻璃调试抽屉（宽度 400px，贴右边缘）。
     pub fn render_ingame_drawer(
         &mut self,
         state: &mut DevToolsState,
@@ -537,7 +681,7 @@ impl DevToolsPanelUi {
             return Vec::new();
         }
         self.render_panel(
-            [900.0, 0.0, 380.0, 720.0],
+            [880.0, 0.0, 400.0, 720.0],
             state,
             vm,
             text,
@@ -547,7 +691,7 @@ impl DevToolsPanelUi {
         )
     }
 
-    /// 渲染嵌入式右侧舞台调试面板（供工作台或浮窗复用）。
+    /// 渲染嵌入式舞台调试面板（五大可视化预览板块 + 日志）。
     #[allow(clippy::too_many_arguments)]
     pub fn render_panel(
         &mut self,
@@ -566,7 +710,6 @@ impl DevToolsPanelUi {
         let pal = palette(self.theme);
         let [px, py, pw, ph] = rect;
 
-        // 面板底板：独立 F12 抽屉画毛玻璃；嵌入工作台时使用当前主题面板底色
         if is_floating_drawer {
             cmds.push(UiDrawCommand::MaskedBackdrop {
                 rect,
@@ -581,21 +724,21 @@ impl DevToolsPanelUi {
             push_quad(&mut cmds, [px, py, 1.0, ph], pal.border, [0.0; 4], 0.0, 0.0);
         }
 
-        let wide = !is_floating_drawer && pw >= 520.0;
-        let pad = 10.0;
+        let wide = !is_floating_drawer && pw >= 480.0;
+        let pad = 8.0;
         let inner_w = (pw - pad * 2.0).max(80.0);
         let mut y = py + if wide { 0.0 } else { 8.0 };
 
         let tabs = [
-            (DevTab::Stage, "舞台"),
-            (DevTab::Media, "滤镜/BGM"),
-            (DevTab::Jump, "跳转"),
-            (DevTab::Vars, "变量"),
+            (DevTab::Speaker, "当前角色"),
+            (DevTab::Expression, "差分"),
+            (DevTab::Background, "背景"),
+            (DevTab::Music, "音乐"),
+            (DevTab::Canvas, "Canvas"),
             (DevTab::Logs, "日志"),
         ];
 
         if wide {
-            // 宽屏嵌入式（工作台下方 Dock）：单行紧凑子分页栏（左侧 5 个无框下划线 Tab + 右侧热重载）
             let tab_h = 28.0;
             push_quad(&mut cmds, [px, y, pw, tab_h], pal.bg_tab_bar, [0.0; 4], 0.0, 0.0);
             push_quad(
@@ -606,9 +749,16 @@ impl DevToolsPanelUi {
                 0.0,
                 0.0,
             );
-            let mut tx = px + 8.0;
+            let reload_w = 58.0;
+            let avail_tab_w = (pw - pad * 2.0 - reload_w - 8.0).max(200.0);
+            let mut tx = px + pad;
             for (t, label) in tabs.iter() {
-                let tw = (label.chars().count() as f32 * 9.5 + 22.0).clamp(52.0, 84.0);
+                let base_w: f32 = match *t {
+                    DevTab::Speaker => 66.0,
+                    DevTab::Canvas => 60.0,
+                    _ => 48.0,
+                };
+                let tw = base_w.min(avail_tab_w / tabs.len() as f32 + 12.0);
                 let tr = [tx, y, tw, tab_h];
                 let active = state.tab == *t;
                 let hovered = point_in_rect(self.pointer[0], self.pointer[1], tr);
@@ -618,7 +768,7 @@ impl DevToolsPanelUi {
                 if active {
                     push_quad(
                         &mut cmds,
-                        [tx + 6.0, y + tab_h - 2.0, (tw - 12.0).max(8.0), 2.0],
+                        [tx + 5.0, y + tab_h - 2.0, (tw - 10.0).max(8.0), 2.0],
                         pal.accent_border,
                         [0.0; 4],
                         0.0,
@@ -644,23 +794,21 @@ impl DevToolsPanelUi {
                 });
                 tx += tw + 2.0;
             }
-            let reload_w = 64.0;
             self.draw_button(
                 &mut cmds,
                 text,
                 [px + pw - pad - reload_w, y + 4.0, reload_w, 20.0],
                 None,
                 "热重载",
-                10.8,
+                10.5,
                 false,
                 false,
                 HitAction::HotReload,
                 pixel_scale,
             );
-            y += tab_h + 6.0;
+            y += tab_h + 4.0;
         } else {
-            // 1. 顶部标题栏（窄屏抽屉）
-            let header_h = 28.0;
+            let header_h = 26.0;
             let title_str = if is_floating_drawer {
                 "F12 舞台调试器"
             } else {
@@ -670,26 +818,25 @@ impl DevToolsPanelUi {
                 &mut cmds,
                 text,
                 title_str,
-                [px + pad, y, inner_w - 110.0, header_h],
-                13.5,
+                [px + pad, y, inner_w - 100.0, header_h],
+                13.0,
                 600,
                 "left",
                 pal.text,
                 true,
                 pixel_scale,
             );
-
-            let reload_w = if is_floating_drawer { 68.0 } else { 72.0 };
-            let close_w = if is_floating_drawer { 26.0 } else { 0.0 };
+            let reload_w = 60.0;
+            let close_w = if is_floating_drawer { 24.0 } else { 0.0 };
             let reload_x =
-                px + pw - pad - reload_w - if close_w > 0.0 { close_w + 6.0 } else { 0.0 };
+                px + pw - pad - reload_w - if close_w > 0.0 { close_w + 5.0 } else { 0.0 };
             self.draw_button(
                 &mut cmds,
                 text,
-                [reload_x, y + 2.0, reload_w, 24.0],
+                [reload_x, y + 2.0, reload_w, 22.0],
                 None,
                 "热重载",
-                11.5,
+                11.0,
                 false,
                 false,
                 HitAction::HotReload,
@@ -699,7 +846,7 @@ impl DevToolsPanelUi {
                 self.draw_button(
                     &mut cmds,
                     text,
-                    [px + pw - pad - close_w, y + 2.0, close_w, 24.0],
+                    [px + pw - pad - close_w, y + 2.0, close_w, 22.0],
                     None,
                     "×",
                     13.0,
@@ -709,9 +856,8 @@ impl DevToolsPanelUi {
                     pixel_scale,
                 );
             }
-            y += header_h + 6.0;
+            y += header_h + 4.0;
 
-            // 2. 分页栏（5 个无框纯文字下划线 Tab，对标 VS Code / Godot Inspector）
             let tab_h = 26.0;
             push_quad(
                 &mut cmds,
@@ -733,7 +879,7 @@ impl DevToolsPanelUi {
                 if active {
                     push_quad(
                         &mut cmds,
-                        [tx + 6.0, y + tab_h - 2.0, (tab_w - 12.0).max(8.0), 2.0],
+                        [tx + 4.0, y + tab_h - 2.0, (tab_w - 8.0).max(6.0), 2.0],
                         pal.accent_border,
                         [0.0; 4],
                         0.0,
@@ -745,7 +891,7 @@ impl DevToolsPanelUi {
                     text,
                     label,
                     tr,
-                    11.0,
+                    10.5,
                     if active { 600 } else { 400 },
                     "center",
                     if active { pal.accent_text } else { pal.muted },
@@ -758,52 +904,39 @@ impl DevToolsPanelUi {
                     action: HitAction::SwitchTab(*t),
                 });
             }
-            y += tab_h + 6.0;
+            y += tab_h + 4.0;
         }
 
-        // 3. 底部固定栏（宽屏单行紧凑栏 34px，窄屏两行栏）
+        // 差分 Tab 顶部固定紧凑角色+姿势切换栏
+        if state.tab == DevTab::Expression {
+            y = self.render_expression_toolbar(
+                &mut cmds,
+                [px + pad, y, inner_w, 26.0],
+                state,
+                text,
+                pixel_scale,
+            );
+        }
+
+        // 底部固定操作栏
         let footer_h = if wide {
             34.0
         } else if show_insert_button {
-            86.0
+            76.0
         } else {
-            66.0
+            56.0
         };
         let footer_y = py + ph - footer_h;
-        let body_rect = [px + pad, y, inner_w, (footer_y - y - 6.0).max(40.0)];
+        let body_rect = [px + pad, y, inner_w, (footer_y - y - 4.0).max(40.0)];
         self.body_rect = body_rect;
 
-        // 4. 可滚动主体内容
+        // 可滚动主体内容
         let ti = state.tab_index();
         let scroll = state.scroll_offsets[ti];
         cmds.push(UiDrawCommand::PushClip(body_rect));
         let content_start_y = body_rect[1] - scroll;
         let content_end_y = match state.tab {
-            DevTab::Stage if wide => self.render_stage_tab_wide(
-                &mut cmds,
-                body_rect,
-                content_start_y,
-                state,
-                text,
-                pixel_scale,
-            ),
-            DevTab::Stage => self.render_stage_tab(
-                &mut cmds,
-                body_rect,
-                content_start_y,
-                state,
-                text,
-                pixel_scale,
-            ),
-            DevTab::Media => self.render_media_tab(
-                &mut cmds,
-                body_rect,
-                content_start_y,
-                state,
-                text,
-                pixel_scale,
-            ),
-            DevTab::Jump => self.render_jump_tab(
+            DevTab::Speaker => self.render_speaker_tab(
                 &mut cmds,
                 body_rect,
                 content_start_y,
@@ -812,11 +945,38 @@ impl DevToolsPanelUi {
                 text,
                 pixel_scale,
             ),
-            DevTab::Vars => self.render_vars_tab(
+            DevTab::Expression => self.render_expression_tab(
                 &mut cmds,
                 body_rect,
                 content_start_y,
                 state,
+                vm,
+                text,
+                pixel_scale,
+            ),
+            DevTab::Background => self.render_background_tab(
+                &mut cmds,
+                body_rect,
+                content_start_y,
+                state,
+                vm,
+                text,
+                pixel_scale,
+            ),
+            DevTab::Music => self.render_music_tab(
+                &mut cmds,
+                body_rect,
+                content_start_y,
+                state,
+                text,
+                pixel_scale,
+            ),
+            DevTab::Canvas => self.render_canvas_tab(
+                &mut cmds,
+                body_rect,
+                content_start_y,
+                state,
+                vm,
                 text,
                 pixel_scale,
             ),
@@ -833,901 +993,45 @@ impl DevToolsPanelUi {
 
         let content_h = (content_end_y - content_start_y).max(0.0);
         self.body_max_scroll = (content_h - body_rect[3]).max(0.0);
-        state.scroll_offsets[ti] = state.scroll_offsets[ti].clamp(0.0, self.body_max_scroll);
+        if state.scroll_offsets[ti] > self.body_max_scroll {
+            state.scroll_offsets[ti] = self.body_max_scroll;
+        }
 
-        // 滚动条指示细线
-        if self.body_max_scroll > 1.0 {
+        // 右侧细滚动条
+        if self.body_max_scroll > 1.0 && content_h > 1.0 {
             let ratio = (body_rect[3] / content_h).clamp(0.12, 1.0);
-            let thumb_h = body_rect[3] * ratio;
-            let frac = state.scroll_offsets[ti] / self.body_max_scroll;
-            let thumb_y = body_rect[1] + (body_rect[3] - thumb_h) * frac;
+            let bar_h = (body_rect[3] * ratio).max(18.0);
+            let prog = (state.scroll_offsets[ti] / self.body_max_scroll).clamp(0.0, 1.0);
+            let bar_y = body_rect[1] + prog * (body_rect[3] - bar_h);
             push_quad(
                 &mut cmds,
-                [px + pw - 5.0, thumb_y, 3.0, thumb_h],
+                [body_rect[0] + body_rect[2] - 4.0, bar_y, 3.0, bar_h],
                 pal.scrollbar,
                 [0.0; 4],
                 0.0,
-                pal.corner_radius * 0.75,
+                1.5,
             );
         }
 
-        // 5. 渲染底部固定栏（宽屏单行操作条 / 窄屏双行操作条）
-        push_quad(
+        // 底部代码预览与插入栏
+        self.render_footer(
             &mut cmds,
             [px, footer_y, pw, footer_h],
-            pal.bg_footer,
-            [0.0; 4],
-            0.0,
-            0.0,
+            wide,
+            show_insert_button,
+            state,
+            text,
+            pixel_scale,
         );
-        push_quad(&mut cmds, [px, footer_y, pw, 1.0], pal.border, [0.0; 4], 0.0, 0.0);
-        let snippet = generate_script_snippet(state);
 
-        if wide {
-            let right_w = if show_insert_button { 222.0 } else { 86.0 };
-            let code_w = (inner_w - right_w - 8.0).max(120.0);
-            let code_rect = [px + pad, footer_y + 6.0, code_w, 22.0];
-            push_quad(
-                &mut cmds,
-                code_rect,
-                pal.code_bg,
-                pal.border,
-                1.0,
-                pal.corner_radius,
-            );
-            push_text(
-                &mut cmds,
-                text,
-                &truncate_chars(&snippet, 46),
-                [code_rect[0] + 6.0, code_rect[1], code_rect[2] - 12.0, code_rect[3]],
-                10.5,
-                400,
-                "left",
-                pal.code,
-                true,
-                pixel_scale,
-            );
-            let mut bx = code_rect[0] + code_w + 8.0;
-            if show_insert_button {
-                self.draw_button(
-                    &mut cmds,
-                    text,
-                    [bx, footer_y + 6.0, 44.0, 22.0],
-                    None,
-                    "复制",
-                    10.8,
-                    false,
-                    false,
-                    HitAction::CopySnippet,
-                    pixel_scale,
-                );
-                bx += 48.0;
-                self.draw_button(
-                    &mut cmds,
-                    text,
-                    [bx, footer_y + 6.0, 88.0, 22.0],
-                    None,
-                    "插入当前行",
-                    10.8,
-                    true,
-                    false,
-                    HitAction::InsertSnippet,
-                    pixel_scale,
-                );
-                bx += 92.0;
-                let chk_rect = [bx, footer_y + 6.0, 82.0, 22.0];
-                self.draw_button(
-                    &mut cmds,
-                    text,
-                    chk_rect,
-                    None,
-                    "    自动重载",
-                    10.3,
-                    false,
-                    false,
-                    HitAction::ToggleInsertAutoReload,
-                    pixel_scale,
-                );
-                let box_rect = [bx + 7.0, footer_y + 12.0, 10.0, 10.0];
-                push_quad(
-                    &mut cmds,
-                    box_rect,
-                    if state.insert_auto_reload {
-                        pal.primary
-                    } else {
-                        pal.card
-                    },
-                    if state.insert_auto_reload {
-                        pal.primary_border
-                    } else {
-                        pal.border
-                    },
-                    1.0,
-                    pal.corner_radius,
-                );
-                if state.insert_auto_reload {
-                    push_quad(
-                        &mut cmds,
-                        [box_rect[0] + 2.5, box_rect[1] + 2.5, 5.0, 5.0],
-                        pal.checkbox_dot,
-                        [0.0; 4],
-                        0.0,
-                        pal.corner_radius * 0.5,
-                    );
-                }
-            } else {
-                let copy_label = if state.script_syntax_sks {
-                    "复制 .sks"
-                } else {
-                    "复制 .rpy"
-                };
-                self.draw_button(
-                    &mut cmds,
-                    text,
-                    [bx, footer_y + 6.0, 86.0, 22.0],
-                    None,
-                    copy_label,
-                    10.8,
-                    true,
-                    false,
-                    HitAction::CopySnippet,
-                    pixel_scale,
-                );
-            }
-        } else {
-            let code_rect = [px + pad, footer_y + 7.0, inner_w, 22.0];
-            push_quad(
-                &mut cmds,
-                code_rect,
-                pal.code_bg,
-                pal.border,
-                1.0,
-                pal.corner_radius,
-            );
-            push_text(
-                &mut cmds,
-                text,
-                &truncate_chars(&snippet, 42),
-                [code_rect[0] + 6.0, code_rect[1], code_rect[2] - 12.0, code_rect[3]],
-                10.5,
-                400,
-                "left",
-                pal.code,
-                true,
-                pixel_scale,
-            );
-
-            let copy_cmd_label = if state.script_syntax_sks {
-                "复制 .sks 指令"
-            } else {
-                "复制 .rpy 指令"
-            };
-            let btn_y = footer_y + 36.0;
-            if show_insert_button {
-                let bw = (inner_w - 6.0) * 0.5;
-                self.draw_button(
-                    &mut cmds,
-                    text,
-                    [px + pad, btn_y, bw, 24.0],
-                    None,
-                    copy_cmd_label,
-                    11.5,
-                    false,
-                    false,
-                    HitAction::CopySnippet,
-                    pixel_scale,
-                );
-                self.draw_button(
-                    &mut cmds,
-                    text,
-                    [px + pad + bw + 6.0, btn_y, bw, 24.0],
-                    None,
-                    "插入当前剧本行",
-                    11.5,
-                    true,
-                    false,
-                    HitAction::InsertSnippet,
-                    pixel_scale,
-                );
-                let chk_rect = [px + pad, btn_y + 28.0, inner_w, 18.0];
-                self.draw_button(
-                    &mut cmds,
-                    text,
-                    chk_rect,
-                    None,
-                    "     插入后自动保存并热重载",
-                    10.5,
-                    false,
-                    false,
-                    HitAction::ToggleInsertAutoReload,
-                    pixel_scale,
-                );
-                let box_rect = [px + pad + 10.0, btn_y + 32.0, 10.0, 10.0];
-                push_quad(
-                    &mut cmds,
-                    box_rect,
-                    if state.insert_auto_reload {
-                        pal.primary
-                    } else {
-                        pal.card
-                    },
-                    if state.insert_auto_reload {
-                        pal.primary_border
-                    } else {
-                        pal.border
-                    },
-                    1.0,
-                    pal.corner_radius * 1.25,
-                );
-                if state.insert_auto_reload {
-                    push_quad(
-                        &mut cmds,
-                        [box_rect[0] + 2.5, box_rect[1] + 2.5, 5.0, 5.0],
-                        pal.checkbox_dot,
-                        [0.0; 4],
-                        0.0,
-                        pal.corner_radius * 0.5,
-                    );
-                }
-            } else {
-                self.draw_button(
-                    &mut cmds,
-                    text,
-                    [px + pad, btn_y, inner_w, 24.0],
-                    None,
-                    copy_cmd_label,
-                    11.5,
-                    true,
-                    false,
-                    HitAction::CopySnippet,
-                    pixel_scale,
-                );
-            }
-        }
-
+        self.hovered_idx = self.hit_index(self.pointer[0], self.pointer[1]);
         cmds
     }
 
-    /// 宽屏横向双列舞台调试布局（适配工作台下方 `608×296` Dock：左列立绘参数，右列站位/背景/CG）。
-    fn render_stage_tab_wide(
-        &mut self,
-        cmds: &mut Vec<UiDrawCommand>,
-        clip: [f32; 4],
-        start_y: f32,
-        state: &DevToolsState,
-        text: &mut TextEngine,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        let gap = 14.0;
-        let col_w = ((clip[2] - gap) * 0.5).floor();
-        let lx = clip[0];
-        let rx = clip[0] + col_w + gap;
+    // ==================== ① 当前角色（Speaker）可视化网格 ====================
 
-        // 细竖向分割线
-        let pal = palette(self.theme);
-        push_quad(
-            cmds,
-            [clip[0] + col_w + gap * 0.5, clip[1], 1.0, clip[3]],
-            pal.border,
-            [0.0; 4],
-            0.0,
-            0.0,
-        );
-
-        // ---- 左列：立绘角色与各图层属性 ----
-        let mut ly = start_y;
-        ly = self.draw_section_header_with_h(
-            cmds,
-            text,
-            lx,
-            ly,
-            col_w,
-            "立绘属性",
-            15.0,
-            5.0,
-            pixel_scale,
-        );
-        let char_label = format_char_stage_label(state, 10);
-        ly = self.draw_cycler_row_with_h(
-            cmds,
-            text,
-            clip,
-            lx,
-            ly,
-            col_w,
-            "角色",
-            &char_label,
-            HitAction::CycleChar(-1),
-            HitAction::CycleChar(1),
-            20.0,
-            3.5,
-            pixel_scale,
-        );
-        if let Some(ch) = state.characters.get(state.char_idx) {
-            for (gname, attrs) in &ch.groups {
-                if attrs.is_empty() {
-                    continue;
-                }
-                let sel = state
-                    .char_group_selections
-                    .get(gname)
-                    .copied()
-                    .unwrap_or(0)
-                    .min(attrs.len() - 1);
-                let val_str = format!("{} ({}/{})", attrs[sel], sel + 1, attrs.len());
-                ly = self.draw_cycler_row_with_h(
-                    cmds,
-                    text,
-                    clip,
-                    lx,
-                    ly,
-                    col_w,
-                    friendly_group_name(gname),
-                    &val_str,
-                    HitAction::CycleCharGroup(gname.clone(), -1),
-                    HitAction::CycleCharGroup(gname.clone(), 1),
-                    20.0,
-                    3.5,
-                    pixel_scale,
-                );
-            }
-            if !ch.standalone_attrs.is_empty() {
-                let chip_h = 20.0;
-                let cols = 3usize;
-                let cw = (col_w - 8.0) / cols as f32;
-                for (i, ex) in ch.standalone_attrs.iter().enumerate() {
-                    let row = i / cols;
-                    let col = i % cols;
-                    let cx = lx + col as f32 * (cw + 4.0);
-                    let cy = ly + row as f32 * (chip_h + 4.0);
-                    let active = state.char_standalone_selected.contains(ex);
-                    self.draw_button(
-                        cmds,
-                        text,
-                        [cx, cy, cw, chip_h],
-                        Some(clip),
-                        ex,
-                        10.2,
-                        active,
-                        false,
-                        HitAction::ToggleExtra(ex.clone()),
-                        pixel_scale,
-                    );
-                }
-                let rows = ch.standalone_attrs.len().div_ceil(cols);
-                ly += rows as f32 * (chip_h + 4.0) + 2.0;
-            }
-        }
-
-        // ---- 右列：站位转场 + 背景 + CG ----
-        let mut ry = start_y;
-        ry = self.draw_section_header_with_h(
-            cmds,
-            text,
-            rx,
-            ry,
-            col_w,
-            "站位与转场",
-            15.0,
-            5.0,
-            pixel_scale,
-        );
-        ry = self.draw_segmented_row_with_h(
-            cmds,
-            text,
-            clip,
-            rx,
-            ry,
-            col_w,
-            "站位",
-            &[
-                ("default", "默认", HitAction::SetPosition("default".into())),
-                ("left", "左", HitAction::SetPosition("left".into())),
-                ("center", "中", HitAction::SetPosition("center".into())),
-                ("right", "右", HitAction::SetPosition("right".into())),
-            ],
-            &state.char_position,
-            20.0,
-            3.5,
-            pixel_scale,
-        );
-        ry = self.draw_segmented_row_with_h(
-            cmds,
-            text,
-            clip,
-            rx,
-            ry,
-            col_w,
-            "转场",
-            &[
-                ("none", "无转场", HitAction::SetTransition("none".into())),
-                ("dissolve", "溶解", HitAction::SetTransition("dissolve".into())),
-                ("fade", "黑场", HitAction::SetTransition("fade".into())),
-            ],
-            &state.transition,
-            20.0,
-            3.5,
-            pixel_scale,
-        );
-        let half_w = (col_w - 6.0) * 0.5;
-        self.draw_button(
-            cmds,
-            text,
-            [rx, ry, half_w, 20.0],
-            Some(clip),
-            "刷新立绘",
-            10.8,
-            false,
-            false,
-            HitAction::ApplyChar,
-            pixel_scale,
-        );
-        self.draw_button(
-            cmds,
-            text,
-            [rx + half_w + 6.0, ry, half_w, 20.0],
-            Some(clip),
-            "清空立绘",
-            10.8,
-            false,
-            true,
-            HitAction::ClearAllChars,
-            pixel_scale,
-        );
-        ry += 24.0;
-
-        ry = self.draw_section_header_with_h(
-            cmds,
-            text,
-            rx,
-            ry,
-            col_w,
-            "背景",
-            15.0,
-            5.0,
-            pixel_scale,
-        );
-        let bg_label = state
-            .active_background_name()
-            .map(|b| format!("{} ({}/{})", truncate_chars(b, 16), state.bg_idx + 1, state.backgrounds.len()))
-            .unwrap_or_else(|| "无背景".into());
-        ry = self.draw_cycler_row_with_h(
-            cmds,
-            text,
-            clip,
-            rx,
-            ry,
-            col_w,
-            "场景",
-            &bg_label,
-            HitAction::CycleBg(-1),
-            HitAction::CycleBg(1),
-            20.0,
-            3.5,
-            pixel_scale,
-        );
-        ry = self.draw_segmented_row_with_h(
-            cmds,
-            text,
-            clip,
-            rx,
-            ry,
-            col_w,
-            "光照",
-            &[
-                ("none", "日间", HitAction::SetLighting("none".into())),
-                ("dusk", "黄昏", HitAction::SetLighting("dusk".into())),
-                ("night", "夜晚", HitAction::SetLighting("night".into())),
-            ],
-            &state.bg_lighting,
-            20.0,
-            3.5,
-            pixel_scale,
-        );
-
-        ry = self.draw_section_header_with_h(
-            cmds,
-            text,
-            rx,
-            ry,
-            col_w,
-            "CG 与差分",
-            15.0,
-            5.0,
-            pixel_scale,
-        );
-        let cg_grp_label = format_cg_group_stage_label(state, 10);
-        ry = self.draw_cycler_row_with_h(
-            cmds,
-            text,
-            clip,
-            rx,
-            ry,
-            col_w,
-            "分组",
-            &cg_grp_label,
-            HitAction::CycleCgGroup(-1),
-            HitAction::CycleCgGroup(1),
-            20.0,
-            3.5,
-            pixel_scale,
-        );
-        let cg_var_label = state
-            .active_cg_name()
-            .map(|v| {
-                let total = state
-                    .cgs
-                    .get(state.cg_group_idx)
-                    .map(|(_, list)| list.len())
-                    .unwrap_or(1);
-                format!("{} ({}/{})", truncate_chars(v, 15), state.cg_variant_idx + 1, total)
-            })
-            .unwrap_or_else(|| "-".into());
-        ry = self.draw_cycler_row_with_h(
-            cmds,
-            text,
-            clip,
-            rx,
-            ry,
-            col_w,
-            "差分",
-            &cg_var_label,
-            HitAction::CycleCgVariant(-1),
-            HitAction::CycleCgVariant(1),
-            20.0,
-            3.5,
-            pixel_scale,
-        );
-        self.draw_button(
-            cmds,
-            text,
-            [rx, ry, col_w, 20.0],
-            Some(clip),
-            "刷新 CG",
-            10.8,
-            false,
-            false,
-            HitAction::ApplyCg,
-            pixel_scale,
-        );
-        ry += 22.0;
-
-        ly.max(ry)
-    }
-
-    fn render_stage_tab(
-        &mut self,
-        cmds: &mut Vec<UiDrawCommand>,
-        clip: [f32; 4],
-        start_y: f32,
-        state: &DevToolsState,
-        text: &mut TextEngine,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        let x = clip[0];
-        let w = clip[2];
-        let mut y = start_y;
-
-        // ---- 区块 1：立绘 ----
-        y = self.draw_section_header(cmds, text, x, y, w, "立绘", pixel_scale);
-        let char_label = format_char_stage_label(state, 12);
-        y = self.draw_cycler_row(
-            cmds,
-            text,
-            clip,
-            x,
-            y,
-            w,
-            "角色",
-            &char_label,
-            HitAction::CycleChar(-1),
-            HitAction::CycleChar(1),
-            pixel_scale,
-        );
-
-        if let Some(ch) = state.characters.get(state.char_idx) {
-            for (gname, attrs) in &ch.groups {
-                if attrs.is_empty() {
-                    continue;
-                }
-                let sel = state
-                    .char_group_selections
-                    .get(gname)
-                    .copied()
-                    .unwrap_or(0)
-                    .min(attrs.len() - 1);
-                let val_str = format!("{} ({}/{})", attrs[sel], sel + 1, attrs.len());
-                let display_gname = friendly_group_name(gname);
-                y = self.draw_cycler_row(
-                    cmds,
-                    text,
-                    clip,
-                    x,
-                    y,
-                    w,
-                    display_gname,
-                    &val_str,
-                    HitAction::CycleCharGroup(gname.clone(), -1),
-                    HitAction::CycleCharGroup(gname.clone(), 1),
-                    pixel_scale,
-                );
-            }
-            if !ch.standalone_attrs.is_empty() {
-                let chip_h = 22.0;
-                let cols = 3usize;
-                let cw = (w - 8.0) / cols as f32;
-                for (i, ex) in ch.standalone_attrs.iter().enumerate() {
-                    let row = i / cols;
-                    let col = i % cols;
-                    let cx = x + col as f32 * (cw + 4.0);
-                    let cy = y + row as f32 * (chip_h + 4.0);
-                    let active = state.char_standalone_selected.contains(ex);
-                    self.draw_button(
-                        cmds,
-                        text,
-                        [cx, cy, cw, chip_h],
-                        Some(clip),
-                        ex,
-                        10.5,
-                        active,
-                        false,
-                        HitAction::ToggleExtra(ex.clone()),
-                        pixel_scale,
-                    );
-                }
-                let rows = ch.standalone_attrs.len().div_ceil(cols);
-                y += rows as f32 * (chip_h + 4.0) + 2.0;
-            }
-        }
-
-        // 站位（一体化扁平分段条，零圆角按钮堆砌）
-        y = self.draw_segmented_row(
-            cmds,
-            text,
-            clip,
-            x,
-            y,
-            w,
-            "站位",
-            &[
-                ("default", "默认", HitAction::SetPosition("default".into())),
-                ("left", "左", HitAction::SetPosition("left".into())),
-                ("center", "中", HitAction::SetPosition("center".into())),
-                ("right", "右", HitAction::SetPosition("right".into())),
-            ],
-            &state.char_position,
-            pixel_scale,
-        );
-
-        // 转场（一体化扁平分段条）
-        y = self.draw_segmented_row(
-            cmds,
-            text,
-            clip,
-            x,
-            y,
-            w,
-            "转场",
-            &[
-                ("none", "无转场", HitAction::SetTransition("none".into())),
-                ("dissolve", "溶解", HitAction::SetTransition("dissolve".into())),
-                ("fade", "黑场", HitAction::SetTransition("fade".into())),
-            ],
-            &state.transition,
-            pixel_scale,
-        );
-
-        let half_w = (w - 6.0) * 0.5;
-        self.draw_button(
-            cmds,
-            text,
-            [x, y, half_w, 22.0],
-            Some(clip),
-            "刷新立绘",
-            11.0,
-            false,
-            false,
-            HitAction::ApplyChar,
-            pixel_scale,
-        );
-        self.draw_button(
-            cmds,
-            text,
-            [x + half_w + 6.0, y, half_w, 22.0],
-            Some(clip),
-            "清空立绘",
-            11.0,
-            false,
-            true,
-            HitAction::ClearAllChars,
-            pixel_scale,
-        );
-        y += 28.0;
-
-        // ---- 区块 2：背景与时段光照 ----
-        y = self.draw_section_header(cmds, text, x, y, w, "背景", pixel_scale);
-        let bg_label = state
-            .active_background_name()
-            .map(|b| format!("{} ({}/{})", truncate_chars(b, 20), state.bg_idx + 1, state.backgrounds.len()))
-            .unwrap_or_else(|| "无背景".into());
-        y = self.draw_cycler_row(
-            cmds,
-            text,
-            clip,
-            x,
-            y,
-            w,
-            "场景",
-            &bg_label,
-            HitAction::CycleBg(-1),
-            HitAction::CycleBg(1),
-            pixel_scale,
-        );
-        y = self.draw_segmented_row(
-            cmds,
-            text,
-            clip,
-            x,
-            y,
-            w,
-            "光照",
-            &[
-                ("none", "日间", HitAction::SetLighting("none".into())),
-                ("dusk", "黄昏", HitAction::SetLighting("dusk".into())),
-                ("night", "夜晚", HitAction::SetLighting("night".into())),
-            ],
-            &state.bg_lighting,
-            pixel_scale,
-        );
-        y += 4.0;
-
-        // ---- 区块 3：CG 与差分 ----
-        y = self.draw_section_header(cmds, text, x, y, w, "CG", pixel_scale);
-        let cg_grp_label = format_cg_group_stage_label(state, 12);
-        y = self.draw_cycler_row(
-            cmds,
-            text,
-            clip,
-            x,
-            y,
-            w,
-            "分组",
-            &cg_grp_label,
-            HitAction::CycleCgGroup(-1),
-            HitAction::CycleCgGroup(1),
-            pixel_scale,
-        );
-        let cg_var_label = state
-            .active_cg_name()
-            .map(|v| {
-                let total = state
-                    .cgs
-                    .get(state.cg_group_idx)
-                    .map(|(_, list)| list.len())
-                    .unwrap_or(1);
-                format!("{} ({}/{})", truncate_chars(v, 18), state.cg_variant_idx + 1, total)
-            })
-            .unwrap_or_else(|| "-".into());
-        y = self.draw_cycler_row(
-            cmds,
-            text,
-            clip,
-            x,
-            y,
-            w,
-            "差分",
-            &cg_var_label,
-            HitAction::CycleCgVariant(-1),
-            HitAction::CycleCgVariant(1),
-            pixel_scale,
-        );
-        self.draw_button(
-            cmds,
-            text,
-            [x, y, w, 22.0],
-            Some(clip),
-            "刷新 CG",
-            11.0,
-            false,
-            false,
-            HitAction::ApplyCg,
-            pixel_scale,
-        );
-        y += 28.0;
-        y
-    }
-
-    fn render_media_tab(
-        &mut self,
-        cmds: &mut Vec<UiDrawCommand>,
-        clip: [f32; 4],
-        start_y: f32,
-        state: &DevToolsState,
-        text: &mut TextEngine,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        let x = clip[0];
-        let w = clip[2];
-        let mut y = start_y;
-
-        y = self.draw_section_header(cmds, text, x, y, w, "后期视频滤镜", pixel_scale);
-        let col_w = (w - 4.0) * 0.5;
-        let row_h = 24.0;
-        for (i, (clip_id, label)) in state.cinematics.iter().enumerate() {
-            let row = i / 2;
-            let col = i % 2;
-            let cx = x + col as f32 * (col_w + 4.0);
-            let cy = y + row as f32 * (row_h + 4.0);
-            let active = state.active_cinematic.as_deref() == Some(clip_id.as_str());
-            self.draw_button(
-                cmds,
-                text,
-                [cx, cy, col_w, row_h],
-                Some(clip),
-                &truncate_chars(label, 14),
-                10.5,
-                active,
-                false,
-                HitAction::ApplyCinematic(Some(clip_id.clone())),
-                pixel_scale,
-            );
-        }
-        let rows = state.cinematics.len().div_ceil(2);
-        y += rows as f32 * (row_h + 4.0) + 2.0;
-        self.draw_button(
-            cmds,
-            text,
-            [x, y, w, 24.0],
-            Some(clip),
-            "关闭滤镜",
-            11.0,
-            state.active_cinematic.is_none(),
-            true,
-            HitAction::ApplyCinematic(None),
-            pixel_scale,
-        );
-        y += 32.0;
-
-        y = self.draw_section_header(cmds, text, x, y, w, "BGM 曲目", pixel_scale);
-        self.draw_button(
-            cmds,
-            text,
-            [x, y, w, 24.0],
-            Some(clip),
-            "停止 BGM",
-            11.0,
-            false,
-            true,
-            HitAction::StopMusic,
-            pixel_scale,
-        );
-        y += 28.0;
-
-        for (i, (path, title)) in state.music_tracks.iter().enumerate() {
-            let active = state.music_idx == i;
-            let disp = if title.is_empty() {
-                path.as_str()
-            } else {
-                title.as_str()
-            };
-            self.draw_button(
-                cmds,
-                text,
-                [x, y, w, 24.0],
-                Some(clip),
-                &truncate_chars(disp, 28),
-                11.0,
-                active,
-                false,
-                HitAction::SelectAndPlayMusic(i),
-                pixel_scale,
-            );
-            y += 27.0;
-        }
-        y + 8.0
-    }
-
-    fn render_jump_tab(
+    #[allow(clippy::too_many_arguments)]
+    fn render_speaker_tab(
         &mut self,
         cmds: &mut Vec<UiDrawCommand>,
         clip: [f32; 4],
@@ -1737,552 +1041,1517 @@ impl DevToolsPanelUi {
         text: &mut TextEngine,
         pixel_scale: [f32; 2],
     ) -> f32 {
-        let x = clip[0];
-        let w = clip[2];
-        let mut y = start_y;
-
         let pal = palette(self.theme);
-        let loc = match vm.current_source_location() {
-            Some((f, l, Some(lb))) => format!("{f}:{l}  |  {lb}"),
-            Some((f, l, None)) => format!("{f}:{l}"),
-            None => "主菜单".into(),
-        };
-        push_quad(
-            cmds,
-            [x, y, w, 26.0],
-            pal.gold_bg,
-            pal.gold_border,
-            1.0,
-            pal.corner_radius * 2.0,
-        );
-        push_text(
-            cmds,
-            text,
-            &truncate_chars(&loc, 38),
-            [x + 8.0, y, w - 16.0, 26.0],
-            11.0,
-            500,
-            "left",
-            pal.text,
-            true,
-            pixel_scale,
-        );
-        y += 34.0;
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 96.0).floor().clamp(2.0, 7.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let thumb_h = (cw * 0.78).round().clamp(52.0, 80.0);
+        let label_h = 22.0;
+        let card_h = thumb_h + label_h;
+        let total_cards = 1 + state.speakers.len();
 
-        y = self.draw_section_header(
-            cmds,
-            text,
-            x,
-            y,
-            w,
-            &format!("Label 目录 ({})", state.labels.len()),
-            pixel_scale,
-        );
-        let cur_lbl = vm.current_source_location().and_then(|(_, _, lb)| lb);
-        for (name, file, line) in &state.labels {
-            let active = cur_lbl.as_deref() == Some(name.as_str());
-            let short_file = std::path::Path::new(file)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(file);
-            let label_str = format!("{}  ({short_file}:{line})", truncate_chars(name, 20));
-            self.draw_button(
-                cmds,
-                text,
-                [x, y, w, 24.0],
-                Some(clip),
-                &label_str,
-                11.0,
-                active,
-                false,
-                HitAction::JumpLabel(name.clone()),
-                pixel_scale,
-            );
-            y += 27.0;
+        for i in 0..total_cards {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = clip[0] + col as f32 * (cw + gap);
+            let cy = start_y + 2.0 + row as f32 * (card_h + gap);
+            if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, cw, card_h];
+            let thumb_r = [cx + 1.0, cy + 1.0, cw - 2.0, thumb_h - 1.0];
+            let label_r = [cx + 4.0, cy + thumb_h, cw - 8.0, label_h];
+            let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+            if i == 0 {
+                // 首卡：旁白
+                let selected = state.selected_speaker_id.is_none();
+                let live_active = state.active_stage_speaker_id.is_none();
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(cmds, card_r, bg, border, if selected { 1.5 } else { 1.0 }, pal.corner_radius);
+                push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+                // 极简旁白排线图标
+                let lx = thumb_r[0] + thumb_r[2] * 0.24;
+                let lw = thumb_r[2] * 0.52;
+                let mid_y = thumb_r[1] + thumb_r[3] * 0.5;
+                for (dy, frac) in [(-8.0, 1.0), (0.0, 0.82), (8.0, 0.58)] {
+                    push_quad(
+                        cmds,
+                        [lx, mid_y + dy - 1.0, lw * frac, 2.0],
+                        pal.muted,
+                        [0.0; 4],
+                        0.0,
+                        1.0,
+                    );
+                }
+                if live_active {
+                    push_quad(
+                        cmds,
+                        [cx + cw - 9.0, cy + 5.0, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+                push_text(
+                    cmds,
+                    text,
+                    "旁白",
+                    label_r,
+                    10.8,
+                    if selected { 600 } else { 400 },
+                    "center",
+                    if selected { pal.accent_text } else { pal.text },
+                    true,
+                    pixel_scale,
+                );
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickSpeaker(None),
+                });
+            } else {
+                let sp = &state.speakers[i - 1];
+                let selected = state
+                    .selected_speaker_id
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&sp.id));
+                let live_active = state
+                    .active_stage_speaker_id
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&sp.id));
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(cmds, card_r, bg, border, if selected { 1.5 } else { 1.0 }, pal.corner_radius);
+                push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+                if !sp.portrait_layers.is_empty() {
+                    for lp in &sp.portrait_layers {
+                        let key = self.resolve_thumb_key(vm, lp);
+                        cmds.push(UiDrawCommand::Quad {
+                            rect: thumb_r,
+                            uv: PORTRAIT_CROP_UV,
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            radius: 0.0,
+                            texture: Some(key),
+                        });
+                    }
+                } else {
+                    // 无立绘角色：显示首字居中徽章
+                    let initial = sp
+                        .display_name
+                        .chars()
+                        .next()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| sp.id.clone());
+                    push_text(
+                        cmds,
+                        text,
+                        &initial,
+                        thumb_r,
+                        20.0,
+                        600,
+                        "center",
+                        pal.muted,
+                        true,
+                        pixel_scale,
+                    );
+                }
+
+                if live_active {
+                    push_quad(
+                        cmds,
+                        [cx + cw - 9.0, cy + 5.0, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+
+                // 底部名称 + 小 ID
+                let title = if sp.display_name == sp.id {
+                    truncate_chars(&sp.display_name, 10)
+                } else {
+                    truncate_chars(&format!("{} ({})", sp.display_name, sp.id), 12)
+                };
+                push_text(
+                    cmds,
+                    text,
+                    &title,
+                    label_r,
+                    10.2,
+                    if selected { 600 } else { 400 },
+                    "center",
+                    if selected { pal.accent_text } else { pal.text },
+                    true,
+                    pixel_scale,
+                );
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickSpeaker(Some(sp.id.clone())),
+                });
+            }
         }
-        y + 8.0
+
+        let rows = (total_cards + cols - 1) / cols;
+        start_y + 2.0 + rows as f32 * (card_h + gap) + 4.0
     }
 
-    fn render_vars_tab(
+    // ==================== ② 差分（Expression）顶部栏 + 双层可视化网格 ====================
+
+    fn render_expression_toolbar(
         &mut self,
         cmds: &mut Vec<UiDrawCommand>,
-        clip: [f32; 4],
-        start_y: f32,
+        rect: [f32; 4],
         state: &DevToolsState,
         text: &mut TextEngine,
         pixel_scale: [f32; 2],
     ) -> f32 {
-        let x = clip[0];
-        let w = clip[2];
-        let mut y = start_y;
-
         let pal = palette(self.theme);
-        // 编辑条
-        let key_disp = state
-            .selected_var_key
-            .as_deref()
-            .unwrap_or("点击下方变量修改");
-        push_text(
-            cmds,
-            text,
-            &truncate_chars(key_disp, 34),
-            [x, y, w, 18.0],
-            11.0,
-            600,
-            "left",
-            pal.muted,
-            true,
-            pixel_scale,
-        );
-        y += 20.0;
-
-        let input_w = w - 58.0;
-        let input_rect = [x, y, input_w, 26.0];
-        let border = if state.var_input_focused {
-            pal.accent_border
-        } else {
-            pal.border_strong
-        };
+        let [rx, ry, rw, rh] = rect;
         push_quad(
             cmds,
-            input_rect,
-            pal.input_bg,
-            border,
-            1.0,
-            pal.corner_radius * 2.0,
-        );
-        let disp_val = if state.var_input_focused {
-            format!("{}|", state.var_edit_buf)
-        } else {
-            state.var_edit_buf.clone()
-        };
-        push_text(
-            cmds,
-            text,
-            &truncate_chars(&disp_val, 30),
-            [input_rect[0] + 6.0, input_rect[1], input_rect[2] - 12.0, input_rect[3]],
-            11.5,
-            400,
-            "left",
-            pal.text,
-            true,
-            pixel_scale,
-        );
-        self.hits.push(HitRegion {
-            rect: input_rect,
-            clip: Some(clip),
-            action: HitAction::FocusVarInput,
-        });
-
-        self.draw_button(
-            cmds,
-            text,
-            [x + input_w + 6.0, y, 52.0, 26.0],
-            Some(clip),
-            "写入",
-            11.5,
-            true,
-            false,
-            HitAction::CommitVarEdit,
-            pixel_scale,
-        );
-        y += 34.0;
-
-        y = self.draw_section_header(
-            cmds,
-            text,
-            x,
-            y,
-            w,
-            &format!("运行时变量 ({})", state.vars.len()),
-            pixel_scale,
-        );
-        for (k, v) in &state.vars {
-            let active = state.selected_var_key.as_deref() == Some(k.as_str());
-            let row_str = format!("{} = {}", truncate_chars(k, 18), truncate_chars(v, 16));
-            self.draw_button(
-                cmds,
-                text,
-                [x, y, w, 23.0],
-                Some(clip),
-                &row_str,
-                10.8,
-                active,
-                false,
-                HitAction::SelectVar(k.clone(), v.clone()),
-                pixel_scale,
-            );
-            y += 26.0;
-        }
-        y + 8.0
-    }
-
-    fn render_logs_tab(
-        &mut self,
-        cmds: &mut Vec<UiDrawCommand>,
-        clip: [f32; 4],
-        start_y: f32,
-        state: &DevToolsState,
-        text: &mut TextEngine,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        let x = clip[0];
-        let w = clip[2];
-        let mut y = start_y;
-
-        self.draw_button(
-            cmds,
-            text,
-            [x, y, 80.0, 22.0],
-            Some(clip),
-            "清空日志",
-            11.0,
-            false,
-            false,
-            HitAction::ClearLogs,
-            pixel_scale,
-        );
-        y += 28.0;
-
-        let pal = palette(self.theme);
-        for line in state.logs.iter().rev() {
-            push_quad(
-                cmds,
-                [x, y, w, 22.0],
-                pal.card,
-                pal.border,
-                1.0,
-                pal.corner_radius * 1.5,
-            );
-            push_text(
-                cmds,
-                text,
-                &truncate_chars(line, 44),
-                [x + 6.0, y, w - 12.0, 22.0],
-                10.5,
-                400,
-                "left",
-                pal.text,
-                true,
-                pixel_scale,
-            );
-            y += 25.0;
-        }
-        y + 8.0
-    }
-
-    fn draw_section_header(
-        &self,
-        cmds: &mut Vec<UiDrawCommand>,
-        text: &mut TextEngine,
-        x: f32,
-        y: f32,
-        w: f32,
-        title: &str,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        self.draw_section_header_with_h(cmds, text, x, y, w, title, 18.0, 5.0, pixel_scale)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_section_header_with_h(
-        &self,
-        cmds: &mut Vec<UiDrawCommand>,
-        text: &mut TextEngine,
-        x: f32,
-        y: f32,
-        w: f32,
-        title: &str,
-        title_h: f32,
-        after_gap: f32,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        let pal = palette(self.theme);
-        push_text(
-            cmds,
-            text,
-            title,
-            [x, y, w, title_h],
-            11.5,
-            600,
-            "left",
-            pal.muted,
-            true,
-            pixel_scale,
-        );
-        push_quad(
-            cmds,
-            [x, y + title_h, w, 1.0],
+            [rx, ry + rh - 1.0, rw, 1.0],
             pal.border,
             [0.0; 4],
             0.0,
             0.0,
         );
-        y + title_h + after_gap
-    }
 
-    /// Godot / Blender Inspector 风格一体化扁平属性步进槽（左右无框步进区 + 中间值，彻底告别每行 3 个圆角框）。
-    #[allow(clippy::too_many_arguments)]
-    fn draw_cycler_row(
-        &mut self,
-        cmds: &mut Vec<UiDrawCommand>,
-        text: &mut TextEngine,
-        clip: [f32; 4],
-        x: f32,
-        y: f32,
-        w: f32,
-        label: &str,
-        value: &str,
-        prev_act: HitAction,
-        next_act: HitAction,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        self.draw_cycler_row_with_h(
+        let btn_h = 20.0;
+        let by = ry + (rh - btn_h) * 0.5 - 1.0;
+        let mut x = rx;
+
+        // 角色切换器：< 角色名 >
+        let arrow_w = 20.0;
+        self.draw_button(
             cmds,
             text,
-            clip,
-            x,
-            y,
-            w,
-            label,
-            value,
-            prev_act,
-            next_act,
-            22.0,
-            4.0,
-            pixel_scale,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_cycler_row_with_h(
-        &mut self,
-        cmds: &mut Vec<UiDrawCommand>,
-        text: &mut TextEngine,
-        clip: [f32; 4],
-        x: f32,
-        y: f32,
-        w: f32,
-        label: &str,
-        value: &str,
-        prev_act: HitAction,
-        next_act: HitAction,
-        row_h: f32,
-        gap: f32,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        let pal = palette(self.theme);
-        let lbl_w = 50.0;
-        let arrow_w = 22.0;
-        push_text(
-            cmds,
-            text,
-            &truncate_chars(label, 8),
-            [x, y, lbl_w, row_h],
-            11.0,
-            400,
-            "left",
-            pal.muted,
-            true,
-            pixel_scale,
-        );
-        let box_x = x + lbl_w;
-        let box_w = (w - lbl_w).max(80.0);
-        let box_rect = [box_x, y, box_w, row_h];
-        push_quad(cmds, box_rect, pal.card, pal.border, 1.0, pal.corner_radius);
-
-        let left_r = [box_x + 1.0, y + 1.0, arrow_w, row_h - 2.0];
-        let right_r = [box_x + box_w - arrow_w - 1.0, y + 1.0, arrow_w, row_h - 2.0];
-        let in_clip = point_in_rect(self.pointer[0], self.pointer[1], clip);
-        let hov_l = in_clip && point_in_rect(self.pointer[0], self.pointer[1], left_r);
-        let hov_r = in_clip && point_in_rect(self.pointer[0], self.pointer[1], right_r);
-        if hov_l {
-            push_quad(
-                cmds,
-                left_r,
-                pal.btn_hov,
-                [0.0; 4],
-                0.0,
-                pal.corner_radius * 0.5,
-            );
-        }
-        if hov_r {
-            push_quad(
-                cmds,
-                right_r,
-                pal.btn_hov,
-                [0.0; 4],
-                0.0,
-                pal.corner_radius * 0.5,
-            );
-        }
-
-        push_text(
-            cmds,
-            text,
+            [x, by, arrow_w, btn_h],
+            None,
             "<",
-            left_r,
             11.0,
-            500,
-            "center",
-            if hov_l { pal.text_bright } else { pal.muted },
-            true,
+            false,
+            false,
+            HitAction::CycleExprChar(-1),
             pixel_scale,
         );
-        push_text(
-            cmds,
-            text,
-            value,
-            [box_x + arrow_w + 4.0, y, (box_w - arrow_w * 2.0 - 8.0).max(20.0), row_h],
-            11.0,
-            400,
-            "center",
-            pal.text,
-            true,
-            pixel_scale,
-        );
-        push_text(
-            cmds,
-            text,
-            ">",
-            right_r,
-            11.0,
-            500,
-            "center",
-            if hov_r { pal.text_bright } else { pal.muted },
-            true,
-            pixel_scale,
-        );
-        self.hits.push(HitRegion {
-            rect: left_r,
-            clip: Some(clip),
-            action: prev_act,
-        });
-        self.hits.push(HitRegion {
-            rect: right_r,
-            clip: Some(clip),
-            action: next_act,
-        });
-        y + row_h + gap
-    }
+        x += arrow_w + 3.0;
 
-    /// 一体化扁平分段条（Segmented Bar），选中项用柔和亮灰或青色高亮。
-    #[allow(clippy::too_many_arguments)]
-    fn draw_segmented_row(
-        &mut self,
-        cmds: &mut Vec<UiDrawCommand>,
-        text: &mut TextEngine,
-        clip: [f32; 4],
-        x: f32,
-        y: f32,
-        w: f32,
-        label: &str,
-        options: &[(&str, &str, HitAction)],
-        current: &str,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        self.draw_segmented_row_with_h(
-            cmds,
-            text,
-            clip,
-            x,
-            y,
-            w,
-            label,
-            options,
-            current,
-            22.0,
-            4.0,
-            pixel_scale,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_segmented_row_with_h(
-        &mut self,
-        cmds: &mut Vec<UiDrawCommand>,
-        text: &mut TextEngine,
-        clip: [f32; 4],
-        x: f32,
-        y: f32,
-        w: f32,
-        label: &str,
-        options: &[(&str, &str, HitAction)],
-        current: &str,
-        row_h: f32,
-        gap: f32,
-        pixel_scale: [f32; 2],
-    ) -> f32 {
-        let pal = palette(self.theme);
-        let lbl_w = 50.0;
-        push_text(
-            cmds,
-            text,
-            label,
-            [x, y, lbl_w, row_h],
-            11.0,
-            400,
-            "left",
-            pal.muted,
-            true,
-            pixel_scale,
-        );
-        let bar_x = x + lbl_w;
-        let bar_w = (w - lbl_w).max(80.0);
+        let char_label = if let Some(tag) = state.active_character_tag() {
+            let disp = state.active_character_display_name();
+            if disp == tag {
+                truncate_chars(&disp, 12)
+            } else {
+                truncate_chars(&format!("{disp} ({tag})"), 14)
+            }
+        } else {
+            "无立绘角色".into()
+        };
+        let name_w = (rw * 0.28).clamp(84.0, 140.0);
         push_quad(
             cmds,
-            [bar_x, y, bar_w, row_h],
+            [x, by, name_w, btn_h],
             pal.card,
             pal.border,
             1.0,
             pal.corner_radius,
         );
+        push_text(
+            cmds,
+            text,
+            &char_label,
+            [x + 4.0, by, name_w - 8.0, btn_h],
+            10.6,
+            600,
+            "center",
+            pal.text_bright,
+            true,
+            pixel_scale,
+        );
+        x += name_w + 3.0;
 
-        let n = options.len().max(1) as f32;
-        let seg_w = (bar_w - 2.0) / n;
-        let in_clip = point_in_rect(self.pointer[0], self.pointer[1], clip);
-        for (i, (key, lbl, act)) in options.iter().enumerate() {
-            let sr = [bar_x + 1.0 + i as f32 * seg_w, y + 1.0, seg_w, row_h - 2.0];
-            let active = *key == current;
-            let hov = in_clip && point_in_rect(self.pointer[0], self.pointer[1], sr);
-            if active {
+        self.draw_button(
+            cmds,
+            text,
+            [x, by, arrow_w, btn_h],
+            None,
+            ">",
+            11.0,
+            false,
+            false,
+            HitAction::CycleExprChar(1),
+            pixel_scale,
+        );
+        x += arrow_w + 8.0;
+
+        // 右侧：若存在第二层差分则提供「清除第二层」按钮
+        let has_layer2 = state
+            .characters
+            .get(state.char_idx)
+            .is_some_and(|c| !c.standalone_attrs.is_empty());
+        let clear_w = if has_layer2 { 72.0 } else { 0.0 };
+        let pose_limit_x = rx + rw - if clear_w > 0.0 { clear_w + 6.0 } else { 0.0 };
+
+        if has_layer2 {
+            let l2_active = !state.char_standalone_selected.is_empty();
+            self.draw_button(
+                cmds,
+                text,
+                [rx + rw - clear_w, by, clear_w, btn_h],
+                None,
+                "清除第二层",
+                10.0,
+                l2_active,
+                false,
+                HitAction::ClearExprLayer2,
+                pixel_scale,
+            );
+        }
+
+        // 中部：姿势快捷切换条（pose1 / pose2 / ...）
+        if let Some(ch) = state.characters.get(state.char_idx) {
+            if let Some((gname, poses)) = ch.groups.iter().find(|(g, _)| {
+                matches!(g.as_str(), "pose" | "base" | "body" | "outfit")
+            }) {
+                let cur_pidx = state
+                    .char_group_selections
+                    .get(gname)
+                    .copied()
+                    .unwrap_or(0);
+                for (pi, p_label) in poses.iter().enumerate() {
+                    let pw = (p_label.chars().count() as f32 * 6.5 + 14.0).clamp(40.0, 76.0);
+                    if x + pw > pose_limit_x {
+                        break;
+                    }
+                    self.draw_button(
+                        cmds,
+                        text,
+                        [x, by, pw, btn_h],
+                        None,
+                        &truncate_chars(p_label, 10),
+                        10.2,
+                        pi == cur_pidx,
+                        false,
+                        HitAction::SelectPose(gname.clone(), pi),
+                        pixel_scale,
+                    );
+                    x += pw + 4.0;
+                }
+            }
+        }
+
+        ry + rh + 4.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_expression_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        start_y: f32,
+        state: &DevToolsState,
+        vm: &GameVm,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let Some(ch) = state.characters.get(state.char_idx) else {
+            push_text(
+                cmds,
+                text,
+                "未发现角色立绘资源",
+                [clip[0], start_y + 12.0, clip[2], 24.0],
+                11.5,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return start_y + 44.0;
+        };
+
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 92.0).floor().clamp(2.0, 7.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let thumb_h = (cw * 0.80).round().clamp(52.0, 82.0);
+        let label_h = 20.0;
+        let card_h = thumb_h + label_h;
+
+        let cur_pose = state.selected_char_pose();
+        let cur_l1 = state.selected_char_expr_layer1();
+
+        let mut y = start_y + 2.0;
+
+        // 第一层差分网格
+        let expr_group = ch
+            .groups
+            .iter()
+            .find(|(g, _)| matches!(g.as_str(), "expr" | "expression" | "face"));
+
+        if let Some((gname, exprs)) = expr_group {
+            let cur_eidx = state
+                .char_group_selections
+                .get(gname)
+                .copied()
+                .unwrap_or(0);
+            for (ei, expr_name) in exprs.iter().enumerate() {
+                let row = ei / cols;
+                let col = ei % cols;
+                let cx = clip[0] + col as f32 * (cw + gap);
+                let cy = y + row as f32 * (card_h + gap);
+                if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                    continue;
+                }
+                let card_r = [cx, cy, cw, card_h];
+                let thumb_r = [cx + 1.0, cy + 1.0, cw - 2.0, thumb_h - 1.0];
+                let label_r = [cx + 4.0, cy + thumb_h, cw - 8.0, label_h];
+                let selected = ei == cur_eidx;
+                let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                    && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
                 push_quad(
                     cmds,
-                    sr,
-                    pal.accent,
-                    pal.seg_active_border,
-                    pal.seg_active_border_w,
-                    pal.corner_radius * 0.75,
+                    card_r,
+                    bg,
+                    border,
+                    if selected { 1.5 } else { 1.0 },
+                    pal.corner_radius,
                 );
-            } else if hov {
-                push_quad(
+                push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+                let layers = vm.resolve_character_preview_layers(
+                    &ch.name,
+                    cur_pose.as_deref(),
+                    Some(expr_name.as_str()),
+                    None,
+                );
+                for lp in &layers {
+                    let key = self.resolve_thumb_key(vm, lp);
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: thumb_r,
+                        uv: PORTRAIT_CROP_UV,
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: Some(key),
+                    });
+                }
+
+                push_text(
                     cmds,
-                    sr,
-                    pal.seg_hover,
-                    [0.0; 4],
-                    0.0,
-                    pal.corner_radius * 0.75,
+                    text,
+                    &truncate_chars(expr_name, 12),
+                    label_r,
+                    10.2,
+                    if selected { 600 } else { 400 },
+                    "center",
+                    if selected { pal.accent_text } else { pal.text },
+                    true,
+                    pixel_scale,
                 );
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickExprLayer1(gname.clone(), ei, expr_name.clone()),
+                });
+            }
+            let rows = (exprs.len() + cols - 1) / cols;
+            y += rows as f32 * (card_h + gap) + 4.0;
+        } else {
+            // 若该角色只有单图/无 expr 分组，显示当前 pose 卡片
+            let layers = vm.resolve_character_preview_layers(
+                &ch.name,
+                cur_pose.as_deref(),
+                None,
+                None,
+            );
+            let card_r = [clip[0], y, cw, card_h];
+            let thumb_r = [clip[0] + 1.0, y + 1.0, cw - 2.0, thumb_h - 1.0];
+            push_quad(
+                cmds,
+                card_r,
+                pal.accent,
+                pal.accent_border,
+                1.5,
+                pal.corner_radius,
+            );
+            push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+            for lp in &layers {
+                let key = self.resolve_thumb_key(vm, lp);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: thumb_r,
+                    uv: PORTRAIT_CROP_UV,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: Some(key),
+                });
             }
             push_text(
                 cmds,
                 text,
-                lbl,
-                sr,
-                10.8,
-                if active { 600 } else { 400 },
+                cur_pose.as_deref().unwrap_or("默认"),
+                [clip[0] + 4.0, y + thumb_h, cw - 8.0, label_h],
+                10.2,
+                600,
                 "center",
-                if active { pal.accent_text } else { pal.muted },
+                pal.accent_text,
+                true,
+                pixel_scale,
+            );
+            y += card_h + gap + 4.0;
+        }
+
+        // 第二层叠加差分（--*）分区
+        if !ch.standalone_attrs.is_empty() {
+            push_quad(cmds, [clip[0], y, usable_w, 1.0], pal.border, [0.0; 4], 0.0, 0.0);
+            y += 4.0;
+            push_text(
+                cmds,
+                text,
+                "第二层叠加差分",
+                [clip[0], y, usable_w, 16.0],
+                10.0,
+                600,
+                "left",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            y += 18.0;
+
+            for (oi, overlay) in ch.standalone_attrs.iter().enumerate() {
+                let row = oi / cols;
+                let col = oi % cols;
+                let cx = clip[0] + col as f32 * (cw + gap);
+                let cy = y + row as f32 * (card_h + gap);
+                if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                    continue;
+                }
+                let card_r = [cx, cy, cw, card_h];
+                let thumb_r = [cx + 1.0, cy + 1.0, cw - 2.0, thumb_h - 1.0];
+                let label_r = [cx + 4.0, cy + thumb_h, cw - 8.0, label_h];
+                let selected = state.char_standalone_selected.contains(overlay);
+                let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                    && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(
+                    cmds,
+                    card_r,
+                    bg,
+                    border,
+                    if selected { 1.5 } else { 1.0 },
+                    pal.corner_radius,
+                );
+                push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+                let layers = vm.resolve_character_preview_layers(
+                    &ch.name,
+                    cur_pose.as_deref(),
+                    cur_l1.as_deref(),
+                    Some(overlay.as_str()),
+                );
+                for lp in &layers {
+                    let key = self.resolve_thumb_key(vm, lp);
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: thumb_r,
+                        uv: PORTRAIT_CROP_UV,
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: Some(key),
+                    });
+                }
+
+                push_text(
+                    cmds,
+                    text,
+                    &truncate_chars(overlay, 12),
+                    label_r,
+                    10.0,
+                    if selected { 600 } else { 400 },
+                    "center",
+                    if selected { pal.accent_text } else { pal.text },
+                    true,
+                    pixel_scale,
+                );
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickExprLayer2(overlay.clone()),
+                });
+            }
+            let rows = (ch.standalone_attrs.len() + cols - 1) / cols;
+            y += rows as f32 * (card_h + gap) + 4.0;
+        }
+
+        y
+    }
+
+    // ==================== ③ 背景（Background）可视化缩略图网格 ====================
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_background_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        start_y: f32,
+        state: &DevToolsState,
+        vm: &GameVm,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        if state.backgrounds_info.is_empty() {
+            push_text(
+                cmds,
+                text,
+                "未发现背景图片资源",
+                [clip[0], start_y + 12.0, clip[2], 24.0],
+                11.5,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return start_y + 44.0;
+        }
+
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 124.0).floor().clamp(2.0, 5.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let thumb_h = (cw * 9.0 / 16.0).round().clamp(52.0, 82.0);
+        let label_h = 20.0;
+        let card_h = thumb_h + label_h;
+
+        for (i, bg_info) in state.backgrounds_info.iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = clip[0] + col as f32 * (cw + gap);
+            let cy = start_y + 2.0 + row as f32 * (card_h + gap);
+            if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, cw, card_h];
+            let thumb_r = [cx + 1.0, cy + 1.0, cw - 2.0, thumb_h - 1.0];
+            let label_r = [cx + 4.0, cy + thumb_h, cw - 8.0, label_h];
+            let selected = i == state.bg_idx;
+            let live_active = state
+                .active_stage_bg
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&bg_info.id));
+            let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+            let bg_col = if selected {
+                pal.accent
+            } else if hov {
+                pal.card_hov
+            } else {
+                pal.card
+            };
+            let border = if selected {
+                pal.accent_border
+            } else {
+                pal.border
+            };
+            push_quad(
+                cmds,
+                card_r,
+                bg_col,
+                border,
+                if selected { 1.5 } else { 1.0 },
+                pal.corner_radius,
+            );
+            push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+            if let Some(img_path) = bg_info.image_path.as_deref() {
+                let key = self.resolve_thumb_key(vm, img_path);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: thumb_r,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: Some(key),
+                });
+            } else if bg_info.id.eq_ignore_ascii_case("black") {
+                push_quad(cmds, thumb_r, [0.04, 0.04, 0.05, 1.0], [0.0; 4], 0.0, 0.0);
+            } else if bg_info.id.eq_ignore_ascii_case("white") {
+                push_quad(cmds, thumb_r, [0.96, 0.96, 0.96, 1.0], [0.0; 4], 0.0, 0.0);
+            }
+
+            if live_active {
+                push_quad(
+                    cmds,
+                    [cx + cw - 9.0, cy + 5.0, 5.0, 5.0],
+                    pal.active_dot,
+                    [0.0; 4],
+                    0.0,
+                    2.5,
+                );
+            }
+
+            push_text(
+                cmds,
+                text,
+                &truncate_chars(&bg_info.display_name, 14),
+                label_r,
+                10.2,
+                if selected { 600 } else { 400 },
+                "center",
+                if selected { pal.accent_text } else { pal.text },
                 true,
                 pixel_scale,
             );
             self.hits.push(HitRegion {
-                rect: sr,
+                rect: card_r,
                 clip: Some(clip),
-                action: act.clone(),
+                action: HitAction::PickBackground(i),
             });
         }
-        y + row_h + gap
+
+        let rows = (state.backgrounds_info.len() + cols - 1) / cols;
+        start_y + 2.0 + rows as f32 * (card_h + gap) + 4.0
+    }
+
+    // ==================== ④ 音乐（Music）卡片网格（实时试听） ====================
+
+    fn render_music_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        start_y: f32,
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 138.0).floor().clamp(2.0, 5.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let card_h = 46.0;
+        let total = 1 + state.music_tracks.len();
+
+        for i in 0..total {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = clip[0] + col as f32 * (cw + gap);
+            let cy = start_y + 2.0 + row as f32 * (card_h + gap);
+            if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, cw, card_h];
+            let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+            if i == 0 {
+                let selected = state.music_stop_selected;
+                let live_stopped = state.active_stage_music.is_none();
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(
+                    cmds,
+                    card_r,
+                    bg,
+                    border,
+                    if selected { 1.5 } else { 1.0 },
+                    pal.corner_radius,
+                );
+                // 停止方块图标
+                let icon_box = [cx + 8.0, cy + 10.0, 26.0, 26.0];
+                push_quad(cmds, icon_box, pal.thumb_bg, pal.border, 1.0, pal.corner_radius);
+                push_quad(
+                    cmds,
+                    [icon_box[0] + 8.0, icon_box[1] + 8.0, 10.0, 10.0],
+                    if selected { pal.accent_border } else { pal.muted },
+                    [0.0; 4],
+                    0.0,
+                    1.0,
+                );
+                push_text(
+                    cmds,
+                    text,
+                    "停止音乐",
+                    [cx + 40.0, cy, cw - 52.0, card_h],
+                    11.0,
+                    if selected { 600 } else { 400 },
+                    "left",
+                    if selected { pal.accent_text } else { pal.text },
+                    true,
+                    pixel_scale,
+                );
+                if live_stopped {
+                    push_quad(
+                        cmds,
+                        [cx + cw - 11.0, cy + 7.0, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickMusic(None),
+                });
+            } else {
+                let midx = i - 1;
+                let (path, title) = &state.music_tracks[midx];
+                let stem = std::path::Path::new(path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                let selected = !state.music_stop_selected && state.music_idx == midx;
+                let playing = state.active_stage_music.as_deref().is_some_and(|cur| {
+                    let cur_stem = std::path::Path::new(cur)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(cur);
+                    cur.eq_ignore_ascii_case(path) || cur_stem.eq_ignore_ascii_case(stem)
+                });
+
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(
+                    cmds,
+                    card_r,
+                    bg,
+                    border,
+                    if selected { 1.5 } else { 1.0 },
+                    pal.corner_radius,
+                );
+
+                // 声波条图标（播放中高亮）
+                let icon_box = [cx + 8.0, cy + 10.0, 26.0, 26.0];
+                push_quad(cmds, icon_box, pal.thumb_bg, pal.border, 1.0, pal.corner_radius);
+                let bar_col = if playing || selected {
+                    pal.accent_border
+                } else {
+                    pal.muted
+                };
+                for (bi, h_frac) in [0.36f32, 0.72, 0.52, 0.84, 0.42].iter().enumerate() {
+                    let bh = (16.0 * h_frac).round();
+                    let bx = icon_box[0] + 4.0 + bi as f32 * 4.0;
+                    let by = icon_box[1] + 21.0 - bh;
+                    push_quad(cmds, [bx, by, 2.2, bh], bar_col, [0.0; 4], 0.0, 1.0);
+                }
+
+                let display_name = if title.trim().is_empty() {
+                    stem
+                } else {
+                    title.as_str()
+                };
+                push_text(
+                    cmds,
+                    text,
+                    &truncate_chars(display_name, 14),
+                    [cx + 40.0, cy + 6.0, cw - 52.0, 18.0],
+                    10.8,
+                    if selected || playing { 600 } else { 400 },
+                    "left",
+                    if selected || playing {
+                        pal.accent_text
+                    } else {
+                        pal.text
+                    },
+                    true,
+                    pixel_scale,
+                );
+                if display_name != stem {
+                    push_text(
+                        cmds,
+                        text,
+                        &truncate_chars(stem, 16),
+                        [cx + 40.0, cy + 23.0, cw - 52.0, 15.0],
+                        9.4,
+                        400,
+                        "left",
+                        pal.muted,
+                        true,
+                        pixel_scale,
+                    );
+                }
+
+                if playing {
+                    push_quad(
+                        cmds,
+                        [cx + cw - 11.0, cy + 7.0, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickMusic(Some(midx)),
+                });
+            }
+        }
+
+        let rows = (total + cols - 1) / cols;
+        start_y + 2.0 + rows as f32 * (card_h + gap) + 4.0
+    }
+
+    // ==================== ⑤ Canvas 可视化卡片网格（实时舞台预览） ====================
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_canvas_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        start_y: f32,
+        state: &DevToolsState,
+        vm: &GameVm,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 124.0).floor().clamp(2.0, 5.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let thumb_h = (cw * 0.62).round().clamp(52.0, 82.0);
+        let label_h = 28.0;
+        let card_h = thumb_h + label_h;
+        let total = 1 + state.canvases.len();
+
+        for i in 0..total {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = clip[0] + col as f32 * (cw + gap);
+            let cy = start_y + 2.0 + row as f32 * (card_h + gap);
+            if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, cw, card_h];
+            let thumb_r = [cx + 1.0, cy + 1.0, cw - 2.0, thumb_h - 1.0];
+            let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+            if i == 0 {
+                let selected = state.selected_canvas_id.is_none();
+                let live_hidden = state.active_stage_canvas.is_none();
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(
+                    cmds,
+                    card_r,
+                    bg,
+                    border,
+                    if selected { 1.5 } else { 1.0 },
+                    pal.corner_radius,
+                );
+                push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+                // 极简隐藏空框图标
+                let iw = 28.0f32.min(thumb_r[2] * 0.5);
+                let ih = 18.0f32.min(thumb_r[3] * 0.45);
+                let ix = thumb_r[0] + (thumb_r[2] - iw) * 0.5;
+                let iy = thumb_r[1] + (thumb_r[3] - ih) * 0.5;
+                push_quad(cmds, [ix, iy, iw, ih], [0.0; 4], pal.muted, 1.2, 1.0);
+                push_quad(
+                    cmds,
+                    [ix + 5.0, iy + ih * 0.5 - 0.8, iw - 10.0, 1.6],
+                    pal.muted,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                );
+
+                if live_hidden {
+                    push_quad(
+                        cmds,
+                        [cx + cw - 9.0, cy + 5.0, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+                push_text(
+                    cmds,
+                    text,
+                    "隐藏 Canvas",
+                    [cx + 4.0, cy + thumb_h, cw - 8.0, label_h],
+                    10.6,
+                    if selected { 600 } else { 400 },
+                    "center",
+                    if selected { pal.accent_text } else { pal.text },
+                    true,
+                    pixel_scale,
+                );
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickCanvas(None),
+                });
+            } else {
+                let cv = &state.canvases[i - 1];
+                let selected = state
+                    .selected_canvas_id
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&cv.id));
+                let live_active = state
+                    .active_stage_canvas
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&cv.id));
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(
+                    cmds,
+                    card_r,
+                    bg,
+                    border,
+                    if selected { 1.5 } else { 1.0 },
+                    pal.corner_radius,
+                );
+                push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+                self.draw_canvas_thumbnail(cmds, thumb_r, cv, vm);
+
+                if live_active {
+                    push_quad(
+                        cmds,
+                        [cx + cw - 9.0, cy + 5.0, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+
+                push_text(
+                    cmds,
+                    text,
+                    &truncate_chars(&cv.id, 15),
+                    [cx + 4.0, cy + thumb_h + 1.0, cw - 8.0, 15.0],
+                    10.2,
+                    if selected { 600 } else { 400 },
+                    "center",
+                    if selected { pal.accent_text } else { pal.text },
+                    true,
+                    pixel_scale,
+                );
+                push_text(
+                    cmds,
+                    text,
+                    canvas_kind_badge(&cv.kind),
+                    [cx + 4.0, cy + thumb_h + 15.0, cw - 8.0, 12.0],
+                    9.0,
+                    400,
+                    "center",
+                    pal.muted,
+                    true,
+                    pixel_scale,
+                );
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickCanvas(Some(cv.id.clone())),
+                });
+            }
+        }
+
+        let rows = (total + cols - 1) / cols;
+        start_y + 2.0 + rows as f32 * (card_h + gap) + 4.0
+    }
+
+    fn draw_canvas_thumbnail(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        thumb_r: [f32; 4],
+        cv: &CanvasCatalogInfo,
+        vm: &GameVm,
+    ) {
+        let kind_low = cv.kind.trim().to_ascii_lowercase();
+        let [tx, ty, tw, th] = thumb_r;
+        if !cv.layers.is_empty() && (kind_low == "character_pan" || kind_low.is_empty()) {
+            for lp in &cv.layers {
+                let key = self.resolve_thumb_key(vm, lp);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: thumb_r,
+                    uv: PORTRAIT_CROP_UV,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: Some(key),
+                });
+            }
+        } else if kind_low == "pixel_rain" {
+            // 像素雨微缩纹样：深夜蓝底 + 冰蓝阶梯像素雨丝
+            push_quad(cmds, thumb_r, [0.075, 0.114, 0.196, 1.0], [0.0; 4], 0.0, 0.0);
+            cmds.push(UiDrawCommand::PushClip(thumb_r));
+            let drops: [(f32, f32, f32, f32); 14] = [
+                (0.08, 0.10, 0.34, 0.72),
+                (0.16, 0.48, 0.28, 0.50),
+                (0.24, 0.18, 0.42, 0.85),
+                (0.32, 0.56, 0.30, 0.55),
+                (0.41, 0.08, 0.38, 0.78),
+                (0.49, 0.38, 0.40, 0.65),
+                (0.57, 0.16, 0.32, 0.82),
+                (0.64, 0.52, 0.36, 0.58),
+                (0.71, 0.22, 0.44, 0.88),
+                (0.79, 0.42, 0.30, 0.62),
+                (0.86, 0.12, 0.38, 0.74),
+                (0.93, 0.46, 0.34, 0.56),
+                (0.28, 0.72, 0.22, 0.42),
+                (0.68, 0.74, 0.20, 0.46),
+            ];
+            for (fx, fy, flen, alpha) in drops {
+                let dx = tx + fx * tw;
+                let dy = ty + fy * th;
+                let h = (flen * th).max(8.0);
+                let col = [0.769, 0.878, 1.0, alpha];
+                push_quad(cmds, [dx, dy, 1.8, h * 0.52], col, [0.0; 4], 0.0, 0.0);
+                push_quad(
+                    cmds,
+                    [dx - 1.5, dy + h * 0.50, 1.8, h * 0.50],
+                    col,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                );
+            }
+            cmds.push(UiDrawCommand::PopClip);
+        } else if kind_low == "vignette_veil" {
+            // 暗角纱幕微缩纹样：暖棕金薄纱 + 柔和渐晕
+            push_quad(cmds, thumb_r, [0.23, 0.18, 0.22, 1.0], [0.0; 4], 0.0, 0.0);
+            cmds.push(UiDrawCommand::PushClip(thumb_r));
+            push_quad(cmds, thumb_r, [0.79, 0.64, 0.42, 0.16], [0.0; 4], 0.0, 0.0);
+            cmds.push(UiDrawCommand::RadialGlow {
+                rect: thumb_r,
+                color: [0.91, 0.81, 0.67, 0.26],
+                power: 1.45,
+            });
+            cmds.push(UiDrawCommand::Vignette {
+                rect: thumb_r,
+                color: [0.23, 0.16, 0.28, 0.62],
+            });
+            cmds.push(UiDrawCommand::PopClip);
+        } else if !cv.layers.is_empty() {
+            for lp in &cv.layers {
+                let key = self.resolve_thumb_key(vm, lp);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: thumb_r,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: Some(key),
+                });
+            }
+        }
+    }
+
+    // ==================== ⑥ 日志（Logs） ====================
+
+    fn render_logs_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        mut y: f32,
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let x = clip[0];
+        let w = clip[2] - 6.0;
+        let head = format!("实时事件日志 ({})", state.logs.len());
+        push_text(
+            cmds,
+            text,
+            &head,
+            [x, y, w - 58.0, 22.0],
+            11.0,
+            600,
+            "left",
+            pal.muted,
+            true,
+            pixel_scale,
+        );
+        self.draw_button(
+            cmds,
+            text,
+            [x + w - 52.0, y, 52.0, 20.0],
+            Some(clip),
+            "清空",
+            10.5,
+            false,
+            false,
+            HitAction::ClearLogs,
+            pixel_scale,
+        );
+        y += 26.0;
+
+        if state.logs.is_empty() {
+            push_text(
+                cmds,
+                text,
+                "暂无日志",
+                [x, y, w, 22.0],
+                11.0,
+                400,
+                "left",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return y + 26.0;
+        }
+
+        for line in state.logs.iter().rev() {
+            let r = [x, y, w, 19.0];
+            if y + 19.0 >= clip[1] - 20.0 && y <= clip[1] + clip[3] + 20.0 {
+                push_text(
+                    cmds,
+                    text,
+                    &truncate_chars(line, 68),
+                    r,
+                    10.2,
+                    400,
+                    "left",
+                    pal.text,
+                    true,
+                    pixel_scale,
+                );
+            }
+            y += 20.0;
+        }
+        y + 4.0
+    }
+
+    // ==================== 底部操作栏 ====================
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_footer(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        rect: [f32; 4],
+        wide: bool,
+        show_insert_button: bool,
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) {
+        let pal = palette(self.theme);
+        let [px, fy, pw, fh] = rect;
+        let pad = 8.0;
+        let inner_w = (pw - pad * 2.0).max(80.0);
+
+        push_quad(cmds, rect, pal.bg_footer, [0.0; 4], 0.0, 0.0);
+        push_quad(cmds, [px, fy, pw, 1.0], pal.border, [0.0; 4], 0.0, 0.0);
+
+        let snippet = generate_script_snippet(state);
+
+        if wide {
+            let cy = fy + (fh - 22.0) * 0.5;
+            let copy_w = 48.0;
+            let ins_w = if show_insert_button { 74.0 } else { 0.0 };
+            let auto_w = if show_insert_button { 72.0 } else { 0.0 };
+            let right_total = copy_w
+                + if show_insert_button {
+                    6.0 + ins_w + 6.0 + auto_w
+                } else {
+                    0.0
+                };
+            let code_w = (inner_w - right_total - 8.0).max(90.0);
+
+            push_quad(
+                cmds,
+                [px + pad, cy, code_w, 22.0],
+                pal.code_bg,
+                pal.border,
+                1.0,
+                pal.corner_radius,
+            );
+            push_text(
+                cmds,
+                text,
+                &truncate_chars(&snippet, ((code_w / 6.5) as usize).max(16)),
+                [px + pad + 6.0, cy, code_w - 12.0, 22.0],
+                10.6,
+                500,
+                "left",
+                pal.code,
+                true,
+                pixel_scale,
+            );
+
+            let mut bx = px + pad + code_w + 8.0;
+            self.draw_button(
+                cmds,
+                text,
+                [bx, cy, copy_w, 22.0],
+                None,
+                "复制",
+                10.6,
+                false,
+                false,
+                HitAction::CopySnippet,
+                pixel_scale,
+            );
+            bx += copy_w + 6.0;
+
+            if show_insert_button {
+                self.draw_button(
+                    cmds,
+                    text,
+                    [bx, cy, ins_w, 22.0],
+                    None,
+                    "插入当前行",
+                    10.6,
+                    true,
+                    false,
+                    HitAction::InsertCurrentLine,
+                    pixel_scale,
+                );
+                bx += ins_w + 6.0;
+                self.draw_auto_reload_toggle(
+                    cmds,
+                    text,
+                    [bx, cy, auto_w, 22.0],
+                    state.insert_auto_reload,
+                    pixel_scale,
+                );
+            }
+        } else {
+            // 窄屏抽屉两行
+            let code_r = [px + pad, fy + 6.0, inner_w, 22.0];
+            push_quad(cmds, code_r, pal.code_bg, pal.border, 1.0, pal.corner_radius);
+            push_text(
+                cmds,
+                text,
+                &truncate_chars(&snippet, 42),
+                [code_r[0] + 6.0, code_r[1], code_r[2] - 12.0, code_r[3]],
+                10.6,
+                500,
+                "left",
+                pal.code,
+                true,
+                pixel_scale,
+            );
+
+            let row2_y = fy + 32.0;
+            if show_insert_button {
+                let copy_w = 54.0;
+                let auto_w = 74.0;
+                let ins_w = (inner_w - copy_w - auto_w - 12.0).max(70.0);
+                self.draw_button(
+                    cmds,
+                    text,
+                    [px + pad, row2_y, copy_w, 22.0],
+                    None,
+                    "复制",
+                    10.8,
+                    false,
+                    false,
+                    HitAction::CopySnippet,
+                    pixel_scale,
+                );
+                self.draw_button(
+                    cmds,
+                    text,
+                    [px + pad + copy_w + 6.0, row2_y, ins_w, 22.0],
+                    None,
+                    "插入当前行",
+                    10.8,
+                    true,
+                    false,
+                    HitAction::InsertCurrentLine,
+                    pixel_scale,
+                );
+                self.draw_auto_reload_toggle(
+                    cmds,
+                    text,
+                    [px + pad + copy_w + ins_w + 12.0, row2_y, auto_w, 22.0],
+                    state.insert_auto_reload,
+                    pixel_scale,
+                );
+            } else {
+                self.draw_button(
+                    cmds,
+                    text,
+                    [px + pad, row2_y, inner_w, 20.0],
+                    None,
+                    "复制指令",
+                    10.8,
+                    false,
+                    false,
+                    HitAction::CopySnippet,
+                    pixel_scale,
+                );
+            }
+        }
+    }
+
+    fn draw_auto_reload_toggle(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        text: &mut TextEngine,
+        rect: [f32; 4],
+        checked: bool,
+        pixel_scale: [f32; 2],
+    ) {
+        let pal = palette(self.theme);
+        let box_s = 12.0;
+        let bx = rect[0] + 2.0;
+        let by = rect[1] + (rect[3] - box_s) * 0.5;
+        let box_bg = if checked { pal.primary } else { pal.btn };
+        let box_border = if checked {
+            pal.primary_border
+        } else {
+            pal.border
+        };
+        push_quad(
+            cmds,
+            [bx, by, box_s, box_s],
+            box_bg,
+            box_border,
+            1.0,
+            pal.corner_radius,
+        );
+        if checked {
+            push_quad(
+                cmds,
+                [bx + 3.0, by + 3.0, box_s - 6.0, box_s - 6.0],
+                pal.checkbox_dot,
+                [0.0; 4],
+                0.0,
+                0.0,
+            );
+        }
+        push_text(
+            cmds,
+            text,
+            "自动重载",
+            [bx + box_s + 5.0, rect[1], rect[2] - box_s - 7.0, rect[3]],
+            10.2,
+            400,
+            "left",
+            if checked { pal.text } else { pal.muted },
+            true,
+            pixel_scale,
+        );
+        self.hits.push(HitRegion {
+            rect,
+            clip: None,
+            action: HitAction::ToggleInsertAutoReload,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2304,11 +2573,7 @@ impl DevToolsPanelUi {
             && clip
                 .map(|c| point_in_rect(self.pointer[0], self.pointer[1], c))
                 .unwrap_or(true);
-        let is_primary_cta = active
-            && matches!(
-                action,
-                HitAction::InsertSnippet | HitAction::CopySnippet | HitAction::CommitVarEdit
-            );
+        let is_primary_cta = active && matches!(action, HitAction::InsertCurrentLine);
         let bg = if danger {
             if hovered { pal.danger_hov } else { pal.danger }
         } else if is_primary_cta {
@@ -2325,18 +2590,12 @@ impl DevToolsPanelUi {
         } else if is_primary_cta {
             pal.primary_border
         } else if active {
-            if hovered { pal.accent_btn_border } else { pal.accent_btn_border }
-        } else if hovered {
-            pal.border_strong
+            pal.accent_border
         } else {
             pal.border
         };
         let text_col = if danger {
-            if hovered {
-                pal.danger_text_hov
-            } else {
-                pal.danger_text
-            }
+            pal.danger_text
         } else if is_primary_cta {
             pal.primary_text
         } else if active {
@@ -2351,7 +2610,7 @@ impl DevToolsPanelUi {
             cmds,
             text,
             label,
-            [rect[0] + 5.0, rect[1], (rect[2] - 10.0).max(4.0), rect[3]],
+            [rect[0] + 4.0, rect[1], (rect[2] - 8.0).max(4.0), rect[3]],
             font_size,
             if active { 600 } else { 400 },
             "center",
@@ -2374,7 +2633,7 @@ pub fn render_ingame_overlay(
     ui.render_ingame_drawer(state, vm, text, pixel_scale)
 }
 
-/// 便捷自由函数：渲染启动器工作台右侧舞台调试面板。
+/// 便捷自由函数：渲染启动器工作台右下角舞台调试面板。
 #[allow(clippy::too_many_arguments)]
 pub fn render_devtools_panel(
     ui: &mut DevToolsPanelUi,
@@ -2386,6 +2645,21 @@ pub fn render_devtools_panel(
     show_insert_button: bool,
 ) -> Vec<UiDrawCommand> {
     ui.render_panel(rect, state, vm, text, pixel_scale, false, show_insert_button)
+}
+
+fn canvas_kind_badge(kind: &str) -> &str {
+    let trimmed = kind.trim();
+    if trimmed.eq_ignore_ascii_case("character_pan") {
+        "立绘扫镜"
+    } else if trimmed.eq_ignore_ascii_case("pixel_rain") {
+        "像素雨"
+    } else if trimmed.eq_ignore_ascii_case("vignette_veil") {
+        "暗角纱幕"
+    } else if trimmed.is_empty() {
+        "Canvas"
+    } else {
+        trimmed
+    }
 }
 
 fn push_quad(
@@ -2449,59 +2723,6 @@ fn point_in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
     r[2] > 0.0 && r[3] > 0.0 && x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
 }
 
-fn friendly_group_name(raw: &str) -> &str {
-    match raw {
-        "base" | "body" | "outfit" => "服装",
-        "expression" | "face" | "expr" => "表情",
-        "detail" | "details" => "细节",
-        "blush" => "腮红",
-        "tears" | "tear" => "眼泪",
-        "lighting" | "light" => "光照",
-        "effect" | "fx" => "特效",
-        "pose" => "姿势",
-        "hair" => "发型",
-        other => other,
-    }
-}
-
-fn format_char_stage_label(state: &DevToolsState, max_chars: usize) -> String {
-    match state.active_character_tag() {
-        None => "无立绘目录".into(),
-        Some(t) => {
-            let status = if state.active_stage_char.is_some() {
-                "在场"
-            } else {
-                "未上场"
-            };
-            format!(
-                "{} [{status}] ({}/{})",
-                truncate_chars(t, max_chars),
-                state.char_idx + 1,
-                state.characters.len()
-            )
-        }
-    }
-}
-
-fn format_cg_group_stage_label(state: &DevToolsState, max_chars: usize) -> String {
-    match state.cgs.get(state.cg_group_idx) {
-        None => "无 CG 目录".into(),
-        Some((g, _)) => {
-            let status = if state.active_stage_cg.is_some() {
-                "在场"
-            } else {
-                "未上场"
-            };
-            format!(
-                "{} [{status}] ({}/{})",
-                truncate_chars(g, max_chars),
-                state.cg_group_idx + 1,
-                state.cgs.len()
-            )
-        }
-    }
-}
-
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -2517,69 +2738,151 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::apply_devtools_action;
 
     fn luma(c: [f32; 4]) -> f32 {
         0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
     }
 
     #[test]
-    fn devtools_panel_defaults_to_dark_and_switches_theme() {
+    fn devtools_panel_supports_all_four_themes() {
         let mut ui = DevToolsPanelUi::new();
         assert_eq!(ui.theme, DevToolsTheme::Dark);
-        ui.set_theme(DevToolsTheme::Light);
-        assert_eq!(ui.theme, DevToolsTheme::Light);
-    }
+        for theme in [
+            DevToolsTheme::Dark,
+            DevToolsTheme::Light,
+            DevToolsTheme::MisarinLight,
+            DevToolsTheme::MisarinDark,
+        ] {
+            ui.set_theme(theme);
+            assert_eq!(ui.theme, theme);
+        }
 
-    #[test]
-    fn light_palette_has_light_surfaces_and_dark_text() {
         let dark = palette(DevToolsTheme::Dark);
         let light = palette(DevToolsTheme::Light);
+        let ml = palette(DevToolsTheme::MisarinLight);
+        let md = palette(DevToolsTheme::MisarinDark);
 
         assert!(luma(dark.bg_panel) < 0.2);
-        assert!(dark.corner_radius > 0.0);
-
-        // 暖纸底色（非纯白，R > G > B）与 0px 锐利直角
         assert!(luma(light.bg_panel) > 0.9);
-        assert!(light.bg_panel[0] > light.bg_panel[1] && light.bg_panel[1] > light.bg_panel[2]);
-        assert!(light.bg_panel[2] < 0.95);
-        assert!(luma(light.bg_tab_bar) > 0.9);
-        assert!(luma(light.card) > 0.9);
-        assert!(light.card[0] > light.card[2] && light.card[2] < 0.98);
-        assert!(light.code_bg[0] > light.code_bg[2]);
         assert_eq!(light.corner_radius, 0.0);
 
-        assert!(luma(light.text) < 0.2);
-        assert!(luma(light.primary_text) > 0.95);
-        assert!(light.accent_text[2] > light.accent_text[0]);
-        assert!(light.danger_text[0] > light.danger_text[1]);
-        assert!(light.scrollbar[0] < 0.2 && light.scrollbar[3] > 0.15);
+        // MisaRin2 浅色：#ECECEF 面板底色 / #F8F8FA 卡片 / #18181C 深墨字 / #BCBCC6 边框
+        assert!((ml.bg_panel[0] - 0.925).abs() < 0.01);
+        assert!((ml.card[0] - 0.973).abs() < 0.01);
+        assert!((ml.text[0] - 0.094).abs() < 0.01);
+        assert!((ml.border[0] - 0.737).abs() < 0.01);
+
+        // MisaRin2 深色：#282828 面板底色 / #323232 卡片 / #EAEAEA 亮字 / #1E1E1E 缩略图底 / #565656 边框
+        assert!((md.bg_panel[0] - 0.157).abs() < 0.01);
+        assert!((md.card[0] - 0.196).abs() < 0.01);
+        assert!((md.text[0] - 0.918).abs() < 0.01);
+        assert!((md.thumb_bg[0] - 0.118).abs() < 0.01);
+        assert!((md.border[0] - 0.337).abs() < 0.01);
     }
 
     #[test]
-    fn wide_stage_tab_fits_inside_608x324_dock_without_scroll() {
-        let Some(raw) = std::env::var_os("SAKI_TEST_SKS_PROJECT") else {
-            return;
-        };
-        let project = std::path::PathBuf::from(raw);
-        if !project.join("GameScript").is_dir() {
-            return;
-        }
-        let save_dir =
-            std::env::temp_dir().join(format!("saki_overlay_dock_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&save_dir);
-        let vm = GameVm::load_project(
-            project,
-            Box::new(saki_assets::LocalSaveStorage::new(save_dir.clone()).unwrap()),
+    fn double_click_emits_studio_edit_and_preview_restores_on_tab_switch() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_overlay_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/backgrounds")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/music")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "center: scale=0 xcenter=0.5 ycenter=1.0 anchor=bottomCenter\n\
+             pose: scale=1.3 xcenter=0.5 ycenter=0.7 anchor=center\n",
         )
-        .expect("load SKS project");
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "nr : \"旁白\" : narrator\n\
+             aru : \"阿尔\" : aru at pose\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\nscene room\naru \"测试\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("saki.config.json"),
+            r#"{
+                "hud": {
+                    "locations": {
+                        "room": { "zh": "卧室" }
+                    }
+                },
+                "script_extensions": {
+                    "canvases": {
+                        "aru_intro_scan": {
+                            "kind": "character_pan",
+                            "looping": false,
+                            "blocking": true,
+                            "duration_secs": 4.5,
+                            "layers": ["Assets/images/characters/aru-pose1.png"]
+                        },
+                        "pixel_rain": {
+                            "kind": "pixel_rain",
+                            "looping": true,
+                            "blocking": false,
+                            "duration_secs": 4.0
+                        },
+                        "memory_veil": {
+                            "kind": "vignette_veil",
+                            "looping": true,
+                            "blocking": false,
+                            "duration_secs": 0.0
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(dir.join("Assets/images/characters/aru-pose1.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/characters/aru-happy.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/characters/aru--blush.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/backgrounds/room.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/music/bgm01.mp3"), b"fake").unwrap();
+
+        let save_dir = dir.join("saves");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(save_dir).unwrap()),
+        )
+        .expect("load synthetic project");
 
         let mut state = DevToolsState::default();
         state.sync_from_vm(&vm);
+        let room_bg = state
+            .backgrounds_info
+            .iter()
+            .find(|b| b.id == "room")
+            .expect("room background in catalog");
+        assert_eq!(room_bg.display_name, "卧室");
+        assert_eq!(state.canvases.len(), 3);
 
         let mut ui = DevToolsPanelUi::new();
         let mut text = TextEngine::new();
-        let _cmds = ui.render_panel(
-            [0.0, 0.0, 608.0, 324.0],
+
+        // 1. 当前角色 Tab：双击角色卡片触发 SwitchSpeaker
+        state.set_tab(DevTab::Speaker);
+        let cmds = ui.render_panel(
+            [0.0, 0.0, 620.0, 320.0],
             &mut state,
             &vm,
             &mut text,
@@ -2587,17 +2890,113 @@ mod tests {
             false,
             true,
         );
-        assert_eq!(
-            ui.body_max_scroll, 0.0,
-            "608x324 工作台 Dock 右列刷新 CG 按钮应完整可见、无需滚动 (max_scroll={})",
-            ui.body_max_scroll
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                UiDrawCommand::Quad {
+                    texture: Some(TextureKey::FilePath(_)),
+                    ..
+                }
+            )),
+            "角色卡片应产出真实 FilePath 缩略图绘制指令"
         );
-        let has_refresh_cg_hit = ui
+        let aru_hit = ui
             .hits
             .iter()
-            .any(|h| matches!(h.action, HitAction::ApplyCg) && h.rect[1] + h.rect[3] <= ui.body_rect[1] + ui.body_rect[3]);
-        assert!(has_refresh_cg_hit, "刷新 CG 按钮点击区域应完全处于可视区内");
+            .find(|h| matches!(&h.action, HitAction::PickSpeaker(Some(id)) if id == "aru"))
+            .expect("aru speaker card hit")
+            .rect;
+        let cx = aru_hit[0] + aru_hit[2] * 0.5;
+        let cy = aru_hit[1] + aru_hit[3] * 0.5;
+        let (_, act1) = ui.on_pointer_down(cx, cy, &mut state);
+        assert!(act1.is_empty(), "单击角色卡片仅选中不直接改剧本");
+        let (_, act2) = ui.on_pointer_down(cx, cy, &mut state);
+        assert!(
+            matches!(
+                act2.first(),
+                Some(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchSpeaker {
+                    char_id: Some(id)
+                })) if id == "aru"
+            ),
+            "双击角色卡片应触发 SwitchSpeaker: {act2:?}"
+        );
 
-        let _ = std::fs::remove_dir_all(&save_dir);
+        // 2. Canvas Tab：单击实时预览，切换 Tab 自动还原；双击触发 SwitchCanvas
+        state.set_tab(DevTab::Canvas);
+        let _ = ui.render_panel(
+            [0.0, 0.0, 620.0, 320.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let rain_hit = ui
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::PickCanvas(Some(id)) if id == "pixel_rain"))
+            .expect("pixel_rain canvas hit")
+            .rect;
+        let rcx = rain_hit[0] + rain_hit[2] * 0.5;
+        let rcy = rain_hit[1] + rain_hit[3] * 0.5;
+        let (_, c_act1) = ui.on_pointer_down(rcx, rcy, &mut state);
+        assert!(matches!(
+            c_act1.first(),
+            Some(DevToolsAction::PreviewCanvas(Some(id))) if id == "pixel_rain"
+        ));
+        for a in &c_act1 {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert_eq!(vm.active_canvas_id(), Some("pixel_rain"));
+        assert!(state.canvas_preview_original.is_some());
+
+        // 切回日志 Tab 时自动发出 RestoreCanvasPreview 并清除预览
+        let logs_hit = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::SwitchTab(DevTab::Logs)))
+            .expect("logs tab hit")
+            .rect;
+        let (_, sw_acts) = ui.on_pointer_down(
+            logs_hit[0] + logs_hit[2] * 0.5,
+            logs_hit[1] + logs_hit[3] * 0.5,
+            &mut state,
+        );
+        assert!(
+            sw_acts
+                .iter()
+                .any(|a| matches!(a, DevToolsAction::RestoreCanvasPreview)),
+            "离开 Canvas Tab 应自动还原预览: {sw_acts:?}"
+        );
+        for a in &sw_acts {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert_eq!(vm.active_canvas_id(), None);
+
+        // 回到 Canvas Tab 双击 pixel_rain 应触发 ApplyStudioEdit(SwitchCanvas)
+        state.set_tab(DevTab::Canvas);
+        let _ = ui.render_panel(
+            [0.0, 0.0, 620.0, 320.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let _ = ui.on_pointer_down(rcx, rcy, &mut state);
+        let (_, c_act2) = ui.on_pointer_down(rcx, rcy, &mut state);
+        assert!(
+            matches!(
+                c_act2.first(),
+                Some(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchCanvas {
+                    canvas_id: Some(id)
+                })) if id == "pixel_rain"
+            ),
+            "双击 Canvas 卡片应触发 SwitchCanvas: {c_act2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

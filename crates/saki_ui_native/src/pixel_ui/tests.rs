@@ -1011,7 +1011,7 @@ fn topbar_double_click_maximizes_only_on_drag_area_and_icon_matches_state() {
     // 3. 右上角三颗按钮与顶部缩放边缘双击均不得发射 ToggleMaximizeWindow 或 ToggleFullscreen
     for action in [
         HitAction::TopBarMinimize,
-        HitAction::TopBarToggleFullscreen,
+        HitAction::TopBarToggleMaximize,
         HitAction::TopBarClose,
     ] {
         let r = rt
@@ -1051,6 +1051,114 @@ fn topbar_double_click_maximizes_only_on_drag_area_and_icon_matches_state() {
     rt.pending_host_actions.clear();
     rt.handle_double_click([640.0, -16.0], &state);
     assert!(rt.pending_host_actions.is_empty());
+}
+
+#[test]
+fn topbar_middle_button_toggles_maximize_and_switches_icon_without_fullscreen() {
+    use crate::pixel_ui::draw_helpers::HitAction;
+    use saki_renderer::TextureKey;
+
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::MainMenu;
+    state.settings.fullscreen = false;
+
+    // 1. 普通窗口态：图标为 fullscreen.png，热区 id 为 topbar_maximize，点击仅发射 ToggleMaximizeWindow
+    let host_normal = PixelHostInput {
+        is_fullscreen: false,
+        is_maximized: false,
+        ..Default::default()
+    };
+    let out_normal = rt.build_frame(&state, &host_normal);
+    assert!(out_normal.top_bar_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::StyledQuad {
+            texture: Some(TextureKey::Asset(p)),
+            ..
+        } if p.contains("gui/windows/fullscreen.png")
+    )));
+    assert!(!out_normal.top_bar_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::StyledQuad {
+            texture: Some(TextureKey::Asset(p)),
+            ..
+        } if p.contains("gui/windows/windows.png")
+    )));
+
+    let btn_normal = rt
+        .hit_regions
+        .iter()
+        .find(|h| h.id == "topbar_maximize")
+        .expect("应注册 topbar_maximize 热区")
+        .clone();
+    assert_eq!(btn_normal.action, HitAction::TopBarToggleMaximize);
+
+    rt.pending_host_actions.clear();
+    rt.handle_pointer_down(
+        [
+            btn_normal.rect[0] + btn_normal.rect[2] * 0.5,
+            btn_normal.rect[1] + btn_normal.rect[3] * 0.5,
+        ],
+        false,
+        &state,
+    );
+    assert_eq!(
+        rt.pending_host_actions,
+        vec![PixelHostAction::ToggleMaximizeWindow]
+    );
+    assert!(
+        !rt.pending_host_actions
+            .contains(&PixelHostAction::ToggleFullscreen)
+    );
+
+    // 2. 最大化态：图标切换为 windows.png（不再绘制 fullscreen.png），点击仍发射 ToggleMaximizeWindow 还原窗口
+    let host_max = PixelHostInput {
+        is_fullscreen: false,
+        is_maximized: true,
+        ..Default::default()
+    };
+    let out_max = rt.build_frame(&state, &host_max);
+    assert!(out_max.top_bar_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::StyledQuad {
+            texture: Some(TextureKey::Asset(p)),
+            ..
+        } if p.contains("gui/windows/windows.png")
+    )));
+    assert!(!out_max.top_bar_commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::StyledQuad {
+            texture: Some(TextureKey::Asset(p)),
+            ..
+        } if p.contains("gui/windows/fullscreen.png")
+    )));
+
+    let btn_max = rt
+        .hit_regions
+        .iter()
+        .find(|h| h.id == "topbar_maximize")
+        .expect("最大化态应注册 topbar_maximize 热区")
+        .clone();
+    assert_eq!(btn_max.action, HitAction::TopBarToggleMaximize);
+
+    rt.pending_host_actions.clear();
+    rt.handle_pointer_down(
+        [
+            btn_max.rect[0] + btn_max.rect[2] * 0.5,
+            btn_max.rect[1] + btn_max.rect[3] * 0.5,
+        ],
+        false,
+        &state,
+    );
+    assert_eq!(
+        rt.pending_host_actions,
+        vec![PixelHostAction::ToggleMaximizeWindow]
+    );
+    assert!(
+        !rt.pending_host_actions
+            .contains(&PixelHostAction::ToggleFullscreen)
+    );
 }
 
 #[test]
@@ -1787,5 +1895,1237 @@ fn fps_overlay_uses_real_frame_interval_at_10fps_and_120fps() {
     assert!(
         (fps_fb - 60.0).abs() < 0.1,
         "expected ~60.0 FPS fallback, got {fps_fb}"
+    );
+}
+
+#[test]
+fn solid_and_cg_extended_state_disables_stage_viewport_and_border() {
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.text = "测试".into();
+    state.dialogue.full_text = "测试".into();
+    state.dialogue.typewriter_done = true;
+
+    // 1. 纯色场景：即便保留历史 location_key，只要 stage_viewport_active == Some(false)，必须关闭长条框与白边
+    state.extended = Some(ExtendedUiState {
+        location_key: Some("plaza_night".into()),
+        location_display_text: Some("中央广场・夜晚".into()),
+        stage_viewport_active: Some(false),
+        has_active_cg: false,
+        ..Default::default()
+    });
+    let out_solid = rt.build_frame(&state, &PixelHostInput::default());
+    assert!(!out_solid.stage_viewport_active);
+    assert!(out_solid.stage_viewport_rect.is_none());
+    assert!(out_solid.stage_border.is_none());
+    assert!(out_solid.stage_backdrop_asset.is_none());
+
+    // 2. 全屏 CG 场景：has_active_cg == true 时同样必须关闭长条框与白边
+    state.extended = Some(ExtendedUiState {
+        location_key: Some("plaza_night".into()),
+        stage_viewport_active: Some(false),
+        has_active_cg: true,
+        ..Default::default()
+    });
+    let out_cg = rt.build_frame(&state, &PixelHostInput::default());
+    assert!(!out_cg.stage_viewport_active);
+    assert!(out_cg.stage_viewport_rect.is_none());
+    assert!(out_cg.stage_border.is_none());
+
+    // 3. 恢复普通背景图：stage_viewport_active 立即恢复为 true 且输出舞台框与白边
+    state.extended = Some(ExtendedUiState {
+        location_key: Some("plaza_night".into()),
+        stage_viewport_active: Some(true),
+        has_active_cg: false,
+        ..Default::default()
+    });
+    let out_bg = rt.build_frame(&state, &PixelHostInput::default());
+    assert!(out_bg.stage_viewport_active);
+    assert!(out_bg.stage_viewport_rect.is_some());
+    assert!(out_bg.stage_border.is_some());
+}
+
+#[test]
+fn cursor_dp_scaling_constant_across_1080p_720p_450p_and_topbar() {
+    use crate::pixel_ui::{CLICK_GIF_H_DP, CLICK_GIF_W_DP, NATIVE_CURSOR_DP};
+    use saki_renderer::TextureKey;
+
+    let cases: &[(&str, f32, f32, f32)] = &[
+        ("1080p_1x", 1920.0, 1080.0, 1.0),
+        ("720p_1x", 1280.0, 720.0, 1.0),
+        ("450p_1x", 800.0, 450.0, 1.0),
+        ("1080p_150pct_dpi", 1280.0, 720.0, 1.5),
+    ];
+
+    let mut state = UiState::default();
+    state.in_game = false;
+    state.screen = ActiveScreen::MainMenu;
+
+    for &(label, content_w_dp, content_h_dp, sf) in cases {
+        let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+        rt.dismiss_loading_for_test();
+        rt.main_menu.intro_skipped = true;
+        rt.set_cursor_dp_metrics(content_w_dp, content_h_dp, NATIVE_CURSOR_DP);
+
+        let host = PixelHostInput {
+            bg_video_pos_secs: 12.0,
+            bg_video_ready: true,
+            is_fullscreen: false,
+            dt: 0.02,
+            pixel_scale: [
+                (content_w_dp * sf) / PIXEL_LOGICAL_W,
+                (content_h_dp * sf) / PIXEL_LOGICAL_H,
+            ],
+            window_scale_factor: sf,
+            ..Default::default()
+        };
+
+        // 先构建一帧注册主菜单 START 按钮与顶栏关闭按钮
+        let _ = rt.build_frame(&state, &host);
+        let start_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "mm_start")
+            .expect("mm_start hit region")
+            .rect;
+        let topbar_close_rect = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "topbar_close")
+            .expect("topbar_close hit region")
+            .rect;
+
+        // 1. 先移入窗口空白点建立指针基线，再经过 >=16ms 移到 START 按钮（产生 1 条拖尾 + Click GIF）
+        rt.handle_pointer_move([600.0, 400.0], &state);
+        let _ = rt.build_frame(&state, &host);
+        let click_pos = [
+            start_rect[0] + start_rect[2] * 0.5,
+            start_rect[1] + start_rect[3] * 0.5,
+        ];
+        rt.handle_pointer_move(click_pos, &state);
+        assert!(
+            rt.current_cursor_visible(None),
+            "{label}: Click 态必须保持 OS 系统光标可见"
+        );
+        let out = rt.build_frame(&state, &host);
+        assert!(out.cursor_visible, "{label}: Click 态 cursor_visible 必须为 true");
+        assert_eq!(out.active_cursor, crate::pixel_ui::PixelCursorKind::Click);
+
+        let (dp_to_vx, dp_to_vy) = rt.cursor_dp_to_virtual();
+        assert!((dp_to_vx - PIXEL_LOGICAL_W / content_w_dp).abs() < 1e-4);
+        assert!((dp_to_vy - PIXEL_LOGICAL_H / content_h_dp).abs() < 1e-4);
+
+        // 校验 Click GIF 虚拟尺寸换算回屏幕 dp 后严格等于 49×25 dp，且 anim_elapsed_secs == None（无限循环）
+        let (gif_rect, gif_anim) = out
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                UiDrawCommand::StyledQuad {
+                    rect,
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    anim_elapsed_secs,
+                    ..
+                } if p.contains("mouse_click.gif") => Some((*rect, *anim_elapsed_secs)),
+                _ => None,
+            })
+            .expect("Click 态应输出 gui/mouse_click.gif");
+        assert_eq!(gif_anim, None, "{label}: mouse_click.gif 必须为无限循环 None");
+        let gif_w_dp = gif_rect[2] / dp_to_vx;
+        let gif_h_dp = gif_rect[3] / dp_to_vy;
+        assert!(
+            (gif_w_dp - CLICK_GIF_W_DP).abs() < 1e-3 && (gif_h_dp - CLICK_GIF_H_DP).abs() < 1e-3,
+            "{label}: Click GIF 换算回 dp 应为 49×25，实际 {gif_w_dp:.3}×{gif_h_dp:.3}"
+        );
+
+        // 校验拖尾虚拟尺寸换算回屏幕 dp 后严格等于 37×37 dp，且当前光标位置不重复绘制主箭头 mouse.png
+        let trail_rect = out
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                UiDrawCommand::StyledQuad {
+                    rect,
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    ..
+                } if p.contains("mouse.png") => Some(*rect),
+                _ => None,
+            })
+            .expect("移动产生拖尾应绘制 gui/mouse.png");
+        assert!((trail_rect[0] - 600.0).abs() < 1e-2 && (trail_rect[1] - 400.0).abs() < 1e-2);
+        let trail_w_dp = trail_rect[2] / dp_to_vx;
+        let trail_h_dp = trail_rect[3] / dp_to_vy;
+        assert!(
+            (trail_w_dp - NATIVE_CURSOR_DP).abs() < 1e-3
+                && (trail_h_dp - NATIVE_CURSOR_DP).abs() < 1e-3,
+            "{label}: 拖尾换算回 dp 应为 37×37，实际 {trail_w_dp:.3}×{trail_h_dp:.3}"
+        );
+
+        // 2. 悬停顶栏关闭按钮（y < 0）：在 top_bar_commands 中换算回 dp 也严格等于 49×25 dp
+        let topbar_pos = [
+            topbar_close_rect[0] + topbar_close_rect[2] * 0.5,
+            topbar_close_rect[1] + topbar_close_rect[3] * 0.5,
+        ];
+        rt.handle_pointer_move(topbar_pos, &state);
+        let out_bar = rt.build_frame(&state, &host);
+        let top_bar_h_dp = out_bar.top_bar_height_px / sf;
+        let dp_to_bar_x = PIXEL_LOGICAL_W / content_w_dp;
+        let dp_to_bar_y = out_bar.top_bar_virtual_height / top_bar_h_dp;
+        let bar_gif_rect = out_bar
+            .top_bar_commands
+            .iter()
+            .find_map(|c| match c {
+                UiDrawCommand::StyledQuad {
+                    rect,
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    ..
+                } if p.contains("mouse_click.gif") => Some(*rect),
+                _ => None,
+            })
+            .expect("顶栏按钮 Click 态应在 top_bar_commands 绘制 mouse_click.gif");
+        assert!(
+            (bar_gif_rect[2] / dp_to_bar_x - CLICK_GIF_W_DP).abs() < 1e-3
+                && (bar_gif_rect[3] / dp_to_bar_y - CLICK_GIF_H_DP).abs() < 1e-3,
+            "{label}: 顶栏 Click GIF 换算回 dp 应为 49×25"
+        );
+    }
+}
+
+#[test]
+fn cursor_trail_sampling_cap_expiry_and_clears() {
+    use crate::pixel_ui::{CURSOR_TRAIL_MAX_SAMPLES, PixelCursorKind};
+    use saki_renderer::TextureKey;
+
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+    rt.set_cursor_dp_metrics(1920.0, 1080.0, 37.0);
+
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = false; // 关闭对白常驻重绘以便验证 needs_redraw 由拖尾驱动
+    state.extended = Some(ExtendedUiState {
+        settings: saki_vm::ExtendedSettingsState {
+            crt_animated_level: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let host_20ms = PixelHostInput {
+        dt: 0.02,
+        ..Default::default()
+    };
+    let host_5ms = PixelHostInput {
+        dt: 0.005,
+        ..Default::default()
+    };
+
+    // 首次移入窗口建立基准位置，不产生假拖尾
+    let _ = rt.build_frame(&state, &host_20ms);
+    rt.handle_pointer_move([100.0, 100.0], &state);
+    assert!(rt.cursor_trail.is_empty());
+
+    // 位移 < 3dp 不采样
+    let _ = rt.build_frame(&state, &host_20ms);
+    rt.handle_pointer_move([102.0, 100.0], &state);
+    assert!(rt.cursor_trail.is_empty());
+
+    // 位移 >= 3dp 正常采集第 1 条（记录移动前旧位置 [102, 100]）
+    let _ = rt.build_frame(&state, &host_20ms);
+    rt.handle_pointer_move([120.0, 100.0], &state);
+    assert_eq!(rt.cursor_trail.len(), 1);
+    assert!((rt.cursor_trail[0].x_v - 102.0).abs() < 1e-3);
+
+    // 间隔 < 16ms（仅 5ms）即使位移 >= 3dp 也不采样
+    let _ = rt.build_frame(&state, &host_5ms);
+    rt.handle_pointer_move([140.0, 100.0], &state);
+    assert_eq!(rt.cursor_trail.len(), 1);
+
+    // 连续 10 次间隔 16ms+、位移 20dp 的移动 -> 队列上限严格为 7 条
+    for i in 0..10 {
+        let _ = rt.build_frame(&state, &PixelHostInput { dt: 0.017, ..Default::default() });
+        rt.handle_pointer_move([160.0 + i as f32 * 20.0, 100.0], &state);
+    }
+    assert_eq!(rt.cursor_trail.len(), CURSOR_TRAIL_MAX_SAMPLES);
+
+    // 停止移动后：未到期前 needs_redraw 保持 true 且透明度在 (0, 0.5]
+    let out_active = rt.build_frame(&state, &PixelHostInput { dt: 0.01, ..Default::default() });
+    assert!(out_active.needs_redraw);
+    let trail_alphas: Vec<f32> = out_active
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::StyledQuad {
+                color,
+                texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                ..
+            } if p.contains("mouse.png") => Some(color[3]),
+            _ => None,
+        })
+        .collect();
+    assert!(!trail_alphas.is_empty());
+    assert!(trail_alphas.iter().all(|&a| a > 0.0 && a <= 0.5 + 1e-4));
+
+    // 推进 0.20s（> 180ms 寿命）后拖尾完全过期清零，needs_redraw 归 false
+    for _ in 0..4 {
+        let _ = rt.build_frame(&state, &PixelHostInput { dt: 0.05, ..Default::default() });
+    }
+    let out_done = rt.build_frame(&state, &PixelHostInput { dt: 0.01, ..Default::default() });
+    assert!(rt.cursor_trail.is_empty());
+    assert!(!out_done.needs_redraw);
+
+    // 缩放边缘（ResizeEW）移动时拖尾记录对应光标与 90° 旋转
+    let host_ew = PixelHostInput {
+        dt: 0.02,
+        window_resize_edge: Some(crate::pixel_ui::ResizeEdge::East),
+        ..Default::default()
+    };
+    let _ = rt.build_frame(&state, &host_ew);
+    rt.handle_pointer_move([400.0, 200.0], &state);
+    let out_ew = rt.build_frame(&state, &host_ew);
+    assert!(out_ew.commands.iter().any(|c| matches!(
+        c,
+        UiDrawCommand::StyledQuad {
+            texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+            rotation_rad,
+            ..
+        } if p.contains("mouse_updown.png") && (*rotation_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-3
+    )));
+
+    // 鼠标移出窗口（或失焦）立即清空拖尾
+    rt.set_cursor_in_window(false);
+    assert!(rt.cursor_trail.is_empty());
+
+    // 重新进入并切到对白界面生成拖尾后，悬停 TooltipOnly 按钮立即清空拖尾并隐藏系统光标
+    rt.set_cursor_in_window(true);
+    state.dialogue.visible = true;
+    let _ = rt.build_frame(&state, &host_20ms);
+    rt.handle_pointer_move([500.0, 500.0], &state);
+    let _ = rt.build_frame(&state, &host_20ms);
+    rt.handle_pointer_move([550.0, 500.0], &state);
+    assert!(!rt.cursor_trail.is_empty());
+
+    let tip_region = rt
+        .hit_regions
+        .iter()
+        .find(|r| r.tooltip.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .cloned()
+        .expect("dialogue tooltip control");
+    let _ = rt.build_frame(&state, &host_20ms);
+    rt.handle_pointer_move(
+        [
+            tip_region.rect[0] + tip_region.rect[2] * 0.5,
+            tip_region.rect[1] + tip_region.rect[3] * 0.5,
+        ],
+        &state,
+    );
+    assert!(!rt.current_cursor_visible(None));
+    assert!(rt.cursor_trail.is_empty());
+    let out_tip = rt.build_frame(&state, &host_20ms);
+    assert!(!out_tip.cursor_visible);
+    assert_eq!(out_tip.active_cursor, PixelCursorKind::TooltipOnly);
+    assert!(rt.cursor_trail.is_empty());
+}
+
+#[test]
+fn stage_chrome_channel_border_color_and_transition_texture_eviction() {
+    use saki_renderer::TextureKey;
+
+    let mut raw_cfg = (*sample_project_config()).clone();
+    raw_cfg.pixel_ui.loading.logo_image = Some("Assets/gui/LOGO2.gif".into());
+    raw_cfg.pixel_ui.main_menu.first_frame_image =
+        Some("Assets/gui/mainbackground2_first_frame.png".into());
+    raw_cfg
+        .pixel_ui
+        .palette
+        .insert("stage_border".into(), "#80112233".into());
+    let cfg = Arc::new(raw_cfg);
+
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), cfg);
+    let expected_border = parse_hex_rgba("#80112233", [0.0; 4]);
+    assert_eq!(rt.stage_border_color(), expected_border);
+
+    // 1. 开场 Loading 结束退场后，一次性驱逐 loading_background.png 与 LOGO2.gif；
+    //    主菜单背景视频已就绪且无需首帧垫图时，一次性驱逐 mainbackground2_first_frame.png
+    let mut state = UiState::default();
+    state.in_game = false;
+    state.screen = ActiveScreen::MainMenu;
+    let host_ready = PixelHostInput {
+        bg_video_pos_secs: 1.0,
+        bg_video_ready: true,
+        dt: 0.1,
+        ..Default::default()
+    };
+
+    let mut evicted_all: Vec<String> = Vec::new();
+    for _ in 0..30 {
+        let out = rt.build_frame(&state, &host_ready);
+        evicted_all.extend(out.evict_textures);
+        if rt.loading.is_none() && !evicted_all.is_empty() {
+            break;
+        }
+    }
+    assert!(rt.loading.is_none(), "Startup loading 应在 ~2.26s 后退场");
+    assert!(
+        evicted_all.iter().any(|p| p.ends_with("loading_background.png")),
+        "应驱逐 loading_background.png，实际: {evicted_all:?}"
+    );
+    assert!(
+        evicted_all.iter().any(|p| p.ends_with("LOGO2.gif")),
+        "应驱逐 LOGO2.gif，实际: {evicted_all:?}"
+    );
+    assert!(
+        evicted_all
+            .iter()
+            .any(|p| p.ends_with("mainbackground2_first_frame.png")),
+        "应驱逐 mainbackground2_first_frame.png，实际: {evicted_all:?}"
+    );
+
+    // 下一帧不应重复发射驱逐信号
+    let out_next = rt.build_frame(&state, &host_ready);
+    assert!(out_next.evict_textures.is_empty());
+
+    // 2. 局内画中画舞台：draw_stage_chrome（含 gui/say/line.png 与 gui/say/pos.png）必须落在 stage_chrome_commands 而非 commands
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.text = "测试对白".into();
+    state.dialogue.full_text = "测试对白".into();
+    state.dialogue.typewriter_done = true;
+    state.extended = Some(ExtendedUiState {
+        location_key: Some("plaza_night".into()),
+        location_display_text: Some("中央广场・夜晚".into()),
+        stage_viewport_active: Some(true),
+        has_active_cg: false,
+        ..Default::default()
+    });
+
+    let out_stage = rt.build_frame(&state, &PixelHostInput::default());
+    assert_eq!(out_stage.stage_border_color, expected_border);
+    assert!(out_stage.stage_border.is_some());
+
+    let has_asset = |cmds: &[UiDrawCommand], needle: &str| {
+        cmds.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::StyledQuad {
+                texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                ..
+            } if p.contains(needle)
+        ))
+    };
+    assert!(
+        has_asset(&out_stage.stage_chrome_commands, "gui/say/line.png"),
+        "底部星点分割线 gui/say/line.png 必须落在 stage_chrome_commands"
+    );
+    assert!(
+        has_asset(&out_stage.stage_chrome_commands, "gui/say/pos.png"),
+        "左上地点图标 gui/say/pos.png 必须落在 stage_chrome_commands"
+    );
+    assert!(
+        !has_asset(&out_stage.commands, "gui/say/line.png"),
+        "gui/say/line.png 不得再写入 Pass 3 前景 commands"
+    );
+    assert!(
+        !has_asset(&out_stage.commands, "gui/say/pos.png"),
+        "gui/say/pos.png 不得再写入 Pass 3 前景 commands"
+    );
+
+    // 3. 存档缩略图双通道拆分：stage_chrome 落在 stage_chrome_commands，且有舞台背景时不画前景白边
+    let thumb = rt.build_save_thumbnail_layers(&state);
+    assert!(has_asset(&thumb.stage_chrome_commands, "gui/say/line.png"));
+    assert!(!has_asset(&thumb.commands, "gui/say/line.png"));
+    let has_solid_border_quad = thumb.stage_chrome_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::StyledQuad {
+                texture: None,
+                color,
+                ..
+            } if *color == expected_border
+        )
+    });
+    assert!(
+        !has_solid_border_quad,
+        "有舞台背景时缩略图不得绘制前景白边"
+    );
+}
+
+#[test]
+fn windowed_menu_open_and_close_glitch_targets_menu_window_rect() {
+    use crate::pixel_ui::MenuSpaceTab;
+    use crate::pixel_ui::draw_helpers::HitAction;
+    use saki_vm::SaveSlotInfo;
+
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+    rt.main_menu.intro_skipped = true;
+
+    let host_idle = PixelHostInput {
+        dt: 1.0 / 60.0,
+        bg_video_ready: true,
+        bg_video_pos_secs: 12.0,
+        ..Default::default()
+    };
+
+    // 1. 窗口模式下从主菜单点击 LOAD 打开菜单：转场必须只作用于默认菜单窗口矩形 [348, 81, 1224, 918]
+    let mut state = UiState::default();
+    state.in_game = false;
+    state.screen = ActiveScreen::MainMenu;
+    state.settings.menu_display_mode = "windowed".into();
+    let _ = rt.build_frame(&state, &host_idle);
+    let expected_default = [348.0, 81.0, 1224.0, 918.0];
+    assert_eq!(rt.menu_space.window_rect, expected_default);
+
+    let load_btn = rt
+        .hit_regions
+        .iter()
+        .find(|r| matches!(r.action, HitAction::MainMenuLoad))
+        .expect("主菜单应存在 LOAD 热区")
+        .rect;
+    rt.handle_pointer_down(
+        [load_btn[0] + load_btn[2] * 0.5, load_btn[1] + load_btn[3] * 0.5],
+        false,
+        &state,
+    );
+    let out_open = rt.build_frame(&state, &host_idle);
+    let req_open = out_open
+        .want_glitch_trigger
+        .as_ref()
+        .expect("主菜单打开窗口态菜单应触发故障转场");
+    assert_eq!(
+        req_open.target_rect,
+        Some(expected_default),
+        "windowed 打开菜单时 target_rect 必须严格等于菜单窗口矩形"
+    );
+    let glitch_cmd_rect = out_open.commands.iter().find_map(|c| match c {
+        UiDrawCommand::GlitchVideo { rect, .. } => Some(*rect),
+        _ => None,
+    });
+    assert_eq!(
+        glitch_cmd_rect,
+        Some(expected_default),
+        "GlitchVideo 绘制指令矩形也必须严格限定在菜单窗口内"
+    );
+
+    // 推进转场结束（tick_timers 单帧 dt 上限 0.1s，2 帧即可超过 150ms）并模拟 VM 消费 OpenScreen
+    let host_step = PixelHostInput {
+        dt: 0.1,
+        glitch_active: false,
+        ..host_idle.clone()
+    };
+    let mut opened_cmd = false;
+    for _ in 0..3 {
+        let out_step = rt.build_frame(&state, &host_step);
+        if out_step
+            .vm_commands
+            .contains(&UiCommand::OpenScreen(ActiveScreen::Load))
+        {
+            opened_cmd = true;
+            break;
+        }
+    }
+    assert!(opened_cmd, "打开菜单转场结束后应发出 OpenScreen(Load)");
+    assert!(!rt.glitch.active);
+    state.screen = ActiveScreen::Load;
+    let _ = rt.build_frame(&state, &host_idle);
+    assert_eq!(rt.menu_space.active_tab, Some(MenuSpaceTab::Load));
+
+    // 2. 拖拽/缩放到自定义窗口位置后关闭菜单：关闭转场必须精准命中新窗口矩形
+    let dragged_rect = [120.0, 64.0, 960.0, 720.0];
+    rt.menu_space.window_rect = dragged_rect;
+    let out_menu = rt.build_frame(&state, &host_idle);
+    let menu_clip_rect = out_menu.commands.iter().find_map(|c| match c {
+        UiDrawCommand::PushClip(r) => Some(*r),
+        _ => None,
+    });
+    assert_eq!(
+        menu_clip_rect,
+        Some(dragged_rect),
+        "draw_menu_space 应使用拖拽后的窗口矩形"
+    );
+
+    // 2a. 点击返回按钮关闭
+    let close_btn = rt
+        .hit_regions
+        .iter()
+        .find(|r| matches!(r.action, HitAction::MenuClose))
+        .expect("菜单空间应存在返回关闭热区")
+        .rect;
+    rt.handle_pointer_down(
+        [close_btn[0] + close_btn[2] * 0.5, close_btn[1] + close_btn[3] * 0.5],
+        false,
+        &state,
+    );
+    let out_close = rt.build_frame(&state, &host_idle);
+    assert_eq!(
+        out_close.want_glitch_trigger.as_ref().and_then(|r| r.target_rect),
+        Some(dragged_rect),
+        "windowed 关闭菜单时 target_rect 必须严格等于当前拖拽后的菜单窗口矩形"
+    );
+    assert_eq!(
+        out_close.commands.iter().find_map(|c| match c {
+            UiDrawCommand::GlitchVideo { rect, .. } => Some(*rect),
+            _ => None,
+        }),
+        Some(dragged_rect)
+    );
+    // 完成关闭转场
+    for _ in 0..3 {
+        let _ = rt.build_frame(&state, &host_step);
+    }
+    state.screen = ActiveScreen::MainMenu;
+    let _ = rt.build_frame(&state, &host_idle);
+    assert_eq!(rt.menu_space.active_tab, None);
+    assert!(!rt.glitch.active);
+
+    // 3. 游戏内窗口模式下：按 Esc 打开 Settings、右键关闭、读取存档（全屏）
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.settings.menu_display_mode = "windowed".into();
+    let _ = rt.build_frame(&state, &host_idle);
+
+    rt.handle_key_down("Escape", false, &state, false);
+    let out_ingame_open = rt.build_frame(&state, &host_idle);
+    assert_eq!(
+        out_ingame_open.want_glitch_trigger.as_ref().and_then(|r| r.target_rect),
+        Some(dragged_rect),
+        "游戏内窗口模式打开菜单也必须只作用在菜单窗口矩形内"
+    );
+    for _ in 0..3 {
+        let _ = rt.build_frame(&state, &host_step);
+    }
+    state.screen = ActiveScreen::Settings;
+    let _ = rt.build_frame(&state, &host_idle);
+
+    // 右键关闭窗口态菜单
+    rt.handle_pointer_down([200.0, 200.0], true, &state);
+    let out_rc_close = rt.build_frame(&state, &host_idle);
+    assert_eq!(
+        out_rc_close.want_glitch_trigger.as_ref().and_then(|r| r.target_rect),
+        Some(dragged_rect),
+        "右键关闭窗口态菜单必须只作用在菜单窗口矩形内"
+    );
+    for _ in 0..3 {
+        let _ = rt.build_frame(&state, &host_step);
+    }
+
+    // 读档属于全屏转场：即使在 windowed 模式下也必须保持 target_rect = None
+    state.screen = ActiveScreen::Load;
+    state.save_slots = vec![SaveSlotInfo {
+        slot_id: "1-1".into(),
+        page: 1,
+        index_in_page: 1,
+        exists: true,
+        is_locked: false,
+        save_name: "测试存档".into(),
+        excerpt: "测试".into(),
+        timestamp: "2026-01-01".into(),
+        thumbnail_path: None,
+        thumbnail_png: None,
+        is_legacy: false,
+    }];
+    let _ = rt.build_frame(&state, &host_idle);
+    let slot_hit = rt
+        .hit_regions
+        .iter()
+        .find(|r| {
+            matches!(
+                &r.action,
+                HitAction::SaveSlotClick {
+                    slot_id,
+                    is_save_mode: false
+                } if slot_id == "1-1"
+            )
+        })
+        .expect("读档页应存在 1-1 存档热区")
+        .rect;
+    rt.handle_pointer_down(
+        [slot_hit[0] + slot_hit[2] * 0.5, slot_hit[1] + slot_hit[3] * 0.5],
+        false,
+        &state,
+    );
+    let out_load_slot = rt.build_frame(&state, &host_idle);
+    assert_eq!(
+        out_load_slot.want_glitch_trigger.as_ref().and_then(|r| r.target_rect),
+        None,
+        "读档跳转剧情属于全屏故障转场，target_rect 应为 None"
+    );
+    for _ in 0..3 {
+        let _ = rt.build_frame(&state, &host_step);
+    }
+
+    // 4. 全屏模式（menu_display_mode = "fullscreen"）：打开与关闭菜单均为全屏（target_rect = None）
+    state.screen = ActiveScreen::Dialogue;
+    state.settings.menu_display_mode = "fullscreen".into();
+    let _ = rt.build_frame(&state, &host_idle);
+
+    rt.handle_key_down("Escape", false, &state, false);
+    let out_fs_open = rt.build_frame(&state, &host_idle);
+    assert_eq!(
+        out_fs_open.want_glitch_trigger.as_ref().and_then(|r| r.target_rect),
+        None,
+        "全屏模式打开菜单时 target_rect 应为 None"
+    );
+    assert_eq!(
+        out_fs_open.commands.iter().find_map(|c| match c {
+            UiDrawCommand::GlitchVideo { rect, .. } => Some(*rect),
+            _ => None,
+        }),
+        Some([0.0, 0.0, PIXEL_LOGICAL_W, PIXEL_LOGICAL_H])
+    );
+    for _ in 0..3 {
+        let _ = rt.build_frame(&state, &host_step);
+    }
+    state.screen = ActiveScreen::Settings;
+    let _ = rt.build_frame(&state, &host_idle);
+
+    rt.handle_key_down("Escape", false, &state, false);
+    let out_fs_close = rt.build_frame(&state, &host_idle);
+    assert_eq!(
+        out_fs_close.want_glitch_trigger.as_ref().and_then(|r| r.target_rect),
+        None,
+        "全屏模式关闭菜单时 target_rect 应为 None"
+    );
+}
+
+#[test]
+fn log_jump_button_preserves_natural_aspect_ratio_without_horizontal_stretch() {
+    use saki_renderer::TextureKey;
+    use saki_vm::HistoryEntry;
+
+    let expected_aspect = 46.0f32 / 34.0f32;
+    let host = PixelHostInput {
+        dt: 1.0 / 60.0,
+        ..Default::default()
+    };
+
+    for mode in ["windowed", "fullscreen"] {
+        let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+        rt.dismiss_loading_for_test();
+        let mut state = UiState::default();
+        state.in_game = true;
+        state.screen = ActiveScreen::History;
+        state.settings.menu_display_mode = mode.into();
+        state.history = vec![
+            HistoryEntry {
+                index: 0,
+                speaker: "我".into(),
+                text: "第一条可跳转历史对白".into(),
+                voice: None,
+                can_jump: true,
+                time_label: String::new(),
+            },
+            HistoryEntry {
+                index: 1,
+                speaker: "病娇".into(),
+                text: "第二条默认选中且可跳转的历史对白".into(),
+                voice: None,
+                can_jump: true,
+                time_label: String::new(),
+            },
+        ];
+
+        let out = rt.build_frame(&state, &host);
+
+        let jump_draw_rect = out
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                UiDrawCommand::StyledQuad {
+                    rect,
+                    texture: Some(TextureKey::Asset(p) | TextureKey::FilePath(p)),
+                    ..
+                } if p.contains("gui/jump.png") => Some(*rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{mode}: 默认选中的可跳转历史条目应绘制 gui/jump.png"));
+
+        let actual_aspect = jump_draw_rect[2] / jump_draw_rect[3].max(1e-4);
+        let rel_err = (actual_aspect - expected_aspect).abs() / expected_aspect;
+        assert!(
+            rel_err < 0.01,
+            "{mode}: Log 跳转按钮宽高比被拉扯！actual={actual_aspect:.4} (rect={jump_draw_rect:?}) vs expected={expected_aspect:.4} (46/34), rel_err={rel_err:.4}"
+        );
+
+        let jump_slot = rt
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "log_jump_1")
+            .unwrap_or_else(|| panic!("{mode}: 应存在 log_jump_1 点击热区"))
+            .rect;
+        // 绘制矩形必须居中内接在点击热区槽内，既消除横向拉伸，又与左右列严丝合缝
+        assert!(
+            jump_draw_rect[0] >= jump_slot[0] - 1e-3
+                && jump_draw_rect[0] + jump_draw_rect[2] <= jump_slot[0] + jump_slot[2] + 1e-3,
+            "{mode}: 绘制矩形横向越出点击槽 draw={jump_draw_rect:?}, slot={jump_slot:?}"
+        );
+        assert!(
+            jump_draw_rect[1] >= jump_slot[1] - 1e-3
+                && jump_draw_rect[1] + jump_draw_rect[3] <= jump_slot[1] + jump_slot[3] + 1e-3,
+            "{mode}: 绘制矩形纵向越出点击槽 draw={jump_draw_rect:?}, slot={jump_slot:?}"
+        );
+        let draw_cx = jump_draw_rect[0] + jump_draw_rect[2] * 0.5;
+        let slot_cx = jump_slot[0] + jump_slot[2] * 0.5;
+        assert!(
+            (draw_cx - slot_cx).abs() < 0.5,
+            "{mode}: 跳转图标应在 66*ms 槽内水平居中 draw_cx={draw_cx}, slot_cx={slot_cx}"
+        );
+    }
+}
+
+#[test]
+fn toast_overlay_renders_top_left_with_fade_and_redraw() {
+    use saki_vm::ToastNotice;
+
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = false;
+    state.toast = Some(ToastNotice {
+        message: "快速存档已保存".into(),
+        remaining_secs: 2.6,
+    });
+
+    // 首帧（即使 dt = 0.0）也必须在左上角输出清晰可见的提示底框与文字指令，并驱动 needs_redraw
+    let out1 = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            dt: 0.0,
+            ..Default::default()
+        },
+    );
+    assert!(
+        out1.needs_redraw,
+        "Toast 展示期间必须保持 needs_redraw=true 以驱动平滑淡入淡出"
+    );
+
+    // 验证左上角提示框（left=18, top=14 @ 1080p）存在可见边框矩形
+    let toast_box = out1.commands.iter().find_map(|c| match c {
+        UiDrawCommand::StyledQuad {
+            rect,
+            color,
+            border_color,
+            border_width,
+            texture: None,
+            ..
+        } if (rect[0] - 18.0).abs() < 1.0
+            && (rect[1] - 14.0).abs() < 1.0
+            && *border_width >= 1.0
+            && color[3] > 0.2
+            && border_color[3] > 0.1 =>
+        {
+            Some(*rect)
+        }
+        _ => None,
+    });
+    let box_rect = toast_box.expect("state.toast 非空时应在屏幕左上角 (18, 14) 输出提示框");
+    assert!(box_rect[2] > 60.0 && box_rect[2] <= 560.5);
+    assert!(box_rect[3] >= 32.0 && box_rect[3] < 160.0);
+
+    // 验证提示框区域内输出了可见文字字形指令
+    let has_toast_text = out1.commands.iter().any(|c| match c {
+        UiDrawCommand::GlyphRun { glyphs } => glyphs.iter().any(|q| {
+            q.color[3] > 0.2
+                && q.rect[0] >= box_rect[0]
+                && q.rect[0] <= box_rect[0] + box_rect[2]
+                && q.rect[1] >= box_rect[1]
+                && q.rect[1] <= box_rect[1] + box_rect[3]
+        }),
+        _ => false,
+    });
+    assert!(
+        has_toast_text,
+        "state.toast 非空时应在左上角提示框内渲染清晰可见的文字指令"
+    );
+
+    // 淡入 60ms 后达到满不透明（bg_alpha ≈ 0.90）
+    let out2 = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            dt: 0.06,
+            ..Default::default()
+        },
+    );
+    let full_alpha_box = out2.commands.iter().find_map(|c| match c {
+        UiDrawCommand::StyledQuad {
+            rect,
+            color,
+            border_width,
+            texture: None,
+            ..
+        } if (rect[0] - 18.0).abs() < 1.0
+            && (rect[1] - 14.0).abs() < 1.0
+            && *border_width >= 1.0 =>
+        {
+            Some(color[3])
+        }
+        _ => None,
+    });
+    assert!(
+        full_alpha_box.is_some_and(|a| (a - 0.90).abs() < 0.02),
+        "淡入完成后左上角提示框背景不透明度应达到 0.90，实际: {full_alpha_box:?}"
+    );
+
+    // 清空 state.toast 后经历淡出窗口并彻底消失
+    state.toast = None;
+    let out_fade = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            dt: 0.02,
+            ..Default::default()
+        },
+    );
+    assert!(out_fade.needs_redraw);
+    let out_gone = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            dt: 0.1,
+            ..Default::default()
+        },
+    );
+    let still_has_box = out_gone.commands.iter().any(|c| match c {
+        UiDrawCommand::StyledQuad {
+            rect,
+            border_width,
+            texture: None,
+            ..
+        } if (rect[0] - 18.0).abs() < 1.0
+            && (rect[1] - 14.0).abs() < 1.0
+            && *border_width >= 1.0 =>
+        {
+            true
+        }
+        _ => false,
+    });
+    assert!(!still_has_box, "淡出完毕后左上角提示框应完全消失");
+}
+
+#[test]
+fn quick_menu_auto_play_next_choice_and_locked_click_guard() {
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.text = "测试快捷播控按钮".into();
+    state.dialogue.full_text = "测试快捷播控按钮".into();
+    state.dialogue.typewriter_done = true;
+
+    let _ = rt.build_frame(&state, &PixelHostInput::default());
+
+    // 1. 点击自动播放按钮：只发送 ToggleAuto，绝不穿透发送 Advance
+    let pause_rect = DialogueLayout1080p::STANDARD.pause;
+    let pause_center = [
+        pause_rect[0] + pause_rect[2] * 0.5,
+        pause_rect[1] + pause_rect[3] * 0.5,
+    ];
+    rt.handle_pointer_down(pause_center, false, &state);
+    let cmds_auto = rt.take_pending_vm_commands();
+    assert_eq!(cmds_auto, vec![UiCommand::ToggleAuto]);
+
+    // 2. 点击下一个选项按钮：发送 JumpToNextChoice（绝不误发 ToggleSkip），并点亮 next_choice 指示器
+    let skip_rect = DialogueLayout1080p::STANDARD.skip;
+    let skip_center = [
+        skip_rect[0] + skip_rect[2] * 0.5,
+        skip_rect[1] + skip_rect[3] * 0.5,
+    ];
+    rt.handle_pointer_down(skip_center, false, &state);
+    let cmds_next = rt.take_pending_vm_commands();
+    assert_eq!(cmds_next, vec![UiCommand::JumpToNextChoice]);
+    assert!(rt.dialogue.next_choice_flash_timer > 0.5);
+
+    // 3. 播控锁定时点击自动播放/下一选项按钮：严禁穿透落入底层 UiCommand::Advance
+    state.extended = Some(ExtendedUiState {
+        playback_controls_locked: true,
+        ..Default::default()
+    });
+    let _ = rt.build_frame(&state, &PixelHostInput::default());
+    rt.handle_pointer_down(pause_center, false, &state);
+    rt.handle_pointer_down(skip_center, false, &state);
+    let cmds_locked = rt.take_pending_vm_commands();
+    assert!(
+        cmds_locked.is_empty(),
+        "播控锁定时点击禁用按钮必须拦截穿透，实际发出了: {cmds_locked:?}"
+    );
+}
+
+#[test]
+fn return_to_main_menu_restarts_loading_resets_button_intro_and_signals_video_restart() {
+    let cfg = sample_project_config();
+    let mm_cfg = &cfg.pixel_ui.main_menu;
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), cfg.clone());
+    rt.dismiss_loading_for_test();
+
+    // 1. 首次在主菜单：开场动画播过 loop_start，按钮已全显且 intro_skipped=true
+    let mut state = UiState::default();
+    state.in_game = false;
+    state.screen = ActiveScreen::MainMenu;
+    let _ = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            bg_video_pos_secs: mm_cfg.loop_start_secs + 1.0,
+            bg_video_ready: true,
+            dt: 0.016,
+            ..Default::default()
+        },
+    );
+    assert!(rt.main_menu.intro_skipped);
+    assert!(rt.hit_regions.iter().any(|r| r.id == "mm_start"));
+
+    // 2. 进入局内游戏
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.text = "局内剧情对白".into();
+    state.dialogue.full_text = "局内剧情对白".into();
+    let _ = rt.build_frame(&state, &PixelHostInput::default());
+    assert!(rt.loading.is_none());
+
+    // 3. 从局内返回主菜单（in_game: true -> false）：
+    //    必须重新激活 Startup Loading 界面、重置 main_menu.intro_skipped、并发出背景视频 0.0s 重播信号
+    state.in_game = false;
+    state.screen = ActiveScreen::MainMenu;
+    let out_ret = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            // 故意模拟宿主首帧尚未清零的残留旧视频时间，验证不会被误判跳过开场
+            bg_video_pos_secs: mm_cfg.loop_start_secs + 5.0,
+            bg_video_ready: false,
+            dt: 0.016,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        rt.loading.as_ref().map(|l| l.kind),
+        Some(LoadingKind::Startup),
+        "从局内返回主菜单必须重新启动完整的 Startup Loading 加载界面"
+    );
+    assert!(
+        out_ret.want_bg_video_paused,
+        "Startup Loading 全屏遮盖期间必须请求宿主在预热首帧后暂停背景视频于 0.0s"
+    );
+    assert_eq!(
+        rt.main_menu.last_video_pos, 0.0,
+        "Loading 遮盖期间必须强制将主菜单记录的视频位置锁定在 0.0s"
+    );
+    assert!(
+        !rt.main_menu.intro_skipped,
+        "返回主菜单必须重置 main_menu.intro_skipped 以恢复左侧按钮入场延迟与淡入动画"
+    );
+    assert!(!rt.main_menu.first_frame_evicted);
+    assert!(
+        out_ret.want_bg_video_restart,
+        "返回主菜单首帧必须发出 want_bg_video_restart=true 通知宿主从 0.0s 重播背景视频"
+    );
+    assert_eq!(out_ret.want_bg_video_seek, Some(0.0));
+    assert!(
+        !rt.hit_regions.iter().any(|r| r.id == "mm_start"),
+        "Loading 覆盖期间左侧主菜单按钮不可见也不可点击"
+    );
+
+    // 3.5. Loading 覆盖期间双击画布绝不能触发跳开场（防止误触跳过入场动画）
+    rt.handle_double_click([960.0, 540.0], &state);
+    assert!(
+        !rt.main_menu.intro_skipped,
+        "Loading 覆盖期间双击绝不能将 intro_skipped 置为 true"
+    );
+    assert_eq!(
+        rt.main_menu.pending_video_seek, None,
+        "Loading 覆盖期间双击绝不能发出跳转至 loop_start 的 seek 请求"
+    );
+
+    // 4. 推进完整 Startup Loading（~2.26s）直至退场（模拟宿主已在 0.0s 暂停预热）
+    let mut release_restart_seen = false;
+    let mut saw_unpaused_on_release = false;
+    for _ in 0..30 {
+        let out = rt.build_frame(
+            &state,
+            &PixelHostInput {
+                bg_video_pos_secs: 0.0,
+                bg_video_ready: true,
+                dt: 0.1,
+                ..Default::default()
+            },
+        );
+        if rt
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.fade_out_elapsed.is_some())
+        {
+            // Loading 淡出释放瞬间：want_bg_video_paused 必须立刻为 false，且即使 pos=0.0 也会无条件触发 want_restart
+            assert!(
+                !out.want_bg_video_paused,
+                "Startup Loading 进入淡出释放阶段后必须解除视频暂停"
+            );
+            saw_unpaused_on_release = true;
+            // Loading 淡出阶段内双击也仍须被拦截
+            rt.handle_double_click([960.0, 540.0], &state);
+            assert!(
+                !rt.main_menu.intro_skipped,
+                "Startup Loading 淡出期间双击同样不得提前跳过开场"
+            );
+        } else if rt.loading.is_some() {
+            assert!(
+                out.want_bg_video_paused,
+                "Startup Loading 遮盖期间每帧均应维持 want_bg_video_paused=true"
+            );
+        }
+        if out.want_bg_video_restart {
+            release_restart_seen = true;
+        }
+        if rt.loading.is_none() {
+            break;
+        }
+    }
+    assert!(rt.loading.is_none(), "Startup Loading 应在 ~2.26s 后完成退场");
+    assert!(saw_unpaused_on_release, "应经历 Startup Loading 淡出释放阶段");
+    assert!(
+        release_restart_seen,
+        "Startup Loading 结束淡出释放瞬间应无条件通知宿主将视频从 0.0s 恢复起播"
+    );
+
+    // 5. Loading 退场后：视频刚从 0.0s / 2.0s 起播时，左侧按钮仍处于入场延迟期（alpha = 0，无按钮绘制与热区）
+    let out_delay = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            bg_video_pos_secs: 2.0,
+            bg_video_ready: true,
+            dt: 0.016,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !rt.hit_regions.iter().any(|r| r.id == "mm_start" || r.id == "mm_quit"),
+        "回主菜单后在入场延迟期内（pos=2.0s < 4.833s）左侧按钮必须隐藏"
+    );
+    let has_menu_button_glyphs_early = out_delay.commands.iter().any(|c| match c {
+        UiDrawCommand::GlyphRun { glyphs } => !glyphs.is_empty(),
+        _ => false,
+    });
+    assert!(
+        !has_menu_button_glyphs_early,
+        "入场延迟期内不应绘制任何主菜单文字按钮"
+    );
+
+    // 6. 到达 4.833s..6.625s 中点：左侧主按钮组淡入（alpha ≈ 0.5），QUIT 仍未出现
+    let mid = (mm_cfg.buttons_fade_start_secs + mm_cfg.buttons_fade_end_secs) * 0.5;
+    let out_fade = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            bg_video_pos_secs: mid,
+            bg_video_ready: true,
+            dt: 0.016,
+            ..Default::default()
+        },
+    );
+    assert!(rt.hit_regions.iter().any(|r| r.id == "mm_start"));
+    assert!(!rt.hit_regions.iter().any(|r| r.id == "mm_quit"));
+    let max_glyph_alpha = out_fade
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => {
+                glyphs.iter().map(|q| q.color[3]).reduce(f32::max)
+            }
+            _ => None,
+        })
+        .reduce(f32::max)
+        .unwrap_or(0.0);
+    assert!(
+        max_glyph_alpha > 0.35 && max_glyph_alpha < 0.65,
+        "淡入中点主按钮组应处于半透明动画态 (~0.5)，实际 max_glyph_alpha={max_glyph_alpha}"
+    );
+
+    // 7. 到达 6.625s + 0.42s 后：主按钮组与 QUIT 全部满显
+    let quit_done = mm_cfg.buttons_fade_end_secs + mm_cfg.quit_fade_delay_secs + 0.05;
+    let _ = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            bg_video_pos_secs: quit_done,
+            bg_video_ready: true,
+            dt: 0.016,
+            ..Default::default()
+        },
+    );
+    assert!(rt.hit_regions.iter().any(|r| r.id == "mm_start"));
+    assert!(rt.hit_regions.iter().any(|r| r.id == "mm_quit"));
+}
+
+#[test]
+fn skip_mode_renders_full_dialogue_text_at_full_opacity_on_first_frame() {
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), sample_project_config());
+    rt.dismiss_loading_for_test();
+
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.speaker = "Partner".into();
+    state.dialogue.speaker_id = "heroine_a".into();
+    state.dialogue.skip_mode = true;
+
+    // 先渲染第 1 句对白
+    state.dialogue.full_text = "第一句快进对白内容".into();
+    state.dialogue.text = "第一句快进对白内容".into();
+    state.dialogue.typewriter_done = true;
+    let _ = rt.build_frame(&state, &PixelHostInput::default());
+
+    // 立即切换到全新第 2 句对白，模拟快进每帧切句且尚未推进打字机的最严苛场景
+    state.dialogue.full_text = "第二句全新快进对白，首帧就必须以全不透明完整显示！".into();
+    state.dialogue.text.clear();
+    state.dialogue.typewriter_done = false;
+
+    let out = rt.build_frame(
+        &state,
+        &PixelHostInput {
+            dt: 0.016,
+            ..Default::default()
+        },
+    );
+
+    let vp = DialogueLayout1080p::STANDARD.text_viewport_ordinary;
+    let body_quads: Vec<&saki_renderer::GlyphQuad> = out
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|q| {
+            q.rect[0] >= vp[0] - 2.0
+                && q.rect[0] <= vp[0] + vp[2] + 2.0
+                && q.rect[1] >= vp[1] - 2.0
+                && q.rect[1] <= vp[1] + vp[3] + 2.0
+        })
+        .collect();
+
+    assert!(
+        !body_quads.is_empty(),
+        "skip_mode=true 下切换新对白的首帧正文区绝不能为空"
+    );
+    let max_body_alpha = body_quads
+        .iter()
+        .map(|q| q.color[3])
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_body_alpha >= 0.99,
+        "skip_mode=true 下切换新对白的首帧必须绕过 260ms 淡入延迟直接全不透明显示，实际 max_alpha={max_body_alpha}"
+    );
+    assert!(
+        rt.dialogue.last_visible_chars >= state.dialogue.full_text.chars().count(),
+        "skip_mode=true 下首帧应完整显示整句字符数 ({})，实际={}",
+        state.dialogue.full_text.chars().count(),
+        rt.dialogue.last_visible_chars
     );
 }

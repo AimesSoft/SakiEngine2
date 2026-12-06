@@ -20,6 +20,8 @@ OUT_DIR="$ROOT/dist"
 STAGE_NAME=""
 LAUNCHER_EXE_NAME="saki_launcher.exe"
 NO_ZIP=0
+DO_BUILD=0
+SKIP_CROSS_TEMPLATES=0
 
 usage() {
   cat << 'EOF'
@@ -37,7 +39,9 @@ usage() {
   --out-dir <dir>               输出目录（默认: $ROOT/dist）
   --stage-name <name>           便携目录与 ZIP 名称（默认: ${SAKI_BRAND_NAME}-windows-x64）
   --launcher-exe-name <name>    Windows 启动器可执行文件名（默认: saki_launcher.exe）
+  --build                       打包前强制重编本机 saki_cli 与 Windows x64 Release 二进制
   --no-zip                      仅输出便携目录，不打包 ZIP
+  --skip-cross-templates        跳过自动补齐跨平台导出模板（默认会自动检查并补齐 macos-arm64 / linux-x64 / web，仅本地快速调试时使用）
   -h, --help                    显示此帮助信息
 EOF
 }
@@ -99,8 +103,12 @@ while [ "$#" -gt 0 ]; do
       LAUNCHER_EXE_NAME="$2"; shift 2 ;;
     --launcher-exe-name=*)
       LAUNCHER_EXE_NAME="${1#*=}"; shift ;;
+    --build)
+      DO_BUILD=1; shift ;;
     --no-zip)
       NO_ZIP=1; shift ;;
+    --skip-cross-templates)
+      SKIP_CROSS_TEMPLATES=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -169,9 +177,9 @@ fi
 STAGE_DIR="$OUT_DIR/$STAGE_NAME"
 ZIP_PATH="$OUT_DIR/$STAGE_NAME.zip"
 
-# 确保本机 saki_cli 可用于 ui-check / bake-ui / embed-exe-icon
-if [ ! -x "$ROOT/target/release/saki_cli" ]; then
-  echo "[pkg-win] 0/4 未找到本机 Release saki_cli，先编译本机 saki_cli..."
+# 确保本机 saki_cli 可用于 ui-check / bake-ui / embed-exe-icon / verify-template
+if [ "$DO_BUILD" -eq 1 ] || [ ! -x "$ROOT/target/release/saki_cli" ]; then
+  echo "[pkg-win] 0/4 编译本机 Release saki_cli..."
   (
     cd "$ROOT"
     export SAKI_BRAND_NAME="$BRAND_NAME"
@@ -187,20 +195,69 @@ echo "[pkg-win] 1/4 校验并烘焙最新启动器 UI..."
   --out "$ROOT/launcher_ui_baked" \
   --out-rs "$ROOT/bins/saki_launcher/src/generated_ui.rs"
 
-echo "[pkg-win] 2/4 交叉编译 Windows x64 Release 二进制（白标: ${BRAND_NAME} / ${BRAND_BUNDLE_ID}）..."
-(
-  export SAKI_BRAND_NAME="$BRAND_NAME"
-  export SAKI_BRAND_STUDIO_NAME="$BRAND_STUDIO_NAME"
-  export SAKI_BRAND_BUNDLE_ID="$BRAND_BUNDLE_ID"
-  export SAKI_BRAND_VERSION="$BRAND_VERSION"
-  export SAKI_BRAND_ABOUT="$BRAND_ABOUT"
-  if [ -n "$PNG_ICON_FOR_BUILD" ]; then
-    export SAKI_BRAND_ICON="$PNG_ICON_FOR_BUILD"
-  else
-    unset SAKI_BRAND_ICON || true
+NEED_WIN_BUILD=0
+if [ "$DO_BUILD" -eq 1 ]; then
+  NEED_WIN_BUILD=1
+elif [ "$BRAND_NAME" != "SakiEngine2" ] || [ "$BRAND_STUDIO_NAME" != "SakiEngine2 Studio" ] || [ "$BRAND_BUNDLE_ID" != "com.aimessoft.sakiengine2" ] || [ -n "$BRAND_ABOUT" ] || [ -n "$PNG_ICON_FOR_BUILD" ]; then
+  NEED_WIN_BUILD=1
+elif [ ! -f "$WIN_RELEASE/saki_launcher.exe" ] || [ ! -f "$WIN_RELEASE/saki_runtime.exe" ] || [ ! -f "$WIN_RELEASE/saki_cli.exe" ]; then
+  NEED_WIN_BUILD=1
+elif ! "$ROOT/target/release/saki_cli" verify-template "$WIN_RELEASE/saki_runtime.exe" >/dev/null 2>&1; then
+  NEED_WIN_BUILD=1
+fi
+
+if [ "$NEED_WIN_BUILD" -eq 1 ]; then
+  echo "[pkg-win] 2/4 交叉编译 Windows x64 Release 二进制（白标: ${BRAND_NAME} / ${BRAND_BUNDLE_ID}）..."
+  (
+    export SAKI_BRAND_NAME="$BRAND_NAME"
+    export SAKI_BRAND_STUDIO_NAME="$BRAND_STUDIO_NAME"
+    export SAKI_BRAND_BUNDLE_ID="$BRAND_BUNDLE_ID"
+    export SAKI_BRAND_VERSION="$BRAND_VERSION"
+    export SAKI_BRAND_ABOUT="$BRAND_ABOUT"
+    if [ -n "$PNG_ICON_FOR_BUILD" ]; then
+      export SAKI_BRAND_ICON="$PNG_ICON_FOR_BUILD"
+    else
+      unset SAKI_BRAND_ICON || true
+    fi
+    export SAKI_APP_BUNDLE=""
+    "$ROOT/scripts/cross_build.sh" windows-x64
+  )
+else
+  echo "[pkg-win] 2/4 复用已指纹校验通过的 Windows x64 Release 二进制: $WIN_RELEASE"
+fi
+
+run_cross_template_build() {
+  local tgt="$1"
+  (
+    cd "$ROOT"
+    export SAKI_APP_BUNDLE=""
+    export SAKI_BRAND_NAME="$BRAND_NAME"
+    export SAKI_BRAND_STUDIO_NAME="$BRAND_STUDIO_NAME"
+    export SAKI_BRAND_BUNDLE_ID="$BRAND_BUNDLE_ID"
+    export SAKI_BRAND_VERSION="$BRAND_VERSION"
+    export SAKI_BRAND_ABOUT="$BRAND_ABOUT"
+    if [ -n "$PNG_ICON_FOR_BUILD" ]; then
+      export SAKI_BRAND_ICON="$PNG_ICON_FOR_BUILD"
+    else
+      unset SAKI_BRAND_ICON || true
+    fi
+    if [ "$tgt" = "web" ]; then
+      "$ROOT/scripts/cross_build.sh" web
+    else
+      "$ROOT/scripts/cross_build.sh" "$tgt" --runtime-only
+    fi
+  )
+}
+
+template_is_fresh() {
+  local tgt="$1"
+  local tgt_dir="$ROOT/runtime_templates/$tgt"
+  [ -d "$tgt_dir" ] || return 1
+  if [ "$tgt" = "web" ]; then
+    [ -f "$tgt_dir/index.html" ] && [ -f "$tgt_dir/saki_web.js" ] && [ -f "$tgt_dir/audio_worklet.js" ] || return 1
   fi
-  "$ROOT/scripts/cross_build.sh" windows-x64
-)
+  "$ROOT/target/release/saki_cli" verify-template "$tgt_dir" >/dev/null 2>&1
+}
 
 echo "[pkg-win] 3/4 组装便携 Windows 目录: $STAGE_DIR"
 mkdir -p "$OUT_DIR"
@@ -220,21 +277,60 @@ if [ -n "$EXE_EMBED_ICON" ]; then
   "$ROOT/target/release/saki_cli" embed-exe-icon "$STAGE_DIR/$LAUNCHER_EXE_NAME" "$EXE_EMBED_ICON"
 fi
 
-# 若已编译本机 macOS / Linux / Web 运行时模板，一并带入，方便 Windows 启动器跨平台导出
+# 默认自动补齐开箱即用跨平台导出模板（macos-arm64 / linux-x64 / web；windows-x64 复用同级 saki_runtime.exe）
+REQUIRED_CROSS_TARGETS=("macos-arm64" "linux-x64" "web")
+if [ "$SKIP_CROSS_TEMPLATES" -eq 0 ]; then
+  echo "[pkg-win] 检查并自动补齐跨平台导出模板 (${REQUIRED_CROSS_TARGETS[*]})..."
+  for tgt_name in "${REQUIRED_CROSS_TARGETS[@]}"; do
+    if [ "$tgt_name" = "macos-arm64" ] && ! template_is_fresh "macos-arm64"; then
+      if [ -f "$ROOT/target/release/saki_runtime" ] && "$ROOT/target/release/saki_cli" verify-template "$ROOT/target/release/saki_runtime" >/dev/null 2>&1; then
+        mkdir -p "$ROOT/runtime_templates/macos-arm64"
+        cp "$ROOT/target/release/saki_runtime" "$ROOT/runtime_templates/macos-arm64/saki_runtime"
+        chmod +x "$ROOT/runtime_templates/macos-arm64/saki_runtime"
+        echo "[pkg-win] 已从本机 target/release/saki_runtime 同步最新 macos-arm64 模板。"
+      fi
+    fi
+    if template_is_fresh "$tgt_name"; then
+      echo "[pkg-win] 运行时模板已是最新: ${tgt_name}"
+    else
+      echo "[pkg-win] 跨平台运行时模板 '${tgt_name}' 缺失或已过期，正在自动调用 cross_build.sh 补齐..."
+      run_cross_template_build "$tgt_name"
+      if ! template_is_fresh "$tgt_name"; then
+        echo "[pkg-win] 错误: 自动构建跨平台模板 '${tgt_name}' 后指纹校验仍未通过！" >&2
+        "$ROOT/target/release/saki_cli" verify-template "$ROOT/runtime_templates/$tgt_name" >&2 || true
+        exit 1
+      fi
+      echo "[pkg-win] 跨平台运行时模板自动补齐并校验通过: ${tgt_name}"
+    fi
+  done
+else
+  echo "[pkg-win] 已启用 --skip-cross-templates，跳过自动补齐跨平台模板（仅打入当前已存在模板）。"
+fi
+
+# 拷入 macOS / Linux / Web 运行时模板，Windows 本机导出直接复用同级 saki_runtime.exe（避免重复 50MB）
 if [ -f "$ROOT/runtime_templates/macos-arm64/saki_runtime" ]; then
   mkdir -p "$STAGE_DIR/runtime_templates/macos-arm64"
   cp "$ROOT/runtime_templates/macos-arm64/saki_runtime" "$STAGE_DIR/runtime_templates/macos-arm64/saki_runtime"
+  chmod +x "$STAGE_DIR/runtime_templates/macos-arm64/saki_runtime"
 elif [ -f "$ROOT/target/release/saki_runtime" ]; then
   mkdir -p "$STAGE_DIR/runtime_templates/macos-arm64"
   cp "$ROOT/target/release/saki_runtime" "$STAGE_DIR/runtime_templates/macos-arm64/saki_runtime"
+  chmod +x "$STAGE_DIR/runtime_templates/macos-arm64/saki_runtime"
 fi
 if [ -f "$ROOT/runtime_templates/linux-x64/saki_runtime" ]; then
   mkdir -p "$STAGE_DIR/runtime_templates/linux-x64"
   cp "$ROOT/runtime_templates/linux-x64/saki_runtime" "$STAGE_DIR/runtime_templates/linux-x64/saki_runtime"
+  chmod +x "$STAGE_DIR/runtime_templates/linux-x64/saki_runtime"
 fi
 if [ -d "$ROOT/runtime_templates/web" ]; then
   mkdir -p "$STAGE_DIR/runtime_templates/web"
   cp -R "$ROOT/runtime_templates/web/"* "$STAGE_DIR/runtime_templates/web/"
+fi
+
+if [ "$SKIP_CROSS_TEMPLATES" -eq 0 ]; then
+  echo "[pkg-win] 便携包全平台运行时模板最终校验:"
+  "$ROOT/target/release/saki_cli" verify-template "$STAGE_DIR/saki_runtime.exe"
+  "$ROOT/target/release/saki_cli" verify-template "$STAGE_DIR/runtime_templates"
 fi
 
 cp -R "$ROOT/launcher_ui_baked" "$STAGE_DIR/launcher_ui_baked"

@@ -1021,6 +1021,7 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
             sks_resource_id: None,
             sks_pose: None,
             sks_expression: None,
+            sks_pose_id: None,
             pose_tween: None,
             opacity_tween: None,
             auto_lighting_mc: MatrixColor::default(),
@@ -1077,6 +1078,7 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
             sks_resource_id: Some(res_id),
             sks_pose: ch.pose.clone(),
             sks_expression: ch.expression.clone(),
+            sks_pose_id: ch.position_id.clone(),
             pose_tween: None,
             opacity_tween: None,
             auto_lighting_mc: MatrixColor::default(),
@@ -1158,6 +1160,7 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
             sks_resource_id: Some(res_id),
             sks_pose: ch.pose.clone(),
             sks_expression: ch.expression.clone(),
+            sks_pose_id: pose_id.map(str::to_string),
             pose_tween: None,
             opacity_tween: None,
             auto_lighting_mc: MatrixColor::default(),
@@ -1888,7 +1891,7 @@ impl GameVm {
             self.flush_persistent();
             self.sync_flowchart_unlocks();
             self.save_slot_cache.clear();
-            self.refresh_save_slots();
+            self.refresh_save_slots_for_current_screen();
             self.refresh_has_continue_save();
         }
 

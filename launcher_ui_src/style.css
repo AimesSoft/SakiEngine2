@@ -203,6 +203,49 @@
   font-weight: 600;
 }
 
+.sk-rail-theme {
+  width: 187px;
+  padding: 8px 12px 10px 12px;
+  border-top: 1px solid #D5D0C3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sk-rail-seg-row {
+  width: 163px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sk-rail-seg {
+  flex: 1;
+  height: 24px;
+  padding: 0 4px;
+  background: #EFECE2;
+  border: 1px solid #D5D0C3;
+  border-radius: 0;
+  color: #495E59;
+  font-size: 11px;
+  font-weight: 500;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.sk-rail-seg:hover {
+  background: #EEE8D8;
+  border-color: #2B453F;
+  color: #1E3530;
+}
+
+.sk-rail-seg.active {
+  background: #2C7282;
+  border: 1px solid #1E3530;
+  color: #FAF8F2;
+  font-weight: 600;
+}
+
 .sk-rail-foot {
   width: 187px;
   height: 28px;
@@ -1143,7 +1186,7 @@
 }
 
 .sk-wb-loc-text {
-  width: 300px;
+  width: 220px;
   font-size: 11.5px;
   color: #495E59;
   text-align: center;
