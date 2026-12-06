@@ -168,6 +168,8 @@ pub struct NativeUiRuntime {
     warmed_glyph_target_size: (u32, u32),
     dlg_arrow_default_key: Option<TextureKey>,
     dlg_arrow_alt_key: Option<TextureKey>,
+    /// 本帧是否渲染了 `.inline-block-cursor` 呼吸闪烁方块光标（供外层驱动持续重绘）。
+    inline_block_cursor_active: bool,
 
     clock: f32,
 }

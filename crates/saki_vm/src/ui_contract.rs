@@ -793,11 +793,15 @@ impl UiState {
                 | "settings.dialogue_background"
                 | "settings.typewriter_blur"
                 | "settings.text_cps"
+                | "settings.text_cps_short"
+                | "settings.text_speed_short"
                 | "settings.dialog_opacity"
                 | "settings.dialog_opacity_label"
                 | "settings.punctuation_pause"
                 | "settings.auto_forward_enabled"
                 | "settings.auto_forward_time"
+                | "settings.auto_forward_time_short"
+                | "settings.auto_speed_short"
                 | "settings.skip_after_choices"
                 | "settings.skip_unseen"
                 | "settings.master_volume"
@@ -1202,6 +1206,14 @@ impl UiState {
                     format!("当前速度: {v} 字符/秒")
                 }
             }
+            "settings.text_cps_short" | "settings.text_speed_short" => {
+                let v = self.settings.text_cps.round() as i32;
+                if v <= 0 || v >= 200 {
+                    "瞬间".into()
+                } else {
+                    format!("{v} cps")
+                }
+            }
             "settings.dialog_opacity" => {
                 format!("{}%", (self.settings.dialog_opacity * 100.0).round() as i32)
             }
@@ -1218,6 +1230,9 @@ impl UiState {
                 } else {
                     format!("{:.1} 秒", v)
                 }
+            }
+            "settings.auto_forward_time_short" | "settings.auto_speed_short" => {
+                format!("{:.1} s", self.settings.auto_forward_time)
             }
             "settings.graphics_backend" => self.settings.graphics_backend.label().into(),
             "settings.active_backend_name" => self.settings.active_backend_name.clone(),

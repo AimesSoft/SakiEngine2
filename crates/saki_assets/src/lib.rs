@@ -1734,10 +1734,74 @@ pub struct ProjectConfig {
     /// 脚本扩展配置（API 命名空间别名、统计变量前缀、弹窗拦截、已选话题过滤与自定义画布）。
     #[serde(default)]
     pub script_extensions: ScriptExtensionsConfig,
+    /// 可选声明式剧情流程图配置（未配置或为空时自动回退脚本静态分析）。
+    #[serde(default)]
+    pub flowchart: Option<FlowchartConfig>,
     #[serde(default)]
     pub custom: serde_json::Map<String, serde_json::Value>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// 声明式剧情流程图配置（`saki.config.json` 中可选 `flowchart` 字段）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FlowchartConfig {
+    #[serde(default)]
+    pub chapters: Vec<FlowchartChapterConfig>,
+    #[serde(default)]
+    pub nodes: Vec<FlowchartNodeConfig>,
+    #[serde(default)]
+    pub edges: Vec<FlowchartEdgeConfig>,
+}
+
+impl FlowchartConfig {
+    pub fn is_empty(&self) -> bool {
+        self.chapters.is_empty() && self.nodes.is_empty() && self.edges.is_empty()
+    }
+}
+
+/// 声明式剧情流程图章节定义。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlowchartChapterConfig {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub always_visible: bool,
+    #[serde(default)]
+    pub order: i32,
+}
+
+/// 声明式剧情流程图节点定义。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FlowchartNodeConfig {
+    pub id: String,
+    pub chapter: String,
+    #[serde(default = "default_flowchart_node_kind")]
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub target_label: Option<String>,
+    #[serde(default)]
+    pub unlock_on_labels: Vec<String>,
+    #[serde(default)]
+    pub always_unlocked: bool,
+    #[serde(default)]
+    pub show_locked_placeholder: bool,
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+}
+
+fn default_flowchart_node_kind() -> String {
+    "branch".into()
+}
+
+/// 声明式剧情流程图有向边定义。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlowchartEdgeConfig {
+    pub from: String,
+    pub to: String,
 }
 
 fn default_config_version() -> u32 {
@@ -1782,6 +1846,7 @@ impl Default for ProjectConfig {
             hud: HudConfig::default(),
             dialogue_ext: DialogueExtConfig::default(),
             script_extensions: ScriptExtensionsConfig::default(),
+            flowchart: None,
             custom: serde_json::Map::new(),
             extra: serde_json::Map::new(),
         }
@@ -2645,6 +2710,49 @@ impl ProjectConfig {
                     return Err(AssetError::InvalidConfig(format!(
                         "auto_lighting.filters[{period}] 的 brightness/contrast/saturation 必须为有限值"
                     )));
+                }
+            }
+        }
+        if let Some(fc) = &self.flowchart {
+            for ch in &fc.chapters {
+                if ch.id.trim().is_empty() {
+                    return Err(AssetError::InvalidConfig(
+                        "flowchart.chapters 中存在空的章节 id".into(),
+                    ));
+                }
+            }
+            for node in &fc.nodes {
+                if node.id.trim().is_empty() || node.chapter.trim().is_empty() {
+                    return Err(AssetError::InvalidConfig(format!(
+                        "flowchart.nodes 中存在空的节点 id 或 chapter: id='{}', chapter='{}'",
+                        node.id, node.chapter
+                    )));
+                }
+                let kind_lower = node.kind.trim().to_ascii_lowercase();
+                if !matches!(
+                    kind_lower.as_str(),
+                    "chapter" | "branch" | "option" | "merge" | "ending"
+                ) {
+                    return Err(AssetError::InvalidConfig(format!(
+                        "flowchart.nodes[{}].kind 非法（允许 chapter|branch|option|merge|ending）: {}",
+                        node.id, node.kind
+                    )));
+                }
+                if let Some(x) = node.x {
+                    if !x.is_finite() {
+                        return Err(AssetError::InvalidConfig(format!(
+                            "flowchart.nodes[{}].x 必须为有限值: {x}",
+                            node.id
+                        )));
+                    }
+                }
+                if let Some(y) = node.y {
+                    if !y.is_finite() {
+                        return Err(AssetError::InvalidConfig(format!(
+                            "flowchart.nodes[{}].y 必须为有限值: {y}",
+                            node.id
+                        )));
+                    }
                 }
             }
         }
@@ -5170,5 +5278,66 @@ mod tests {
         assert_eq!(got_comp, text_payload);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_config_declarative_flowchart_deserializes_and_validates() {
+        let raw = r#"{
+            "version": 1,
+            "flowchart": {
+                "chapters": [
+                    { "id": "prologue", "label": "第0章 · 序幕", "always_visible": true, "order": 0 },
+                    { "id": "chapter1", "label": "第1章", "always_visible": false, "order": 1 }
+                ],
+                "nodes": [
+                    {
+                        "id": "n0",
+                        "chapter": "prologue",
+                        "kind": "chapter",
+                        "label": "开场节点",
+                        "target_label": "prologue",
+                        "always_unlocked": true,
+                        "x": 0.0,
+                        "y": 0.0
+                    },
+                    {
+                        "id": "n1",
+                        "chapter": "prologue",
+                        "kind": "branch",
+                        "label": "后续节点",
+                        "target_label": "scene_01",
+                        "unlock_on_labels": ["scene_01"],
+                        "show_locked_placeholder": true
+                    }
+                ],
+                "edges": [
+                    { "from": "n0", "to": "n1" }
+                ]
+            }
+        }"#;
+        let cfg: ProjectConfig = serde_json::from_str(raw).expect("parse flowchart config");
+        cfg.validate().expect("valid flowchart config");
+        let fc = cfg.flowchart.as_ref().expect("flowchart should be Some");
+        assert!(!fc.is_empty());
+        assert_eq!(fc.chapters.len(), 2);
+        assert!(fc.chapters[0].always_visible);
+        assert!(!fc.chapters[1].always_visible);
+        assert_eq!(fc.nodes.len(), 2);
+        assert_eq!(fc.nodes[0].x, Some(0.0));
+        assert_eq!(fc.nodes[1].x, None);
+        assert!(fc.nodes[1].show_locked_placeholder);
+        assert_eq!(fc.edges.len(), 1);
+
+        // 非法 kind 应被拒绝
+        let bad = r#"{
+            "version": 1,
+            "flowchart": {
+                "nodes": [
+                    { "id": "bad0", "chapter": "prologue", "kind": "unknown_kind", "label": "坏节点" }
+                ]
+            }
+        }"#;
+        let bad_cfg: ProjectConfig = serde_json::from_str(bad).unwrap();
+        assert!(bad_cfg.validate().is_err());
     }
 }

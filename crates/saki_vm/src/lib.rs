@@ -2171,15 +2171,24 @@ impl GameVm {
     }
 
     fn rebuild_flowchart_graph(&mut self) {
-        self.flowchart_graph = flowchart::analyze_flowchart(
-            &self.ops,
-            &self.labels,
-            &self.label_locations,
-            &self.pc_labels,
-            self.project_meta.start_label.as_deref(),
-            &self.ui.settings.script_language,
-            &self.ui.settings.default_script_language,
-        );
+        if let Some(fc_cfg) = self
+            .project_config
+            .flowchart
+            .as_ref()
+            .filter(|fc| !fc.is_empty())
+        {
+            self.flowchart_graph = flowchart::build_declarative_flowchart(fc_cfg, &self.labels);
+        } else {
+            self.flowchart_graph = flowchart::analyze_flowchart(
+                &self.ops,
+                &self.labels,
+                &self.label_locations,
+                &self.pc_labels,
+                self.project_meta.start_label.as_deref(),
+                &self.ui.settings.script_language,
+                &self.ui.settings.default_script_language,
+            );
+        }
     }
 
     fn emit_nodes(&mut self, file: &str, nodes: &[Node]) {
@@ -4019,7 +4028,19 @@ impl GameVm {
     }
 
     fn sync_flowchart_unlocks(&mut self) {
-        let mut unlocked = vec!["prologue".to_string()];
+        let mut unlocked = if self.flowchart_graph.is_declarative {
+            let mut base = Vec::new();
+            for id in &self.flowchart_graph.node_order {
+                if let Some(node) = self.flowchart_graph.nodes.get(id) {
+                    if node.always_unlocked && !base.iter().any(|x| x == &node.id) {
+                        base.push(node.id.clone());
+                    }
+                }
+            }
+            base
+        } else {
+            vec!["prologue".to_string()]
+        };
         if let Some(Value::List(items)) = self.persistent.data.get("flowchart_unlocked_nodes") {
             for item in items {
                 if let Value::Str(id) = item {
@@ -4029,35 +4050,39 @@ impl GameVm {
                 }
             }
         }
-        let ch1_completed = self
-            .persistent
-            .data
-            .get("chapter1_completed")
-            .is_some_and(Value::is_truthy);
-        if ch1_completed {
-            for id in [
-                "prologue",
-                "cp0_001",
-                "microwave",
-                "ch1_start",
-                "ch1_stargazing",
-                "chapter1",
-            ] {
-                if !unlocked.iter().any(|x| x == id) {
-                    unlocked.push(id.to_string());
+        if !self.flowchart_graph.is_declarative {
+            let ch1_completed = self
+                .persistent
+                .data
+                .get("chapter1_completed")
+                .is_some_and(Value::is_truthy);
+            if ch1_completed {
+                for id in [
+                    "prologue",
+                    "cp0_001",
+                    "microwave",
+                    "ch1_start",
+                    "ch1_stargazing",
+                    "chapter1",
+                ] {
+                    if !unlocked.iter().any(|x| x == id) {
+                        unlocked.push(id.to_string());
+                    }
                 }
             }
-        }
-        for (k, v) in &self.persistent.data {
-            if !v.is_truthy() {
-                continue;
-            }
-            if let Some(rest) = k.strip_prefix("chapter").and_then(|s| s.strip_suffix("_completed"))
-            {
-                if let Ok(num) = rest.parse::<usize>() {
-                    let ch_id = flowchart::canonical_chapter(num).0;
-                    if !unlocked.iter().any(|x| x == &ch_id) {
-                        unlocked.push(ch_id);
+            for (k, v) in &self.persistent.data {
+                if !v.is_truthy() {
+                    continue;
+                }
+                if let Some(rest) = k
+                    .strip_prefix("chapter")
+                    .and_then(|s| s.strip_suffix("_completed"))
+                {
+                    if let Ok(num) = rest.parse::<usize>() {
+                        let ch_id = flowchart::canonical_chapter(num).0;
+                        if !unlocked.iter().any(|x| x == &ch_id) {
+                            unlocked.push(ch_id);
+                        }
                     }
                 }
             }
@@ -4085,15 +4110,34 @@ impl GameVm {
             }
         }
         self.ui.flowchart.unlocked_nodes = unlocked;
+        let root_title = self
+            .flowchart_graph
+            .chapter_order
+            .first()
+            .map(|(_, lbl)| lbl.clone())
+            .unwrap_or_else(|| "第0章".into());
         self.ui
             .custom
-            .insert("flowchart_root_title".into(), "第0章".into());
+            .insert("flowchart_root_title".into(), root_title);
         if let Ok(json) = serde_json::to_string(&self.ui.flowchart.unlocked_nodes) {
             self.ui
                 .custom
                 .insert("flowchart_unlocked_nodes".into(), json);
         }
         self.refresh_flowchart_view();
+        if self.flowchart_graph.is_declarative
+            && !self
+                .ui
+                .flowchart
+                .chapters
+                .iter()
+                .any(|c| c.id == self.ui.flowchart.chapter)
+        {
+            if let Some(first_ch) = self.ui.flowchart.chapters.first().map(|c| c.id.clone()) {
+                self.ui.flowchart.chapter = first_ch;
+                self.refresh_flowchart_view();
+            }
+        }
     }
 
     fn unlock_and_autosave_flowchart_node(
@@ -4130,23 +4174,56 @@ impl GameVm {
     }
 
     fn unlock_flowchart_for_label(&mut self, label: &str) {
-        let mapped = Self::flowchart_node_ids_for_label(label);
+        let trimmed = label.trim();
         let mut changed = false;
-        for id in &mapped {
-            if !self.ui.flowchart.unlocked_nodes.iter().any(|x| x == id) {
-                self.ui.flowchart.unlocked_nodes.push(id.clone());
+        let mut current_changed = false;
+
+        if self.flowchart_graph.is_declarative {
+            let decl_ids = self.flowchart_graph.node_ids_unlocked_by_label(trimmed);
+            for id in &decl_ids {
+                if !self.ui.flowchart.unlocked_nodes.iter().any(|x| x == id) {
+                    self.ui.flowchart.unlocked_nodes.push(id.clone());
+                    changed = true;
+                }
+            }
+            if !trimmed.is_empty()
+                && !self
+                    .ui
+                    .flowchart
+                    .unlocked_nodes
+                    .iter()
+                    .any(|x| x == trimmed)
+            {
+                self.ui.flowchart.unlocked_nodes.push(trimmed.to_string());
                 changed = true;
             }
-        }
-        if mapped.is_empty() && !label.trim().is_empty() {
-            let trimmed = label.trim().to_string();
-            if !self.ui.flowchart.unlocked_nodes.contains(&trimmed) {
-                self.ui.flowchart.unlocked_nodes.push(trimmed);
-                changed = true;
+            if let Some(latest_id) = decl_ids.last() {
+                if self.ui.flowchart.current_node_id.as_deref() != Some(latest_id.as_str()) {
+                    self.ui.flowchart.current_node_id = Some(latest_id.clone());
+                    current_changed = true;
+                }
+            }
+        } else {
+            let mapped = Self::flowchart_node_ids_for_label(trimmed);
+            for id in &mapped {
+                if !self.ui.flowchart.unlocked_nodes.iter().any(|x| x == id) {
+                    self.ui.flowchart.unlocked_nodes.push(id.clone());
+                    changed = true;
+                }
+            }
+            if mapped.is_empty() && !trimmed.is_empty() {
+                let s = trimmed.to_string();
+                if !self.ui.flowchart.unlocked_nodes.contains(&s) {
+                    self.ui.flowchart.unlocked_nodes.push(s);
+                    changed = true;
+                }
             }
         }
+
         if changed {
             self.persist_flowchart_unlocked_nodes();
+        }
+        if changed || current_changed {
             self.refresh_flowchart_view();
         }
     }
@@ -5252,11 +5329,8 @@ impl GameVm {
                 let graph_key = Self::canonical_flowchart_graph_key(raw);
                 if let Some(node) = self.flowchart_graph.find_node(&graph_key).cloned() {
                     let is_unlocked = self
-                        .ui
-                        .flowchart
-                        .unlocked_nodes
-                        .iter()
-                        .any(|id| id == &node.id);
+                        .flowchart_graph
+                        .is_node_unlocked(&node, &self.ui.flowchart.unlocked_nodes);
                     if !is_unlocked {
                         self.show_toast("该剧情节点尚未解锁");
                         return;
@@ -17925,5 +17999,181 @@ return
             vm.tick(0.08);
         }
         assert!(vm.canvas_cue_last_progress >= 0.40);
+    }
+
+    #[test]
+    fn settings_short_telemetry_binds_are_valid_and_backwards_compatible() {
+        for path in [
+            "settings.text_cps",
+            "settings.text_cps_short",
+            "settings.text_speed_short",
+            "settings.auto_forward_time",
+            "settings.auto_forward_time_short",
+            "settings.auto_speed_short",
+        ] {
+            assert!(
+                UiState::is_valid_bind_path(path),
+                "UiState::is_valid_bind_path 应识别 {path}"
+            );
+        }
+
+        let mut ui = UiState::default();
+        ui.settings.text_cps = 50.0;
+        ui.settings.auto_forward_time = 1.5;
+        assert_eq!(ui.resolve_string("settings.text_cps"), "当前速度: 50 字符/秒");
+        assert_eq!(ui.resolve_string("settings.text_cps_short"), "50 cps");
+        assert_eq!(ui.resolve_string("settings.text_speed_short"), "50 cps");
+        assert_eq!(ui.resolve_string("settings.auto_forward_time"), "1.5 秒");
+        assert_eq!(ui.resolve_string("settings.auto_forward_time_short"), "1.5 s");
+        assert_eq!(ui.resolve_string("settings.auto_speed_short"), "1.5 s");
+
+        ui.settings.text_cps = 200.0;
+        assert_eq!(ui.resolve_string("settings.text_cps"), "当前速度: 瞬间");
+        assert_eq!(ui.resolve_string("settings.text_speed_short"), "瞬间");
+    }
+
+    #[test]
+    fn declarative_flowchart_config_enforces_zero_spoiler_placeholders_and_unlocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_vm_declarative_fc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::write(dir.join("GameScript/configs/characters.sks"), "n \"旁白\": narrator\n")
+            .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            r#"label prologue
+"序幕台词"
+jump scene_01
+
+label scene_01
+"第一段台词"
+jump ch1_entry
+
+label ch1_entry
+"第一章台词"
+return
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("saki.config.json"),
+            r#"{
+                "version": 1,
+                "flowchart": {
+                    "chapters": [
+                        { "id": "prologue", "label": "第0章 · 序幕", "always_visible": true, "order": 0 },
+                        { "id": "chapter1", "label": "第1章", "always_visible": false, "order": 1 }
+                    ],
+                    "nodes": [
+                        {
+                            "id": "n_start",
+                            "chapter": "prologue",
+                            "kind": "chapter",
+                            "label": "00.00 开场节点",
+                            "target_label": "prologue",
+                            "always_unlocked": true,
+                            "x": 0.0,
+                            "y": 10.0
+                        },
+                        {
+                            "id": "n_mid",
+                            "chapter": "prologue",
+                            "kind": "branch",
+                            "label": "00.01 保密剧情标题",
+                            "target_label": "scene_01",
+                            "unlock_on_labels": ["scene_01"],
+                            "show_locked_placeholder": true
+                        },
+                        {
+                            "id": "n_hidden_deep",
+                            "chapter": "prologue",
+                            "kind": "ending",
+                            "label": "00.02 深层保密结局",
+                            "target_label": "deep_end",
+                            "unlock_on_labels": ["deep_end"],
+                            "show_locked_placeholder": false
+                        },
+                        {
+                            "id": "ch1_n0",
+                            "chapter": "chapter1",
+                            "kind": "chapter",
+                            "label": "01.00 第一章机密标题",
+                            "target_label": "ch1_entry",
+                            "unlock_on_labels": ["ch1_entry"],
+                            "show_locked_placeholder": true
+                        }
+                    ],
+                    "edges": [
+                        { "from": "n_start", "to": "n_mid" },
+                        { "from": "n_mid", "to": "n_hidden_deep" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{ "name": "DeclFlowTest", "start_label": "prologue" }"#,
+        )
+        .unwrap();
+
+        let saves = dir.join("saves");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .unwrap();
+
+        // 1. 初始状态：仅 always_visible 章节 prologue 出现在章节下拉中，chapter1 隐藏
+        assert_eq!(vm.ui.flowchart.chapters.len(), 1);
+        assert_eq!(vm.ui.flowchart.chapters[0].id, "prologue");
+        assert_eq!(vm.ui.flowchart.chapters[0].label, "第0章 · 序幕");
+
+        // 2. n_start 已解锁且保留显式坐标；n_mid 为锁定占位（严禁泄露真实标题/label）；n_hidden_deep 完全隐藏
+        assert_eq!(vm.ui.flowchart.nodes.len(), 2);
+        let n_start = vm.ui.flowchart.nodes.iter().find(|n| n.id == "n_start").unwrap();
+        assert!(n_start.unlocked);
+        assert!(n_start.clickable);
+        assert_eq!(n_start.display_name, "00.00 开场节点");
+        assert!((n_start.x - 0.0).abs() < 1e-3 && (n_start.y - 10.0).abs() < 1e-3);
+
+        let n_mid = vm.ui.flowchart.nodes.iter().find(|n| n.id == "n_mid").unwrap();
+        assert!(!n_mid.unlocked);
+        assert!(!n_mid.clickable);
+        assert_eq!(n_mid.display_name, crate::ui_contract::LOCKED_FLOWCHART_PLACEHOLDER);
+        assert!(n_mid.target_label.is_empty(), "锁定占位不得泄露 target_label");
+        assert!(n_mid.x > n_start.x, "未显式指定坐标时应走 BFS 自动向右排布");
+        assert!(
+            vm.ui.flowchart.nodes.iter().all(|n| n.id != "n_hidden_deep"),
+            "未解锁且非占位的下游节点应完全隐藏"
+        );
+
+        // 3. 尝试点击未解锁节点应被拦截并拒绝弹窗
+        vm.dispatch(UiCommand::FlowchartRequestJump("n_mid".into()), None);
+        assert!(vm.ui.confirm.is_none());
+
+        // 4. 推进剧情到达 scene_01 后：n_mid 解锁显示真实标题，其下游 n_hidden_deep 因父节点已解锁变为 LOCKED 占位
+        vm.dispatch(UiCommand::StartGame, None);
+        vm.dispatch(UiCommand::Advance, None); // reveal prologue
+        vm.dispatch(UiCommand::Advance, None); // jump scene_01
+        let n_mid_after = vm.ui.flowchart.nodes.iter().find(|n| n.id == "n_mid").unwrap();
+        assert!(n_mid_after.unlocked);
+        assert!(n_mid_after.clickable);
+        assert_eq!(n_mid_after.display_name, "00.01 保密剧情标题");
+        let n_deep_after = vm.ui.flowchart.nodes.iter().find(|n| n.id == "n_hidden_deep").unwrap();
+        assert!(!n_deep_after.unlocked);
+        assert_eq!(n_deep_after.display_name, crate::ui_contract::LOCKED_FLOWCHART_PLACEHOLDER);
+
+        // 5. 推进到 ch1_entry 后，chapter1 解锁并出现在章节下拉中
+        vm.dispatch(UiCommand::Advance, None); // reveal scene_01
+        vm.dispatch(UiCommand::Advance, None); // jump ch1_entry
+        assert_eq!(vm.ui.flowchart.chapters.len(), 2);
+        assert!(vm.ui.flowchart.chapters.iter().any(|c| c.id == "chapter1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

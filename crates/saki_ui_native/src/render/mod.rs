@@ -10,7 +10,10 @@ use crate::anim::{
     ease_in_out, ease_out_back, ease_out_cubic, ease_out_expo, ease_out_quart, eval_builtin_anim,
 };
 use crate::bindings::{eval_visibility, interpolate_item_template};
-use crate::geom::{compute_cover_uv, draw_scrollbar_thumb, is_vertical_flow_child};
+use crate::geom::{
+    compute_cover_uv, draw_scrollbar_thumb, horizontal_flow_stride, is_horizontal_flow_child,
+    is_vertical_flow_child,
+};
 use crate::render::chrome::ChromeRenderArgs;
 use crate::render::list_layout::ListLayoutArgs;
 use crate::render::text_node::TextNodeRenderArgs;
@@ -559,7 +562,7 @@ impl NativeUiRuntime {
             if ctx.interactive {
                 self.flowchart_canvas_rect = Some(rect);
             }
-            self.render_flowchart_canvas(rect, alpha, ctx, state, cmds);
+            self.render_flowchart_canvas(node, rect, alpha, ctx, state, cmds);
             return 0.0;
         }
 
@@ -917,10 +920,15 @@ impl NativeUiRuntime {
         let track_flow_dy = is_scroll
             || has_class(node, "gal-char-controls")
             || node.children.iter().any(|ch| ch.binding.for_source.is_some());
+        let track_flow_dx = node.children.len() >= 2
+            && node.children.iter().any(|ch| ch.binding.visible.is_some());
         let mut flow_dy = 0.0f32;
+        let mut flow_dx = 0.0f32;
         for (ci, ch) in node.children.iter().enumerate() {
             let cur_flow_dy = if track_flow_dy { flow_dy } else { 0.0 };
-            let cur_child_offset = [child_offset[0], child_offset[1] + cur_flow_dy];
+            let is_h_flow = track_flow_dx && is_horizontal_flow_child(&node.children, ci);
+            let cur_flow_dx = if is_h_flow { flow_dx } else { 0.0 };
+            let cur_child_offset = [child_offset[0] + cur_flow_dx, child_offset[1] + cur_flow_dy];
             let ch_is_deferred_tooltip = is_tooltip_node(ch) && ch.style.opacity <= 0.004;
             if ch_is_deferred_tooltip {
                 if sibling_hover_t <= 0.004 {
@@ -982,15 +990,16 @@ impl NativeUiRuntime {
             child_ctx.inherited_active_text_glow = child_active_glow;
             child_ctx.sibling_hover_t = sibling_hover_t;
             child_ctx.pill_width_override = child_pill_w;
-            let is_flow_hidden = track_flow_dy
-                && ch.binding.visible.as_deref().is_some_and(|v| {
-                    let t = v.trim();
-                    t != "custom.tw_cursor"
-                        && t != "main_menu.is_light"
-                        && t != "main_menu.is_dark"
-                        && !eval_visibility(v, state, item_ctx)
-                })
-                && is_vertical_flow_child(&node.children, ci);
+            let cond_hidden = ch.binding.visible.as_deref().is_some_and(|v| {
+                let t = v.trim();
+                t != "custom.tw_cursor"
+                    && t != "main_menu.is_light"
+                    && t != "main_menu.is_dark"
+                    && !eval_visibility(v, state, item_ctx)
+            });
+            let is_flow_hidden =
+                track_flow_dy && cond_hidden && is_vertical_flow_child(&node.children, ci);
+            let is_h_flow_hidden = is_h_flow && cond_hidden;
             let ch_delta = self.render_node(
                 ch, &uid, child_ctx, state, custom, item_ctx, false, renderer, cmds,
             );
@@ -1000,6 +1009,9 @@ impl NativeUiRuntime {
                 } else {
                     flow_dy += ch_delta;
                 }
+            }
+            if is_h_flow_hidden {
+                flow_dx -= horizontal_flow_stride(&node.children, ci);
             }
         }
 

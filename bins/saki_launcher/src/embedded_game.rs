@@ -1393,6 +1393,23 @@ impl EmbeddedGameSession {
                 AppKey::F9 => {
                     self.pending_commands.push(UiCommand::QuickLoad);
                 }
+                AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("a") => {
+                    if self.vm.ui.screen == ActiveScreen::Dialogue
+                        && self.vm.ui.confirm.is_none()
+                        && !self.vm.ui.video_playing
+                    {
+                        self.pending_commands.push(UiCommand::ToggleAuto);
+                    }
+                }
+                AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("l") => {
+                    if self.vm.ui.screen == ActiveScreen::Dialogue
+                        && self.vm.ui.confirm.is_none()
+                        && !self.vm.ui.video_playing
+                    {
+                        self.pending_commands
+                            .push(UiCommand::OpenScreen(ActiveScreen::History));
+                    }
+                }
                 AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("h") => {
                     if self.vm.ui.screen == ActiveScreen::Dialogue {
                         self.pending_commands.push(UiCommand::ToggleHideUi);

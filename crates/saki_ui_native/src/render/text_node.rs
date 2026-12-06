@@ -366,28 +366,51 @@ impl NativeUiRuntime {
                     });
                 }
             } else if is_dialogue_text_bind
-                && state.is_sks_project
                 && state.dialogue.typewriter_done
                 && !state.dialogue.hidden
             {
-                let arrow_col = lerp_color(
-                    [0.541, 0.392, 0.325, 0.70 * alpha],
-                    [1.0, 1.0, 1.0, 0.80 * alpha],
-                    ctx.dark_sks_t,
-                );
-                let anchor_x = (cx + 2.0 * eff_scale[0]).min(rect[0] + rect[2] - 40.0);
-                let center_y = cy + ch * 0.5;
-                self.emit_sks_dialogue_next_arrow(
-                    anchor_x,
-                    center_y,
-                    scaled_font_size,
-                    arrow_col,
-                    state.dialogue.use_default_arrow,
-                    false,
-                    ctx.pixel_scale,
-                    renderer,
-                    cmds,
-                );
+                let use_inline_block_cursor = has_class(node, "inline-block-cursor");
+                let suppress_default_arrow =
+                    use_inline_block_cursor || has_class(node, "no-default-next-arrow");
+                if use_inline_block_cursor {
+                    // 纯矢量行尾呼吸闪烁方块光标（不依赖任何可能缺字的 Unicode 符号，跨平台零豆腐块）
+                    self.inline_block_cursor_active = true;
+                    let cur_w = (scaled_font_size * 0.30).clamp(5.0, 12.0).round();
+                    let cur_h = (scaled_font_size * 0.62).clamp(10.0, 22.0).round();
+                    let gap_x = (scaled_font_size * 0.22).clamp(3.0, 8.0);
+                    let cur_x = (cx + gap_x).min(rect[0] + rect[2] - cur_w - 2.0).round();
+                    let cur_y = (cy + (ch - cur_h) * 0.5).round();
+                    let wave = 0.5 + 0.5 * (self.clock * std::f32::consts::TAU).cos();
+                    let blink_a = ((0.14 + 0.86 * wave * wave) * alpha).clamp(0.0, 1.0);
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [cur_x, cur_y, cur_w, cur_h],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [col[0], col[1], col[2], blink_a],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                } else if !suppress_default_arrow && state.is_sks_project {
+                    let arrow_col = lerp_color(
+                        [0.541, 0.392, 0.325, 0.70 * alpha],
+                        [1.0, 1.0, 1.0, 0.80 * alpha],
+                        ctx.dark_sks_t,
+                    );
+                    let anchor_x = (cx + 2.0 * eff_scale[0]).min(rect[0] + rect[2] - 40.0);
+                    let center_y = cy + ch * 0.5;
+                    self.emit_sks_dialogue_next_arrow(
+                        anchor_x,
+                        center_y,
+                        scaled_font_size,
+                        arrow_col,
+                        state.dialogue.use_default_arrow,
+                        false,
+                        ctx.pixel_scale,
+                        renderer,
+                        cmds,
+                    );
+                }
             }
         }
     }

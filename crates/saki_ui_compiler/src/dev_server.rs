@@ -502,6 +502,10 @@ fn build_preview_page(
         'settings.sound_volume': Math.round(MOCK.settings.sound_volume * 100) + '%',
         'settings.voice_volume': Math.round(MOCK.settings.voice_volume * 100) + '%',
         'settings.text_cps': Math.round(MOCK.settings.text_cps) + ' 字/秒',
+        'settings.text_cps_short': Math.round(MOCK.settings.text_cps) + ' cps',
+        'settings.text_speed_short': Math.round(MOCK.settings.text_cps) + ' cps',
+        'settings.auto_forward_time_short': '1.5 s',
+        'settings.auto_speed_short': '1.5 s',
         'settings.graphics_backend': 'Metal',
         'settings.active_backend_name': 'Metal',
       }};

@@ -59,34 +59,29 @@ impl NativeUiRuntime {
                 let vy = rect[1];
                 let vh = (ctx.full_rect[1] + ctx.full_rect[3] - vy).max(rect[3]);
 
-                // 1. 多段羽化 MaskedBackdrop 实时毛玻璃（自底向顶逐级减淡，消除硬边截断）
-                let blur_bands: &[(f32, f32, f32)] = &[
-                    (0.56, 1.00, 0.24),
-                    (0.36, 0.56, 0.16),
-                    (0.20, 0.36, 0.09),
-                    (0.08, 0.20, 0.03),
-                ];
-                for &(f0, f1, tint_a) in blur_bands {
-                    let y0 = vy + vh * f0;
-                    let bh = (vh * (f1 - f0)).max(1.0);
-                    cmds.push(UiDrawCommand::MaskedBackdrop {
-                        rect: [vx, y0, vw, bh],
-                        mask_tex: None,
-                        tint: [0.0, 0.0, 0.0, (tint_a * veil_strength).clamp(0.0, 0.85)],
-                        border_color: [0.0; 4],
-                        border_width: 0.0,
-                        radius: 0.0,
-                    });
-                }
+                // 1. 单通道 GPU 顶部平滑羽化 MaskedBackdrop 实时毛玻璃
+                //    从容器最顶部 y = 0% (alpha = 0.0) 经 C2 S-curve 渐进爬升至 65% 处满强度，
+                //    顶部 0%–20% 极轻（<4%），彻底消除水平模糊跳变硬切边，并节省 3 次冗余 Kawase Blur Pass。
+                cmds.push(UiDrawCommand::MaskedBackdrop {
+                    rect: [vx, vy, vw, vh],
+                    mask_tex: None,
+                    tint: [0.0, 0.0, 0.0, (0.14 * veil_strength).clamp(0.0, 0.85)],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    feather_top: 0.65,
+                    opacity: veil_strength,
+                });
 
-                // 2. 柔和多段纯黑 VerticalGradient（对齐 V2-C 曲线：0 -> 0.07 -> 0.26 -> 0.54 -> 0.72 -> 0.80）
+                // 2. 柔和多段纯黑 VerticalGradient（0%–18% 极轻渐入，与顶部毛玻璃羽化曲线协同融进背景）
                 let stops: &[(f32, f32)] = &[
                     (0.00, 0.00),
-                    (0.10, 0.07),
-                    (0.24, 0.26),
-                    (0.46, 0.54),
-                    (0.72, 0.72),
-                    (1.00, 0.80),
+                    (0.08, 0.015),
+                    (0.18, 0.075),
+                    (0.32, 0.24),
+                    (0.50, 0.50),
+                    (0.74, 0.72),
+                    (1.00, 0.82),
                 ];
                 for pair in stops.windows(2) {
                     let (f0, a0) = pair[0];
@@ -611,6 +606,8 @@ impl NativeUiRuntime {
                 border_color: border,
                 border_width: eff_border_width,
                 radius: node.style.border_radius,
+                feather_top: 0.0,
+                opacity: alpha.clamp(0.0, 1.0),
             });
         } else if is_sticker_bg {
             cmds.push(UiDrawCommand::Quad {

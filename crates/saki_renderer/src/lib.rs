@@ -276,6 +276,10 @@ pub enum UiDrawCommand {
         border_color: [f32; 4],
         border_width: f32,
         radius: f32,
+        /// 顶部平滑羽化比例（`0.0` = 无羽化硬边；`0.0..=1.0` = 从顶部 `uv.y = 0` 到 `feather_top` 经平滑 S-curve 渐入，消除毛玻璃上缘跳变线）。
+        feather_top: f32,
+        /// 整体遮罩不透明度系数（`0.0..=1.0`，`1.0` 为满强度）。
+        opacity: f32,
     },
     GlyphRun {
         glyphs: Vec<GlyphQuad>,
@@ -10762,7 +10766,13 @@ impl SakiRenderer {
                     border_color,
                     border_width,
                     radius,
+                    feather_top,
+                    opacity,
                 } => {
+                    let eff_opacity = opacity.clamp(0.0, 1.0);
+                    if eff_opacity <= 0.0005 {
+                        continue;
+                    }
                     let Some(blur_rt_b) = self.blur_rt_b.as_ref() else {
                         continue;
                     };
@@ -10796,7 +10806,7 @@ impl SakiRenderer {
                             border_color: *border_color,
                             params: [*radius, *border_width, 2.0, 1.0],
                             color_adj: [0.0, 1.0, 1.0, has_mask],
-                            aux: [0.0; 4],
+                            aux: [feather_top.clamp(0.0, 1.0), eff_opacity, 0.0, 0.0],
                         },
                     );
                 }
@@ -13098,6 +13108,8 @@ mod tests {
                 border_color: [0.80, 0.69, 1.0, 0.55],
                 border_width: 1.5,
                 radius: 8.0,
+                feather_top: 0.0,
+                opacity: 1.0,
             },
             UiDrawCommand::Particles {
                 instances: vec![ParticleInstance {
@@ -13212,6 +13224,8 @@ mod tests {
                 border_color: [0.0; 4],
                 border_width: 0.0,
                 radius: 0.0,
+                feather_top: 0.0,
+                opacity: 1.0,
             },
         ];
         let png_no_scene = renderer
@@ -13250,6 +13264,8 @@ mod tests {
                 border_color: [0.0; 4],
                 border_width: 0.0,
                 radius: 0.0,
+                feather_top: 0.0,
+                opacity: 1.0,
             },
         ];
         let png_with_scene = renderer
@@ -13263,6 +13279,50 @@ mod tests {
             backdrop_px[2] > backdrop_px[1] + 80,
             "有场景 MaskedBackdrop 应一并模糊其下方 UI 图层（亮蓝应压过场景绿），实际像素={:?}",
             backdrop_px.0
+        );
+
+        // 3. 顶部平滑羽化（feather_top > 0）：上缘 y=top+1px 处不应出现暗化/模糊硬切边，而底部应正常应用暗色毛玻璃
+        let feathered_cmds = vec![
+            UiDrawCommand::Quad {
+                rect: [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [0.92, 0.92, 0.92, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            },
+            UiDrawCommand::MaskedBackdrop {
+                rect: [0.0, 360.0, VIRTUAL_WIDTH, 360.0],
+                mask_tex: None,
+                tint: [0.0, 0.0, 0.0, 0.70],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                feather_top: 0.65,
+                opacity: 1.0,
+            },
+        ];
+        let png_feathered = renderer
+            .render_offscreen_png(320, 180, None, None, &feathered_cmds)
+            .expect("render feathered MaskedBackdrop");
+        let img_feathered = image::load_from_memory(&png_feathered)
+            .expect("decode PNG")
+            .to_rgba8();
+        let above_px = img_feathered.get_pixel(160, 88);
+        let top_inside_px = img_feathered.get_pixel(160, 91);
+        let bottom_px = img_feathered.get_pixel(160, 165);
+        assert!(
+            above_px[0].abs_diff(top_inside_px[0]) <= 3,
+            "feather_top 羽化 MaskedBackdrop 顶缘内外不应有硬切跳变：above={:?}, top_inside={:?}",
+            above_px.0,
+            top_inside_px.0
+        );
+        assert!(
+            bottom_px[0] + 100 < above_px[0],
+            "feather_top 羽化 MaskedBackdrop 底部应正常应用满强度暗化毛玻璃：above={:?}, bottom={:?}",
+            above_px.0,
+            bottom_px.0
         );
     }
 

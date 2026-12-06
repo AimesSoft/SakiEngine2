@@ -41,7 +41,11 @@ impl NativeUiRuntime {
             let bottom_y = rect[1] + rect[3] - 2.0;
             let base_h = (rect[3] - 6.0).clamp(12.0, 24.0);
             let major_h = (base_h + 4.0).min(rect[3].max(16.0));
-            let filled_count = ((ratio * CELLS as f32).round() as usize).min(CELLS);
+            let filled_count = if ratio > 0.001 {
+                ((ratio * CELLS as f32).round() as usize).clamp(1, CELLS)
+            } else {
+                0
+            };
             let frontier = filled_count.checked_sub(1);
 
             for i in 0..CELLS {

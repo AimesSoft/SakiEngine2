@@ -146,6 +146,58 @@ pub(crate) fn is_vertical_flow_child(children: &[CompiledNode], idx: usize) -> b
     prev_ok && next_ok
 }
 
+/// 判定节点是否属于单行水平排布的流式兄弟项（严格从左到右不重叠且 Y 轴明显共行，
+/// 用于在条件显隐节点隐藏时实时向左折叠空位，同时安全排除同位叠放的互斥徽章与多行网格）。
+pub(crate) fn is_horizontal_flow_child(children: &[CompiledNode], idx: usize) -> bool {
+    let ch = &children[idx];
+    if is_full_canvas_rect(ch.rect) || ch.rect[2] <= 0.0 || ch.rect[3] <= 0.0 {
+        return false;
+    }
+    let ch_y0 = ch.rect[1];
+    let ch_y1 = ch.rect[1] + ch.rect[3];
+    let mut has_sibling = false;
+    for (i, other) in children.iter().enumerate() {
+        if i == idx
+            || is_full_canvas_rect(other.rect)
+            || other.rect[2] <= 0.0
+            || other.rect[3] <= 0.0
+        {
+            continue;
+        }
+        has_sibling = true;
+        let oy0 = other.rect[1];
+        let oy1 = other.rect[1] + other.rect[3];
+        let overlap_y = ch_y1.min(oy1) - ch_y0.max(oy0);
+        let min_h = ch.rect[3].min(other.rect[3]);
+        if overlap_y < min_h * 0.45 {
+            return false;
+        }
+        if i < idx {
+            if other.rect[0] + other.rect[2] > ch.rect[0] + 1.0 {
+                return false;
+            }
+        } else if other.rect[0] < ch.rect[0] + ch.rect[2] - 1.0 {
+            return false;
+        }
+    }
+    has_sibling
+}
+
+/// 计算单行水平流式兄弟项被隐藏时应折叠的水平步距（含与下一项之间的原始 gap）。
+pub(crate) fn horizontal_flow_stride(children: &[CompiledNode], idx: usize) -> f32 {
+    let ch = &children[idx];
+    if let Some(next) = children[idx + 1..]
+        .iter()
+        .find(|n| !is_full_canvas_rect(n.rect) && n.rect[2] > 0.0 && n.rect[3] > 0.0)
+    {
+        let stride = next.rect[0] - ch.rect[0];
+        if stride > 0.0 {
+            return stride;
+        }
+    }
+    ch.rect[2].max(0.0)
+}
+
 pub(crate) fn compute_cover_uv(tex_w: f32, tex_h: f32, box_w: f32, box_h: f32) -> [f32; 4] {
     if tex_w <= 0.0 || tex_h <= 0.0 || box_w <= 0.0 || box_h <= 0.0 {
         return [0.0, 0.0, 1.0, 1.0];

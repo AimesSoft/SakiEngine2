@@ -1047,6 +1047,8 @@ impl DevToolsPanelUi {
                 border_color: pal.border_strong,
                 border_width: 1.0,
                 radius: 0.0,
+                feather_top: 0.0,
+                opacity: 1.0,
             });
         } else {
             push_quad(&mut cmds, rect, pal.bg_panel, [0.0; 4], 0.0, 0.0);

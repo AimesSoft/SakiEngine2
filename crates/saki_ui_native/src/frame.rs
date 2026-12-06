@@ -116,6 +116,32 @@ impl NativeUiRuntime {
             || self.tw_preview_fade.has_active_fade(self.clock)
     }
 
+    /// 是否仍有需要持续重绘的原生 UI 活跃动效（入场错峰、切屏转场、脚本 Canvas、呼吸方块光标等）。
+    pub fn has_active_animations(&self, state: &UiState) -> bool {
+        self.screen_elapsed < 1.25
+            || self.tab_elapsed < 1.25
+            || self.leaving_screen.is_some()
+            || self.curtain_timer.is_some()
+            || self.matrix_wipe_timer.is_some()
+            || self.leaving_nvl.is_some()
+            || self.leaving_choice.is_some()
+            || self.leaving_confirm.is_some()
+            || self.theme_anim_elapsed < THEME_TRANSITION_SECS
+            || self.theme_icon_elapsed < THEME_ICON_SECS
+            || self.dialogue_shake_elapsed < 0.40
+            || self.nvl_float_elapsed < 0.60
+            || self.speaker_wipe_t < 0.999
+            || self.has_active_typewriter_fade()
+            || self.inline_block_cursor_active
+            || state.script_canvas.is_some()
+            || state.is_splash_blocking()
+            || self.hover_blend.values().any(|&v| v > 0.005 && v < 0.995)
+            || self
+                .toggle_anim
+                .values()
+                .any(|&(cur, _, _)| cur > 0.005 && cur < 0.995)
+    }
+
     /// 每帧更新进/出转场、分页错峰动效、悬停插值、鼠标追随柔光与粒子，生成全部 `UiDrawCommand`。
     pub fn build_frame(
         &mut self,
@@ -181,6 +207,7 @@ impl NativeUiRuntime {
         self.frame_seq = self.frame_seq.wrapping_add(1);
         self.particles_emitted_this_frame = false;
         self.gallery_viewer_rendered_this_frame = false;
+        self.inline_block_cursor_active = false;
         if state.screen != ActiveScreen::Gallery {
             self.gal_char_trans.reset();
             self.gal_stage_bg_trans.reset();
@@ -404,9 +431,10 @@ impl NativeUiRuntime {
                     });
                 }
             }
+            let is_first_screen = self.last_screen.is_empty();
             self.last_screen = active_id.clone();
-            self.screen_elapsed = 0.0;
-            self.tab_elapsed = 0.0;
+            self.screen_elapsed = if is_first_screen { dt.max(0.0) } else { 0.0 };
+            self.tab_elapsed = if is_first_screen { dt.max(0.0) } else { 0.0 };
             if active_id == "history" {
                 self.history_pending_scroll_bottom = true;
             }

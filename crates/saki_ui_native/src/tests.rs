@@ -5463,18 +5463,30 @@ fn slider_matrix_hover_invert_magnetic_bar_dissolve_veil_and_matrix_wipe_work() 
 
     // 首帧建立命中区并验证 V2-C 溶解遮罩输出 MaskedBackdrop + VerticalGradient + 微粒
     let f0 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
-    let backdrop_cnt = f0
+    let feathered_backdrops: Vec<f32> = f0
         .draw_commands
         .iter()
-        .filter(|c| matches!(c, UiDrawCommand::MaskedBackdrop { .. }))
-        .count();
+        .filter_map(|c| match c {
+            UiDrawCommand::MaskedBackdrop { feather_top, .. } => Some(*feather_top),
+            _ => None,
+        })
+        .collect();
     let grad_cnt = f0
         .draw_commands
         .iter()
         .filter(|c| matches!(c, UiDrawCommand::VerticalGradient { .. }))
         .count();
-    assert!(backdrop_cnt >= 3, "dlg-dissolve-veil 应输出多段羽化 MaskedBackdrop，实际={backdrop_cnt}");
-    assert!(grad_cnt >= 4, "dlg-dissolve-veil 应输出多段纯黑 VerticalGradient，实际={grad_cnt}");
+    assert_eq!(
+        feathered_backdrops.len(),
+        1,
+        "dlg-dissolve-veil 应输出单通道顶部羽化 MaskedBackdrop（消除硬切边并省去冗余 blur pass），实际={feathered_backdrops:?}"
+    );
+    assert!(
+        feathered_backdrops[0] >= 0.50,
+        "dlg-dissolve-veil 的 MaskedBackdrop 顶部羽化比例应 >= 0.50，实际={}",
+        feathered_backdrops[0]
+    );
+    assert!(grad_cnt >= 5, "dlg-dissolve-veil 应输出多段纯黑 VerticalGradient，实际={grad_cnt}");
 
     // 悬停到 .hover-invert-sweep 按钮，推进 hover_t > 0.5，验证纯白反相横扫 PushClip + 3×3 微方点 + 磁吸标尺
     let mut cmds = Vec::new();
@@ -5570,4 +5582,545 @@ fn slider_matrix_hover_invert_magnetic_bar_dissolve_veil_and_matrix_wipe_work() 
         })
     );
     ui.on_pointer_up(554.0, 215.0, &state, &mut cmds);
+}
+
+fn make_node(id: &str, rect: [f32; 4]) -> CompiledNode {
+    CompiledNode {
+        id: id.into(),
+        tag: "div".into(),
+        classes: Vec::new(),
+        rect,
+        style: NodeVisualStyle {
+            opacity: 1.0,
+            ..Default::default()
+        },
+        static_text: None,
+        image_src: None,
+        baked_skin: None,
+        binding: NodeBinding::default(),
+        children: Vec::new(),
+    }
+}
+
+fn make_manifest(screens: Vec<CompiledScreen>) -> UiManifest {
+    UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "engine_fixes_test".into(),
+        baked_with_chrome: false,
+        fonts: Vec::new(),
+        screens,
+    }
+}
+
+#[test]
+fn inline_block_cursor_and_no_default_next_arrow_render_cleanly() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let make_dialogue_text = |id: &str, classes: &[&str]| {
+        let mut n = make_node(id, [120.0, 560.0, 960.0, 110.0]);
+        n.classes = classes.iter().map(|s| s.to_string()).collect();
+        n.binding.bind = Some("dialogue.text".into());
+        n.style.font_size = 22.0;
+        n.style.line_height = 34.0;
+        n.style.color = [1.0, 1.0, 1.0, 1.0];
+        n
+    };
+
+    let manifest_block = make_manifest(vec![CompiledScreen {
+        id: "dialogue".into(),
+        source_file: "dialogue.saki.html".into(),
+        nodes: vec![make_dialogue_text("dlg_text", &["inline-block-cursor"])],
+    }]);
+    let mut ui_block = NativeUiRuntime::from_parts(
+        manifest_block,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = true;
+    state.dialogue.typewriter_done = true;
+    state.dialogue.text = "测试纯矢量行尾闪烁方块光标。".into();
+
+    let f1 = ui_block.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let block_quads: Vec<([f32; 4], [f32; 4])> = f1
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::Quad {
+                rect,
+                color,
+                texture: None,
+                border_width,
+                ..
+            } if *border_width == 0.0
+                && rect[0] >= 120.0
+                && rect[1] >= 560.0
+                && rect[2] >= 5.0
+                && rect[2] <= 12.0
+                && rect[3] >= 10.0
+                && rect[3] <= 22.0 =>
+            {
+                Some((*rect, *color))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        block_quads.len(),
+        1,
+        ".inline-block-cursor 在打字完成时应绘制 1 枚纯矢量方块光标，实际={block_quads:?}"
+    );
+    assert!(
+        block_quads[0].1[0] > 0.95 && block_quads[0].1[1] > 0.95 && block_quads[0].1[2] > 0.95,
+        "行尾方块光标应继承白色前景色，实际={:?}",
+        block_quads[0].1
+    );
+    assert!(
+        ui_block.has_active_animations(&state),
+        "显示呼吸方块光标时 has_active_animations 应保持 true 以便持续重绘"
+    );
+    // 确认未绘制默认暖棕橙色箭头字形
+    let has_orange_glyph = f1.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::GlyphRun { glyphs }
+                if glyphs.iter().any(|g| g.color[0] > 0.45 && g.color[0] < 0.65 && g.color[2] < 0.40)
+        )
+    });
+    assert!(!has_orange_glyph, ".inline-block-cursor 不应绘制旧版橙褐色默认箭头");
+
+    // 推进半周期（0.5s），确认呼吸闪烁透明度明显变化
+    let f2 = ui_block.build_frame(0.50, (1280, 720), &state, &custom, &mut renderer);
+    let a2 = f2
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad {
+                rect,
+                color,
+                texture: None,
+                border_width,
+                ..
+            } if *border_width == 0.0
+                && rect[2] >= 5.0
+                && rect[2] <= 12.0
+                && rect[3] >= 10.0
+                && rect[3] <= 22.0 =>
+            {
+                Some(color[3])
+            }
+            _ => None,
+        })
+        .expect("半周期后仍应存在方块光标");
+    assert!(
+        (block_quads[0].1[3] - a2).abs() > 0.4,
+        "方块光标应在 1.0s 周期内平滑明暗呼吸闪烁：a1={}, a2={}",
+        block_quads[0].1[3],
+        a2
+    );
+
+    // .no-default-next-arrow：既不绘橙色箭头也不绘方块光标
+    let manifest_none = make_manifest(vec![CompiledScreen {
+        id: "dialogue".into(),
+        source_file: "dialogue.saki.html".into(),
+        nodes: vec![make_dialogue_text("dlg_text", &["no-default-next-arrow"])],
+    }]);
+    let mut ui_none = NativeUiRuntime::from_parts(
+        manifest_none,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let fn_out = ui_none.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let has_any_cursor_quad = fn_out.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad {
+                rect,
+                texture: None,
+                border_width,
+                ..
+            } if *border_width == 0.0
+                && rect[2] >= 5.0
+                && rect[2] <= 12.0
+                && rect[3] >= 10.0
+                && rect[3] <= 22.0
+        )
+    });
+    assert!(!has_any_cursor_quad, ".no-default-next-arrow 不应绘制方块光标");
+    let has_orange_none = fn_out.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::GlyphRun { glyphs }
+                if glyphs.iter().any(|g| g.color[0] > 0.45 && g.color[0] < 0.65 && g.color[2] < 0.40)
+        )
+    });
+    assert!(!has_orange_none, ".no-default-next-arrow 不应绘制默认橙褐色箭头");
+}
+
+#[test]
+fn clock_shift_phase3_white_inversion_xor_slabs_cover_full_impact_window() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "dialogue".into(),
+        source_file: "dialogue.saki.html".into(),
+        nodes: Vec::new(),
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.custom.insert("clock_header".into(), "demo // clock_shift".into());
+
+    // Phase 3 反相冲击段（0.50 / 0.54 / 0.57）全部输出全屏纯白底 + 深黑粗体数字 + 多条纯黑 XOR 切块（PushClip 内纯白反相重绘）
+    for &p in &[0.50f32, 0.54, 0.57] {
+        state.script_canvas = Some(saki_vm::ScriptCanvasView {
+            id: "builtin.clock_shift".into(),
+            elapsed: p * 3.8,
+            duration: 3.8,
+            progress: p,
+        });
+        let frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+        let has_full_white_bg = frame.draw_commands.iter().any(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { rect, color, texture: None, .. }
+                    if rect[2] >= 1279.0 && rect[3] >= 719.0
+                        && color[0] > 0.94 && color[1] > 0.94 && color[2] > 0.94 && color[3] > 0.99
+            )
+        });
+        assert!(has_full_white_bg, "p={p} 应渲染全屏纯白反相底板");
+
+        let push_clip_cnt = frame
+            .draw_commands
+            .iter()
+            .filter(|c| matches!(c, UiDrawCommand::PushClip(_)))
+            .count();
+        assert!(
+            push_clip_cnt >= 6,
+            "p={p} 应至少包含 6 枚错位反相 XOR 切块 PushClip，实际={push_clip_cnt}"
+        );
+
+        let has_black_glyph = frame.draw_commands.iter().any(|c| {
+            matches!(
+                c,
+                UiDrawCommand::GlyphRun { glyphs }
+                    if glyphs.iter().any(|g| g.color[0] < 0.08 && g.color[1] < 0.08 && g.color[2] < 0.08)
+            )
+        });
+        let has_white_xor_glyph = frame.draw_commands.iter().any(|c| {
+            matches!(
+                c,
+                UiDrawCommand::GlyphRun { glyphs }
+                    if glyphs.iter().any(|g| g.color[0] > 0.95 && g.color[1] > 0.95 && g.color[2] > 0.95)
+            )
+        });
+        assert!(has_black_glyph, "p={p} 应包含纯黑主字形");
+        assert!(has_white_xor_glyph, "p={p} 切块内部应包含纯白反相字形");
+    }
+}
+
+#[test]
+fn slider_matrix_lights_min_one_block_for_small_positive_ratio() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let mut auto_slider = make_node("auto_slider", [200.0, 200.0, 360.0, 26.0]);
+    auto_slider.classes = vec!["slider-matrix".into()];
+    auto_slider.binding.widget = Some("slider".into());
+    auto_slider.binding.model = Some("settings.auto_forward_time".into());
+
+    let mut vol_slider = make_node("vol_slider", [200.0, 260.0, 360.0, 26.0]);
+    vol_slider.classes = vec!["slider-matrix".into()];
+    vol_slider.binding.widget = Some("slider".into());
+    vol_slider.binding.model = Some("settings.master_volume".into());
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "settings".into(),
+        source_file: "settings.saki.html".into(),
+        nodes: vec![auto_slider, vol_slider],
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Settings;
+    state.settings.auto_forward_time = 1.5; // ratio = 0.5 / 29.0 ≈ 0.01724 > 0.001
+    state.settings.master_volume = 0.0; // ratio = 0.0
+
+    let frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let auto_lit = frame
+        .draw_commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { rect, color, border_width, .. }
+                    if (*border_width - 1.0).abs() < 0.1
+                        && rect[1] >= 190.0 && rect[1] <= 230.0
+                        && color[0] > 0.95 && color[1] > 0.95 && color[2] > 0.95
+            )
+        })
+        .count();
+    let vol_lit = frame
+        .draw_commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { rect, color, border_width, .. }
+                    if (*border_width - 1.0).abs() < 0.1
+                        && rect[1] >= 250.0 && rect[1] <= 290.0
+                        && color[0] > 0.95 && color[1] > 0.95 && color[2] > 0.95
+            )
+        })
+        .count();
+    assert_eq!(auto_lit, 1, "auto_forward_time=1.5s 应至少点亮 1 格矩阵方块，实际={auto_lit}");
+    assert_eq!(vol_lit, 0, "master_volume=0.0 时应点亮 0 格，实际={vol_lit}");
+}
+
+#[test]
+fn horizontal_flow_collapses_hidden_sibling_without_affecting_overlapping_badges() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let make_btn = |id: &str, x: f32, vis: Option<&str>, action: &str| {
+        let mut n = make_node(id, [x, 120.0, 80.0, 36.0]);
+        n.tag = "button".into();
+        n.binding.visible = vis.map(str::to_string);
+        n.binding.action = Some(action.into());
+        n.style.background = [0.2, 0.2, 0.2, 1.0];
+        n
+    };
+    let mut row = make_node("backend_row", [100.0, 120.0, 440.0, 36.0]);
+    row.children = vec![
+        make_btn("b_auto", 100.0, None, "set_backend:auto"),
+        make_btn(
+            "b_cond",
+            188.0,
+            Some("settings.fullscreen"),
+            "set_backend:metal",
+        ),
+        make_btn("b_vulkan", 276.0, None, "set_backend:vulkan"),
+        make_btn("b_dx12", 364.0, None, "set_backend:dx12"),
+    ];
+
+    // 同位叠放互斥徽章（相同 X/Y，隐藏首项时绝不可水平位移第二项）
+    let mut badge_a = make_node("badge_a", [100.0, 220.0, 60.0, 24.0]);
+    badge_a.binding.visible = Some("settings.fullscreen".into());
+    badge_a.binding.action = Some("toggle_fullscreen".into());
+    badge_a.style.background = [0.4, 0.4, 0.4, 1.0];
+    let mut badge_b = make_node("badge_b", [100.0, 220.0, 60.0, 24.0]);
+    badge_b.binding.action = Some("toggle_mute".into());
+    badge_b.style.background = [0.6, 0.6, 0.6, 1.0];
+    let mut stacked = make_node("stacked_badges", [100.0, 220.0, 60.0, 24.0]);
+    stacked.children = vec![badge_a, badge_b];
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "settings".into(),
+        source_file: "settings.saki.html".into(),
+        nodes: vec![row, stacked],
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Settings;
+    state.settings.fullscreen = false;
+
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let find_x = |act: &str| {
+        ui.hit_targets
+            .iter()
+            .find(|h| h.action.as_deref() == Some(act))
+            .map(|h| h.rect[0])
+    };
+    assert_eq!(find_x("set_backend:metal"), None, "隐藏条件按钮不应有命中区");
+    assert!(
+        (find_x("set_backend:auto").unwrap() - 100.0).abs() < 0.5,
+        "Auto 按钮应留在 x=100"
+    );
+    assert!(
+        (find_x("set_backend:vulkan").unwrap() - 188.0).abs() < 0.5,
+        "Vulkan 按钮应向左折叠步距 88px 补位到 x=188，实际={:?}",
+        find_x("set_backend:vulkan")
+    );
+    assert!(
+        (find_x("set_backend:dx12").unwrap() - 276.0).abs() < 0.5,
+        "DX12 按钮应向左折叠补位到 x=276，实际={:?}",
+        find_x("set_backend:dx12")
+    );
+    assert!(
+        (find_x("toggle_mute").unwrap() - 100.0).abs() < 0.5,
+        "同位叠放互斥徽章不应被错误水平折叠，实际={:?}",
+        find_x("toggle_mute")
+    );
+}
+
+#[test]
+fn flowchart_locked_node_renders_achromatic_dashed_unclickable_placeholder() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let mut canvas_node = make_node("fc_canvas", [54.0, 148.0, 1172.0, 474.0]);
+    canvas_node.classes = vec!["fc-canvas".into(), "fc-mono".into()];
+    canvas_node.binding.part = Some("flowchart-canvas".into());
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "flowchart".into(),
+        source_file: "test.saki.html".into(),
+        nodes: vec![canvas_node],
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Flowchart;
+    state.flowchart = saki_vm::FlowchartState {
+        chapter: "prologue".into(),
+        reset_counter: 1,
+        unlocked_nodes: vec!["n_open".into()],
+        chapters: vec![saki_vm::FlowchartChapterOption {
+            id: "prologue".into(),
+            label: "第0章".into(),
+        }],
+        current_node_id: Some("n_open".into()),
+        nodes: vec![
+            FlowchartNodeView {
+                id: "n_open".into(),
+                kind: FlowchartNodeKind::Chapter,
+                display_name: "00.00 开场".into(),
+                type_label: "章节".into(),
+                chapter_id: "prologue".into(),
+                target_label: "prologue".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 280.0,
+                h: 76.0,
+                unlocked: true,
+                is_current: true,
+                clickable: true,
+            },
+            FlowchartNodeView {
+                id: "n_locked".into(),
+                kind: FlowchartNodeKind::Branch,
+                display_name: saki_vm::LOCKED_FLOWCHART_PLACEHOLDER.into(),
+                type_label: String::new(),
+                chapter_id: "prologue".into(),
+                target_label: String::new(),
+                x: 340.0,
+                y: 0.0,
+                w: 280.0,
+                h: 76.0,
+                unlocked: false,
+                is_current: false,
+                // 故意设置 true 验证渲染层双保险仍禁止注册命中区
+                clickable: true,
+            },
+        ],
+        edges: vec![saki_vm::FlowchartEdgeView {
+            from_id: "n_open".into(),
+            to_id: "n_locked".into(),
+        }],
+    };
+
+    let frame = ui.build_frame(0.5, (1280, 720), &state, &custom, &mut renderer);
+
+    // 1. 仅已解锁节点注册 HitTarget，未解锁节点严格不可点击
+    assert!(ui
+        .hit_targets
+        .iter()
+        .any(|h| h.action.as_deref() == Some("flowchart_jump:n_open")));
+    assert!(ui
+        .hit_targets
+        .iter()
+        .all(|h| h.action.as_deref() != Some("flowchart_jump:n_locked")));
+
+    // 2. 所有绘制指令在 fc-mono 模式下均保持严格无彩黑白灰 (R == G == B)
+    for cmd in &frame.draw_commands {
+        match cmd {
+            UiDrawCommand::Quad {
+                color,
+                border_color,
+                radius,
+                ..
+            } => {
+                assert!(
+                    (color[0] - color[1]).abs() < 1e-4 && (color[1] - color[2]).abs() < 1e-4,
+                    "fc-mono Quad 填充不应含彩色: {color:?}"
+                );
+                assert!(
+                    (border_color[0] - border_color[1]).abs() < 1e-4
+                        && (border_color[1] - border_color[2]).abs() < 1e-4,
+                    "fc-mono Quad 边框不应含彩色: {border_color:?}"
+                );
+                assert_eq!(*radius, 0.0, "fc-mono 卡片应保持 0px 直角");
+            }
+            UiDrawCommand::RotatedQuad { color, .. } => {
+                assert!(
+                    (color[0] - color[1]).abs() < 1e-4 && (color[1] - color[2]).abs() < 1e-4,
+                    "fc-mono 连线/虚线框不应含彩色: {color:?}"
+                );
+            }
+            _ => {}
+        }
+    }
 }

@@ -329,6 +329,7 @@ impl NativeUiRuntime {
             warmed_glyph_target_size: (0, 0),
             dlg_arrow_default_key,
             dlg_arrow_alt_key,
+            inline_block_cursor_active: false,
             clock: 0.0,
         }
     }

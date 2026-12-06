@@ -91,7 +91,15 @@ const ALLOWED_ANIMS: &[&str] = &[
     "cue-bob",
 ];
 
-const ALLOWED_PARTICLES: &[&str] = &["dust", "stars", "snow", "rain", "embers", "fireflies"];
+const ALLOWED_PARTICLES: &[&str] = &[
+    "dust",
+    "stars",
+    "snow",
+    "rain",
+    "embers",
+    "fireflies",
+    "squares",
+];
 
 const ALLOWED_FOR_SOURCES: &[&str] = &[
     "choices",

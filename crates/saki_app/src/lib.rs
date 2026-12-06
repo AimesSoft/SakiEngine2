@@ -2737,6 +2737,10 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
         self.sync_window_fullscreen_state();
         self.enforce_keep_aspect(init_w, init_h, (init_w, init_h));
         self.sync_win32_window_cutout_region();
+        self.force_redraw_now = true;
+        if let Some(gpu) = self.gpu.as_ref() {
+            gpu.window.request_redraw();
+        }
     }
 
     fn window_event(

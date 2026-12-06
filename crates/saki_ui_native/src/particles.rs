@@ -1,4 +1,4 @@
-//! 原生 GPU 粒子发射器（微尘 dust / 星光 stars / 雪 snow / 雨 rain / 火星 embers / 萤火虫 fireflies）。
+//! 原生 GPU 粒子发射器（微尘 dust / 星光 stars / 雪 snow / 雨 rain / 火星 embers / 萤火虫 fireflies / 纯白微方块 squares）。
 
 use saki_renderer::{ParticleInstance, UiDrawCommand};
 
@@ -35,6 +35,7 @@ impl ParticleSystem {
             "stars" => 44,
             "embers" => 36,
             "fireflies" => FIREFLY_COUNT,
+            "squares" => 44,
             _ => 38, // dust（默认柔和微尘）
         };
         let mut particles = Vec::with_capacity(count);
@@ -91,6 +92,20 @@ impl ParticleSystem {
                 "snow" => (-12.0 + h1 * 24.0, 26.0 + h3 * 28.0, 3.0 + h3 * 3.5, 0.55 + h3 * 0.35),
                 "stars" => (0.0, 0.0, 2.0 + h3 * 3.0, 0.3 + h3 * 0.6),
                 "embers" => (-8.0 + h1 * 16.0, -(22.0 + h3 * 35.0), 2.5 + h3 * 3.0, 0.5 + h3 * 0.4),
+                "squares" => (
+                    0.0,
+                    -(6.0 + h3 * 12.0),
+                    if i % 5 == 0 {
+                        if h3 > 0.5 { 6.0 } else { 5.0 }
+                    } else if h3 > 0.65 {
+                        4.0
+                    } else if h3 > 0.25 {
+                        3.0
+                    } else {
+                        2.0
+                    },
+                    0.30 + h3 * 0.34,
+                ),
                 _ => (-5.0 + h1 * 10.0, -(6.0 + h3 * 14.0), 2.2 + h3 * 2.8, 0.22 + h3 * 0.35),
             };
             particles.push(Particle {
@@ -185,6 +200,7 @@ impl ParticleSystem {
             "snow" => [0.95, 0.97, 1.0],
             "rain" => [0.70, 0.82, 0.95],
             "embers" => [1.0, 0.65, 0.32],
+            "squares" => [1.0, 1.0, 1.0],
             _ => [0.86, 0.78, 0.98], // 默认淡紫微光微尘
         };
         self.particles
@@ -224,6 +240,38 @@ impl ParticleSystem {
             let cores = self.emit();
             if !cores.is_empty() {
                 cmds.push(UiDrawCommand::Particles { instances: cores });
+            }
+        } else if self.preset == "squares" {
+            for (idx, p) in self.particles.iter().enumerate() {
+                let twinkle = 0.66 + 0.34 * (self.time * 1.15 + p.phase).sin();
+                let a = (p.alpha * twinkle).clamp(0.0, 0.85);
+                if a <= 0.02 {
+                    continue;
+                }
+                let rx = p.x.round();
+                let ry = p.y.round();
+                let hollow = idx % 5 == 0;
+                if hollow {
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [rx, ry, p.size, p.size],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [0.0, 0.0, 0.0, 0.0],
+                        border_color: [1.0, 1.0, 1.0, a],
+                        border_width: 1.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                } else {
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [rx, ry, p.size, p.size],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, a],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                }
             }
         } else {
             let instances = self.emit();

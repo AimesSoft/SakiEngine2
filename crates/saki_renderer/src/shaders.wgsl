@@ -344,11 +344,18 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
         let a = col.a * cov;
         out_col = vec4<f32>(col.rgb * a, a);
     } else if (mode == 2) {
-        // MaskedBackdrop：采样 Kawase 模糊背景 RT + 可选遮罩纹理 + 半透明色调叠加
+        // MaskedBackdrop：采样 Kawase 模糊背景 RT + 可选遮罩纹理 + 可选顶部平滑羽化 + 半透明色调叠加
         let bg = textureSampleGrad(t_primary, s_linear, in.screen_uv, suv_dx, suv_dy);
-        var mask_a = 1.0;
+        var mask_a = clamp(u_quad.aux.y, 0.0, 1.0);
         if (u_quad.color_adj.w > 0.5) {
-            mask_a = textureSampleGrad(t_secondary, s_linear, in.uv, uv_dx, uv_dy).a;
+            mask_a = mask_a * textureSampleGrad(t_secondary, s_linear, in.uv, uv_dx, uv_dy).a;
+        }
+        let feather_top = u_quad.aux.x;
+        if (feather_top > 0.001) {
+            let t = clamp(in.uv.y / feather_top, 0.0, 1.0);
+            // C2 五次 S-curve 叠加柔和幂次：顶部 0%–20% 极轻（<4%），平滑过渡到满强度，彻底消除水平硬切边
+            let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+            mask_a = mask_a * pow(s, 1.35);
         }
         let mixed_rgb = mix(bg.rgb, col.rgb, col.a);
         out_col = vec4<f32>(mixed_rgb * mask_a, mask_a);
@@ -961,9 +968,15 @@ fn fs_quad_inst(in: QuadInstOut) -> @location(0) vec4<f32> {
         out_col = vec4<f32>(col.rgb * a, a);
     } else if (mode == 2) {
         let bg = textureSampleGrad(t_inst_primary, s_inst, in.screen_uv, suv_dx, suv_dy);
-        var mask_a = 1.0;
+        var mask_a = clamp(in.aux.y, 0.0, 1.0);
         if (in.color_adj.w > 0.5) {
-            mask_a = textureSampleGrad(t_inst_secondary, s_inst, in.uv, uv_dx, uv_dy).a;
+            mask_a = mask_a * textureSampleGrad(t_inst_secondary, s_inst, in.uv, uv_dx, uv_dy).a;
+        }
+        let feather_top = in.aux.x;
+        if (feather_top > 0.001) {
+            let t = clamp(in.uv.y / feather_top, 0.0, 1.0);
+            let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+            mask_a = mask_a * pow(s, 1.35);
         }
         let mixed_rgb = mix(bg.rgb, col.rgb, col.a);
         out_col = vec4<f32>(mixed_rgb * mask_a, mask_a);

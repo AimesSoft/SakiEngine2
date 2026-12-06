@@ -995,31 +995,15 @@ impl AppController for RuntimeController {
         self.vm.ui.settings.active_backend_name = active_backend_name.to_string();
         if let Some(p) = self.pixel_ui.as_mut() {
             p.configure_renderer(&mut self.vm, renderer);
-            if self.skip_splash
-                || self.auto_start
-                || self
-                    .initial_screen
-                    .is_some_and(|s| s != ActiveScreen::MainMenu)
-            {
+            if self.skip_splash || self.auto_start || self.initial_screen.is_some() {
                 p.ui.dismiss_loading_for_test();
             }
         }
-        if self.skip_splash
-            || self.auto_start
-            || self
-                .initial_screen
-                .is_some_and(|s| s != ActiveScreen::MainMenu)
-        {
+        if self.skip_splash || self.auto_start || self.initial_screen.is_some() {
             self.vm.dismiss_splash();
         } else if let Some(logo_path) = self.vm.ui.splash.as_ref().map(|s| s.logo_path.clone()) {
             // 首帧即同步就绪开场工作室 Logo 纹理，确保 700ms 淡入丝滑无延迟跳变
             renderer.ensure_asset_texture(self.vm.assets.as_ref(), &logo_path);
-        }
-        // 仅按需预热当前活跃界面当前可见分支的皮肤（跳过隐藏主题与未进入页面的 2x 大皮肤）
-        if self.pixel_ui.is_none() {
-            if let Some(ui) = self.ui.as_mut() {
-                ui.warm_screen_textures(self.vm.ui.screen.as_str(), Some(&self.vm.ui), renderer);
-            }
         }
 
         if self.auto_start {
@@ -1038,6 +1022,12 @@ impl AppController for RuntimeController {
         }
         if let Some(scr) = self.initial_screen {
             self.vm.dispatch(UiCommand::OpenScreen(scr), None);
+        }
+        // 在确定最终落点页面后再按需预热当前活跃界面可见分支的皮肤（跳过隐藏主题与未进入页面的 2x 大皮肤）
+        if self.pixel_ui.is_none() {
+            if let Some(ui) = self.ui.as_mut() {
+                ui.warm_screen_textures(self.vm.ui.screen.as_str(), Some(&self.vm.ui), renderer);
+            }
         }
         self.pump_vm_events();
     }
@@ -1816,6 +1806,23 @@ impl AppController for RuntimeController {
             AppKey::F11 => {
                 let next = !self.vm.ui.settings.fullscreen;
                 self.pending_commands.push(UiCommand::SetFullscreen(next));
+            }
+            AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("a") => {
+                if self.vm.ui.screen == ActiveScreen::Dialogue
+                    && self.vm.ui.confirm.is_none()
+                    && !self.vm.ui.video_playing
+                {
+                    self.pending_commands.push(UiCommand::ToggleAuto);
+                }
+            }
+            AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("l") => {
+                if self.vm.ui.screen == ActiveScreen::Dialogue
+                    && self.vm.ui.confirm.is_none()
+                    && !self.vm.ui.video_playing
+                {
+                    self.pending_commands
+                        .push(UiCommand::OpenScreen(ActiveScreen::History));
+                }
             }
             AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("h") => {
                 if self.vm.ui.screen == ActiveScreen::Dialogue {
