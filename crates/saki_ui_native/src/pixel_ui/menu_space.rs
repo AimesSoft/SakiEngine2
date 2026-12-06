@@ -9,7 +9,7 @@
 
 use saki_assets::AboutStaffEntry;
 use saki_renderer::{TextureKey, UiDrawCommand};
-use saki_vm::{SaveSlotInfo, UiCommand, UiState};
+use saki_vm::{GraphicsBackendChoice, SaveSlotInfo, UiCommand, UiState};
 
 use crate::pixel_ui::draw_helpers::{
     HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, cover_uv_for_16x9,
@@ -19,8 +19,9 @@ use crate::pixel_ui::draw_helpers::{
 };
 use crate::pixel_ui::l10n::{
     TooltipKey, UiLang, UiTextKey, format_delete_save_confirm, format_fps_limit,
-    format_transition_speed, format_typewriter_speed, lookup_i18n_str, resolve_staff_alias,
-    tooltip, typewriter_preview_lines, ui_text,
+    format_graphics_backend_auto_label, format_graphics_backend_name,
+    format_switch_backend_confirm, format_transition_speed, format_typewriter_speed,
+    lookup_i18n_str, resolve_staff_alias, tooltip, typewriter_preview_lines, ui_text,
 };
 use crate::pixel_ui::stage_dialogue::probe_texture_aspect;
 use crate::pixel_ui::{
@@ -515,8 +516,24 @@ pub(crate) fn handle_menu_space_action(
             true
         }
         HitAction::SettingsOption { key, value } => {
-            rt.push_sound(sfx::ADJUST);
-            apply_settings_option(rt, key, value);
+            if key == "graphics_backend" {
+                let choice = GraphicsBackendChoice::from_str_loose(value);
+                if choice != state.settings.graphics_backend {
+                    rt.push_sound(sfx::CLICK);
+                    let lang = UiLang::from_script_lang(&state.settings.script_language);
+                    let color = rt.palette.brand_purple_speaker;
+                    rt.open_confirm_dialog(
+                        format_switch_backend_confirm(choice, state.in_game, lang),
+                        ConfirmDialogMode::YesNo,
+                        color,
+                        true,
+                        ConfirmTarget::SwitchGraphicsBackend(choice),
+                    );
+                }
+            } else {
+                rt.push_sound(sfx::ADJUST);
+                apply_settings_option(rt, key, value);
+            }
             true
         }
         HitAction::SettingsSlider {
@@ -1757,6 +1774,41 @@ fn draw_settings_page(
         ],
         cmds,
     );
+
+    // 仅在支持多渲染后端的平台（Windows: DX12/Vulkan/OpenGL, Linux: Vulkan/OpenGL）显示切换项
+    if state.settings.supported_backends.len() > 1 {
+        let auto_label = format_graphics_backend_auto_label(
+            state.settings.graphics_backend == GraphicsBackendChoice::Auto,
+            &state.settings.active_backend_name,
+            lang,
+        );
+        let mut backend_opts: Vec<(&'static str, String)> =
+            Vec::with_capacity(state.settings.supported_backends.len() + 1);
+        backend_opts.push(("auto", auto_label));
+        for &choice in &state.settings.supported_backends {
+            if choice == GraphicsBackendChoice::Auto {
+                continue;
+            }
+            let slug = choice.slug();
+            if !backend_opts.iter().any(|(s, _)| *s == slug) {
+                backend_opts.push((slug, format_graphics_backend_name(choice, lang).to_string()));
+            }
+        }
+        let backend_opt_refs: Vec<(&str, &str)> = backend_opts
+            .iter()
+            .map(|(slug, disp)| (*slug, disp.as_str()))
+            .collect();
+        y = draw_settings_option_row(
+            rt,
+            &ctx,
+            y,
+            ui_text(UiTextKey::GraphicsBackendTitle, lang),
+            "graphics_backend",
+            state.settings.graphics_backend.slug(),
+            &backend_opt_refs,
+            cmds,
+        );
+    }
 
     y += 28.0 * ui_scale;
 
@@ -4338,5 +4390,119 @@ mod tests {
             key: "developer_alias_stage".into(),
             value: "next".into(),
         }));
+    }
+
+    #[test]
+    fn settings_graphics_backend_visibility_and_confirm_flow() {
+        let host = PixelHostInput::default();
+
+        // 1. 单后端平台（如 macOS 仅 Metal）不渲染渲染后端设置行
+        let mut rt = make_runtime();
+        let mut state = UiState::default();
+        state.screen = ActiveScreen::Settings;
+        state.settings.supported_backends = vec![GraphicsBackendChoice::Metal];
+        state.settings.graphics_backend = GraphicsBackendChoice::Auto;
+        state.settings.active_backend_name = "Metal".into();
+        let _ = rt.build_frame(&state, &host);
+        let backend_hits_single: Vec<_> = rt
+            .hit_regions
+            .iter()
+            .filter(|r| matches!(&r.action, HitAction::SettingsOption { key, .. } if key == "graphics_backend"))
+            .collect();
+        assert!(backend_hits_single.is_empty());
+
+        // 2. 多后端平台（如 Windows: DX12 / Vulkan / OpenGL）渲染 auto + 支持的 3 个后端
+        state.settings.supported_backends = vec![
+            GraphicsBackendChoice::Dx12,
+            GraphicsBackendChoice::Vulkan,
+            GraphicsBackendChoice::Opengl,
+        ];
+        state.settings.active_backend_name = "Dx12".into();
+        let _ = rt.build_frame(&state, &host);
+        let backend_values: Vec<String> = rt
+            .hit_regions
+            .iter()
+            .filter_map(|r| match &r.action {
+                HitAction::SettingsOption { key, value } if key == "graphics_backend" => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backend_values, vec!["auto", "dx12", "vulkan", "opengl"]);
+
+        // 3. 格式化标签：Auto 模式下规范化显示当前激活后端
+        assert_eq!(
+            format_graphics_backend_auto_label(true, "Dx12", UiLang::ZhCn),
+            "自动（DirectX 12）"
+        );
+        assert_eq!(
+            format_graphics_backend_auto_label(true, "Gl", UiLang::En),
+            "Auto (OpenGL)"
+        );
+        assert_eq!(
+            format_graphics_backend_auto_label(false, "Dx12", UiLang::ZhCn),
+            "自动"
+        );
+
+        // 4. 点击当前已选中的后端不弹确认框
+        assert!(handle_menu_space_action(
+            &mut rt,
+            &state,
+            &HitAction::SettingsOption {
+                key: "graphics_backend".into(),
+                value: "auto".into(),
+            }
+        ));
+        assert!(rt.overlays.confirm_dialog.is_none());
+
+        // 5. 点击 Vulkan 弹出带重启提示的确认框；取消关闭弹窗且不派发命令
+        state.in_game = true;
+        assert!(handle_menu_space_action(
+            &mut rt,
+            &state,
+            &HitAction::SettingsOption {
+                key: "graphics_backend".into(),
+                value: "vulkan".into(),
+            }
+        ));
+        let dlg = rt
+            .overlays
+            .confirm_dialog
+            .as_ref()
+            .expect("should open graphics backend confirm dialog");
+        assert_eq!(
+            dlg.target,
+            ConfirmTarget::SwitchGraphicsBackend(GraphicsBackendChoice::Vulkan)
+        );
+        assert!(dlg.message.contains("Vulkan"));
+        assert!(dlg.message.contains("未保存"));
+        assert!(crate::pixel_ui::overlays::handle_overlay_action(
+            &mut rt,
+            &state,
+            &HitAction::ConfirmCancel
+        ));
+        assert!(rt.overlays.confirm_dialog.is_none());
+        assert!(rt.pending_vm_commands.is_empty());
+
+        // 6. 再次点击 OpenGL 并确认，派发 UiCommand::SetGraphicsBackend(Opengl)
+        assert!(handle_menu_space_action(
+            &mut rt,
+            &state,
+            &HitAction::SettingsOption {
+                key: "graphics_backend".into(),
+                value: "opengl".into(),
+            }
+        ));
+        assert!(crate::pixel_ui::overlays::handle_overlay_action(
+            &mut rt,
+            &state,
+            &HitAction::ConfirmAccept
+        ));
+        assert!(rt.overlays.confirm_dialog.is_none());
+        assert!(
+            rt.pending_vm_commands
+                .contains(&UiCommand::SetGraphicsBackend(GraphicsBackendChoice::Opengl))
+        );
     }
 }

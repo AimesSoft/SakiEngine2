@@ -3115,6 +3115,9 @@ pub(crate) fn handle_overlay_action(
                     ConfirmTarget::HistoryJump(idx) => {
                         rt.push_vm_cmd(UiCommand::HistoryJump(idx));
                     }
+                    ConfirmTarget::SwitchGraphicsBackend(choice) => {
+                        rt.push_vm_cmd(UiCommand::SetGraphicsBackend(choice));
+                    }
                     ConfirmTarget::VmConfirm => rt.push_vm_cmd(UiCommand::ConfirmAccept),
                 }
             }

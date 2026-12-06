@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use saki_assets::{AssetStore, LoadingPixelConfig, ProjectConfig};
 use saki_renderer::{CrtOverlayParams, TextureKey, UiDrawCommand};
-use saki_vm::{ActiveScreen, SpecialPopupState, UiCommand, UiState};
+use saki_vm::{ActiveScreen, GraphicsBackendChoice, SpecialPopupState, UiCommand, UiState};
 
 pub use crate::pixel_ui::draw_helpers::PixelCursorKind;
 use crate::pixel_ui::draw_helpers::{
@@ -638,6 +638,7 @@ pub enum ConfirmTarget {
     OverwriteSaveSlot(String),
     DeleteSaveSlot(String),
     HistoryJump(usize),
+    SwitchGraphicsBackend(GraphicsBackendChoice),
     VmConfirm,
 }
 

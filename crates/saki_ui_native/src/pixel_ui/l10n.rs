@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use saki_assets::{AboutStaffEntry, DialogueExtConfig, HudConfig, PixelUiConfig};
+use saki_vm::GraphicsBackendChoice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiLang {
@@ -361,6 +362,8 @@ pub enum UiTextKey {
     AspectRatioTitle,
     DialogOpacityTitle,
     MouseParallaxTitle,
+    GraphicsBackendTitle,
+    GraphicsBackendAuto,
     ToggleOn,
     ToggleOff,
     TypewriterSpeedTitle,
@@ -495,6 +498,15 @@ pub fn ui_text(key: UiTextKey, lang: UiLang) -> &'static str {
         (MouseParallaxTitle, ZhTw) => "滑鼠視差效果",
         (MouseParallaxTitle, Ja) => "マウス視差効果",
         (MouseParallaxTitle, En) => "Mouse Parallax Effect",
+
+        (GraphicsBackendTitle, ZhCn) => "渲染后端",
+        (GraphicsBackendTitle, ZhTw) => "渲染後端",
+        (GraphicsBackendTitle, Ja) => "レンダリングバックエンド",
+        (GraphicsBackendTitle, En) => "Render Backend",
+
+        (GraphicsBackendAuto, ZhCn) => "自动",
+        (GraphicsBackendAuto, ZhTw | Ja) => "自動",
+        (GraphicsBackendAuto, En) => "Auto",
 
         (ToggleOn, ZhCn) => "开启",
         (ToggleOn, ZhTw) => "開啟",
@@ -674,5 +686,75 @@ pub fn format_fps_limit(limit: u32, lang: UiLang) -> String {
     match lang {
         UiLang::En => format!("{limit} FPS"),
         _ => format!("{limit}"),
+    }
+}
+
+/// 将底层 `wgpu::Backend` 名称（如 `"Dx12"` / `"Gl"`）规范化为面向玩家的展示名。
+pub fn normalize_active_backend_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "dx12" | "d3d12" | "directx 12" | "directx12" => "DirectX 12",
+        "vulkan" | "vk" => "Vulkan",
+        "metal" => "Metal",
+        "gl" | "opengl" => "OpenGL",
+        "browserwebgpu" | "webgpu" => "WebGPU",
+        _ => trimmed,
+    }
+}
+
+/// 格式化图形渲染后端选项名（`Auto` 走 4 语种本地化，其余为通用图形 API 名称）。
+pub fn format_graphics_backend_name(choice: GraphicsBackendChoice, lang: UiLang) -> &'static str {
+    match choice {
+        GraphicsBackendChoice::Auto => ui_text(UiTextKey::GraphicsBackendAuto, lang),
+        GraphicsBackendChoice::Metal => "Metal",
+        GraphicsBackendChoice::Vulkan => "Vulkan",
+        GraphicsBackendChoice::Dx12 => "DirectX 12",
+        GraphicsBackendChoice::Opengl => "OpenGL",
+    }
+}
+
+/// 格式化“自动”渲染后端选项标签；当前处于自动模式且已知实际激活后端时附带当前后端状态。
+pub fn format_graphics_backend_auto_label(
+    selected_is_auto: bool,
+    active_backend_name: &str,
+    lang: UiLang,
+) -> String {
+    let auto_label = ui_text(UiTextKey::GraphicsBackendAuto, lang);
+    let active = normalize_active_backend_name(active_backend_name);
+    if !selected_is_auto || active.is_empty() {
+        return auto_label.to_string();
+    }
+    match lang {
+        UiLang::En => format!("{auto_label} ({active})"),
+        _ => format!("{auto_label}（{active}）"),
+    }
+}
+
+/// 格式化切换渲染后端的二次确认文案（重启生效，局内额外提示未保存进度将丢失）。
+pub fn format_switch_backend_confirm(
+    choice: GraphicsBackendChoice,
+    in_game: bool,
+    lang: UiLang,
+) -> String {
+    let name = format_graphics_backend_name(choice, lang);
+    match (lang, in_game) {
+        (UiLang::ZhCn, true) => {
+            format!("确定切换为 {name} 吗？\n游戏将立即重启，未保存的进度将会丢失。")
+        }
+        (UiLang::ZhCn, false) => format!("确定切换为 {name} 吗？\n游戏将立即重启以生效。"),
+        (UiLang::ZhTw, true) => {
+            format!("確定切換為 {name} 嗎？\n遊戲將立即重啟，未保存的進度將會遺失。")
+        }
+        (UiLang::ZhTw, false) => format!("確定切換為 {name} 嗎？\n遊戲將立即重啟以生效。"),
+        (UiLang::Ja, true) => {
+            format!("{name} に切り替えますか？\n再起動され、未保存の進行状況は失われます。")
+        }
+        (UiLang::Ja, false) => format!("{name} に切り替えますか？\n反映のためゲームを再起動します。"),
+        (UiLang::En, true) => {
+            format!("Switch render backend to {name}?\nThe game will restart and unsaved progress will be lost.")
+        }
+        (UiLang::En, false) => {
+            format!("Switch render backend to {name}?\nThe game will restart to apply changes.")
+        }
     }
 }
