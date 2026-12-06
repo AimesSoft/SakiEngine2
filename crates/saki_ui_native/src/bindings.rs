@@ -11,6 +11,37 @@ pub(crate) fn build_list_items(
     custom: &CustomUiData,
 ) -> Vec<CustomListItem> {
     match for_src {
+        "custom.gallery_characters" | "gallery_characters" => {
+            if let Some(ext) = custom.lists.get("gallery_characters") {
+                return ext.clone();
+            }
+            let active_id = state.gallery.active_character().map(|c| c.id.as_str());
+            return state
+                .gallery
+                .catalog
+                .characters
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| {
+                    let mut fields = BTreeMap::new();
+                    fields.insert("index".into(), idx.to_string());
+                    fields.insert("id".into(), c.id.clone());
+                    fields.insert("title".into(), c.title.clone());
+                    fields.insert("label".into(), c.title.clone());
+                    let selected = active_id == Some(c.id.as_str());
+                    fields.insert(
+                        "selected".into(),
+                        if selected { "true" } else { "" }.into(),
+                    );
+                    CustomListItem {
+                        id: c.id.clone(),
+                        fields,
+                        selected,
+                        accent_color: None,
+                    }
+                })
+                .collect();
+        }
         "custom.gallery_stickers" | "gallery_stickers" => {
             if let Some(ext) = custom.lists.get("gallery_stickers") {
                 return ext.clone();

@@ -165,12 +165,95 @@ pub(crate) fn detect_chapter_identity(raw: &str) -> Option<(String, String)> {
     None
 }
 
-fn canonical_chapter(num: usize) -> (String, String) {
+pub(crate) fn canonical_chapter(num: usize) -> (String, String) {
     match num {
         0 => ("prologue".into(), "第0章".into()),
-        1 => ("chapter1".into(), "第一章".into()),
-        n => (format!("chapter{n}"), format!("第{n}章")),
+        n => (
+            format!("chapter{n}"),
+            format!("第{}章", crate::save::chinese_chapter_number(n)),
+        ),
     }
+}
+
+/// 从章节 ID、标签或中文章节名中解析章号（支持 `chapter2`、`chapter_2`、`ch2`、`cp2_001`、`第二章`、`第2章`、`2`、`prologue`/`序章`）。
+pub(crate) fn parse_chapter_number(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "prologue" | "start" | "序章" | "第0章" | "第零章") {
+        return Some(0);
+    }
+    if let Ok(n) = lower.parse::<usize>() {
+        return Some(n);
+    }
+    for prefix in ["chapter_", "chapter-", "chapter", "ch_", "ch-", "ch", "cp_", "cp-", "cp"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                let after = &rest[digits.len()..];
+                if after.is_empty()
+                    || after.starts_with('_')
+                    || after.starts_with('-')
+                    || after == "start"
+                {
+                    if let Ok(n) = digits.parse::<usize>() {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(inner) = trimmed.strip_prefix('第').and_then(|s| s.strip_suffix('章')) {
+        if let Ok(n) = inner.parse::<usize>() {
+            return Some(n);
+        }
+        return parse_chinese_chapter_numeral(inner);
+    }
+    None
+}
+
+fn parse_chinese_chapter_numeral(s: &str) -> Option<usize> {
+    let digit = |c: char| -> Option<usize> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' => Some(1),
+            '二' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    };
+    let chars: Vec<char> = s.chars().collect();
+    match chars.as_slice() {
+        [c] if *c == '十' => Some(10),
+        [c] => digit(*c),
+        ['十', u] => digit(*u).map(|v| 10 + v),
+        [t, '十'] => digit(*t).map(|v| v * 10),
+        [t, '十', u] => Some(digit(*t)? * 10 + digit(*u)?),
+        _ => None,
+    }
+}
+
+/// 将规范章节 ID（如 `"prologue"`、`"chapter1"`、`"chapter2"`、`"epilogue"`）格式化为显示标题。
+pub(crate) fn chapter_label_for_id(chapter_id: &str) -> String {
+    let trimmed = chapter_id.trim();
+    if trimmed.eq_ignore_ascii_case("epilogue") {
+        return "终章".to_string();
+    }
+    if let Some(n) = parse_chapter_number(trimmed) {
+        return canonical_chapter(n).1;
+    }
+    if let Some((_, label)) = detect_chapter_identity(trimmed) {
+        return label;
+    }
+    "第0章".to_string()
 }
 
 fn detect_chapter_in_stmt(stmt: &Stmt) -> Option<(String, String)> {
@@ -257,25 +340,65 @@ fn is_rock_paper_scissors_menu(
     script_language: &str,
     default_script_language: &str,
 ) -> bool {
-    if !current_label.starts_with("cp1_002") {
-        return false;
-    }
+    let is_known_rps_label =
+        current_label.starts_with("cp1_002") || current_label.starts_with("cp2_009");
+    let mut has_rock = false;
+    let mut has_scissors = false;
+    let mut has_paper = false;
+    let mut has_self_loop = false;
+
     for item in items {
+        if !current_label.is_empty() {
+            let mut jumps = Vec::new();
+            collect_all_jumps_in_nodes(&item.body, &mut jumps);
+            if jumps.iter().any(|t| t == current_label) {
+                has_self_loop = true;
+            }
+        }
         let localized = resolve_localized_text(
             &item.caption,
             script_language,
             default_script_language,
         );
         for candidate in [item.caption.as_str(), localized.as_str()] {
-            if candidate.contains("剪刀")
-                || candidate.contains("石头")
-                || candidate.contains("布")
-            {
-                return true;
+            let trimmed = candidate.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let rock_hit = trimmed.contains("石头")
+                || trimmed.contains("石頭")
+                || trimmed.contains("グー")
+                || lower == "rock"
+                || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "rock");
+            let scissors_hit = trimmed.contains("剪刀")
+                || trimmed.contains("チョキ")
+                || lower == "scissors"
+                || lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| w == "scissors");
+            let paper_hit = trimmed == "布"
+                || trimmed.contains("出布")
+                || trimmed.contains("パー")
+                || lower == "paper"
+                || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "paper")
+                || (is_known_rps_label && trimmed.contains("布"));
+
+            if rock_hit {
+                has_rock = true;
+            }
+            if scissors_hit {
+                has_scissors = true;
+            }
+            if paper_hit {
+                has_paper = true;
             }
         }
     }
-    false
+
+    let kind_count = usize::from(has_rock) + usize::from(has_scissors) + usize::from(has_paper);
+    if is_known_rps_label && kind_count >= 1 {
+        return true;
+    }
+    // 通用石头/剪刀/布菜单识别（含自环或完整猜拳选项）
+    kind_count >= 2 || (has_self_loop && kind_count >= 1)
 }
 
 struct OrderedOp<'a> {

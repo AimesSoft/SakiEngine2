@@ -30,7 +30,7 @@ usage() {
   --bundle-id <id>        CFBundleIdentifier（环境变量: SAKI_BRAND_BUNDLE_ID，默认: com.aimessoft.sakiengine2）
   --version <ver>         CFBundleShortVersionString（环境变量: SAKI_BRAND_VERSION，默认: 0.1.0）
   --about <text>          关于/版权文本（环境变量: SAKI_BRAND_ABOUT，非空时写入 NSHumanReadableCopyright 与 Credits.html）
-  --icon <path>           品牌图标 .png 或 .icns（环境变量: SAKI_BRAND_ICON；.png 会用 sips + iconutil 自动生成 icon.icns）
+  --icon <path>           品牌图标 .png、.icns 或 Apple .icon 文档包（环境变量: SAKI_BRAND_ICON；默认自动使用 launcher_ui_src/SakiEngine2.icon 通过 actool 编译深浅色自适应图标）
   --icns <path>           直接指定现成 .icns 文件作为 App 包图标
   --steam-dir <dir>       Steamworks 预编译目录（环境变量: SAKI_STEAM_PREBUILT_DIR，默认: $ROOT/native_steam/prebuilt）
   --out-dir <dir>         输出目录（默认: 仓库根目录，输出 $OUT_DIR/${SAKI_BRAND_NAME}.app）
@@ -114,8 +114,9 @@ fi
 [ -n "$STEAM_DIR" ] && STEAM_DIR="$(resolve_path "$STEAM_DIR")"
 OUT_DIR="$(resolve_path "$OUT_DIR")"
 
-# 区分用于 build.rs 的 PNG 图标与用于 .app 的 .icns 来源
+# 区分用于 build.rs 的 PNG 图标、macOS Icon Composer 文档 (.icon) 与传统 .icns 来源
 PNG_ICON_FOR_BUILD=""
+ICON_DOC_SRC=""
 ICNS_SRC=""
 PNG_FOR_ICNS=""
 
@@ -128,8 +129,8 @@ if [ -n "$BRAND_ICNS" ]; then
 fi
 
 if [ -n "$BRAND_ICON" ]; then
-  if [ ! -f "$BRAND_ICON" ]; then
-    echo "[package] 错误: --icon 指向的文件不存在: $BRAND_ICON" >&2
+  if [ ! -e "$BRAND_ICON" ]; then
+    echo "[package] 错误: --icon 指向的路径不存在: $BRAND_ICON" >&2
     exit 1
   fi
   icon_ext_lower="$(printf '%s' "${BRAND_ICON##*.}" | tr '[:upper:]' '[:lower:]')"
@@ -145,14 +146,24 @@ if [ -n "$BRAND_ICON" ]; then
         ICNS_SRC="$BRAND_ICON"
       fi
       ;;
+    icon)
+      if [ ! -d "$BRAND_ICON" ]; then
+        echo "[package] 错误: --icon .icon 必须是 Icon Composer 目录包: $BRAND_ICON" >&2
+        exit 1
+      fi
+      ICON_DOC_SRC="$BRAND_ICON"
+      ;;
     *)
-      echo "[package] 错误: --icon 仅支持 .png 或 .icns 文件: $BRAND_ICON" >&2
+      echo "[package] 错误: --icon 仅支持 .png、.icns 或 .icon: $BRAND_ICON" >&2
       exit 1
       ;;
   esac
 fi
 
-if [ -z "$ICNS_SRC" ] && [ -z "$PNG_FOR_ICNS" ]; then
+if [ -z "$ICON_DOC_SRC" ] && [ -z "$ICNS_SRC" ] && [ -z "$PNG_FOR_ICNS" ]; then
+  if [ -d "$ROOT/launcher_ui_src/SakiEngine2.icon" ]; then
+    ICON_DOC_SRC="$ROOT/launcher_ui_src/SakiEngine2.icon"
+  fi
   if [ -f "$ROOT/launcher_ui_src/icon.icns" ]; then
     ICNS_SRC="$ROOT/launcher_ui_src/icon.icns"
   elif [ -f "$ROOT/launcher_ui_src/icon.png" ]; then
@@ -207,6 +218,30 @@ generate_icns_from_png() {
   done
   iconutil -c icns "$iconset_dir" -o "$icns_dst"
   rm -rf "$tmp_dir"
+}
+
+compile_icon_doc() {
+  local doc_src="$1"
+  local res_dst="$2"
+  local tmp_dir
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/saki_icondoc.XXXXXX")"
+  cp -R "$doc_src" "$tmp_dir/AppIcon.icon"
+  if xcrun actool "$tmp_dir/AppIcon.icon" \
+      --compile "$res_dst" \
+      --platform macosx \
+      --minimum-deployment-target 13.0 \
+      --app-icon AppIcon \
+      --output-partial-info-plist "$tmp_dir/AssetCatalog.plist" \
+      --output-format human-readable-text \
+      --errors --warnings >/dev/null; then
+    if [ -f "$res_dst/AppIcon.icns" ] && [ ! -f "$res_dst/icon.icns" ]; then
+      cp "$res_dst/AppIcon.icns" "$res_dst/icon.icns"
+    fi
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+  rm -rf "$tmp_dir"
+  return 1
 }
 
 if [ "$DO_BUILD" -eq 1 ]; then
@@ -374,30 +409,53 @@ else
   echo "[package] 提示: 未在 $STEAM_DIR 找到 macOS Steam .dylib，已跳过 Steam 库打包。"
 fi
 
-# 图标处理
-if [ -n "$ICNS_SRC" ]; then
-  cp "$ICNS_SRC" "$APP/Contents/Resources/icon.icns"
-  echo "[package] 已复制 App 图标: $ICNS_SRC"
-elif [ -n "$PNG_FOR_ICNS" ]; then
-  echo "[package] 正在通过 sips + iconutil 从 PNG 生成 icon.icns: $PNG_FOR_ICNS"
-  generate_icns_from_png "$PNG_FOR_ICNS" "$APP/Contents/Resources/icon.icns"
+# 图标处理（优先使用 Apple Icon Composer .icon 编译 Assets.car + AppIcon.icns 以原生适配深浅色与 Liquid Glass）
+APP_ICON_FILE="icon.icns"
+APP_ICON_NAME=""
+if [ -n "$ICON_DOC_SRC" ] && xcrun --find actool >/dev/null 2>&1; then
+  echo "[package] 正在通过 actool 编译 Apple 深浅色自适应图标: $ICON_DOC_SRC"
+  if compile_icon_doc "$ICON_DOC_SRC" "$APP/Contents/Resources"; then
+    APP_ICON_NAME="AppIcon"
+    APP_ICON_FILE="AppIcon.icns"
+    echo "[package] 已生成 Assets.car 与 AppIcon.icns（原生支持 macOS 浅色 / 深色 / Liquid Glass）。"
+  else
+    echo "[package] 警告: actool 编译 .icon 失败，回退至静态 icon.icns。" >&2
+  fi
+fi
+
+if [ -z "$APP_ICON_NAME" ]; then
+  if [ -n "$ICNS_SRC" ]; then
+    cp "$ICNS_SRC" "$APP/Contents/Resources/icon.icns"
+    echo "[package] 已复制 App 图标: $ICNS_SRC"
+  elif [ -n "$PNG_FOR_ICNS" ]; then
+    echo "[package] 正在通过 sips + iconutil 从 PNG 生成 icon.icns: $PNG_FOR_ICNS"
+    generate_icns_from_png "$PNG_FOR_ICNS" "$APP/Contents/Resources/icon.icns"
+  fi
 fi
 
 echo "[package] 3/4 写入 Info.plist 与 Credits.html..."
 python3 - "$APP/Contents/Info.plist" "$APP/Contents/Resources/Credits.html" \
-  "$BRAND_NAME" "$BRAND_BUNDLE_ID" "$BRAND_VERSION" "$BRAND_ABOUT" << 'PY'
+  "$BRAND_NAME" "$BRAND_BUNDLE_ID" "$BRAND_VERSION" "$BRAND_ABOUT" \
+  "$APP_ICON_FILE" "$APP_ICON_NAME" << 'PY'
 import html
 import os
 import sys
 from xml.sax.saxutils import escape as xml_escape
 
-plist_path, credits_path, brand_name, bundle_id, version, about = sys.argv[1:7]
+plist_path, credits_path, brand_name, bundle_id, version, about, icon_file, icon_name = sys.argv[1:9]
 
 copyright_entry = ""
 if about.strip():
     copyright_entry = (
         "  <key>NSHumanReadableCopyright</key>\n"
         f"  <string>{xml_escape(about)}</string>\n"
+    )
+
+icon_name_entry = ""
+if icon_name.strip():
+    icon_name_entry = (
+        "  <key>CFBundleIconName</key>\n"
+        f"  <string>{xml_escape(icon_name)}</string>\n"
     )
 
 plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -411,8 +469,8 @@ plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleExecutable</key>
   <string>saki_launcher</string>
   <key>CFBundleIconFile</key>
-  <string>icon.icns</string>
-  <key>CFBundleIdentifier</key>
+  <string>{xml_escape(icon_file)}</string>
+{icon_name_entry}  <key>CFBundleIdentifier</key>
   <string>{xml_escape(bundle_id)}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
@@ -465,5 +523,9 @@ find "$APP" -name '.DS_Store' -delete
 
 echo "[package] 4/4 Ad-hoc 签名 ${BRAND_NAME}.app..."
 codesign --force --deep --sign - "$APP"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$LSREGISTER" ]; then
+  "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+fi
 echo "[package] 完成: $APP"
 ls -lh "$APP/Contents/MacOS/"

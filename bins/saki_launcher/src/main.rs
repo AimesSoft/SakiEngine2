@@ -3594,6 +3594,12 @@ impl AppController for LauncherApp {
     }
 
     fn app_icon_bytes(&self) -> Option<Vec<u8>> {
+        // macOS 下若当前进程运行于包含原生 Assets.car（Apple 浅色/深色/Liquid Glass 自适应图标）
+        // 的 .app 包内，跳过 NSApplication::setApplicationIconImage 覆盖，保留系统原生深浅色自适应 Dock 图标。
+        #[cfg(target_os = "macos")]
+        if running_inside_adaptive_macos_bundle() {
+            return None;
+        }
         Some(brand::LAUNCHER_ICON_PNG.to_vec())
     }
 
@@ -4751,6 +4757,17 @@ fn xml_escape_plist(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg(target_os = "macos")]
+fn running_inside_adaptive_macos_bundle() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(contents_dir) = exe.parent().and_then(|p| p.parent()) else {
+        return false;
+    };
+    contents_dir.join("Resources").join("Assets.car").is_file()
+}
+
 #[cfg(unix)]
 fn prepare_studio_executable(src_exe: &Path, run_root: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -4762,7 +4779,54 @@ fn prepare_studio_executable(src_exe: &Path, run_root: &Path) -> Result<PathBuf>
         let app_dir = run_root.join(format!("{studio_app_name}.app"));
         let contents_dir = app_dir.join("Contents");
         let macos_dir = contents_dir.join("MacOS");
+        let resources_dir = contents_dir.join("Resources");
         fs::create_dir_all(&macos_dir)?;
+        fs::create_dir_all(&resources_dir)?;
+
+        // 从宿主 SakiEngine2.app/Contents/Resources 复制原生图标资源（Assets.car + AppIcon.icns / icon.icns），
+        // 让独立拉起的 Studio 进程同样原生适配 macOS 深浅色与 Liquid Glass 图标。
+        let mut has_assets_car = false;
+        let mut icon_file_entry = "";
+        if let Some(src_resources) = src_exe
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("Resources"))
+        {
+            for fname in ["Assets.car", "AppIcon.icns", "icon.icns"] {
+                let src = src_resources.join(fname);
+                if src.is_file() {
+                    let dst = resources_dir.join(fname);
+                    let need_copy = match (fs::metadata(&src), fs::metadata(&dst)) {
+                        (Ok(sm), Ok(dm)) => {
+                            sm.len() != dm.len()
+                                || sm.modified().ok() != dm.modified().ok()
+                        }
+                        _ => true,
+                    };
+                    if need_copy {
+                        let _ = fs::copy(&src, &dst);
+                    }
+                    if fname == "Assets.car" {
+                        has_assets_car = true;
+                    } else if fname == "AppIcon.icns" {
+                        icon_file_entry = "AppIcon.icns";
+                    } else if icon_file_entry.is_empty() {
+                        icon_file_entry = "icon.icns";
+                    }
+                }
+            }
+        }
+
+        let mut icon_plist_block = String::new();
+        if !icon_file_entry.is_empty() {
+            icon_plist_block.push_str(&format!(
+                "  <key>CFBundleIconFile</key>\n  <string>{}</string>\n",
+                xml_escape_plist(icon_file_entry)
+            ));
+        }
+        if has_assets_car {
+            icon_plist_block.push_str("  <key>CFBundleIconName</key>\n  <string>AppIcon</string>\n");
+        }
 
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -4775,7 +4839,7 @@ fn prepare_studio_executable(src_exe: &Path, run_root: &Path) -> Result<PathBuf>
   <string>{name}</string>
   <key>CFBundleExecutable</key>
   <string>{name}</string>
-  <key>CFBundleIdentifier</key>
+{icon_block}  <key>CFBundleIdentifier</key>
   <string>{bundle_id}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
@@ -4793,6 +4857,7 @@ fn prepare_studio_executable(src_exe: &Path, run_root: &Path) -> Result<PathBuf>
 </plist>
 "#,
             name = xml_escape_plist(studio_app_name),
+            icon_block = icon_plist_block,
             bundle_id = xml_escape_plist(brand::BUNDLE_ID),
             version = xml_escape_plist(brand::BRAND_VERSION),
         );

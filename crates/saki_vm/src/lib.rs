@@ -14,15 +14,16 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use saki_assets::{
-    AssetStore, LocalAssetStore, ProjectConfig, ProjectJson, ProjectMeta, SaveStorage,
-    parse_saki1_default_game, parse_saki1_game_config,
+    AssetStore, ChapterContinuationRule, LocalAssetStore, ProjectConfig, ProjectJson, ProjectMeta,
+    SaveStorage, parse_saki1_default_game, parse_saki1_game_config,
 };
 use saki_audio::{AudioChannel, AudioEngine, AudioVolumes};
 use saki_script::{
-    COMPILED_SCRIPTS_ASSET_PATH, DollarStmt, Expr, MapEvalContext, Node, RecognizedConfigStmt,
-    ScriptFile, ScriptFormatFilter, SksSayStmt, Stmt, Value, WebTextAction, clean_rich_text,
-    decode_script_bundle, discover_script_rel_paths, eval_expr, filter_discoverable_script_paths,
-    normalize_language_tag, parse_rich_text_segments, parse_script_file, resolve_localized_text,
+    COMPILED_SCRIPTS_ASSET_PATH, CharacterExpressionLayers, DollarStmt, Expr, MapEvalContext, Node,
+    RecognizedConfigStmt, ScriptFile, ScriptFormatFilter, SksSayStmt, Stmt, Value, WebTextAction,
+    clean_rich_text, decode_script_bundle, discover_script_rel_paths, eval_expr,
+    filter_discoverable_script_paths, normalize_language_tag, parse_rich_text_segments,
+    parse_script_file, resolve_localized_text,
 };
 use saki_scene::{
     BlendMode, CinematicPresetParams, CinematicVideoState, DisplayableCatalog, ImageEntry,
@@ -211,6 +212,7 @@ pub struct GameVm {
     cinematic_nonce: u64,
     dialogue_shake_armed: bool,
     dev_unlock_gallery: bool,
+    full_gallery_catalog: GalleryCatalog,
     video_skip_arm_timer: f32,
     gallery_film_active: bool,
     saved_menu_bgm: Option<String>,
@@ -587,6 +589,7 @@ impl GameVm {
             cinematic_nonce: 0,
             dialogue_shake_armed: false,
             dev_unlock_gallery: false,
+            full_gallery_catalog: GalleryCatalog::default(),
             video_skip_arm_timer: 0.0,
             gallery_film_active: false,
             saved_menu_bgm: None,
@@ -623,15 +626,19 @@ impl GameVm {
             .filter(|s| !s.is_empty())
             .map(|flag| vm.persistent.data.get(flag).is_some_and(Value::is_truthy))
             .unwrap_or_else(|| vm.project_config.gallery_unlock.unlock_flag.is_none());
-        vm.ui.gallery.catalog = GalleryCatalog::load_from_store_with_config(
+        vm.full_gallery_catalog = GalleryCatalog::load_from_store_with_config(
             vm.assets.as_ref(),
             &vm.project_config,
             hidden_unlocked,
         );
+        vm.rebuild_flowchart_graph();
+        vm.sync_flowchart_unlocks();
+        vm.backfill_seen_gallery_if_needed();
         vm.sync_unlock_and_theme_state();
         if vm.project_config.lock_light_mode {
             vm.ui.main_menu_theme_light = true;
         }
+        vm.refresh_gallery_catalog();
         if vm.ui.is_sks_project {
             vm.ui.gallery.char_expression = vm
                 .ui
@@ -639,10 +646,8 @@ impl GameVm {
                 .active_character()
                 .map(|c| c.default_expression_index())
                 .unwrap_or(0);
+            vm.sync_gallery_custom_fields();
         }
-        vm.sync_gallery_custom_fields();
-        vm.rebuild_flowchart_graph();
-        vm.sync_flowchart_unlocks();
         vm.sync_dev_log_file_path();
         vm.refresh_main_menu_copyright();
         vm.ui.custom.insert(
@@ -664,6 +669,7 @@ impl GameVm {
     pub fn set_dev_unlock_gallery(&mut self, unlocked: bool) {
         self.dev_unlock_gallery = unlocked;
         self.sync_unlock_and_theme_state();
+        self.refresh_gallery_catalog();
     }
 
     pub fn is_waiting_transition(&self) -> bool {
@@ -835,6 +841,7 @@ impl GameVm {
             // 未配置解锁门控时默认全解锁鉴赏档案与主菜单昼/夜主题切换
             self.ui.gallery.unlocked = true;
             self.ui.gallery.hidden_end_unlocked = hidden_end;
+            self.full_gallery_catalog.apply_unlock_state(hidden_end);
             self.ui.gallery.catalog.apply_unlock_state(hidden_end);
             self.ui.main_menu_theme_unlocked = true;
             let default_light = !matches!(default_theme.as_deref(), Some("dark"));
@@ -854,6 +861,7 @@ impl GameVm {
         let true_end = self.dev_unlock_gallery || true_end_real;
         self.ui.gallery.unlocked = true_end;
         self.ui.gallery.hidden_end_unlocked = hidden_end;
+        self.full_gallery_catalog.apply_unlock_state(hidden_end);
         self.ui.gallery.catalog.apply_unlock_state(hidden_end);
 
         let locked_default_light = matches!(default_theme.as_deref(), Some("light"));
@@ -2081,6 +2089,7 @@ impl GameVm {
                 &self.catalog,
                 &mut ctx,
             );
+            self.record_seen_sks_character(&ch, pose.as_deref(), Some(&end_expr));
             self.scene.clear_pending_transition_snapshot();
         }
     }
@@ -2400,11 +2409,20 @@ impl GameVm {
         self.pending_events.push(UiEvent::StopCinematicVideo);
 
         if let Some(lbl) = start_label {
-            if lbl.starts_with("cp1_") {
-                self.ui.chapter_title = "第一章".into();
-            } else if lbl == "start" || lbl.starts_with("cp0_") {
-                self.ui.chapter_title = "序章".into();
+            if let Some(title) = Self::chapter_title_for_label(&lbl) {
+                self.ui.chapter_title = title;
             }
+            let target_file = self
+                .labels
+                .get(&lbl)
+                .and_then(|&pc| match self.ops.get(pc) {
+                    Some(FlatOp::Node { file, .. }) => Some(file.clone()),
+                    _ => None,
+                });
+            self.mark_chapter_continuation_started_for_target(
+                Some(&lbl),
+                target_file.as_deref(),
+            );
             self.unlock_flowchart_for_label(&lbl);
             self.append_file_log("GAME", &format!("start_from_label -> {lbl}"));
             if let Some(&target_pc) = self.labels.get(&lbl) {
@@ -2426,6 +2444,746 @@ impl GameVm {
                 self.step_until_wait();
             }
         }
+    }
+
+    fn sks_character_display_name_for_resource(&self, resource_id: &str) -> Option<String> {
+        let lower = resource_id.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        // 优先匹配 key 与 resource_id 相同的声明
+        if let Some(decl) = self.catalog.sks_characters.get(&lower) {
+            if decl.resource_id.trim().eq_ignore_ascii_case(&lower)
+                && !decl.display_name.trim().is_empty()
+            {
+                return Some(decl.display_name.clone());
+            }
+        }
+        // 否则按 key 字典序稳定选取首个同 resource_id 的声明
+        let mut candidates: Vec<(&String, &saki_script::SksCharacterDecl)> = self
+            .catalog
+            .sks_characters
+            .iter()
+            .filter(|(_, d)| {
+                d.resource_id.trim().eq_ignore_ascii_case(&lower)
+                    && !d.display_name.trim().is_empty()
+            })
+            .collect();
+        candidates.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+        candidates.first().map(|(_, d)| d.display_name.clone())
+    }
+
+    /// 基于 `full_gallery_catalog`、`project_config.gallery` 与 `persistent.seen_*` 重建当前可见鉴赏目录，
+    /// 并收敛所有下标防止空列表/列表缩容越界。
+    pub fn refresh_gallery_catalog(&mut self) {
+        let mut catalog = self.full_gallery_catalog.clone();
+        let lang = self.ui.settings.script_language.clone();
+        let def_lang = self.ui.settings.default_script_language.clone();
+        catalog.apply_character_filters_and_titles(
+            &self.project_config,
+            |raw| resolve_localized_text(raw, &lang, &def_lang),
+            |res_id| self.sks_character_display_name_for_resource(res_id),
+        );
+        if self.project_config.gallery.only_seen && !self.dev_unlock_gallery {
+            catalog = catalog.filter_by_seen(&self.persistent);
+        }
+        self.ui.gallery.catalog = catalog;
+        self.ui.gallery.clamp_indices();
+        self.sync_gallery_custom_fields();
+    }
+
+    fn extract_asset_stem_lower(raw: &str) -> String {
+        let norm = raw.trim().replace('\\', "/");
+        let fname = norm.rsplit('/').next().unwrap_or(&norm);
+        let stem = match fname.rfind('.') {
+            Some(dot) => &fname[..dot],
+            None => fname,
+        };
+        stem.trim().to_ascii_lowercase()
+    }
+
+    fn record_seen_cg_path_into(persistent: &mut PersistentStore, path: &str) -> bool {
+        let stem = Self::extract_asset_stem_lower(path);
+        if stem.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if let Some((prefix, var_tok)) = stem.split_once('-') {
+            if !prefix.is_empty() && !var_tok.is_empty() {
+                changed |= persistent.seen_cg.insert(prefix.to_string());
+                if var_tok != "pose1" && var_tok != "base" {
+                    changed |= persistent
+                        .seen_cg_variants
+                        .entry(prefix.to_string())
+                        .or_default()
+                        .insert(var_tok.to_string());
+                }
+                return changed;
+            }
+        }
+        changed |= persistent.seen_cg.insert(stem);
+        changed
+    }
+
+    fn record_seen_sks_cg_into(
+        persistent: &mut PersistentStore,
+        catalog: &DisplayableCatalog,
+        character: &str,
+        pose: Option<&str>,
+        expression: Option<&str>,
+        resolved_layers: Option<&[ResolvedLayer]>,
+    ) -> bool {
+        let (_, resource_id, _, _, _) =
+            resolve_sks_char_target(character, &catalog.sks_characters);
+        let cg_id = resource_id.trim().to_ascii_lowercase();
+        let mut changed = false;
+
+        if !cg_id.is_empty() && cg_id != "narrator" {
+            if let Some((prefix, var_tok)) = cg_id.split_once('-') {
+                if !prefix.is_empty() && !var_tok.is_empty() {
+                    changed |= persistent.seen_cg.insert(prefix.to_string());
+                    if var_tok != "pose1" && var_tok != "base" {
+                        changed |= persistent
+                            .seen_cg_variants
+                            .entry(prefix.to_string())
+                            .or_default()
+                            .insert(var_tok.to_string());
+                    }
+                } else {
+                    changed |= persistent.seen_cg.insert(cg_id.clone());
+                }
+            } else {
+                changed |= persistent.seen_cg.insert(cg_id.clone());
+            }
+
+            let group_key = cg_id
+                .split_once('-')
+                .filter(|(p, v)| !p.is_empty() && !v.is_empty())
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_else(|| cg_id.clone());
+
+            if let Some(p) = pose.map(str::trim).filter(|s| !s.is_empty()) {
+                let pl = p.to_ascii_lowercase();
+                if pl != "pose1" && pl != "base" {
+                    changed |= persistent
+                        .seen_cg_variants
+                        .entry(group_key.clone())
+                        .or_default()
+                        .insert(pl);
+                }
+            }
+            if let Some(expr_str) = expression.map(str::trim).filter(|s| !s.is_empty()) {
+                let parsed = CharacterExpressionLayers::parse(expr_str);
+                for l in &parsed.layers {
+                    let el = l.name.trim().to_ascii_lowercase();
+                    if !el.is_empty() && el != "pose1" && el != "base" {
+                        changed |= persistent
+                            .seen_cg_variants
+                            .entry(group_key.clone())
+                            .or_default()
+                            .insert(el);
+                    }
+                }
+            }
+        }
+
+        let owned_layers;
+        let layers_slice = match resolved_layers {
+            Some(ls) => ls,
+            None => {
+                owned_layers = catalog.sks_assets.resolve_cg_layers(&resource_id, pose, expression);
+                &owned_layers
+            }
+        };
+        for layer in layers_slice {
+            if let LayerSource::Image(path) = &layer.source {
+                let norm = path.replace('\\', "/").to_ascii_lowercase();
+                let stripped = norm.strip_prefix("assets/").unwrap_or(&norm);
+                if stripped.starts_with("images/cg/") {
+                    changed |= Self::record_seen_cg_path_into(persistent, path);
+                }
+            }
+        }
+        changed
+    }
+
+    fn record_seen_sks_cg(
+        &mut self,
+        character: &str,
+        pose: Option<&str>,
+        expression: Option<&str>,
+    ) {
+        let active_layers: Option<Vec<ResolvedLayer>> = self
+            .scene
+            .layers
+            .get("master")
+            .and_then(|objs| objs.iter().find(|o| o.is_cg && !o.hiding))
+            .map(|o| o.layers.clone());
+        let changed = Self::record_seen_sks_cg_into(
+            &mut self.persistent,
+            &self.catalog,
+            character,
+            pose,
+            expression,
+            active_layers.as_deref(),
+        );
+        if changed {
+            self.mark_persistent_dirty();
+        }
+    }
+
+    fn record_seen_music_spec_into(persistent: &mut PersistentStore, raw_or_resolved: &str) -> bool {
+        let clean = strip_audio_from_prefix(raw_or_resolved).trim();
+        let stem = Self::extract_asset_stem_lower(clean);
+        if stem.is_empty() {
+            return false;
+        }
+        persistent.seen_music.insert(stem)
+    }
+
+    fn record_seen_music_spec(&mut self, raw_or_resolved: &str) {
+        if Self::record_seen_music_spec_into(&mut self.persistent, raw_or_resolved) {
+            self.mark_persistent_dirty();
+        }
+    }
+
+    fn record_seen_sks_scene_into(
+        persistent: &mut PersistentStore,
+        catalog: &DisplayableCatalog,
+        background: &str,
+        layers: &[String],
+    ) -> bool {
+        let specs: Vec<&str> = if layers.is_empty() {
+            vec![background]
+        } else {
+            layers.iter().map(String::as_str).collect()
+        };
+        let mut changed = false;
+        for raw_spec in specs {
+            let name_only = raw_spec
+                .split_once(':')
+                .map_or(raw_spec, |(n, _)| n)
+                .trim();
+            if name_only.is_empty() || parse_hex_color(name_only).is_some() {
+                continue;
+            }
+            if let Some(path) = catalog.sks_assets.find_background(name_only) {
+                let norm = path.replace('\\', "/").to_ascii_lowercase();
+                let stripped = norm.strip_prefix("assets/").unwrap_or(&norm);
+                if stripped.starts_with("images/cg/") {
+                    changed |= Self::record_seen_cg_path_into(persistent, path);
+                } else {
+                    let stem = Self::extract_asset_stem_lower(path);
+                    if !stem.is_empty() {
+                        changed |= persistent.seen_backgrounds.insert(stem);
+                    }
+                }
+            } else {
+                let fallback = Self::extract_asset_stem_lower(name_only);
+                if !fallback.is_empty() {
+                    changed |= persistent.seen_backgrounds.insert(fallback);
+                }
+            }
+        }
+        changed
+    }
+
+    fn record_seen_sks_scene(&mut self, background: &str, layers: &[String]) {
+        if Self::record_seen_sks_scene_into(
+            &mut self.persistent,
+            &self.catalog,
+            background,
+            layers,
+        ) {
+            self.mark_persistent_dirty();
+        }
+    }
+
+    fn record_seen_sks_character_into(
+        persistent: &mut PersistentStore,
+        catalog: &DisplayableCatalog,
+        character: &str,
+        pose: Option<&str>,
+        expression: Option<&str>,
+        resolved_layers: Option<&[ResolvedLayer]>,
+    ) -> bool {
+        let (_, resource_id, _, _, _) =
+            resolve_sks_char_target(character, &catalog.sks_characters);
+        let res_lower = resource_id.trim().to_ascii_lowercase();
+        if res_lower.is_empty()
+            || res_lower == "narrator"
+            || catalog.sks_assets.is_item(&res_lower)
+        {
+            return false;
+        }
+        let mut changed = false;
+        let owned_layers;
+        let layers_slice = match resolved_layers {
+            Some(ls) => ls,
+            None => {
+                owned_layers =
+                    catalog
+                        .sks_assets
+                        .resolve_character_layers(&res_lower, pose, expression);
+                &owned_layers
+            }
+        };
+
+        let prefix = format!("{res_lower}-");
+        let mut saw_pose_from_layer = false;
+        let mut saw_expr_from_layer = false;
+        for layer in layers_slice {
+            if let LayerSource::Image(path) = &layer.source {
+                let norm = path.replace('\\', "/").to_ascii_lowercase();
+                let stripped = norm.strip_prefix("assets/").unwrap_or(&norm);
+                if !stripped.starts_with("images/characters/") {
+                    continue;
+                }
+                let stem = Self::extract_asset_stem_lower(path);
+                if let Some(tok) = stem.strip_prefix(&prefix) {
+                    if tok.is_empty()
+                        || tok.starts_with('-')
+                        || tok == "hat"
+                        || tok.ends_with("-foreground")
+                    {
+                        continue;
+                    }
+                    if tok.starts_with("pose") {
+                        changed |= persistent
+                            .seen_char_poses
+                            .entry(res_lower.clone())
+                            .or_default()
+                            .insert(tok.to_string());
+                        saw_pose_from_layer = true;
+                    } else {
+                        changed |= persistent
+                            .seen_char_expressions
+                            .entry(res_lower.clone())
+                            .or_default()
+                            .insert(tok.to_string());
+                        saw_expr_from_layer = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(p) = pose.map(str::trim).filter(|s| !s.is_empty()) {
+            let pl = p.to_ascii_lowercase();
+            if pl.starts_with("pose") && !pl.ends_with("-foreground") {
+                changed |= persistent
+                    .seen_char_poses
+                    .entry(res_lower.clone())
+                    .or_default()
+                    .insert(pl);
+            }
+        } else if !saw_pose_from_layer {
+            changed |= persistent
+                .seen_char_poses
+                .entry(res_lower.clone())
+                .or_default()
+                .insert("pose1".into());
+        }
+
+        if let Some(expr_str) = expression.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = CharacterExpressionLayers::parse(expr_str);
+            for l in &parsed.layers {
+                let el = l.name.trim().to_ascii_lowercase();
+                if !el.is_empty() && l.level <= 1 && !el.starts_with("pose") && el != "hat" {
+                    changed |= persistent
+                        .seen_char_expressions
+                        .entry(res_lower.clone())
+                        .or_default()
+                        .insert(el);
+                }
+            }
+        }
+        let _ = saw_expr_from_layer;
+        changed
+    }
+
+    fn record_seen_sks_character(
+        &mut self,
+        character: &str,
+        pose: Option<&str>,
+        expression: Option<&str>,
+    ) {
+        let (slot_tag, resource_id, _, _, _) =
+            resolve_sks_char_target(character, &self.catalog.sks_characters);
+        let obj_state: Option<(Option<String>, Option<String>, Vec<ResolvedLayer>)> = self
+            .scene
+            .layers
+            .get("master")
+            .and_then(|objs| {
+                objs.iter()
+                    .find(|o| {
+                        !o.is_scene_bg
+                            && !o.is_cg
+                            && (o.alias.as_deref().unwrap_or(o.tag.as_str()) == slot_tag.as_str()
+                                || o.sks_resource_id.as_deref() == Some(resource_id.as_str()))
+                    })
+                    .map(|o| (o.sks_pose.clone(), o.sks_expression.clone(), o.layers.clone()))
+            });
+        let (eff_pose, eff_expr, layers) = match obj_state {
+            Some((p, e, ls)) => (
+                pose.map(str::to_string).or(p),
+                expression.map(str::to_string).or(e),
+                Some(ls),
+            ),
+            None => (
+                pose.map(str::to_string),
+                expression.map(str::to_string),
+                None,
+            ),
+        };
+        if Self::record_seen_sks_character_into(
+            &mut self.persistent,
+            &self.catalog,
+            character,
+            eff_pose.as_deref(),
+            eff_expr.as_deref(),
+            layers.as_deref(),
+        ) {
+            self.mark_persistent_dirty();
+        }
+    }
+
+    fn record_seen_film_into(
+        persistent: &mut PersistentStore,
+        file: &str,
+        resolved_rel: &str,
+    ) -> bool {
+        let mut changed = false;
+        let stem_res = Self::extract_asset_stem_lower(resolved_rel);
+        if !stem_res.is_empty() {
+            changed |= persistent.seen_films.insert(stem_res);
+        }
+        let stem_raw = Self::extract_asset_stem_lower(file);
+        if !stem_raw.is_empty() {
+            changed |= persistent.seen_films.insert(stem_raw);
+        }
+        changed
+    }
+
+    fn record_seen_film(&mut self, file: &str, resolved_rel: &str) {
+        if Self::record_seen_film_into(&mut self.persistent, file, resolved_rel) {
+            self.mark_persistent_dirty();
+        }
+    }
+
+    fn is_chapter1_or_earlier_script(file: &str, label: Option<&str>) -> bool {
+        let file_stem = Self::extract_asset_stem_lower(file);
+        let check = |s: &str| -> bool {
+            let l = s.trim().to_ascii_lowercase();
+            l == "start"
+                || l == "prologue"
+                || l == "chapter0"
+                || l == "chapter_0"
+                || l == "chapter1"
+                || l == "chapter_1"
+                || l.starts_with("cp0_")
+                || l.starts_with("cp1_")
+        };
+        if check(&file_stem) {
+            return true;
+        }
+        if let Some(lbl) = label {
+            if check(lbl) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 首次升级时为存量老玩家一次性回填鉴赏已见记录（精准覆盖已读区间或已通关的第 1 章脚本，绝不扫描未读的第二章及以后脚本）。
+    pub fn backfill_seen_gallery_if_needed(&mut self) {
+        if self.persistent.seen_gallery_backfill_v1 {
+            return;
+        }
+        let persisted_fc_nodes: Vec<String> = match self.persistent.data.get("flowchart_unlocked_nodes")
+        {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let ch1_completed = self
+            .persistent
+            .data
+            .get("chapter1_completed")
+            .is_some_and(Value::is_truthy)
+            || self
+                .persistent
+                .data
+                .get("soranouta.chapter1_completed")
+                .is_some_and(Value::is_truthy)
+            || self
+                .persistent
+                .data
+                .get("achievement.achievement4_cp1end")
+                .is_some_and(Value::is_truthy)
+            || persisted_fc_nodes
+                .iter()
+                .any(|n| n == "chapter_end_chapter1");
+
+        let has_evidence =
+            !self.persistent.read_nodes.is_empty() || ch1_completed || !persisted_fc_nodes.is_empty();
+        if !has_evidence {
+            return;
+        }
+
+        // 1. 按文件统计 read_nodes 到达的最大 PC
+        let mut max_read_pc_by_file: HashMap<String, usize> = HashMap::new();
+        for node_id in &self.persistent.read_nodes {
+            if let Some(&pc) = self.node_id_to_pc.get(node_id) {
+                if let Some(FlatOp::Node { file, .. }) = self.ops.get(pc) {
+                    let entry = max_read_pc_by_file.entry(file.clone()).or_insert(0);
+                    if pc > *entry {
+                        *entry = pc;
+                    }
+                }
+            }
+        }
+
+        // 2. 若仅存在 flowchart_unlocked_nodes（无 read_nodes），纳入对应已解锁节点所在 label 起始前/当前 PC
+        for nid in &persisted_fc_nodes {
+            if let Some(node) = self.flowchart_graph.find_node(nid) {
+                if let Some(&lbl_pc) = self.labels.get(&node.target_label) {
+                    if let Some(FlatOp::Node { file, .. }) = self.ops.get(lbl_pc) {
+                        let entry = max_read_pc_by_file.entry(file.clone()).or_insert(0);
+                        if lbl_pc > *entry {
+                            *entry = lbl_pc;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 逐条扫描允许范围内的脚本语句
+        let mut tracked_pose: HashMap<String, String> = HashMap::new();
+        let mut tracked_expr: HashMap<String, String> = HashMap::new();
+        let mut last_file: Option<String> = None;
+
+        fn scan_stmt_for_backfill(
+            stmt: &Stmt,
+            persistent: &mut PersistentStore,
+            catalog: &DisplayableCatalog,
+            assets: &dyn AssetStore,
+            tracked_pose: &mut HashMap<String, String>,
+            tracked_expr: &mut HashMap<String, String>,
+        ) {
+            match stmt {
+                Stmt::SksScene {
+                    background, layers, ..
+                } => {
+                    GameVm::record_seen_sks_scene_into(persistent, catalog, background, layers);
+                    tracked_pose.clear();
+                    tracked_expr.clear();
+                }
+                Stmt::SksCg {
+                    character,
+                    pose,
+                    expression,
+                    ..
+                } => {
+                    GameVm::record_seen_sks_cg_into(
+                        persistent,
+                        catalog,
+                        character,
+                        pose.as_deref(),
+                        expression.as_deref(),
+                        None,
+                    );
+                }
+                Stmt::SksShow {
+                    character,
+                    pose,
+                    expression,
+                    ..
+                } => {
+                    let (_, res_id, _, _, _) =
+                        resolve_sks_char_target(character, &catalog.sks_characters);
+                    let res_lower = res_id.trim().to_ascii_lowercase();
+                    let merged_pose = pose
+                        .as_deref()
+                        .map(str::to_string)
+                        .or_else(|| tracked_pose.get(&res_lower).cloned());
+                    let merged_expr = expression
+                        .as_deref()
+                        .map(str::to_string)
+                        .or_else(|| tracked_expr.get(&res_lower).cloned());
+                    GameVm::record_seen_sks_character_into(
+                        persistent,
+                        catalog,
+                        character,
+                        merged_pose.as_deref(),
+                        merged_expr.as_deref(),
+                        None,
+                    );
+                    if let Some(p) = merged_pose {
+                        tracked_pose.insert(res_lower.clone(), p);
+                    }
+                    if let Some(e) = merged_expr {
+                        tracked_expr.insert(res_lower, e);
+                    }
+                }
+                Stmt::SksSay(s) => {
+                    if let Some(ref ch) = s.character {
+                        let has_stage_update = s.pose.is_some()
+                            || s.expression.is_some()
+                            || s.position.is_some()
+                            || s.animation.is_some()
+                            || s.timed_expression.is_some();
+                        if has_stage_update {
+                            let (_, res_id, _, _, _) =
+                                resolve_sks_char_target(ch, &catalog.sks_characters);
+                            let res_lower = res_id.trim().to_ascii_lowercase();
+                            let merged_pose = s
+                                .pose
+                                .as_deref()
+                                .map(str::to_string)
+                                .or_else(|| tracked_pose.get(&res_lower).cloned());
+                            let initial_expr = s
+                                .timed_expression
+                                .as_ref()
+                                .map(|(start, _, _)| start.as_str())
+                                .or(s.expression.as_deref())
+                                .map(str::to_string)
+                                .or_else(|| tracked_expr.get(&res_lower).cloned());
+                            GameVm::record_seen_sks_character_into(
+                                persistent,
+                                catalog,
+                                ch,
+                                merged_pose.as_deref(),
+                                initial_expr.as_deref(),
+                                None,
+                            );
+                            if let Some((_, _, ref end_expr)) = s.timed_expression {
+                                GameVm::record_seen_sks_character_into(
+                                    persistent,
+                                    catalog,
+                                    ch,
+                                    merged_pose.as_deref(),
+                                    Some(end_expr.as_str()),
+                                    None,
+                                );
+                                tracked_expr.insert(res_lower.clone(), end_expr.clone());
+                            } else if let Some(e) = initial_expr {
+                                tracked_expr.insert(res_lower.clone(), e);
+                            }
+                            if let Some(p) = merged_pose {
+                                tracked_pose.insert(res_lower, p);
+                            }
+                        }
+                    }
+                    if let Some(ref tc) = s.tail_character {
+                        let (_, res_id, _, _, _) =
+                            resolve_sks_char_target(tc, &catalog.sks_characters);
+                        let res_lower = res_id.trim().to_ascii_lowercase();
+                        let merged_pose = s
+                            .tail_pose
+                            .as_deref()
+                            .map(str::to_string)
+                            .or_else(|| tracked_pose.get(&res_lower).cloned());
+                        let merged_expr = s
+                            .tail_expression
+                            .as_deref()
+                            .map(str::to_string)
+                            .or_else(|| tracked_expr.get(&res_lower).cloned());
+                        GameVm::record_seen_sks_character_into(
+                            persistent,
+                            catalog,
+                            tc,
+                            merged_pose.as_deref(),
+                            merged_expr.as_deref(),
+                            None,
+                        );
+                        if let Some(p) = merged_pose {
+                            tracked_pose.insert(res_lower.clone(), p);
+                        }
+                        if let Some(e) = merged_expr {
+                            tracked_expr.insert(res_lower, e);
+                        }
+                    }
+                }
+                Stmt::Play { channel, file, .. } | Stmt::Queue { channel, file, .. }
+                    if channel == "music" =>
+                {
+                    if let Expr::Str(raw) = file {
+                        let trimmed = raw.trim();
+                        let resolved = if trimmed.is_empty()
+                            || trimmed.starts_with('<')
+                            || assets.exists(trimmed)
+                            || assets.exists(&format!("assets/{trimmed}"))
+                        {
+                            trimmed.to_string()
+                        } else {
+                            catalog
+                                .sks_assets
+                                .find_audio("music", trimmed)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| trimmed.to_string())
+                        };
+                        GameVm::record_seen_music_spec_into(persistent, &resolved);
+                    }
+                }
+                Stmt::SksMovie { file, .. } => {
+                    let resolved = catalog
+                        .sks_assets
+                        .find_movie(file)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| file.clone());
+                    GameVm::record_seen_film_into(persistent, file, &resolved);
+                }
+                Stmt::Menu { items, .. } => {
+                    for it in items {
+                        for n in &it.body {
+                            scan_stmt_for_backfill(
+                                &n.stmt,
+                                persistent,
+                                catalog,
+                                assets,
+                                tracked_pose,
+                                tracked_expr,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for pc in 0..self.ops.len() {
+            let FlatOp::Node { file, stmt, .. } = &self.ops[pc] else {
+                continue;
+            };
+            let lbl = self.label_for_pc(pc);
+            let include_by_ch1 =
+                ch1_completed && Self::is_chapter1_or_earlier_script(file, lbl.as_deref());
+            let include_by_read = max_read_pc_by_file.get(file).is_some_and(|&max_pc| pc <= max_pc);
+            if !include_by_ch1 && !include_by_read {
+                continue;
+            }
+            if last_file.as_deref() != Some(file.as_str()) {
+                tracked_pose.clear();
+                tracked_expr.clear();
+                last_file = Some(file.clone());
+            }
+            scan_stmt_for_backfill(
+                stmt,
+                &mut self.persistent,
+                &self.catalog,
+                self.assets.as_ref(),
+                &mut tracked_pose,
+                &mut tracked_expr,
+            );
+        }
+
+        self.persistent.seen_gallery_backfill_v1 = true;
+        self.flush_persistent();
     }
 
     fn sync_gallery_custom_fields(&mut self) {
@@ -2457,6 +3215,11 @@ impl GameVm {
                     self.ui.custom.remove("gallery_char_hat_path");
                     self.ui.custom.insert("gallery_char_hat_y_offset".into(), "0".into());
                 }
+            } else {
+                self.ui.custom.remove("gallery_pose_id");
+                self.ui.custom.remove("gallery_char_pose_path");
+                self.ui.custom.remove("gallery_char_hat_path");
+                self.ui.custom.insert("gallery_char_hat_y_offset".into(), "0".into());
             }
             if let Some(expr) = ch
                 .expressions
@@ -2469,7 +3232,21 @@ impl GameVm {
                 self.ui
                     .custom
                     .insert("gallery_char_expr_path".into(), expr.path.clone());
+            } else {
+                self.ui.custom.remove("gallery_expr_id");
+                self.ui.custom.remove("gallery_char_expr_path");
             }
+        } else {
+            self.ui.custom.remove("gallery_char_id");
+            self.ui
+                .custom
+                .insert("gallery_char_expr_count".into(), "0 个差分".into());
+            self.ui.custom.remove("gallery_pose_id");
+            self.ui.custom.remove("gallery_char_pose_path");
+            self.ui.custom.remove("gallery_char_hat_path");
+            self.ui.custom.insert("gallery_char_hat_y_offset".into(), "0".into());
+            self.ui.custom.remove("gallery_expr_id");
+            self.ui.custom.remove("gallery_char_expr_path");
         }
         let music_cover = g
             .active_music_entry()
@@ -2496,7 +3273,7 @@ impl GameVm {
             "gallery_backgrounds_count".into(),
             g.catalog.backgrounds.len().to_string(),
         );
-        if !self.ui.custom.contains_key("gallery_stickers") && !g.catalog.stickers.is_empty() {
+        {
             let items: Vec<serde_json::Value> = g
                 .catalog
                 .stickers
@@ -2515,7 +3292,6 @@ impl GameVm {
                 self.ui.custom.insert("gallery_stickers".into(), json);
             }
         }
-        if !self.ui.custom.contains_key("gallery_backgrounds") && !g.catalog.backgrounds.is_empty()
         {
             let items: Vec<serde_json::Value> = g
                 .catalog
@@ -2720,37 +3496,86 @@ impl GameVm {
         ));
     }
 
-    fn flowchart_node_ids_for_label(label: &str) -> &'static [&'static str] {
-        match label.trim() {
-            "start" | "prologue" | "chapter_0" => &["prologue"],
-            "chapter_1" | "chapter1" | "ch1_start" => &["chapter1"],
-            _ => &[],
+    fn chapter_title_for_label(label: &str) -> Option<String> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return None;
         }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "epilogue" || lower.starts_with("epilogue_") {
+            return Some("终章".into());
+        }
+        if lower == "start" || lower == "prologue" || lower.starts_with("cp0_") {
+            return Some("序章".into());
+        }
+        if let Some(n) = flowchart::parse_chapter_number(trimmed) {
+            if n == 0 {
+                return Some("序章".into());
+            }
+            return Some(format!("第{}章", save::chinese_chapter_number(n)));
+        }
+        None
+    }
+
+    fn canonical_flowchart_graph_key(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "chapter_0" | "chapter0") {
+            return "prologue".into();
+        }
+        if let Some(rest) = lower.strip_prefix("chapter_") {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return format!("chapter{rest}");
+            }
+        }
+        trimmed.to_string()
+    }
+
+    fn flowchart_node_ids_for_label(label: &str) -> Vec<String> {
+        let trimmed = label.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "start" | "prologue" | "chapter_0" | "chapter0") {
+            return vec!["prologue".into()];
+        }
+        if let Some(n) = flowchart::parse_chapter_number(trimmed) {
+            if n == 0 {
+                if lower.starts_with("cp0_") {
+                    return vec!["prologue".into(), trimmed.to_string()];
+                }
+                return vec!["prologue".into()];
+            }
+            let ch_id = format!("chapter{n}");
+            if lower.starts_with(&format!("cp{n}_")) {
+                return vec![ch_id, trimmed.to_string()];
+            }
+            return vec![ch_id];
+        }
+        Vec::new()
     }
 
     fn normalize_flowchart_chapter(&self, ch: &str) -> String {
         let trimmed = ch.trim();
-        match trimmed {
-            "prologue" | "chapter0" | "0" | "第0章" => "prologue".into(),
-            "chapter1" | "ch1" | "1" | "第一章" | "第1章" => "chapter1".into(),
-            other => {
-                if let Some((id, _)) = self
-                    .flowchart_graph
-                    .chapter_order
-                    .iter()
-                    .find(|(id, label)| id == other || label == other)
-                {
-                    return id.clone();
-                }
-                if let Some((id, _)) = flowchart::detect_chapter_identity(other) {
-                    return id;
-                }
-                if other.is_empty() {
-                    "prologue".into()
-                } else {
-                    other.to_string()
-                }
-            }
+        if trimmed.eq_ignore_ascii_case("epilogue") || trimmed == "终章" {
+            return "epilogue".into();
+        }
+        if let Some(n) = flowchart::parse_chapter_number(trimmed) {
+            return flowchart::canonical_chapter(n).0;
+        }
+        if let Some((id, _)) = self
+            .flowchart_graph
+            .chapter_order
+            .iter()
+            .find(|(id, label)| id == trimmed || label == trimmed)
+        {
+            return id.clone();
+        }
+        if let Some((id, _)) = flowchart::detect_chapter_identity(trimmed) {
+            return id;
+        }
+        if trimmed.is_empty() {
+            "prologue".into()
+        } else {
+            trimmed.to_string()
         }
     }
 
@@ -2817,6 +3642,20 @@ impl GameVm {
             ] {
                 if !unlocked.iter().any(|x| x == id) {
                     unlocked.push(id.to_string());
+                }
+            }
+        }
+        for (k, v) in &self.persistent.data {
+            if !v.is_truthy() {
+                continue;
+            }
+            if let Some(rest) = k.strip_prefix("chapter").and_then(|s| s.strip_suffix("_completed"))
+            {
+                if let Ok(num) = rest.parse::<usize>() {
+                    let ch_id = flowchart::canonical_chapter(num).0;
+                    if !unlocked.iter().any(|x| x == &ch_id) {
+                        unlocked.push(ch_id);
+                    }
                 }
             }
         }
@@ -2890,9 +3729,9 @@ impl GameVm {
     fn unlock_flowchart_for_label(&mut self, label: &str) {
         let mapped = Self::flowchart_node_ids_for_label(label);
         let mut changed = false;
-        for &id in mapped {
+        for id in &mapped {
             if !self.ui.flowchart.unlocked_nodes.iter().any(|x| x == id) {
-                self.ui.flowchart.unlocked_nodes.push(id.to_string());
+                self.ui.flowchart.unlocked_nodes.push(id.clone());
                 changed = true;
             }
         }
@@ -2909,12 +3748,29 @@ impl GameVm {
         }
     }
 
-    fn flowchart_node_mapping(&self, node_id: &str) -> Option<(&'static str, &'static str)> {
-        match node_id.trim() {
-            "prologue" | "start" | "chapter_0" => Some(("start", "序章")),
-            "chapter_1" | "chapter1" | "ch1_start" => Some(("chapter1", "第一章")),
-            _ => None,
+    fn flowchart_node_mapping(&self, node_id: &str) -> Option<(String, String)> {
+        let trimmed = node_id.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "prologue" | "start" | "chapter_0" | "chapter0") {
+            return Some(("start".into(), "序章".into()));
         }
+        if let Some(n) = flowchart::parse_chapter_number(trimmed) {
+            if n == 0 {
+                return Some(("start".into(), "序章".into()));
+            }
+            let ch_lbl = format!("chapter{n}");
+            let cp_lbl = format!("cp{n}_001");
+            let target = if self.labels.contains_key(&ch_lbl) {
+                ch_lbl
+            } else if self.labels.contains_key(&cp_lbl) {
+                cp_lbl
+            } else {
+                ch_lbl
+            };
+            let title = format!("第{}章", save::chinese_chapter_number(n));
+            return Some((target, title));
+        }
+        None
     }
 
     fn preview_character_voice(&mut self, character: &str) -> bool {
@@ -2991,7 +3847,8 @@ impl GameVm {
         self.ui.gallery.viewer_ui_hidden = false;
         self.gallery_media_started = false;
         self.ui.screen = ActiveScreen::Gallery;
-        self.sync_gallery_custom_fields();
+        self.backfill_seen_gallery_if_needed();
+        self.refresh_gallery_catalog();
         self.sync_main_menu_bgm();
     }
 
@@ -3205,6 +4062,7 @@ impl GameVm {
             self.audio.stop(AudioChannel::Music, 0.3);
         }
         self.sync_unlock_and_theme_state();
+        self.refresh_has_continue_save();
         self.refresh_main_menu_copyright();
         self.sync_main_menu_bgm();
         self.play_main_menu_enter_sound();
@@ -3219,7 +4077,30 @@ impl GameVm {
         match cmd {
             UiCommand::StartGame => self.start_new_game(),
             UiCommand::ContinueGame => {
-                if let Some(latest_slot) = save::find_latest_save_slot(self.save_storage.as_ref()) {
+                let latest = save::find_latest_save_slot(self.save_storage.as_ref());
+                if let Some(ref latest_slot) = latest {
+                    let latest_in_next = self
+                        .project_config
+                        .chapter_continuations
+                        .iter()
+                        .any(|rule| self.save_slot_matches_next_prefixes(latest_slot, rule));
+                    if latest_in_next {
+                        let _ = self.load_from_slot(latest_slot);
+                        return;
+                    }
+                }
+                if let Some(rule) = self.pending_chapter_continuation().cloned() {
+                    if !rule.started_flag.trim().is_empty() {
+                        self.persistent
+                            .data
+                            .insert(rule.started_flag.clone(), Value::Bool(true));
+                        self.flush_persistent();
+                    }
+                    self.start_from_label(Some(rule.start_label));
+                    self.refresh_has_continue_save();
+                    return;
+                }
+                if let Some(latest_slot) = latest {
                     let _ = self.load_from_slot(&latest_slot);
                 } else {
                     self.start_new_game();
@@ -3845,6 +4726,7 @@ impl GameVm {
                 }
                 self.refresh_active_sks_say_language();
                 self.sync_extended_ui_state();
+                self.refresh_gallery_catalog();
                 self.rebuild_flowchart_graph();
                 self.refresh_flowchart_view();
             }
@@ -3950,12 +4832,8 @@ impl GameVm {
             }
             UiCommand::FlowchartRequestJump(node_id) => {
                 let raw = node_id.trim();
-                let graph_key = match raw {
-                    "chapter_1" => "chapter1",
-                    "chapter_0" => "prologue",
-                    other => other,
-                };
-                if let Some(node) = self.flowchart_graph.find_node(graph_key).cloned() {
+                let graph_key = Self::canonical_flowchart_graph_key(raw);
+                if let Some(node) = self.flowchart_graph.find_node(&graph_key).cloned() {
                     let is_unlocked = self
                         .ui
                         .flowchart
@@ -4001,12 +4879,8 @@ impl GameVm {
             UiCommand::FlowchartJumpNow(label) => {
                 self.ui.confirm = None;
                 let raw = label.trim();
-                let graph_key = match raw {
-                    "chapter_1" => "chapter1",
-                    "chapter_0" => "prologue",
-                    other => other,
-                };
-                if let Some(node) = self.flowchart_graph.find_node(graph_key).cloned() {
+                let graph_key = Self::canonical_flowchart_graph_key(raw);
+                if let Some(node) = self.flowchart_graph.find_node(&graph_key).cloned() {
                     let slot_candidates = [
                         format!("auto_story_{}", node.id),
                         format!("auto_story_{}", node.target_label),
@@ -4139,14 +5013,31 @@ impl GameVm {
                 }
             }
             UiCommand::GallerySelectChar(id) => {
-                if let Some(pos) = self
+                let target = id.trim();
+                let pos = self
                     .ui
                     .gallery
                     .catalog
                     .characters
                     .iter()
-                    .position(|c| c.id == id || c.title == id)
-                {
+                    .position(|c| c.id == target)
+                    .or_else(|| {
+                        self.ui
+                            .gallery
+                            .catalog
+                            .characters
+                            .iter()
+                            .position(|c| c.id.eq_ignore_ascii_case(target))
+                    })
+                    .or_else(|| {
+                        self.ui
+                            .gallery
+                            .catalog
+                            .characters
+                            .iter()
+                            .position(|c| c.title == target)
+                    });
+                if let Some(pos) = pos {
                     self.ui.gallery.char_pose = pos;
                     self.ui.gallery.char_outfit = 0;
                     self.ui.gallery.char_expression = self
@@ -4155,7 +5046,13 @@ impl GameVm {
                         .catalog
                         .characters
                         .get(pos)
-                        .map(|c| c.default_expression_index())
+                        .map(|c| {
+                            if c.expressions.is_empty() {
+                                0
+                            } else {
+                                c.default_expression_index().min(c.expressions.len() - 1)
+                            }
+                        })
                         .unwrap_or(0);
                     self.ui.gallery.char_extras.clear();
                     self.ui.gallery.char_detail.clear();
@@ -4403,10 +5300,12 @@ impl GameVm {
                 }
             }
             UiCommand::GalleryOpenPortraitFullscreen => {
-                self.ui.gallery.viewer_kind = Some("portrait".into());
-                self.ui.gallery.viewer_ui_hidden = false;
-                self.ui.gallery.viewer_zoom = 1.0;
-                self.ui.gallery.viewer_pan = [0.0, 0.0];
+                if !self.ui.gallery.catalog.characters.is_empty() {
+                    self.ui.gallery.viewer_kind = Some("portrait".into());
+                    self.ui.gallery.viewer_ui_hidden = false;
+                    self.ui.gallery.viewer_zoom = 1.0;
+                    self.ui.gallery.viewer_pan = [0.0, 0.0];
+                }
             }
             UiCommand::GalleryResetCharacter => {
                 self.ui.gallery.reset_character();
@@ -6034,7 +6933,9 @@ impl GameVm {
                         vol,
                     );
                     if ch == AudioChannel::Music {
-                        self.current_music_spec = Some(strip_audio_from_prefix(&spec).to_string());
+                        let clean = strip_audio_from_prefix(&spec).to_string();
+                        self.record_seen_music_spec(&clean);
+                        self.current_music_spec = Some(clean);
                     }
                 }
                 false
@@ -6047,6 +6948,7 @@ impl GameVm {
                 if channel == "music" {
                     if let Ok(Value::Str(raw_spec)) = eval_expr(file, &mut ctx) {
                         let spec = self.resolve_audio_spec(channel, &raw_spec);
+                        self.record_seen_music_spec(&spec);
                         let _ = self.audio.queue_from_store(
                             self.assets.as_ref(),
                             &spec,
@@ -6367,9 +7269,17 @@ impl GameVm {
                             }
                         }
                     }
-                    if target.starts_with("cp1_") {
-                        self.ui.chapter_title = "第一章".into();
+                    if let Some(title) = Self::chapter_title_for_label(target) {
+                        self.ui.chapter_title = title;
                     }
+                    let dest_file = match self.ops.get(dest) {
+                        Some(FlatOp::Node { file, .. }) => Some(file.clone()),
+                        _ => None,
+                    };
+                    self.mark_chapter_continuation_started_for_target(
+                        Some(target),
+                        dest_file.as_deref(),
+                    );
                     self.unlock_flowchart_for_label(target);
                     self.pc = dest;
                     false
@@ -6460,6 +7370,7 @@ impl GameVm {
                     &self.catalog,
                     &mut ctx,
                 );
+                self.record_seen_sks_scene(background, layers);
                 if let Some(fx_str) = fx.as_deref() {
                     self.scene.apply_sks_fx(fx_str);
                 }
@@ -6548,6 +7459,7 @@ impl GameVm {
                     &self.catalog,
                     &mut ctx,
                 );
+                self.record_seen_sks_character(character, pose.as_deref(), expression.as_deref());
                 self.scene.clear_pending_transition_snapshot();
                 false
             }
@@ -6590,6 +7502,7 @@ impl GameVm {
                     &self.catalog,
                     &mut ctx,
                 );
+                self.record_seen_sks_cg(character, pose.as_deref(), expression.as_deref());
                 if self.is_fast_traversing() || self.after_rollback {
                     self.scene.clear_pending_transition_snapshot();
                 } else if let Some(tr) = transition.as_deref() {
@@ -6653,6 +7566,7 @@ impl GameVm {
                     .find_movie(file)
                     .map(str::to_string)
                     .unwrap_or_else(|| file.clone());
+                self.record_seen_film(file, &resolved_rel);
                 if let Some(full) = self.assets.resolve_disk_path(&resolved_rel) {
                     self.ui.dialogue.visible = false;
                     self.ui.video_playing = true;
@@ -6746,7 +7660,30 @@ impl GameVm {
                     &self.project_config.script_extensions,
                     name,
                 );
-                if lower.contains("achievement") {
+                if lower == "chapter.complete" || lower.ends_with(".chapter.complete") {
+                    let chapter_id = params
+                        .iter()
+                        .find(|(k, _)| {
+                            k.eq_ignore_ascii_case("id") || k.eq_ignore_ascii_case("chapter")
+                        })
+                        .or_else(|| params.first())
+                        .map(|(_, v)| v.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    self.vars
+                        .insert(format!("sks.api.{name}"), Value::Bool(true));
+                    for (k, v) in params {
+                        self.vars
+                            .insert(format!("sks.api.{name}.{k}"), Value::Str(v.clone()));
+                    }
+                    if let Some(id) = chapter_id {
+                        self.persistent
+                            .data
+                            .insert(format!("chapter{id}_completed"), Value::Bool(true));
+                        self.mark_persistent_dirty();
+                        self.flush_persistent();
+                        self.refresh_has_continue_save();
+                    }
+                } else if lower.contains("achievement") {
                     let ach_id = params
                         .iter()
                         .find(|(k, _)| k == "id" || k == "achievement")
@@ -6824,6 +7761,7 @@ impl GameVm {
                             &self.catalog,
                             &mut ctx,
                         );
+                        self.record_seen_sks_character(ch, s.pose.as_deref(), initial_expr);
                         if let Some((_, delay, ref end_expr)) = s.timed_expression {
                             if delay <= 0.0 || self.is_fast_traversing() {
                                 self.scene.apply_sks_show(
@@ -6835,6 +7773,11 @@ impl GameVm {
                                     None,
                                     &self.catalog,
                                     &mut ctx,
+                                );
+                                self.record_seen_sks_character(
+                                    ch,
+                                    s.pose.as_deref(),
+                                    Some(end_expr.as_str()),
                                 );
                             } else {
                                 self.timed_expression_timer = Some((
@@ -6858,6 +7801,11 @@ impl GameVm {
                         s.tail_repeat_count,
                         &self.catalog,
                         &mut ctx,
+                    );
+                    self.record_seen_sks_character(
+                        tc,
+                        s.tail_pose.as_deref(),
+                        s.tail_expression.as_deref(),
                     );
                 }
 
@@ -7318,6 +8266,7 @@ impl GameVm {
         }
         for rel in candidates {
             if let Some(full) = self.assets.resolve_disk_path(rel) {
+                self.record_seen_film(rel, rel);
                 self.ui.video_playing = true;
                 self.ui.video_skip_hint = None;
                 self.video_skip_arm_timer = 0.0;
@@ -7580,6 +8529,11 @@ impl GameVm {
                     self.audio.stop(AudioChannel::Music, 0.2);
                     self.current_music_spec = None;
                 }
+                let loaded_label = self.label_for_pc(target_pc);
+                self.mark_chapter_continuation_started_for_target(
+                    loaded_label.as_deref(),
+                    Some(&snap.file_path),
+                );
                 self.restore_extended_state_after_load_or_rollback();
                 self.sync_script_canvas_view();
                 self.step_until_wait();
@@ -7607,6 +8561,11 @@ impl GameVm {
                     })
                     .unwrap_or(0);
                 self.pc = start_pc;
+                let legacy_label = self.label_for_pc(start_pc);
+                self.mark_chapter_continuation_started_for_target(
+                    legacy_label.as_deref(),
+                    legacy.current_file.as_deref(),
+                );
                 self.ui.in_game = true;
                 self.ui.screen = ActiveScreen::Dialogue;
                 self.release_save_thumbnails();
@@ -7703,8 +8662,221 @@ impl GameVm {
         }
     }
 
+    fn matches_chapter_rule_next_prefix(rule: &ChapterContinuationRule, text: &str) -> bool {
+        let raw = text.trim().replace('\\', "/").to_ascii_lowercase();
+        if raw.is_empty() {
+            return false;
+        }
+        let fname = raw.rsplit('/').next().unwrap_or(&raw);
+        let stem = fname.split('.').next().unwrap_or(fname);
+        for prefix in &rule.next_label_prefixes {
+            let p = prefix.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                continue;
+            }
+            if raw.starts_with(&p) || fname.starts_with(&p) || stem.starts_with(&p) {
+                return true;
+            }
+            if let Some(n) = flowchart::parse_chapter_number(&p) {
+                let ch_id = flowchart::canonical_chapter(n).0;
+                if stem == ch_id
+                    || stem.starts_with(&format!("{ch_id}_"))
+                    || stem.starts_with(&format!("chapter_{n}"))
+                    || stem.starts_with(&format!("cp{n}_"))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn flowchart_node_matches_next_prefixes(
+        &self,
+        rule: &ChapterContinuationRule,
+        node_id: &str,
+    ) -> bool {
+        if Self::matches_chapter_rule_next_prefix(rule, node_id) {
+            return true;
+        }
+        if let Some(node) = self.flowchart_graph.find_node(node_id) {
+            if Self::matches_chapter_rule_next_prefix(rule, &node.chapter_id)
+                || Self::matches_chapter_rule_next_prefix(rule, &node.target_label)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn save_slot_matches_next_prefixes(
+        &self,
+        slot_id: &str,
+        rule: &ChapterContinuationRule,
+    ) -> bool {
+        let Ok(loaded) = save::read_save_slot_with_cg_tags(
+            self.save_storage.as_ref(),
+            slot_id,
+            &self.project_config.legacy_save.legacy_cg_tags,
+        ) else {
+            return false;
+        };
+        match loaded {
+            LoadedSave::Native(snap) => {
+                if Self::matches_chapter_rule_next_prefix(rule, &snap.file_path)
+                    || Self::matches_chapter_rule_next_prefix(rule, &snap.node_id)
+                {
+                    return true;
+                }
+                let pc = self
+                    .node_id_to_pc
+                    .get(&snap.node_id)
+                    .copied()
+                    .unwrap_or(snap.stmt_index);
+                if let Some(lbl) = self.label_for_pc(pc) {
+                    if Self::matches_chapter_rule_next_prefix(rule, &lbl) {
+                        return true;
+                    }
+                }
+                false
+            }
+            LoadedSave::LegacySaki1(saki1) => {
+                Self::matches_chapter_rule_next_prefix(rule, &saki1.current_script)
+            }
+            LoadedSave::Legacy(legacy) => {
+                legacy
+                    .current_file
+                    .as_deref()
+                    .is_some_and(|f| Self::matches_chapter_rule_next_prefix(rule, f))
+                    || legacy
+                        .current_node_hint
+                        .as_deref()
+                        .is_some_and(|h| Self::matches_chapter_rule_next_prefix(rule, h))
+            }
+        }
+    }
+
+    fn mark_chapter_continuation_started_for_target(
+        &mut self,
+        label: Option<&str>,
+        file_path: Option<&str>,
+    ) {
+        let mut changed = false;
+        for rule in &self.project_config.chapter_continuations {
+            if rule.started_flag.trim().is_empty() {
+                continue;
+            }
+            let hit = label.is_some_and(|l| Self::matches_chapter_rule_next_prefix(rule, l))
+                || file_path.is_some_and(|f| Self::matches_chapter_rule_next_prefix(rule, f));
+            if hit
+                && !self
+                    .persistent
+                    .data
+                    .get(&rule.started_flag)
+                    .is_some_and(Value::is_truthy)
+            {
+                self.persistent
+                    .data
+                    .insert(rule.started_flag.clone(), Value::Bool(true));
+                changed = true;
+            }
+        }
+        if changed {
+            self.flush_persistent();
+        }
+    }
+
+    /// 判定是否存在待接力的后续章节（上一章已完成、且尚未进入该后续章节）。
+    pub fn pending_chapter_continuation(&self) -> Option<&ChapterContinuationRule> {
+        if self.project_config.chapter_continuations.is_empty() {
+            return None;
+        }
+        let save_files = self.save_storage.list_files().unwrap_or_default();
+        let persisted_fc_nodes: Vec<&str> = match self.persistent.data.get("flowchart_unlocked_nodes")
+        {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) if !s.trim().is_empty() => Some(s.trim()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let regular_slot_ids: Vec<String> = save_files
+            .iter()
+            .filter_map(|f| {
+                if f.starts_with("auto_story_") {
+                    return None;
+                }
+                if f.ends_with(".save") {
+                    Some(f.trim_end_matches(".save").to_string())
+                } else if f.ends_with(".sakisav") {
+                    save::page_slot_id_from_saki1_filename(f)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for rule in &self.project_config.chapter_continuations {
+            let start_lbl = rule.start_label.trim();
+            if start_lbl.is_empty() || !self.labels.contains_key(start_lbl) {
+                continue;
+            }
+
+            // 1. 满足任一完成证据
+            let completed_by_flag = rule.completed_flags.iter().any(|k| {
+                self.persistent
+                    .data
+                    .get(k)
+                    .is_some_and(Value::is_truthy)
+            });
+            let completed_by_fc = rule
+                .completed_flowchart_nodes
+                .iter()
+                .any(|nid| persisted_fc_nodes.iter().any(|u| *u == nid.as_str()));
+            let completed_by_save = rule.completed_save_prefixes.iter().any(|prefix| {
+                let p_lower = prefix.trim().to_ascii_lowercase();
+                !p_lower.is_empty()
+                    && save_files
+                        .iter()
+                        .any(|f| f.to_ascii_lowercase().starts_with(&p_lower))
+            });
+            if !(completed_by_flag || completed_by_fc || completed_by_save) {
+                continue;
+            }
+
+            // 2. 且尚未进入该后续章节
+            if !rule.started_flag.trim().is_empty()
+                && self
+                    .persistent
+                    .data
+                    .get(&rule.started_flag)
+                    .is_some_and(Value::is_truthy)
+            {
+                continue;
+            }
+            if persisted_fc_nodes
+                .iter()
+                .any(|nid| self.flowchart_node_matches_next_prefixes(rule, nid))
+            {
+                continue;
+            }
+            if regular_slot_ids
+                .iter()
+                .any(|slot_id| self.save_slot_matches_next_prefixes(slot_id, rule))
+            {
+                continue;
+            }
+
+            return Some(rule);
+        }
+        None
+    }
+
     fn refresh_has_continue_save(&mut self) {
-        self.ui.has_continue_save = self
+        let has_regular_save = self
             .save_storage
             .list_files()
             .unwrap_or_default()
@@ -7715,6 +8887,7 @@ impl GameVm {
                         || (f.ends_with(".sakisav")
                             && save::page_slot_id_from_saki1_filename(f).is_some()))
             });
+        self.ui.has_continue_save = has_regular_save || self.pending_chapter_continuation().is_some();
     }
 
     fn sync_script_canvas_view(&mut self) {
@@ -15247,6 +16420,517 @@ return
             !vm.ui.dialogue.text.contains("进入低功耗休眠待机"),
             "新场景对白开始时不得残留上一句台词"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chapter_complete_and_continue_game_five_scenarios() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_vm_chapter_continuation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+
+        std::fs::write(
+            dir.join("saki.config.json"),
+            r#"{
+                "version": 1,
+                "chapter_continuations": [
+                    {
+                        "completed_flags": ["chapter1_completed", "soranouta.chapter1_completed", "achievement.achievement4_cp1end"],
+                        "completed_flowchart_nodes": ["chapter_end_chapter1"],
+                        "completed_save_prefixes": ["auto_story_chapter_end_chapter1"],
+                        "start_label": "cp2_001",
+                        "started_flag": "chapter2_started",
+                        "next_label_prefixes": ["cp2_", "chapter2"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("GameScript/configs/characters.sks"), "n \"旁白\": narrator\n")
+            .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\"序章开头\"\njump cp1_001\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/cp1_001.sks"),
+            "label cp1_001\n\"第一章开头\"\njump cp1_002\n\nlabel cp1_002\n\"第一章中途\"\napi soranouta.chapter.complete id=1\nreturn\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/cp2_001.sks"),
+            "label cp2_001\n\"第二章开头\"\njump cp2_002\n\nlabel cp2_002\n\"第二章推进\"\nreturn\n",
+        )
+        .unwrap();
+
+        let make_vm = |saves_dir: &std::path::Path| {
+            GameVm::load_project(
+                dir.clone(),
+                Box::new(LocalSaveStorage::new(saves_dir.to_path_buf()).unwrap()),
+            )
+            .expect("load continuation project")
+        };
+
+        // 场景 1：纯新玩家（无存档无通关证据）-> has_continue_save == false，ContinueGame 从 start 开新档
+        {
+            let saves = dir.join("saves_s1");
+            let mut vm = make_vm(&saves);
+            assert!(!vm.ui.has_continue_save);
+            assert!(vm.pending_chapter_continuation().is_none());
+            vm.dispatch(UiCommand::ContinueGame, None);
+            assert_eq!(vm.ui.dialogue.full_text, "序章开头");
+        }
+
+        // 场景 2：第一章中途玩家（存档停在 cp1_002，未通关）-> ContinueGame 读 cp1_002 存档
+        {
+            let saves = dir.join("saves_s2");
+            let mut vm = make_vm(&saves);
+            vm.start_from_label(Some("cp1_002".into()));
+            assert_eq!(vm.ui.dialogue.full_text, "第一章中途");
+            vm.save_to_slot("1-1", None).unwrap();
+
+            let mut vm2 = make_vm(&saves);
+            assert!(vm2.ui.has_continue_save);
+            assert!(vm2.pending_chapter_continuation().is_none());
+            vm2.dispatch(UiCommand::ContinueGame, None);
+            assert_eq!(vm2.ui.dialogue.full_text, "第一章中途");
+        }
+
+        // 场景 3a：Steam 第一章通关老玩家（通过 chapter.complete 立即落盘），完全无手动存档 -> has_continue_save == true，ContinueGame 无缝进 cp2_001
+        {
+            let saves = dir.join("saves_s3a");
+            let mut vm = make_vm(&saves);
+            vm.start_from_label(Some("cp1_002".into()));
+            vm.dispatch(UiCommand::Advance, None); // reveal
+            vm.dispatch(UiCommand::Advance, None); // 执行 @api soranouta.chapter.complete id=1 后紧接 return
+            assert_eq!(vm.ui.screen, ActiveScreen::MainMenu);
+            assert_eq!(
+                vm.persistent.data.get("chapter1_completed"),
+                Some(&Value::Bool(true)),
+                "chapter.complete 必须在 return 前持久化 chapter1_completed=true"
+            );
+            assert!(vm.ui.has_continue_save);
+
+            let mut vm2 = make_vm(&saves);
+            assert_eq!(
+                vm2.persistent.data.get("chapter1_completed"),
+                Some(&Value::Bool(true))
+            );
+            assert!(vm2.ui.has_continue_save);
+            assert!(vm2.pending_chapter_continuation().is_some());
+            vm2.dispatch(UiCommand::ContinueGame, None);
+            assert_eq!(vm2.ui.dialogue.full_text, "第二章开头");
+            assert_eq!(vm2.ui.chapter_title, "第二章");
+            assert_eq!(
+                vm2.persistent.data.get("chapter2_started"),
+                Some(&Value::Bool(true))
+            );
+        }
+
+        // 场景 3b：Steam 第一章通关老玩家，快存停在 cp1_002 -> ContinueGame 仍直接跳入 cp2_001
+        {
+            let saves = dir.join("saves_s3b");
+            let mut vm = make_vm(&saves);
+            vm.start_from_label(Some("cp1_002".into()));
+            vm.save_to_slot("quick-1", None).unwrap();
+            vm.persistent
+                .data
+                .insert("chapter1_completed".into(), Value::Bool(true));
+            vm.flush_persistent();
+
+            let mut vm2 = make_vm(&saves);
+            assert!(vm2.pending_chapter_continuation().is_some());
+            vm2.dispatch(UiCommand::ContinueGame, None);
+            assert_eq!(vm2.ui.dialogue.full_text, "第二章开头");
+        }
+
+        // 场景 4：已有第二章存档（cp2_002）-> ContinueGame 直接读第二章最新存档
+        {
+            let saves = dir.join("saves_s4");
+            let mut vm = make_vm(&saves);
+            vm.persistent
+                .data
+                .insert("chapter1_completed".into(), Value::Bool(true));
+            vm.flush_persistent();
+            vm.start_from_label(Some("cp2_002".into()));
+            vm.save_to_slot("1-1", None).unwrap();
+
+            let mut vm2 = make_vm(&saves);
+            assert!(vm2.pending_chapter_continuation().is_none());
+            vm2.dispatch(UiCommand::ContinueGame, None);
+            assert_eq!(vm2.ui.dialogue.full_text, "第二章推进");
+        }
+
+        // 场景 5：已进入过第二章（chapter2_started=true），之后回到第一章存了最新档（cp1_002）-> ContinueGame 读回第一章最新档
+        {
+            let saves = dir.join("saves_s5");
+            let mut vm = make_vm(&saves);
+            vm.persistent
+                .data
+                .insert("chapter1_completed".into(), Value::Bool(true));
+            vm.persistent
+                .data
+                .insert("chapter2_started".into(), Value::Bool(true));
+            vm.flush_persistent();
+            vm.start_from_label(Some("cp1_002".into()));
+            vm.save_to_slot("1-2", None).unwrap();
+
+            let mut vm2 = make_vm(&saves);
+            assert!(vm2.pending_chapter_continuation().is_none());
+            vm2.dispatch(UiCommand::ContinueGame, None);
+            assert_eq!(vm2.ui.dialogue.full_text, "第一章中途");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_only_seen_tracking_empty_safety_and_chapter1_backfill_without_chapter2_spoilers() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_vm_gallery_only_seen_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/items")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/backgrounds")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/cg")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/stickers")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/music")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/movies")).unwrap();
+
+        // 写入模拟资源（涵盖第 1 章可见与第 2 章剧透资源）
+        for rel in [
+            "Assets/images/characters/hero-pose1.webp",
+            "Assets/images/characters/hero-pose2.webp",
+            "Assets/images/characters/hero-normal.webp",
+            "Assets/images/characters/hero-smile.webp",
+            "Assets/images/characters/hero-sad.webp",
+            "Assets/images/characters/rival-pose1.webp",
+            "Assets/images/characters/rival-smirk.webp",
+            "Assets/images/characters/secret-pose1.webp",
+            "Assets/images/characters/secret-evil.webp",
+            "Assets/images/items/letter.webp",
+            "Assets/images/backgrounds/park-asa.webp",
+            "Assets/images/backgrounds/park-yoru.webp",
+            "Assets/images/backgrounds/tower-yoru.webp",
+            "Assets/images/cg/cg_ch1-pose1.webp",
+            "Assets/images/cg/cg_ch1-1.webp",
+            "Assets/images/cg/cg_ch1-2.webp",
+            "Assets/images/cg/cg_ch2.webp",
+            "Assets/stickers/sticker_001.gif",
+            "Assets/music/bgm_ch1.ogg",
+            "Assets/music/bgm_ch2.ogg",
+            "Assets/movies/op_ch1.mp4",
+            "Assets/movies/ed_ch2.mp4",
+        ] {
+            std::fs::write(dir.join(rel), b"fake").unwrap();
+        }
+
+        std::fs::write(
+            dir.join("saki.config.json"),
+            r#"{
+                "version": 1,
+                "gallery": {
+                    "only_seen": true,
+                    "character_titles": {
+                        "hero": "/zhs 主角/ /en Hero/"
+                    },
+                    "exclude_characters": ["secret"]
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "n: \"旁白\": narrator\nh: \"/zhs 备用名/ /en Alt/\": hero\nr: \"/zhs 劲敌/ /en Rival/\": rival\ns: \"秘密角色\": secret\nitem_letter: \"信件\": letter\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/cp1_001.sks"),
+            r#"label start
+scene park-yoru
+play music bgm_ch1
+show h
+show item_letter
+h pose1 smile "第一章对话"
+cg cg_ch1 pose1 1
+movie op_ch1
+"第一章结束"
+return
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/cp2_001.sks"),
+            r#"label cp2_001
+scene tower-yoru
+play music bgm_ch2
+show r pose1 smirk
+show h pose2 sad
+show s pose1 evil
+cg cg_ch2
+movie ed_ch2
+"第二章剧透"
+return
+"#,
+        )
+        .unwrap();
+
+        // 1. 纯新玩家：only_seen=true 下鉴赏各分类为空（除 stickers 附赠表情包保留），所有操作不越界
+        let saves_fresh = dir.join("saves_fresh");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(LocalSaveStorage::new(saves_fresh).unwrap()),
+        )
+        .unwrap();
+        vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Gallery), None);
+        assert!(vm.ui.gallery.catalog.cgs.is_empty());
+        assert!(vm.ui.gallery.catalog.music.is_empty());
+        assert!(vm.ui.gallery.catalog.backgrounds.is_empty());
+        assert!(vm.ui.gallery.catalog.scenes.is_empty());
+        assert!(vm.ui.gallery.catalog.films.is_empty());
+        assert!(vm.ui.gallery.catalog.characters.is_empty());
+        assert_eq!(vm.ui.gallery.catalog.stickers.len(), 1);
+        // 空列表安全操作检查
+        vm.dispatch(UiCommand::GalleryStepPose(1), None);
+        vm.dispatch(UiCommand::GallerySelectChar("hero".into()), None);
+        vm.dispatch(UiCommand::GalleryOpenPortraitFullscreen, None);
+        assert!(vm.ui.gallery.viewer_kind.is_none());
+        vm.dispatch(UiCommand::GalleryOpenCg(0), None);
+        vm.dispatch(UiCommand::GalleryCgPageDelta(1), None);
+        vm.dispatch(UiCommand::GalleryMusicPlayAll, None);
+
+        // 2. 实时游玩第一章：仅记录触发过的素材（含默认 pose/expr、背景仅 yoru 时段、CG 仅 variant 1）
+        vm.dispatch(UiCommand::StartGame, None);
+        // 推进完整第一章（h pose1 smile -> cg -> movie -> "第一章结束" -> return）
+        for _ in 0..40 {
+            if vm.ui.screen == ActiveScreen::MainMenu {
+                break;
+            }
+            if vm.ui.video_playing {
+                vm.dispatch(UiCommand::SkipVideo, None);
+                vm.dispatch(UiCommand::SkipVideo, None);
+            } else if vm.waiting_transition {
+                vm.tick(0.1);
+            } else {
+                vm.dispatch(UiCommand::Advance, None);
+            }
+        }
+        assert_eq!(vm.ui.screen, ActiveScreen::MainMenu, "第一章应推进至 return 返回主菜单");
+        vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Gallery), None);
+
+        assert_eq!(vm.ui.gallery.catalog.cgs.len(), 1);
+        assert_eq!(vm.ui.gallery.catalog.cgs[0].id, "cg_ch1");
+        assert_eq!(vm.ui.gallery.catalog.cgs[0].variants.len(), 1);
+        assert_eq!(vm.ui.gallery.catalog.cgs[0].variants[0].id, "1");
+
+        assert_eq!(vm.ui.gallery.catalog.music.len(), 1);
+        assert_eq!(vm.ui.gallery.catalog.music[0].id, "bgm_ch1");
+
+        assert_eq!(vm.ui.gallery.catalog.backgrounds.len(), 1);
+        assert_eq!(vm.ui.gallery.catalog.backgrounds[0].id, "park");
+        assert_eq!(vm.ui.gallery.catalog.backgrounds[0].variants.len(), 1);
+        assert_eq!(vm.ui.gallery.catalog.backgrounds[0].variants[0].id, "park-yoru");
+        assert_eq!(vm.ui.gallery.catalog.scenes.len(), 1);
+        assert_eq!(vm.ui.gallery.catalog.scenes[0].variants.len(), 1);
+
+        assert_eq!(vm.ui.gallery.catalog.films.len(), 1);
+        assert_eq!(vm.ui.gallery.catalog.films[0].id, "op_ch1");
+
+        assert_eq!(vm.ui.gallery.catalog.characters.len(), 1);
+        let hero = &vm.ui.gallery.catalog.characters[0];
+        assert_eq!(hero.id, "hero");
+        assert_eq!(hero.title, "主角");
+        assert_eq!(hero.outfits.len(), 1);
+        assert_eq!(hero.outfits[0].id, "pose1");
+        assert!(hero.expressions.iter().any(|e| e.id == "normal"));
+        assert!(hero.expressions.iter().any(|e| e.id == "smile"));
+        assert!(!hero.expressions.iter().any(|e| e.id == "sad"));
+        assert!(!vm.persistent.seen_char_poses.contains_key("letter"));
+        assert!(!vm.persistent.seen_char_poses.contains_key("narrator"));
+
+        // 切英文后角色标题自动更新
+        vm.dispatch(UiCommand::SetScriptLanguage("en".into()), None);
+        assert_eq!(vm.ui.gallery.catalog.characters[0].title, "Hero");
+
+        // 开发者解锁模式显示全部（排除 exclude_characters 的 secret）
+        vm.set_dev_unlock_gallery(true);
+        assert_eq!(vm.ui.gallery.catalog.cgs.len(), 2);
+        assert_eq!(vm.ui.gallery.catalog.characters.len(), 2);
+        assert!(!vm.ui.gallery.catalog.characters.iter().any(|c| c.id == "secret"));
+        let rival = vm
+            .ui
+            .gallery
+            .catalog
+            .characters
+            .iter()
+            .find(|c| c.id == "rival")
+            .unwrap();
+        assert_eq!(rival.title, "Rival");
+        vm.set_dev_unlock_gallery(false);
+        assert_eq!(vm.ui.gallery.catalog.cgs.len(), 1);
+
+        // 3. Steam 老玩家回填：仅持久化 chapter1_completed=true（未设置 seen_gallery_backfill_v1）
+        // 回填必须覆盖第一章素材，并严格排除第二章剧透！
+        let saves_legacy = dir.join("saves_legacy");
+        let legacy_storage = LocalSaveStorage::new(saves_legacy.clone()).unwrap();
+        let mut legacy_persistent = PersistentStore::default();
+        legacy_persistent
+            .data
+            .insert("chapter1_completed".into(), Value::Bool(true));
+        legacy_persistent.save(&legacy_storage).unwrap();
+
+        let mut vm_old = GameVm::load_project(
+            dir.clone(),
+            Box::new(LocalSaveStorage::new(saves_legacy).unwrap()),
+        )
+        .unwrap();
+        assert!(vm_old.persistent.seen_gallery_backfill_v1);
+        vm_old.dispatch(UiCommand::OpenScreen(ActiveScreen::Gallery), None);
+
+        assert_eq!(vm_old.ui.gallery.catalog.cgs.len(), 1);
+        assert_eq!(vm_old.ui.gallery.catalog.cgs[0].id, "cg_ch1");
+        assert!(!vm_old.ui.gallery.catalog.cgs.iter().any(|c| c.id == "cg_ch2"));
+        assert_eq!(vm_old.ui.gallery.catalog.music.len(), 1);
+        assert_eq!(vm_old.ui.gallery.catalog.music[0].id, "bgm_ch1");
+        assert_eq!(vm_old.ui.gallery.catalog.backgrounds.len(), 1);
+        assert_eq!(vm_old.ui.gallery.catalog.backgrounds[0].id, "park");
+        assert_eq!(vm_old.ui.gallery.catalog.films.len(), 1);
+        assert_eq!(vm_old.ui.gallery.catalog.films[0].id, "op_ch1");
+        assert_eq!(vm_old.ui.gallery.catalog.characters.len(), 1);
+        assert_eq!(vm_old.ui.gallery.catalog.characters[0].id, "hero");
+        assert!(!vm_old
+            .ui
+            .gallery
+            .catalog
+            .characters
+            .iter()
+            .any(|c| c.id == "rival"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flowchart_supports_chapter2_chinese_titles_and_excludes_cp2_009_rps_loop() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_vm_flowchart_ch2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+
+        std::fs::write(dir.join("GameScript/configs/characters.sks"), "n \"旁白\": narrator\n")
+            .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            r#"label start
+scene prologue
+"序章"
+jump cp1_001
+
+label cp1_001
+scene chapter1
+"第一章"
+jump cp2_001
+
+label cp2_001
+scene chapter2
+"第二章开始"
+menu
+    "宣布出发" cp2_009
+    "留在原地" cp2_009
+endmenu
+
+label cp2_009
+"第二章猜拳"
+menu
+    "石头" cp2_009
+    "剪刀" cp2_009
+    "布" cp2_010
+endmenu
+
+label cp2_010
+"猜拳胜利"
+jump cp3_001
+
+label cp3_001
+scene chapter3
+"第三章开始"
+menu
+    "Rock" cp3_001
+    "Scissors" cp3_001
+    "Paper" cp3_end
+endmenu
+
+label cp3_end
+return
+"#,
+        )
+        .unwrap();
+
+        let saves = dir.join("saves");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .unwrap();
+
+        // 验证章节顺序与中文数字标题
+        assert!(vm
+            .flowchart_graph
+            .chapter_order
+            .iter()
+            .any(|(id, lbl)| id == "chapter1" && lbl == "第一章"));
+        assert!(vm
+            .flowchart_graph
+            .chapter_order
+            .iter()
+            .any(|(id, lbl)| id == "chapter2" && lbl == "第二章"));
+        assert!(vm
+            .flowchart_graph
+            .chapter_order
+            .iter()
+            .any(|(id, lbl)| id == "chapter3" && lbl == "第三章"));
+
+        // 验证 cp2_001 的正常分支保留，cp2_009 与 cp3_001 的猜拳自环菜单均被排除
+        let ch2_branches: Vec<&flowchart::FlowNode> = vm
+            .flowchart_graph
+            .nodes
+            .values()
+            .filter(|n| n.chapter_id == "chapter2" && n.kind == FlowchartNodeKind::Branch)
+            .collect();
+        assert_eq!(ch2_branches.len(), 1, "第二章应仅保留 cp2_001 正常分支，排除 cp2_009 猜拳");
+        assert_eq!(ch2_branches[0].target_label, "cp2_001");
+
+        let ch3_branches: Vec<&flowchart::FlowNode> = vm
+            .flowchart_graph
+            .nodes
+            .values()
+            .filter(|n| n.chapter_id == "chapter3" && n.kind == FlowchartNodeKind::Branch)
+            .collect();
+        assert!(ch3_branches.is_empty(), "通用英文 Rock/Scissors/Paper 猜拳菜单应被排除");
+
+        // 验证章节切换与 chapter_label / chapter_title 映射
+        vm.dispatch(UiCommand::FlowchartSetChapter("第二章".into()), None);
+        assert_eq!(vm.ui.resolve_string("flowchart.chapter"), "chapter2");
+        assert_eq!(vm.ui.resolve_string("flowchart.chapter_label"), "第二章");
+
+        vm.dispatch(UiCommand::FlowchartSetChapter("chapter_3".into()), None);
+        assert_eq!(vm.ui.resolve_string("flowchart.chapter"), "chapter3");
+        assert_eq!(vm.ui.resolve_string("flowchart.chapter_label"), "第三章");
+
+        vm.start_from_label(Some("cp2_001".into()));
+        assert_eq!(vm.ui.chapter_title, "第二章");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

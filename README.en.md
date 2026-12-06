@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="launcher_ui_src/icon.png" width="112" alt="SakiEngine2 Logo">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-mark-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/logo-mark-light.svg">
+  <img src="docs/images/logo-mark-light.svg" width="112" alt="SakiEngine2 Logo">
+</picture>
 
 <h1>SakiEngine2</h1>
 

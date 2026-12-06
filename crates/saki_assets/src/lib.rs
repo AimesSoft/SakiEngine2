@@ -1662,6 +1662,9 @@ pub struct ProjectConfig {
     /// 鉴赏档案与主菜单主题解锁门控配置（未配置 `unlock_flag` 时默认全解锁）。
     #[serde(default)]
     pub gallery_unlock: GalleryUnlockConfig,
+    /// 章节接力配置规则（通关上一章且尚未进入下一章时，「继续游戏」无缝衔接至下一章入口）。
+    #[serde(default)]
+    pub chapter_continuations: Vec<ChapterContinuationRule>,
     /// 旧存档兼容迁移配置（旧 CG 标签列表、旧变量别名映射）。
     #[serde(default)]
     pub legacy_save: LegacySaveConfig,
@@ -1752,6 +1755,7 @@ impl Default for ProjectConfig {
             command_aliases: BTreeMap::new(),
             transition_aliases: BTreeMap::new(),
             gallery_unlock: GalleryUnlockConfig::default(),
+            chapter_continuations: Vec::new(),
             legacy_save: LegacySaveConfig::default(),
             audio: AudioProjectConfig::default(),
             copyright: None,
@@ -2323,8 +2327,29 @@ pub struct PoseOverlayConfig {
     pub y_offset: f32,
 }
 
+/// 章节接力规则（通关上一章且尚未开始下一章时，主菜单「继续游戏」自动衔接至下一章入口）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChapterContinuationRule {
+    #[serde(default)]
+    pub completed_flags: Vec<String>,
+    #[serde(default)]
+    pub completed_flowchart_nodes: Vec<String>,
+    #[serde(default)]
+    pub completed_save_prefixes: Vec<String>,
+    pub start_label: String,
+    pub started_flag: String,
+    #[serde(default)]
+    pub next_label_prefixes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GalleryConfig {
+    #[serde(default)]
+    pub only_seen: bool,
+    #[serde(default)]
+    pub character_titles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub exclude_characters: Vec<String>,
     #[serde(default)]
     pub music: BTreeMap<String, MusicConfigEntry>,
     #[serde(default)]

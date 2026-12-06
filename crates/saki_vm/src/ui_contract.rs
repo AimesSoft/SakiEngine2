@@ -128,10 +128,7 @@ impl FlowchartState {
         if let Some(opt) = self.chapters.iter().find(|c| c.id == self.chapter) {
             return opt.label.clone();
         }
-        match self.chapter.as_str() {
-            "chapter1" => "第一章".to_string(),
-            _ => "第0章".to_string(),
-        }
+        crate::flowchart::chapter_label_for_id(&self.chapter)
     }
 }
 

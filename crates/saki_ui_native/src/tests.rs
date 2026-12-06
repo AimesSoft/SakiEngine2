@@ -1319,6 +1319,13 @@ fn wave_b1_fireflies_dark_theme_windowed_qm_speaker_tw_fps_cps_voice_gallery_flo
         extras: vec![],
         details: vec![],
     });
+    assert_eq!(build_list_items("custom.gallery_characters", &state, &custom).len(), 1);
+    let gal_chars = build_list_items("gallery_characters", &state, &custom);
+    assert_eq!(gal_chars.len(), 1);
+    assert_eq!(gal_chars[0].id, "hero1");
+    assert_eq!(gal_chars[0].fields.get("id").map(String::as_str), Some("hero1"));
+    assert_eq!(gal_chars[0].fields.get("title").map(String::as_str), Some("主角"));
+    assert!(gal_chars[0].selected);
     assert_eq!(build_list_items("custom.gallery_stickers", &state, &custom).len(), 1);
     assert_eq!(build_list_items("custom.gallery_backgrounds", &state, &custom).len(), 1);
     assert_eq!(build_list_items("custom.gallery_char_poses", &state, &custom).len(), 1);

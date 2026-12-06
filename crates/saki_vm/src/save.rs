@@ -40,10 +40,26 @@ pub struct SaveSnapshot {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistentStore {
+    #[serde(default)]
     pub data: BTreeMap<String, Value>,
+    #[serde(default)]
     pub read_nodes: HashSet<String>,
+    #[serde(default)]
     pub seen_cg: HashSet<String>,
+    #[serde(default)]
     pub seen_music: HashSet<String>,
+    #[serde(default)]
+    pub seen_cg_variants: BTreeMap<String, HashSet<String>>,
+    #[serde(default)]
+    pub seen_backgrounds: HashSet<String>,
+    #[serde(default)]
+    pub seen_films: HashSet<String>,
+    #[serde(default)]
+    pub seen_char_poses: BTreeMap<String, HashSet<String>>,
+    #[serde(default)]
+    pub seen_char_expressions: BTreeMap<String, HashSet<String>>,
+    #[serde(default)]
+    pub seen_gallery_backfill_v1: bool,
     #[serde(default)]
     pub locked_slots: HashSet<String>,
     #[serde(default)]
@@ -745,7 +761,7 @@ pub fn wrap_save_name(name: &str) -> String {
     }
 }
 
-fn chinese_chapter_number(n: usize) -> String {
+pub(crate) fn chinese_chapter_number(n: usize) -> String {
     const DIGITS: [&str; 10] = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
     if n < 10 {
         return DIGITS[n].to_string();

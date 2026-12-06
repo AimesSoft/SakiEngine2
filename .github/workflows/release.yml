@@ -450,27 +450,52 @@ jobs:
 
           cp -R launcher_ui_baked "$APP/Contents/Resources/launcher_ui_baked"
 
-          # Generate icon.icns from launcher_ui_src/icon.png using sips + iconutil
-          TMP_ICON="$(mktemp -d)"
-          ICONSET="$TMP_ICON/icon.iconset"
-          mkdir -p "$ICONSET"
-          for entry in \
-            "16:icon_16x16.png" \
-            "32:icon_16x16@2x.png" \
-            "32:icon_32x32.png" \
-            "64:icon_32x32@2x.png" \
-            "128:icon_128x128.png" \
-            "256:icon_128x128@2x.png" \
-            "256:icon_256x256.png" \
-            "512:icon_256x256@2x.png" \
-            "512:icon_512x512.png" \
-            "1024:icon_512x512@2x.png"; do
-            sz="${entry%%:*}"
-            fname="${entry#*:}"
-            sips -z "$sz" "$sz" launcher_ui_src/icon.png --out "$ICONSET/$fname" >/dev/null
-          done
-          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
-          rm -rf "$TMP_ICON"
+          # Compile Apple Light/Dark adaptive .icon via actool when available, fallback to sips + iconutil
+          ICON_FILE_ENTRY="icon.icns"
+          ICON_NAME_PLIST=""
+          if [ -d "launcher_ui_src/SakiEngine2.icon" ] && xcrun --find actool >/dev/null 2>&1; then
+            TMP_ICONDOC="$(mktemp -d)"
+            cp -R "launcher_ui_src/SakiEngine2.icon" "$TMP_ICONDOC/AppIcon.icon"
+            if xcrun actool "$TMP_ICONDOC/AppIcon.icon" \
+                --compile "$APP/Contents/Resources" \
+                --platform macosx \
+                --minimum-deployment-target 13.0 \
+                --app-icon AppIcon \
+                --output-partial-info-plist "$TMP_ICONDOC/AssetCatalog.plist" \
+                --output-format human-readable-text \
+                --errors --warnings; then
+              if [ -f "$APP/Contents/Resources/AppIcon.icns" ]; then
+                cp "$APP/Contents/Resources/AppIcon.icns" "$APP/Contents/Resources/icon.icns"
+              fi
+              ICON_FILE_ENTRY="AppIcon.icns"
+              ICON_NAME_PLIST="            <key>CFBundleIconName</key>
+            <string>AppIcon</string>"
+            fi
+            rm -rf "$TMP_ICONDOC"
+          fi
+
+          if [ -z "$ICON_NAME_PLIST" ]; then
+            TMP_ICON="$(mktemp -d)"
+            ICONSET="$TMP_ICON/icon.iconset"
+            mkdir -p "$ICONSET"
+            for entry in \
+              "16:icon_16x16.png" \
+              "32:icon_16x16@2x.png" \
+              "32:icon_32x32.png" \
+              "64:icon_32x32@2x.png" \
+              "128:icon_128x128.png" \
+              "256:icon_128x128@2x.png" \
+              "256:icon_256x256.png" \
+              "512:icon_256x256@2x.png" \
+              "512:icon_512x512.png" \
+              "1024:icon_512x512@2x.png"; do
+              sz="${entry%%:*}"
+              fname="${entry#*:}"
+              sips -z "$sz" "$sz" launcher_ui_src/icon.png --out "$ICONSET/$fname" >/dev/null
+            done
+            iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
+            rm -rf "$TMP_ICON"
+          fi
 
           cat > "$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -484,7 +509,8 @@ jobs:
             <key>CFBundleExecutable</key>
             <string>saki_launcher</string>
             <key>CFBundleIconFile</key>
-            <string>icon.icns</string>
+            <string>${ICON_FILE_ENTRY}</string>
+${ICON_NAME_PLIST}
             <key>CFBundleIdentifier</key>
             <string>com.aimessoft.sakiengine2</string>
             <key>CFBundleInfoDictionaryVersion</key>

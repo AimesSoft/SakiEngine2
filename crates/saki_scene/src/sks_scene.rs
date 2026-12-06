@@ -237,12 +237,29 @@ pub struct SksAssetIndex {
 
 fn image_ext_priority(ext: &str) -> u8 {
     match ext {
-        "webp" => 4,
+        "webp" => 5,
+        "gif" => 4,
         "png" => 3,
         "jpg" | "jpeg" => 2,
         "avif" => 1,
         _ => 0,
     }
+}
+
+fn is_anime_movie_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".png")
+        || lower.ends_with(".avif")
+}
+
+fn is_video_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".mp4")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".mov")
 }
 
 fn audio_ext_priority(ext: &str) -> u8 {
@@ -431,8 +448,11 @@ impl SksAssetIndex {
             };
 
             if let Some(c) = cat {
+                let is_vid = video_ext_priority(ext) > 0;
                 let list = index.by_category.entry(c.to_string()).or_default();
-                if let Some(existing) = list.iter_mut().find(|(k, _)| k == sub_stem) {
+                if let Some(existing) = list.iter_mut().find(|(k, p)| {
+                    k == sub_stem && (c != "movies" || is_video_path(p) == is_vid)
+                }) {
                     if should_update {
                         existing.1 = norm.clone();
                     }
@@ -567,16 +587,23 @@ impl SksAssetIndex {
     }
 
     pub fn find_anime(&self, raw_name: &str) -> Option<&str> {
-        let name = raw_name.trim().to_ascii_lowercase();
+        let name = raw_name
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
         let dash = name.replace(' ', "-");
         let under = name.replace(' ', "_");
-        for cat in ["anime", "cg", "backgrounds", "items"] {
+        for cat in ["anime", "movies", "cg", "backgrounds", "items"] {
             if let Some(list) = self.by_category.get(cat) {
                 for cand in [name.as_str(), dash.as_str(), under.as_str()] {
-                    if let Some((_, p)) = list
-                        .iter()
-                        .find(|(k, _)| k == cand || k.ends_with(&format!("/{cand}")))
-                    {
+                    if let Some((_, p)) = list.iter().find(|(k, p)| {
+                        (k == cand || k.ends_with(&format!("/{cand}")))
+                            && (cat != "movies" || is_anime_movie_image_path(p))
+                    }) {
                         return Some(p.as_str());
                     }
                 }
@@ -584,6 +611,7 @@ impl SksAssetIndex {
         }
         self.find_by_rel_stem(&name)
             .or_else(|| self.find_by_rel_stem(&dash))
+            .filter(|p| !is_video_path(p))
     }
 
     pub fn find_movie(&self, raw_name: &str) -> Option<&str> {
@@ -592,6 +620,16 @@ impl SksAssetIndex {
             Some(i) => &cleaned[..i],
             None => cleaned.as_str(),
         };
+        if let Some(list) = self.by_category.get("movies") {
+            if let Some((_, p)) = list
+                .iter()
+                .find(|(k, p)| {
+                    (k == no_ext || k.ends_with(&format!("/{no_ext}"))) && is_video_path(p)
+                })
+            {
+                return Some(p.as_str());
+            }
+        }
         if let Some(p) = self.find_by_rel_stem(no_ext) {
             return Some(p);
         }
@@ -604,6 +642,25 @@ impl SksAssetIndex {
             }
         }
         None
+    }
+
+    /// 判断 `resource_id` 是否命中 `images/items/` 物件特写目录。
+    pub fn is_item(&self, resource_id: &str) -> bool {
+        let res_lower = resource_id.trim().to_ascii_lowercase();
+        if res_lower.is_empty() {
+            return false;
+        }
+        if self
+            .find_by_rel_stem(&format!("images/items/{res_lower}"))
+            .is_some()
+        {
+            return true;
+        }
+        let suffix = format!("/{res_lower}");
+        self.by_category.get("items").is_some_and(|list| {
+            list.iter()
+                .any(|(k, _)| k == &res_lower || k.ends_with(&suffix))
+        })
     }
 
     pub fn find_audio(&self, channel: &str, raw_name: &str) -> Option<&str> {
@@ -1622,5 +1679,31 @@ mod tests {
 
         // 4. 多层差分 CG 不存在同名底图时不会误匹配 `-pose1`
         assert_eq!(index.find_background("shincg7"), None);
+    }
+
+    #[test]
+    fn find_anime_resolves_movies_animated_images_and_ignores_videos() {
+        let store = MemAssetStore {
+            files: vec![
+                "Assets/movies/smoke.webp".into(),
+                "Assets/movies/spark.gif".into(),
+                "Assets/movies/OP.mp4".into(),
+                "Assets/movies/intro.webm".into(),
+                "Assets/movies/dual.mp4".into(),
+                "Assets/movies/dual.webp".into(),
+                "Assets/images/anime/rain.webp".into(),
+            ],
+        };
+        let index = SksAssetIndex::build_from_store(&store);
+
+        assert_eq!(index.find_anime("smoke"), Some("Assets/movies/smoke.webp"));
+        assert_eq!(index.find_anime("spark"), Some("Assets/movies/spark.gif"));
+        assert_eq!(index.find_anime("rain"), Some("Assets/images/anime/rain.webp"));
+        assert_eq!(index.find_anime("OP"), None);
+        assert_eq!(index.find_anime("movies/OP"), None);
+        assert_eq!(index.find_anime("intro"), None);
+        assert_eq!(index.find_anime("dual"), Some("Assets/movies/dual.webp"));
+        assert_eq!(index.find_movie("OP"), Some("Assets/movies/OP.mp4"));
+        assert_eq!(index.find_movie("dual"), Some("Assets/movies/dual.mp4"));
     }
 }

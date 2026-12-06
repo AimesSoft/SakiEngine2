@@ -274,7 +274,7 @@ fn detect_animated_asset(store: &dyn AssetStore, path: &str, ext: &str) -> bool 
     false
 }
 
-fn split_bg_time_suffix(stem: &str) -> (&str, &'static str, &'static str) {
+pub(crate) fn split_bg_time_suffix(stem: &str) -> (&str, &'static str, &'static str) {
     let lower = stem.to_ascii_lowercase();
     for (suffix, cn_time, scene_time) in [
         ("-asa", "朝", "day"),
@@ -776,6 +776,310 @@ impl GalleryCatalog {
             }
         }
     }
+
+    /// 排除 `gallery.exclude_characters` 中指定的角色，并按优先级解析各角色显示名：
+    /// `gallery.character_titles[id]` -> `characters.sks` 同 `resource_id` 的显示名 -> `id`。
+    pub fn apply_character_filters_and_titles<F, G>(
+        &mut self,
+        config: &ProjectConfig,
+        localize: F,
+        sks_display_name: G,
+    ) where
+        F: Fn(&str) -> String,
+        G: Fn(&str) -> Option<String>,
+    {
+        if !config.gallery.exclude_characters.is_empty() {
+            self.characters.retain(|ch| {
+                !config
+                    .gallery
+                    .exclude_characters
+                    .iter()
+                    .any(|ex| ex.trim().eq_ignore_ascii_case(&ch.id))
+            });
+        }
+        for ch in &mut self.characters {
+            let cfg_title = config
+                .gallery
+                .character_titles
+                .get(&ch.id)
+                .or_else(|| {
+                    config
+                        .gallery
+                        .character_titles
+                        .iter()
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case(&ch.id))
+                        .map(|(_, v)| v)
+                })
+                .map(|raw| localize(raw).trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(t) = cfg_title {
+                ch.title = t;
+            } else if let Some(sks_raw) = sks_display_name(&ch.id) {
+                let loc = localize(&sks_raw).trim().to_string();
+                if !loc.is_empty() {
+                    ch.title = loc;
+                }
+            } else if ch.title.trim().is_empty() {
+                ch.title = ch.id.clone();
+            }
+        }
+    }
+
+    /// 仅保留玩家已触发过的素材（用于 `gallery.only_seen == true` 且非开发者全解锁模式）。
+    /// `stickers` 作为附赠表情包始终保留。
+    pub fn filter_by_seen(&self, persistent: &crate::save::PersistentStore) -> Self {
+        use std::collections::HashSet;
+
+        fn stem_lower(path: &str) -> String {
+            let norm = path.replace('\\', "/");
+            let fname = norm.rsplit('/').next().unwrap_or(&norm);
+            let stem = match fname.rfind('.') {
+                Some(dot) => &fname[..dot],
+                None => fname,
+            };
+            stem.trim().to_ascii_lowercase()
+        }
+
+        let seen_cg: HashSet<String> = persistent
+            .seen_cg
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut seen_cg_variants: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        for (k, vars) in &persistent.seen_cg_variants {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl.is_empty() {
+                continue;
+            }
+            let entry = seen_cg_variants.entry(kl).or_default();
+            for v in vars {
+                let vl = v.trim().to_ascii_lowercase();
+                if !vl.is_empty() {
+                    entry.insert(vl);
+                }
+            }
+        }
+        let seen_music: HashSet<String> = persistent
+            .seen_music
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let seen_bgs: HashSet<String> = persistent
+            .seen_backgrounds
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let seen_films: HashSet<String> = persistent
+            .seen_films
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut seen_poses: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        for (k, set) in &persistent.seen_char_poses {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl.is_empty() {
+                continue;
+            }
+            let entry = seen_poses.entry(kl).or_default();
+            for p in set {
+                let pl = p.trim().to_ascii_lowercase();
+                if !pl.is_empty() {
+                    entry.insert(pl);
+                }
+            }
+        }
+        let mut seen_exprs: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        for (k, set) in &persistent.seen_char_expressions {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl.is_empty() {
+                continue;
+            }
+            let entry = seen_exprs.entry(kl).or_default();
+            for e in set {
+                let el = e.trim().to_ascii_lowercase();
+                if !el.is_empty() {
+                    entry.insert(el);
+                }
+            }
+        }
+
+        // 1. CGs
+        let mut cgs = Vec::new();
+        for cg in &self.cgs {
+            let id_lower = cg.id.trim().to_ascii_lowercase();
+            let base_stem = stem_lower(&cg.base);
+            if !seen_cg.contains(&id_lower) && !seen_cg.contains(&base_stem) {
+                continue;
+            }
+            let mut filtered = cg.clone();
+            if let Some(vars) = seen_cg_variants.get(&id_lower) {
+                if !vars.is_empty() {
+                    let matched: Vec<GalleryCgVariant> = cg
+                        .variants
+                        .iter()
+                        .filter(|v| {
+                            let vid = v.id.trim().to_ascii_lowercase();
+                            vars.contains(&vid)
+                                || v.path.as_deref().is_some_and(|p| vars.contains(&stem_lower(p)))
+                        })
+                        .cloned()
+                        .collect();
+                    if !matched.is_empty() {
+                        filtered.variants = matched;
+                    } else if cg.variants.len() == 1 && cg.variants[0].id == "default" {
+                        filtered.variants = cg.variants.clone();
+                    } else {
+                        filtered.variants = vec![GalleryCgVariant {
+                            id: "default".into(),
+                            path: Some(cg.base.clone()),
+                        }];
+                    }
+                }
+            }
+            cgs.push(filtered);
+        }
+
+        // 2. Music
+        let music: Vec<GalleryMusicEntry> = self
+            .music
+            .iter()
+            .filter(|m| {
+                seen_music.contains(&m.id.trim().to_ascii_lowercase())
+                    || seen_music.contains(&stem_lower(&m.path))
+            })
+            .cloned()
+            .collect();
+
+        // 3. Backgrounds
+        let mut backgrounds = Vec::new();
+        for bg in &self.backgrounds {
+            let id_lower = bg.id.trim().to_ascii_lowercase();
+            if bg.variants.is_empty() {
+                if seen_bgs.contains(&id_lower) || seen_bgs.contains(&stem_lower(&bg.path)) {
+                    backgrounds.push(bg.clone());
+                }
+                continue;
+            }
+            let mut matched: Vec<GalleryBackgroundVariant> = bg
+                .variants
+                .iter()
+                .filter(|v| {
+                    seen_bgs.contains(&v.id.trim().to_ascii_lowercase())
+                        || seen_bgs.contains(&stem_lower(&v.path))
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() && seen_bgs.contains(&id_lower) {
+                matched = bg.variants.clone();
+            }
+            if let Some(first) = matched.first() {
+                let mut entry = bg.clone();
+                entry.path = first.path.clone();
+                entry.variants = matched;
+                backgrounds.push(entry);
+            }
+        }
+
+        // 4. Scenes (for character gallery backdrop selector)
+        let mut scenes = Vec::new();
+        for sc in &self.scenes {
+            let id_lower = sc.id.trim().to_ascii_lowercase();
+            let mut matched: Vec<GallerySceneVariant> = sc
+                .variants
+                .iter()
+                .filter(|v| {
+                    seen_bgs.contains(&v.id.trim().to_ascii_lowercase())
+                        || seen_bgs.contains(&stem_lower(&v.path))
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() && seen_bgs.contains(&id_lower) {
+                matched = sc.variants.clone();
+            }
+            if !matched.is_empty() {
+                let mut entry = sc.clone();
+                entry.variants = matched;
+                scenes.push(entry);
+            }
+        }
+
+        // 5. Films
+        let films: Vec<GalleryFilmEntry> = self
+            .films
+            .iter()
+            .filter(|f| {
+                seen_films.contains(&f.id.trim().to_ascii_lowercase())
+                    || seen_films.contains(&stem_lower(&f.path))
+            })
+            .cloned()
+            .collect();
+
+        // 6. Characters (poses & expressions)
+        let mut characters = Vec::new();
+        for ch in &self.characters {
+            let cid = ch.id.trim().to_ascii_lowercase();
+            let Some(pose_set) = seen_poses.get(&cid) else {
+                continue;
+            };
+            if pose_set.is_empty() {
+                continue;
+            }
+            let outfits: Vec<GalleryOutfit> = ch
+                .outfits
+                .iter()
+                .filter(|o| pose_set.contains(&o.id.trim().to_ascii_lowercase()))
+                .cloned()
+                .collect();
+            if outfits.is_empty() {
+                continue;
+            }
+            let expr_set = seen_exprs.get(&cid);
+            let expressions: Vec<GalleryNamedAsset> = ch
+                .expressions
+                .iter()
+                .filter(|e| {
+                    expr_set.is_some_and(|set| set.contains(&e.id.trim().to_ascii_lowercase()))
+                })
+                .cloned()
+                .collect();
+            let mut entry = ch.clone();
+            entry.outfits = outfits;
+            entry.expressions = expressions;
+            if !entry
+                .expressions
+                .iter()
+                .any(|e| e.id == entry.default_expression)
+            {
+                entry.default_expression = entry
+                    .expressions
+                    .first()
+                    .map(|e| e.id.clone())
+                    .unwrap_or_default();
+            }
+            characters.push(entry);
+        }
+
+        let music_cover = backgrounds
+            .first()
+            .map(|b| b.path.clone())
+            .unwrap_or_else(|| self.music_cover.clone());
+
+        Self {
+            music_cover,
+            cgs,
+            characters,
+            scenes,
+            stickers: self.stickers.clone(),
+            backgrounds,
+            music,
+            films,
+        }
+    }
 }
 
 fn default_char_scene_blur_style() -> String {
@@ -1073,6 +1377,127 @@ impl GalleryState {
         self.char_detail.clear();
         self.char_zoom = 1.0;
         self.char_pan = [0.0, 0.0];
+    }
+
+    /// 目录更新或过滤后安全收敛所有选中下标与查看器状态，防止空列表或列表缩容导致下标越界。
+    pub fn clamp_indices(&mut self) {
+        if self.catalog.characters.is_empty() {
+            self.char_pose = 0;
+            self.char_outfit = 0;
+            self.char_expression = 0;
+            self.char_extras.clear();
+            self.char_detail.clear();
+        } else {
+            if self.char_pose >= self.catalog.characters.len() {
+                self.char_pose = 0;
+            }
+            let ch = &self.catalog.characters[self.char_pose];
+            if ch.outfits.is_empty() {
+                self.char_outfit = 0;
+            } else if self.char_outfit >= ch.outfits.len() {
+                self.char_outfit = 0;
+            }
+            if ch.expressions.is_empty() {
+                self.char_expression = 0;
+            } else if self.char_expression >= ch.expressions.len() {
+                self.char_expression = ch.default_expression_index().min(ch.expressions.len() - 1);
+            }
+            self.char_extras
+                .retain(|id| ch.extras.iter().any(|e| &e.id == id));
+            if !ch.details.iter().any(|d| d.id == self.char_detail) {
+                self.char_detail.clear();
+            }
+        }
+
+        if let Some(sc_idx) = self.char_scene {
+            if sc_idx >= self.catalog.scenes.len() {
+                self.char_scene = None;
+                self.char_scene_variant = 0;
+            } else {
+                let vlen = self.catalog.scenes[sc_idx].variants.len();
+                if vlen == 0 {
+                    self.char_scene_variant = 0;
+                } else if self.char_scene_variant >= vlen {
+                    self.char_scene_variant = 0;
+                }
+            }
+        } else {
+            self.char_scene_variant = 0;
+        }
+
+        let total_cg_pages = ((self.catalog.cgs.len().max(1) - 1) / Self::PAGE_SIZE) + 1;
+        if self.cg_page >= total_cg_pages {
+            self.cg_page = 0;
+        }
+
+        if let Some(mt) = self.music_track {
+            if mt >= self.catalog.music.len() {
+                self.music_track = None;
+                self.music_mix = 0;
+                self.music_playing = false;
+            } else {
+                let mlen = self.catalog.music[mt].mixes.len();
+                if mlen == 0 {
+                    self.music_mix = 0;
+                } else if self.music_mix >= mlen {
+                    self.music_mix = 0;
+                }
+            }
+        }
+
+        let total_film_pages = ((self.catalog.films.len().max(1) - 1) / Self::PAGE_SIZE) + 1;
+        if self.film_page >= total_film_pages {
+            self.film_page = 0;
+        }
+
+        match self.viewer_kind.as_deref() {
+            Some("cg") => {
+                if self.viewer_index >= self.catalog.cgs.len() {
+                    self.viewer_kind = None;
+                    self.viewer_index = 0;
+                    self.viewer_variant = 0;
+                } else {
+                    let vlen = self.catalog.cgs[self.viewer_index].variants.len();
+                    if vlen == 0 || self.viewer_variant >= vlen {
+                        self.viewer_variant = 0;
+                    }
+                }
+            }
+            Some("background") => {
+                if self.viewer_index >= self.catalog.backgrounds.len() {
+                    self.viewer_kind = None;
+                    self.viewer_index = 0;
+                    self.viewer_variant = 0;
+                } else {
+                    let vlen = self.catalog.backgrounds[self.viewer_index].variants.len();
+                    if vlen == 0 || self.viewer_variant >= vlen {
+                        self.viewer_variant = 0;
+                    }
+                }
+            }
+            Some("sticker") => {
+                if self.viewer_index >= self.catalog.stickers.len() {
+                    self.viewer_kind = None;
+                    self.viewer_index = 0;
+                    self.viewer_variant = 0;
+                }
+            }
+            Some("portrait") => {
+                if self.catalog.characters.is_empty() {
+                    self.viewer_kind = None;
+                    self.viewer_index = 0;
+                    self.viewer_variant = 0;
+                }
+            }
+            Some("film") => {
+                if self.viewer_index >= self.catalog.films.len() {
+                    self.viewer_kind = None;
+                    self.viewer_index = 0;
+                    self.viewer_variant = 0;
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn format_time(secs: f32) -> String {
