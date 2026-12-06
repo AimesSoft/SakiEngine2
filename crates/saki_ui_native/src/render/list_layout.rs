@@ -46,19 +46,33 @@ impl NativeUiRuntime {
         let items = build_list_items(for_src, state, custom);
         let is_scroll = node.style.overflow_scroll || args.eff_widget_str == Some("scroll");
         let is_grid = args.eff_widget_str == Some("grid");
+        let clip_overflow = is_scroll || (is_grid && node.style.overflow_hidden);
         let mut scroll_y = if is_scroll {
             self.scroll_offsets.get(args.uid).copied().unwrap_or(0.0)
         } else {
             0.0
         };
 
-        if is_scroll {
+        if clip_overflow {
             cmds.push(UiDrawCommand::PushClip(rect));
         }
-        let child_clip = if is_scroll { Some(rect) } else { ctx.clip };
+        let child_clip = if clip_overflow {
+            Some(match ctx.clip {
+                Some(parent) => {
+                    let x0 = parent[0].max(rect[0]);
+                    let y0 = parent[1].max(rect[1]);
+                    let x1 = (parent[0] + parent[2]).min(rect[0] + rect[2]);
+                    let y1 = (parent[1] + parent[3]).min(rect[1] + rect[3]);
+                    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+                }
+                None => rect,
+            })
+        } else {
+            ctx.clip
+        };
 
         let Some(tpl) = node.children.first() else {
-            if is_scroll {
+            if clip_overflow {
                 cmds.push(UiDrawCommand::PopClip);
             }
             return 0.0;
@@ -83,7 +97,7 @@ impl NativeUiRuntime {
                 renderer,
                 cmds,
             );
-            if is_scroll {
+            if clip_overflow {
                 cmds.push(UiDrawCommand::PopClip);
             }
             return 0.0;
@@ -94,10 +108,14 @@ impl NativeUiRuntime {
         let start_x = args.unscaled_x + node.style.padding[3];
         let start_y = args.unscaled_y + node.style.padding[0];
         let (vis_top, vis_bottom) = if let Some(clip) = child_clip {
-            (
-                clip[1] - tpl_h * args.eff_scale[1] - 24.0,
-                clip[1] + clip[3] + 24.0,
-            )
+            if is_scroll {
+                (
+                    clip[1] - tpl_h * args.eff_scale[1] - 24.0,
+                    clip[1] + clip[3] + 24.0,
+                )
+            } else {
+                (clip[1], clip[1] + clip[3])
+            }
         } else {
             (f32::NEG_INFINITY, f32::INFINITY)
         };
@@ -177,10 +195,12 @@ impl NativeUiRuntime {
                 Some(tpl),
                 cmds,
             );
+        }
+        if clip_overflow {
             cmds.push(UiDrawCommand::PopClip);
         }
 
-        if is_scroll {
+        if clip_overflow {
             0.0
         } else {
             actual_h - node.rect[3]

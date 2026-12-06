@@ -302,7 +302,11 @@ pub(crate) fn build_list_items(
                 let mut fields = BTreeMap::new();
                 fields.insert("slot_id".into(), s.slot_id.clone());
                 let slot_label = if state.is_sks_project {
-                    let per_page = state.save_slots.len().max(24);
+                    let per_page = if state.save_slots.is_empty() {
+                        24
+                    } else {
+                        state.save_slots.len()
+                    };
                     let global_idx = s.page.saturating_sub(1) * per_page + s.index_in_page;
                     format!("档位 {:02}", global_idx)
                 } else {

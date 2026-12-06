@@ -4830,6 +4830,10 @@ impl GameVm {
                 };
                 let (cols, per_page) = if self.project_config.uses_pixel_ui() {
                     (3usize, extended::EXTENDED_SLOTS_PER_PAGE)
+                } else if let Some(n) = self.project_config.save_slots_per_page {
+                    let per_page = n.clamp(1, 30);
+                    let cols = if per_page <= 6 { 3usize } else { 4usize };
+                    (cols, per_page)
                 } else if self.ui.is_sks_project {
                     (4usize, 24usize)
                 } else {
@@ -9084,12 +9088,27 @@ impl GameVm {
         self.refresh_save_slots_inner(include_thumbnails);
     }
 
+    /// 计算当前项目存读档每页槽位数（优先采用 `saki.config.json` 的 `save_slots_per_page`，未配置时保持原有默认回退）。
+    pub fn effective_save_slots_per_page(&self) -> usize {
+        if self.project_config.uses_pixel_ui() {
+            return extended::EXTENDED_SLOTS_PER_PAGE;
+        }
+        if let Some(n) = self.project_config.save_slots_per_page {
+            return n.clamp(1, 30);
+        }
+        if self.ui.is_sks_project {
+            24
+        } else {
+            6
+        }
+    }
+
     fn refresh_save_slots_inner(&mut self, include_thumbnails: bool) {
         if self.project_config.uses_pixel_ui() {
             self.refresh_extended_save_slots(include_thumbnails);
             return;
         }
-        let slots_per_page = if self.ui.is_sks_project { 24 } else { 6 };
+        let slots_per_page = self.effective_save_slots_per_page();
         let mut slots = save::list_page_slots_cached_with_thumbnails(
             self.save_storage.as_ref(),
             self.ui.save_page,
@@ -18173,6 +18192,66 @@ return
         vm.dispatch(UiCommand::Advance, None); // jump ch1_entry
         assert_eq!(vm.ui.flowchart.chapters.len(), 2);
         assert!(vm.ui.flowchart.chapters.iter().any(|c| c.id == "chapter1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_config_save_slots_per_page_overrides_default_and_paginates() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_vm_save_slots_per_page_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name": "SlotPageTest", "display_name": "槽位分页测试", "engine": "saki_engine2", "start_label": "start"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("saki.config.json"),
+            r#"{"version": 1, "save_slots_per_page": 6}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\"测试首句\"\nreturn\n",
+        )
+        .unwrap();
+
+        let saves = dir.join("saves");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("load project with save_slots_per_page=6");
+
+        assert!(vm.ui.is_sks_project);
+        assert_eq!(vm.effective_save_slots_per_page(), 6);
+        assert_eq!(vm.ui.save_page, 1);
+        assert_eq!(vm.ui.save_slots.len(), 6);
+        let p1_ids: Vec<&str> = vm.ui.save_slots.iter().map(|s| s.slot_id.as_str()).collect();
+        assert_eq!(p1_ids, vec!["1-1", "1-2", "1-3", "1-4", "1-5", "1-6"]);
+        assert_eq!(
+            vm.ui.save_slots.iter().map(|s| s.index_in_page).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+
+        // 切换到第 2 页：返回 6 格，slot_id 为 2-1..=2-6，对应全局 7..=12
+        vm.dispatch(UiCommand::SetSavePage(2), None);
+        assert_eq!(vm.ui.save_page, 2);
+        assert_eq!(vm.ui.save_slots.len(), 6);
+        let p2_ids: Vec<&str> = vm.ui.save_slots.iter().map(|s| s.slot_id.as_str()).collect();
+        assert_eq!(p2_ids, vec!["2-1", "2-2", "2-3", "2-4", "2-5", "2-6"]);
+        assert!(vm.ui.save_slots.iter().all(|s| s.page == 2));
+
+        // 存档写入第 2 页第 1 槽位（全局第 7 格）并验证持久化可见
+        vm.dispatch(UiCommand::StartGame, None);
+        vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Save), None);
+        vm.dispatch(UiCommand::SaveSlot("2-1".into()), None);
+        assert!(vm.ui.save_slots[0].exists);
+        assert_eq!(vm.ui.save_slots[0].slot_id, "2-1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

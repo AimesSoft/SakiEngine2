@@ -177,6 +177,8 @@ pub struct NodeVisualStyle {
     #[serde(skip_serializing_if = "is_false")]
     pub overflow_scroll: bool,
     #[serde(skip_serializing_if = "is_false")]
+    pub overflow_hidden: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub pointer_events_none: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_glow: Option<[f32; 4]>,
@@ -245,6 +247,7 @@ impl Default for NodeVisualStyle {
             padding: [0.0; 4],
             z_index: 0,
             overflow_scroll: false,
+            overflow_hidden: false,
             pointer_events_none: false,
             text_glow: None,
             hover_text_glow: None,
@@ -395,6 +398,7 @@ const STYLE_BIT_BACKGROUND_IMAGE: u64 = 1 << 41;
 const STYLE_BIT_ACCENT_BAR_LEFT: u64 = 1 << 42;
 const STYLE_BIT_NO_WRAP: u64 = 1 << 43;
 const STYLE_BIT_V_CENTER: u64 = 1 << 44;
+const STYLE_BIT_OVERFLOW_HIDDEN: u64 = 1 << 45;
 
 const NODE_FLAG_CLASSES: u8 = 1 << 0;
 const NODE_FLAG_STATIC_TEXT: u8 = 1 << 1;
@@ -523,6 +527,9 @@ fn style_diff_mask(s: &NodeVisualStyle) -> u64 {
     }
     if s.overflow_scroll {
         mask |= STYLE_BIT_OVERFLOW_SCROLL;
+    }
+    if s.overflow_hidden {
+        mask |= STYLE_BIT_OVERFLOW_HIDDEN;
     }
     if s.pointer_events_none {
         mask |= STYLE_BIT_POINTER_EVENTS_NONE;
@@ -942,6 +949,9 @@ fn decode_style_entry(r: &mut BinReader<'_>, string_pool: &[String]) -> Result<N
     }
     if (mask & STYLE_BIT_OVERFLOW_SCROLL) != 0 {
         s.overflow_scroll = true;
+    }
+    if (mask & STYLE_BIT_OVERFLOW_HIDDEN) != 0 {
+        s.overflow_hidden = true;
     }
     if (mask & STYLE_BIT_POINTER_EVENTS_NONE) != 0 {
         s.pointer_events_none = true;
@@ -1614,6 +1624,7 @@ mod tests {
         assert_f32_arr_bits(&a.padding, &b.padding, &format!("{ctx}.padding"));
         assert_eq!(a.z_index, b.z_index, "{ctx}.z_index");
         assert_eq!(a.overflow_scroll, b.overflow_scroll, "{ctx}.overflow_scroll");
+        assert_eq!(a.overflow_hidden, b.overflow_hidden, "{ctx}.overflow_hidden");
         assert_eq!(a.pointer_events_none, b.pointer_events_none, "{ctx}.pointer_events_none");
         assert_opt_f32_arr_bits(a.text_glow, b.text_glow, &format!("{ctx}.text_glow"));
         assert_opt_f32_arr_bits(a.hover_text_glow, b.hover_text_glow, &format!("{ctx}.hover_text_glow"));
@@ -1730,6 +1741,7 @@ mod tests {
             padding: [4.0, 8.0, 12.0, 16.0],
             z_index: -42,
             overflow_scroll: true,
+            overflow_hidden: true,
             pointer_events_none: true,
             text_glow: Some([1.0, 0.95, 0.8, 0.5]),
             hover_text_glow: Some([0.8, 0.9, 1.0, 0.7]),

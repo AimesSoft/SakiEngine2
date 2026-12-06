@@ -6124,3 +6124,123 @@ fn flowchart_locked_node_renders_achromatic_dashed_unclickable_placeholder() {
         }
     }
 }
+
+#[test]
+fn grid_overflow_hidden_emits_clip_and_save_slot_labels_follow_per_page_count() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    // 1. 验证 6 格/页时第 1 页槽位标签为 01..=06，第 2 页为 07..=12
+    let make_slots = |page: usize, count: usize| -> Vec<saki_vm::SaveSlotInfo> {
+        (1..=count)
+            .map(|idx| saki_vm::SaveSlotInfo {
+                slot_id: format!("{page}-{idx}"),
+                page,
+                index_in_page: idx,
+                exists: false,
+                save_name: String::new(),
+                excerpt: String::new(),
+                timestamp: String::new(),
+                thumbnail_path: None,
+                thumbnail_png: None,
+                is_legacy: false,
+                is_locked: false,
+            })
+            .collect()
+    };
+
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::Save;
+    state.save_page = 1;
+    state.save_slots = make_slots(1, 6);
+    let p1_labels: Vec<String> = crate::bindings::build_list_items("save_slots", &state, &custom)
+        .into_iter()
+        .map(|it| it.fields.get("slot_label").cloned().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        p1_labels,
+        vec!["档位 01", "档位 02", "档位 03", "档位 04", "档位 05", "档位 06"]
+    );
+
+    state.save_page = 2;
+    state.save_slots = make_slots(2, 6);
+    let p2_labels: Vec<String> = crate::bindings::build_list_items("save_slots", &state, &custom)
+        .into_iter()
+        .map(|it| it.fields.get("slot_label").cloned().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        p2_labels,
+        vec!["档位 07", "档位 08", "档位 09", "档位 10", "档位 11", "档位 12"]
+    );
+
+    // 2. 验证带 overflow_hidden 的 grid 容器对超界子项施加成对 PushClip/PopClip 且限制命中区裁切
+    let mut card_tpl = make_node("save_card", [54.0, 152.0, 382.0, 220.0]);
+    card_tpl.binding.action = Some("click_save_slot:{{item.slot_id}}".into());
+    card_tpl.binding.widget = Some("button".into());
+    card_tpl.style.background = [0.1, 0.1, 0.1, 0.9];
+
+    let mut grid = make_node("save_grid", [54.0, 152.0, 1172.0, 472.0]);
+    grid.binding.for_source = Some("save_slots".into());
+    grid.binding.widget = Some("grid".into());
+    grid.style.overflow_hidden = true;
+    grid.children = vec![card_tpl];
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "save_load".into(),
+        source_file: "test.saki.html".into(),
+        nodes: vec![grid],
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    // 故意放入 12 个槽位（4 行），高度 472px 仅容 2 行（y=152..624）
+    state.save_page = 1;
+    state.save_slots = make_slots(1, 12);
+    let frame = ui.build_frame(0.5, (1280, 720), &state, &custom, &mut renderer);
+
+    let push_clips: Vec<[f32; 4]> = frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::PushClip(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    let pop_clip_cnt = frame
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::PopClip))
+        .count();
+    assert_eq!(push_clips.len(), pop_clip_cnt, "PushClip 与 PopClip 必须成对平衡");
+    assert!(
+        push_clips.iter().any(|r| {
+            (r[0] - 54.0).abs() < 0.5
+                && (r[1] - 152.0).abs() < 0.5
+                && (r[2] - 1172.0).abs() < 0.5
+                && (r[3] - 472.0).abs() < 0.5
+        }),
+        "overflow_hidden 网格必须发射与容器边界一致的 PushClip，实际={push_clips:?}"
+    );
+    // 第 4 行（1-10..1-12，y=848 > 624）应完全被剔除，所有已注册 HitTarget 都应携带容器 clip
+    assert!(
+        ui.hit_targets
+            .iter()
+            .all(|h| h.action.as_deref() != Some("click_save_slot:1-10")),
+        "完全在裁切区外的网格子项不应注册命中区"
+    );
+    assert!(
+        ui.hit_targets.iter().all(|h| h.clip == Some([54.0, 152.0, 1172.0, 472.0])),
+        "网格子项命中区应绑定容器 clip"
+    );
+}

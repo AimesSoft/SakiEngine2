@@ -1141,6 +1141,7 @@ fn run_cdp_bake_session(
                             ],
                             z_index: parseInt(cs.zIndex) || 0,
                             overflow_scroll: cs.overflowY === 'auto' || cs.overflowY === 'scroll',
+                            overflow_hidden: !(cs.overflowY === 'auto' || cs.overflowY === 'scroll') && (cs.overflowY === 'hidden' || cs.overflowY === 'clip' || cs.overflowX === 'hidden' || cs.overflowX === 'clip'),
                             pointer_events_none: cs.pointerEvents === 'none',
                             text_shadow: cs.textShadow,
                             background_image: bgImg,
@@ -1475,6 +1476,10 @@ fn parse_cdp_node(
         z_index: sv.get("z_index").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
         overflow_scroll: sv
             .get("overflow_scroll")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        overflow_hidden: sv
+            .get("overflow_hidden")
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
         pointer_events_none: sv

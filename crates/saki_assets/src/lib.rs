@@ -1686,6 +1686,9 @@ pub struct ProjectConfig {
     /// 存档时间戳格式（如 `"ymd_hm"` 表示 `YYYY/MM/DD HH:MM`；`None` 表示引擎默认格式）。
     #[serde(default)]
     pub save_timestamp_format: Option<String>,
+    /// 存读档界面每页显示的存档槽位数量（`1..=30`；`None` 表示按项目类型回退默认：SKS 24 / 其他 6）。
+    #[serde(default)]
+    pub save_slots_per_page: Option<usize>,
     /// 虚拟逻辑画布尺寸 `[width, height]`（缺省 `None` 等价 `[1280, 720]`）。
     #[serde(default)]
     pub canvas_size: Option<[u32; 2]>,
@@ -1830,6 +1833,7 @@ impl Default for ProjectConfig {
             character_pose_overlays: BTreeMap::new(),
             ui_profile: None,
             save_timestamp_format: None,
+            save_slots_per_page: None,
             canvas_size: None,
             stage_viewport: None,
             clear_color: None,
@@ -2626,6 +2630,13 @@ impl ProjectConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(per_page) = self.save_slots_per_page {
+            if !(1..=30).contains(&per_page) {
+                return Err(AssetError::InvalidConfig(format!(
+                    "save_slots_per_page 必须在 1..=30 之间: {per_page}"
+                )));
+            }
+        }
         if let Some([w, h]) = self.canvas_size {
             if w == 0 || h == 0 {
                 return Err(AssetError::InvalidConfig(format!(
@@ -5339,5 +5350,30 @@ mod tests {
         }"#;
         let bad_cfg: ProjectConfig = serde_json::from_str(bad).unwrap();
         assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn project_config_save_slots_per_page_validates() {
+        let default_cfg = ProjectConfig::default();
+        assert_eq!(default_cfg.save_slots_per_page, None);
+        default_cfg.validate().expect("default config should be valid");
+
+        for valid in [1usize, 6, 24, 30] {
+            let cfg: ProjectConfig =
+                serde_json::from_str(&format!(r#"{{"version": 1, "save_slots_per_page": {valid}}}"#))
+                    .expect("parse valid save_slots_per_page");
+            assert_eq!(cfg.save_slots_per_page, Some(valid));
+            cfg.validate().expect("valid save_slots_per_page should pass");
+        }
+
+        for invalid in [0usize, 31, 100] {
+            let cfg: ProjectConfig =
+                serde_json::from_str(&format!(r#"{{"version": 1, "save_slots_per_page": {invalid}}}"#))
+                    .expect("parse invalid save_slots_per_page");
+            assert!(
+                cfg.validate().is_err(),
+                "save_slots_per_page={invalid} 应校验失败"
+            );
+        }
     }
 }
