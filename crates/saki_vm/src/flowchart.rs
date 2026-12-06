@@ -1104,7 +1104,7 @@ pub(crate) struct FlowchartViewOutput {
     pub edges: Vec<FlowchartEdgeView>,
 }
 
-/// 根据已解锁节点集合与当前选中章节，执行可见性传播与 BFS 最短深度布局。
+/// 根据已解锁节点集合与当前选中章节，执行可见性传播与 BFS 最短深度布局（无剧透：仅暴露已抵达/已解锁节点与章节）。
 pub(crate) fn build_flowchart_view(
     graph: &FlowchartGraph,
     selected_chapter: &str,

@@ -7,7 +7,7 @@ use saki_ui_compiler::CompiledNode;
 use saki_vm::UiState;
 
 use crate::anim::{
-    ease_in_out, ease_out_back, ease_out_cubic, ease_out_quart, eval_builtin_anim,
+    ease_in_out, ease_out_back, ease_out_cubic, ease_out_expo, ease_out_quart, eval_builtin_anim,
 };
 use crate::bindings::{eval_visibility, interpolate_item_template};
 use crate::geom::{compute_cover_uv, draw_scrollbar_thumb, is_vertical_flow_child};
@@ -691,6 +691,19 @@ impl NativeUiRuntime {
             return 0.0;
         }
 
+        // `.hover-invert-sweep` 悬停纯白反相横扫裁剪框（同步传递给自身与子标签文字节点）
+        let own_invert_clip = if has_class(node, "hover-invert-sweep") && !is_selected && own_hover_t > 0.005 {
+            let sweep_w = (rect[2] * ease_out_expo(own_hover_t)).clamp(0.0, rect[2]);
+            if sweep_w > 0.5 {
+                Some([rect[0], rect[1], sweep_w, rect[3]])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let eff_invert_clip = own_invert_clip.or(ctx.inherited_hover_invert_clip);
+
         // 动态/静态文本绘制
         self.render_node_text(
             &TextNodeRenderArgs {
@@ -704,6 +717,7 @@ impl NativeUiRuntime {
                 is_dynamic_speaker_badge,
                 eff_widget_str,
                 item_ctx,
+                hover_invert_clip: eff_invert_clip,
                 ctx,
             },
             state,
@@ -746,6 +760,93 @@ impl NativeUiRuntime {
         } else {
             0.0
         };
+        // 磁吸底沿滑动标尺（`.magnetic-bar`）：追踪容器内当前悬停/激活按钮的 [x, w]，指数阻尼平滑滑动
+        if has_class(node, "magnetic-bar") && !uid_prefix.starts_with("leave/") {
+            let bar_prefix = format!("{uid}/");
+            let hovered_target = self.hovered_uid.as_deref().and_then(|h_uid| {
+                if h_uid.starts_with(&bar_prefix) {
+                    self.hit_targets
+                        .iter()
+                        .rev()
+                        .find(|t| t.node_uid == h_uid)
+                        .map(|t| [t.rect[0], t.rect[2]])
+                } else {
+                    None
+                }
+            });
+            let active_target = hovered_target.or_else(|| {
+                self.hit_targets
+                    .iter()
+                    .find(|t| t.node_uid.starts_with(&bar_prefix) && t.selected)
+                    .map(|t| [t.rect[0], t.rect[2]])
+            });
+            let dt = self.last_frame_dt.clamp(0.0, 0.05);
+            let k = 1.0 - (-18.0 * dt).exp();
+            let state_entry = self
+                .magnetic_bar_rails
+                .entry(uid.clone())
+                .or_insert([rect[0], 0.0, 0.0]);
+            if let Some([tx, tw]) = active_target {
+                if state_entry[2] <= 0.01 || state_entry[1] <= 0.5 {
+                    state_entry[0] = tx;
+                    state_entry[1] = tw;
+                } else {
+                    state_entry[0] += (tx - state_entry[0]) * k;
+                    state_entry[1] += (tw - state_entry[1]) * k;
+                }
+                state_entry[2] += (1.0 - state_entry[2]) * k;
+            } else {
+                state_entry[2] += (0.0 - state_entry[2]) * k;
+                if state_entry[2] < 0.005 {
+                    state_entry[2] = 0.0;
+                }
+            }
+            let [cur_x, cur_w, cur_a] = *state_entry;
+            if cur_a > 0.01 && cur_w > 1.0 {
+                let rail_y = rect[1] + rect[3] - 1.0;
+                // 淡底轨线
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [rect[0], rail_y, rect[2], 1.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, (0.14 * cur_a * alpha).clamp(0.0, 1.0)],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                // 2px 纯白磁吸滑动标尺
+                let bar_a = (cur_a * alpha).clamp(0.0, 1.0);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [cur_x, rail_y - 0.5, cur_w, 2.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, bar_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                // 左右 3×3 纯白端方点
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [cur_x - 1.0, rail_y - 1.0, 3.0, 3.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, bar_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [cur_x + cur_w - 2.0, rail_y - 1.0, 3.0, 3.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, bar_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+            }
+        }
+
         if is_scroll {
             cmds.push(UiDrawCommand::PushClip(rect));
         }
@@ -875,6 +976,7 @@ impl NativeUiRuntime {
             child_ctx.inherited_hover_t = child_hover_t;
             child_ctx.inherited_hover_color = child_hover_col;
             child_ctx.inherited_hover_text_glow = child_hover_glow;
+            child_ctx.inherited_hover_invert_clip = eff_invert_clip;
             child_ctx.inherited_selected = child_sel;
             child_ctx.inherited_active_color = child_active_col;
             child_ctx.inherited_active_text_glow = child_active_glow;
@@ -898,6 +1000,93 @@ impl NativeUiRuntime {
                 } else {
                     flow_dy += ch_delta;
                 }
+            }
+        }
+
+        // 磁吸底沿滑动标尺（`.magnetic-bar`）：追踪容器内当前悬停/激活按钮的 [x, w]，指数阻尼平滑滑动
+        if has_class(node, "magnetic-bar") && !uid_prefix.starts_with("leave/") {
+            let bar_prefix = format!("{uid}/");
+            let hovered_target = self.hovered_uid.as_deref().and_then(|h_uid| {
+                if h_uid.starts_with(&bar_prefix) {
+                    self.hit_targets
+                        .iter()
+                        .rev()
+                        .find(|t| t.node_uid == h_uid)
+                        .map(|t| [t.rect[0], t.rect[2]])
+                } else {
+                    None
+                }
+            });
+            let active_target = hovered_target.or_else(|| {
+                self.hit_targets
+                    .iter()
+                    .find(|t| t.node_uid.starts_with(&bar_prefix) && t.selected)
+                    .map(|t| [t.rect[0], t.rect[2]])
+            });
+            let dt = self.last_frame_dt.clamp(0.0, 0.05);
+            let k = 1.0 - (-18.0 * dt).exp();
+            let state_entry = self
+                .magnetic_bar_rails
+                .entry(uid.clone())
+                .or_insert([rect[0], 0.0, 0.0]);
+            if let Some([tx, tw]) = active_target {
+                if state_entry[2] <= 0.01 || state_entry[1] <= 0.5 {
+                    state_entry[0] = tx;
+                    state_entry[1] = tw;
+                } else {
+                    state_entry[0] += (tx - state_entry[0]) * k;
+                    state_entry[1] += (tw - state_entry[1]) * k;
+                }
+                state_entry[2] += (1.0 - state_entry[2]) * k;
+            } else {
+                state_entry[2] += (0.0 - state_entry[2]) * k;
+                if state_entry[2] < 0.005 {
+                    state_entry[2] = 0.0;
+                }
+            }
+            let [cur_x, cur_w, cur_a] = *state_entry;
+            if cur_a > 0.01 && cur_w > 1.0 {
+                let rail_y = rect[1] + rect[3] - 1.0;
+                // 淡底轨线
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [rect[0], rail_y, rect[2], 1.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, (0.14 * cur_a * alpha).clamp(0.0, 1.0)],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                // 2px 纯白磁吸滑动标尺
+                let bar_a = (cur_a * alpha).clamp(0.0, 1.0);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [cur_x, rail_y - 0.5, cur_w, 2.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, bar_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                // 左右 3×3 纯白端方点
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [cur_x - 1.0, rail_y - 1.0, 3.0, 3.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, bar_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [cur_x + cur_w - 2.0, rail_y - 1.0, 3.0, 3.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, bar_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
             }
         }
 

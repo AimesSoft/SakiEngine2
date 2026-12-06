@@ -242,6 +242,12 @@ impl NativeUiRuntime {
 
             let pad_x = (12.0 * zoom).clamp(6.0, 20.0);
             let max_text_w = (nrect[2] - pad_x * 2.0).max(12.0);
+            // 无剧透防线：未解锁节点绝不暴露真实章节/分支/结局名，统一呈现抽象加密占位
+            let safe_display_name = if n.unlocked {
+                n.display_name.as_str()
+            } else {
+                saki_vm::LOCKED_FLOWCHART_PLACEHOLDER
+            };
             if is_major {
                 let title_sz = (15.5 * zoom).clamp(10.0, 26.0);
                 let title_col = if n.unlocked {
@@ -256,7 +262,7 @@ impl NativeUiRuntime {
                 };
                 let title_txt = ellipsize_text_to_width(
                     &mut self.text,
-                    &n.display_name,
+                    safe_display_name,
                     font_family,
                     title_sz,
                     max_text_w,
@@ -291,10 +297,8 @@ impl NativeUiRuntime {
 
                 let sub_raw = if n.unlocked {
                     n.type_label.clone()
-                } else if n.type_label.is_empty() {
-                    "未解锁".to_string()
                 } else {
-                    format!("{} · 未解锁", n.type_label)
+                    "ENCRYPTED".to_string()
                 };
                 if !sub_raw.is_empty() {
                     let sub_sz = (12.0 * zoom).clamp(8.5, 20.0);
@@ -353,7 +357,7 @@ impl NativeUiRuntime {
                 ];
                 let opt_txt = ellipsize_text_to_width(
                     &mut self.text,
-                    &n.display_name,
+                    safe_display_name,
                     font_family,
                     opt_sz,
                     max_text_w,

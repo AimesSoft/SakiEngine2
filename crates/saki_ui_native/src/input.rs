@@ -105,11 +105,11 @@ impl NativeUiRuntime {
 
     pub fn on_pointer_move(&mut self, x: f32, y: f32, out_cmds: &mut Vec<UiCommand>) {
         self.mouse_pos = [x, y];
-        if let Some((_, model, rect)) = self.dragging_slider.clone() {
+        if let Some((_, model, rect, is_matrix)) = self.dragging_slider.clone() {
             if !self.mouse_down {
                 self.cancel_drag();
             } else {
-                let ratio = slider_ratio_from_x(x, rect);
+                let ratio = slider_ratio_from_x(x, rect, is_matrix);
                 if (ratio - self.last_slider_ratio).abs() > 0.004 {
                     self.last_slider_ratio = ratio;
                     self.emit_slider_sound(false);
@@ -165,14 +165,15 @@ impl NativeUiRuntime {
             self.pressed_uid = Some(hit.node_uid.clone());
             if hit.widget.as_deref() == Some("slider") {
                 if let Some(model) = hit.model.clone() {
-                    let ratio = slider_ratio_from_x(x, hit.rect);
+                    let is_matrix = hit.classes.iter().any(|c| c == "slider-matrix");
+                    let ratio = slider_ratio_from_x(x, hit.rect, is_matrix);
                     self.last_slider_ratio = ratio;
                     self.last_slider_cmd_ratio = ratio;
                     self.emit_slider_sound(true);
                     if let Some(cmd) = slider_model_to_command(&model, ratio) {
                         out_cmds.push(cmd);
                     }
-                    self.dragging_slider = Some((hit.node_uid, model, hit.rect));
+                    self.dragging_slider = Some((hit.node_uid, model, hit.rect, is_matrix));
                     return true;
                 }
             }
@@ -194,7 +195,7 @@ impl NativeUiRuntime {
     ) -> bool {
         self.mouse_pos = [x, y];
         self.mouse_down = false;
-        if let Some((_, model, _)) = self.dragging_slider.take() {
+        if let Some((_, model, _, _)) = self.dragging_slider.take() {
             let preview_char = model
                 .strip_prefix("settings.char_voice_")
                 .or_else(|| model.strip_prefix("custom.voice_"))
@@ -268,10 +269,11 @@ impl NativeUiRuntime {
         }
         if let Some(raw_act) = &hit.action {
             if let Some(cmd) = parse_ui_action(raw_act) {
-                let kind = if is_switch_target(&hit) {
-                    UiSoundKind::Switch
-                } else {
-                    UiSoundKind::Button
+                let kind = match &cmd {
+                    UiCommand::ConfirmAccept => UiSoundKind::Confirm,
+                    UiCommand::ConfirmCancel | UiCommand::CloseOverlay => UiSoundKind::Cancel,
+                    _ if is_switch_target(&hit) => UiSoundKind::Switch,
+                    _ => UiSoundKind::Button,
                 };
                 self.pending_sounds.push(kind);
                 out_cmds.push(cmd);
@@ -343,7 +345,11 @@ impl NativeUiRuntime {
     }
 }
 
-fn slider_ratio_from_x(x: f32, rect: [f32; 4]) -> f32 {
+fn slider_ratio_from_x(x: f32, rect: [f32; 4], is_matrix: bool) -> f32 {
+    if is_matrix {
+        let track_w = rect[2].max(1.0);
+        return ((x - rect[0]) / track_w).clamp(0.0, 1.0);
+    }
     let half = 15.0f32.min(rect[2] * 0.25);
     let track_x = rect[0] + half;
     let track_w = (rect[2] - half * 2.0).max(1.0);

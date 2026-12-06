@@ -4,6 +4,7 @@ use saki_renderer::{SakiRenderer, TextureKey, UiDrawCommand};
 use saki_ui_compiler::CompiledNode;
 use saki_vm::UiState;
 
+use crate::anim::ease_out_expo;
 use crate::geom::{compute_cover_uv, is_full_canvas_rect, lerp_color};
 use crate::theme::{
     has_class, is_backdrop_node, is_ov_cfm_back_svg, is_sks_dark_icon_node, lerp_sks_dark_color,
@@ -47,6 +48,224 @@ impl NativeUiRuntime {
         let own_selected = args.own_selected;
         let is_selected = args.is_selected;
         let ctx = args.ctx;
+
+        // V2-C 羽化毛玻璃 × 多段渐变 × 60fps 确定性微粒溶解边界（`.dlg-dissolve-veil`）
+        // 仅依赖 `self.clock` 与节点 `alpha`，切句时绝对稳定零闪烁。
+        if has_class(node, "dlg-dissolve-veil") {
+            let veil_strength = (state.settings.dialog_opacity.clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0);
+            if veil_strength > 0.004 {
+                let vx = ctx.full_rect[0];
+                let vw = ctx.full_rect[2].max(rect[2]);
+                let vy = rect[1];
+                let vh = (ctx.full_rect[1] + ctx.full_rect[3] - vy).max(rect[3]);
+
+                // 1. 多段羽化 MaskedBackdrop 实时毛玻璃（自底向顶逐级减淡，消除硬边截断）
+                let blur_bands: &[(f32, f32, f32)] = &[
+                    (0.56, 1.00, 0.24),
+                    (0.36, 0.56, 0.16),
+                    (0.20, 0.36, 0.09),
+                    (0.08, 0.20, 0.03),
+                ];
+                for &(f0, f1, tint_a) in blur_bands {
+                    let y0 = vy + vh * f0;
+                    let bh = (vh * (f1 - f0)).max(1.0);
+                    cmds.push(UiDrawCommand::MaskedBackdrop {
+                        rect: [vx, y0, vw, bh],
+                        mask_tex: None,
+                        tint: [0.0, 0.0, 0.0, (tint_a * veil_strength).clamp(0.0, 0.85)],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                    });
+                }
+
+                // 2. 柔和多段纯黑 VerticalGradient（对齐 V2-C 曲线：0 -> 0.07 -> 0.26 -> 0.54 -> 0.72 -> 0.80）
+                let stops: &[(f32, f32)] = &[
+                    (0.00, 0.00),
+                    (0.10, 0.07),
+                    (0.24, 0.26),
+                    (0.46, 0.54),
+                    (0.72, 0.72),
+                    (1.00, 0.80),
+                ];
+                for pair in stops.windows(2) {
+                    let (f0, a0) = pair[0];
+                    let (f1, a1) = pair[1];
+                    let y0 = vy + vh * f0;
+                    let bh = (vh * (f1 - f0)).max(1.0);
+                    cmds.push(UiDrawCommand::VerticalGradient {
+                        rect: [vx, y0, vw, bh],
+                        top_color: [0.0, 0.0, 0.0, (a0 * veil_strength).clamp(0.0, 0.92)],
+                        bottom_color: [0.0, 0.0, 0.0, (a1 * veil_strength).clamp(0.0, 0.92)],
+                    });
+                }
+
+                // 3. 顶部虚实交界带（高约 110px）60fps 确定性低噪柔和方块微粒溶解带 + 3 段水平扫描断痕
+                let t = self.clock;
+                let seam_center_y = vy + (vh * 0.22).clamp(24.0, 62.0);
+                let seam_y_at = |x: f32| -> f32 {
+                    let nx = (x / 1280.0).clamp(0.0, 1.0);
+                    let wave = (nx * std::f32::consts::PI * 2.1 + 0.55).sin() * 10.0
+                        + (nx * std::f32::consts::PI * 4.4 - 0.8).cos() * 5.0
+                        + (nx * std::f32::consts::PI * 7.2 + 1.4).sin() * 2.2;
+                    let char_dip = (-((x - 525.0) / 145.0).powi(2)).exp() * 14.0;
+                    let spk_dip = (-((x - 195.0) / 85.0).powi(2)).exp() * 8.0;
+                    seam_center_y - wave + char_dip + spk_dip
+                };
+                let mut rng_state: u32 = 20_500_950;
+                let mut next_r = || -> f32 {
+                    rng_state = rng_state.wrapping_add(0x6D2B_79F5);
+                    let mut z = rng_state;
+                    z = (z ^ (z >> 15)).wrapping_mul(z | 1);
+                    z ^= z.wrapping_add((z ^ (z >> 7)).wrapping_mul(z | 61));
+                    ((z ^ (z >> 14)) as f32) / 4_294_967_296.0
+                };
+
+                // 160 枚暗灰柔和微方格（4px / 6px / 8px）
+                for _ in 0..160 {
+                    let x = (next_r() * 1268.0 + 6.0).floor();
+                    let sy = seam_y_at(x);
+                    let off = (next_r() - 0.5) * 86.0 + (next_r() - 0.5) * 24.0;
+                    let py_base = sy + off;
+                    let dist = (off / 46.0).abs();
+                    let env = (-dist * dist * 1.45).exp();
+                    let sz_r = next_r();
+                    let size = if sz_r < 0.44 {
+                        4.0
+                    } else if sz_r < 0.82 {
+                        6.0
+                    } else {
+                        8.0
+                    };
+                    let is_dark = next_r() < 0.76;
+                    let tone = if is_dark {
+                        (next_r() * 12.0) / 255.0
+                    } else {
+                        (28.0 + next_r() * 34.0) / 255.0
+                    };
+                    let base_a = (if is_dark {
+                        0.18 + next_r() * 0.30
+                    } else {
+                        0.11 + next_r() * 0.16
+                    }) * (0.45 + 0.55 * env);
+                    let drift_x = (next_r() - 0.5) * 4.2;
+                    let phase = next_r() * std::f32::consts::TAU;
+                    let speed = 0.28 + next_r() * 0.48;
+                    let breath_speed = 0.35 + next_r() * 0.55;
+
+                    if x > 122.0 && x < 268.0 && (py_base - vy) < 58.0 {
+                        continue;
+                    }
+                    let px = (x + (t * speed + phase).sin() * drift_x).round();
+                    let py = (py_base
+                        + (t * speed * 0.72 + phase).cos() * 1.3
+                        + (t * 0.35 + phase).sin() * 0.7)
+                        .round();
+                    let breath = 0.84 + 0.16 * (t * breath_speed + phase).sin();
+                    let pa = (base_a * breath * veil_strength).clamp(0.0, 0.85);
+                    if pa > 0.008 {
+                        cmds.push(UiDrawCommand::Quad {
+                            rect: [px, py, size, size],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [tone, tone, tone, pa],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            radius: 0.0,
+                            texture: None,
+                        });
+                    }
+                }
+
+                // 36 枚极稀疏纯白实心/空心微粒
+                for _ in 0..36 {
+                    let x = (next_r() * 1256.0 + 12.0).floor();
+                    let sy = seam_y_at(x);
+                    let off = (next_r() - 0.62) * 58.0;
+                    let py_base = sy + off;
+                    let dist = (off / 38.0).abs();
+                    let env = (-dist * dist * 1.45).exp();
+                    let hollow = next_r() < 0.28;
+                    let size = if hollow { 6.0 } else { 4.0 };
+                    let tone = if hollow { 1.0 } else { (220.0 + next_r() * 35.0) / 255.0 };
+                    let base_a = (if hollow {
+                        0.16 + next_r() * 0.22
+                    } else {
+                        0.16 + next_r() * 0.28
+                    }) * (0.50 + 0.50 * env);
+                    let drift_x = (next_r() - 0.5) * 6.0;
+                    let phase = next_r() * std::f32::consts::TAU;
+                    let speed = 0.32 + next_r() * 0.52;
+                    let breath_speed = 0.42 + next_r() * 0.65;
+
+                    if x > 118.0 && x < 292.0 && (py_base - vy) < 68.0 {
+                        continue;
+                    }
+                    let px = (x + (t * speed + phase).sin() * drift_x).round();
+                    let py = (py_base + (t * speed * 0.72 + phase).cos() * 1.4).round();
+                    let breath = 0.82 + 0.18 * (t * breath_speed + phase).sin();
+                    let pa = (base_a * breath * veil_strength).clamp(0.0, 0.85);
+                    if pa > 0.008 {
+                        if hollow {
+                            cmds.push(UiDrawCommand::Quad {
+                                rect: [px, py, size, size],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: [0.0; 4],
+                                border_color: [1.0, 1.0, 1.0, pa],
+                                border_width: 1.0,
+                                radius: 0.0,
+                                texture: None,
+                            });
+                        } else {
+                            cmds.push(UiDrawCommand::Quad {
+                                rect: [px, py, size, size],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: [tone, tone, tone, pa],
+                                border_color: [0.0; 4],
+                                border_width: 0.0,
+                                radius: 0.0,
+                                texture: None,
+                            });
+                        }
+                    }
+                }
+
+                // 3 段极短水平像素扫描断痕 + 端点 4×4 亮白微方点
+                let scanlines: &[(f32, f32, f32, f32, bool, f32)] = &[
+                    (34.0, vy + 46.0, 86.0, 0.30, true, 0.4),
+                    (758.0, vy + 50.0, 126.0, 0.28, false, 2.1),
+                    (1094.0, vy + 34.0, 98.0, 0.32, false, 4.3),
+                ];
+                for &(sl_x, sl_y, sl_len, sl_a, tick_left, phase) in scanlines {
+                    let breath = 0.78 + 0.22 * (t * 0.55 + phase).sin();
+                    let a = (sl_a * breath * veil_strength).clamp(0.0, 0.85);
+                    if a <= 0.01 {
+                        continue;
+                    }
+                    let sx = (sl_x + (t * 0.25 + phase).sin() * 3.0).round();
+                    let sy = sl_y.round();
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [sx, sy, sl_len, 1.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, a * 0.82],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    let tick_x = if tick_left { sx + 12.0 } else { sx + sl_len - 16.0 };
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [tick_x, sy - 1.0, 4.0, 4.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, (a * 1.15).clamp(0.0, 1.0)],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                }
+            }
+            return;
+        }
 
         // 窗口模式 `.ov-panel` 柔和投影
         if args.entering_windowed_panel {
@@ -580,6 +799,48 @@ impl NativeUiRuntime {
                     border_color: [0.0; 4],
                     border_width: 0.0,
                     radius: 2.0,
+                    texture: None,
+                });
+            }
+        }
+
+        // 悬停高速纯白反相切片横扫（`.hover-invert-sweep`）：
+        // 利用 140ms 平滑 hover_t 以 ease_out_expo 从左向右发射 PushClip 绘纯白底，并在 hover_t > 0.35 时绘制左上/右下 3×3 错位微方点
+        if has_class(node, "hover-invert-sweep") && own_hover_t > 0.005 {
+            if !is_selected {
+                let sweep_w = (rect[2] * ease_out_expo(own_hover_t)).clamp(0.0, rect[2]);
+                if sweep_w > 0.5 {
+                    cmds.push(UiDrawCommand::PushClip([rect[0], rect[1], sweep_w, rect[3]]));
+                    cmds.push(UiDrawCommand::Quad {
+                        rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, alpha],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    cmds.push(UiDrawCommand::PopClip);
+                }
+            }
+            if own_hover_t > 0.35 {
+                let dot_a = (((own_hover_t - 0.35) / 0.65).clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [rect[0] - 3.0, rect[1] - 3.0, 3.0, 3.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, dot_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [rect[0] + rect[2], rect[1] + rect[3], 3.0, 3.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, dot_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
                     texture: None,
                 });
             }

@@ -60,6 +60,9 @@ pub struct FlowchartChapterOption {
     pub label: String,
 }
 
+/// 未解锁流程图节点的无剧透加密占位文本（绝不暴露未玩章节/分支/结局名）。
+pub const LOCKED_FLOWCHART_PLACEHOLDER: &str = "LOCKED // ----";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowchartNodeView {
     pub id: String,
@@ -489,6 +492,9 @@ pub enum UiSoundKind {
     Hover,
     Switch,
     Slider,
+    Confirm,
+    Cancel,
+    Toast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -569,6 +575,9 @@ pub struct UiState {
     /// 通用扩展运行时 UI 真值状态（启用像素界面或扩展配置的项目为 `Some`，标准项目为 `None`）
     #[serde(default)]
     pub extended: Option<ExtendedUiState>,
+    /// 原生 UI 切屏转场风格（透传 `ProjectConfig.ui_transition`，如 `"matrix_wipe"`）
+    #[serde(default)]
+    pub ui_transition: Option<String>,
 }
 
 impl Default for UiState {
@@ -601,6 +610,7 @@ impl Default for UiState {
             is_sks_project: false,
             speaker_styles: BTreeMap::new(),
             extended: None,
+            ui_transition: None,
         }
     }
 }

@@ -238,12 +238,12 @@ fn dropdown_interaction_and_ui_sound_dispatch() {
     let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
     let mut cmds = Vec::new();
 
-    // 1. 悬停并点击普通返回按钮 -> Hover + Button
+    // 1. 悬停并点击普通返回按钮 -> Hover + Cancel（CloseOverlay 映射为 Cancel 音效）
     ui.on_pointer_move(80.0, 56.0, &mut cmds);
     assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Hover]);
     assert!(ui.on_pointer_down(80.0, 56.0, &mut cmds));
     assert!(ui.on_pointer_up(80.0, 56.0, &state, &mut cmds));
-    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Button]);
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Cancel]);
     assert_eq!(cmds.pop(), Some(UiCommand::CloseOverlay));
 
     // 2. 点击设置页 Tab -> Switch
@@ -3960,7 +3960,7 @@ fn sks_character_stage_scenes_blur_fullscreen_and_no_clickthrough() {
     let mut drag_cmds = Vec::new();
     assert!(ui.on_pointer_down(slider_cx, slider_cy, &mut drag_cmds));
     assert_eq!(
-        ui.dragging_slider.as_ref().map(|(_, m, r)| (m.as_str(), *r)),
+        ui.dragging_slider.as_ref().map(|(_, m, r, _)| (m.as_str(), *r)),
         Some(("gallery.scene_blur", slider_hit.rect)),
         "dragging_slider 的 rect 应与滚动+流式下移后的 HitTarget 100% 对齐"
     );
@@ -5222,4 +5222,352 @@ fn typewriter_preview_combined_punctuation_and_no_end_of_sentence_pause() {
         "句尾标点绝不应触发额外标点停顿，实际 tw_preview_pause_timer={}",
         ui.tw_preview_pause_timer
     );
+}
+
+#[test]
+fn builtin_linux_boot_renders_all_phases_offscreen_without_error() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("headless wgpu renderer");
+    let mut ui = NativeUiRuntime::empty(Vec::new());
+    let custom = CustomUiData::default();
+
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state
+        .custom
+        .insert("canvas.builtin.linux_boot.header".into(), "#[panic_handler] boot_test // initramfs".into());
+    state
+        .custom
+        .insert("canvas.builtin.linux_boot.footer".into(), "Err(nvme0) => fallback(nvme1)".into());
+    state
+        .custom
+        .insert("canvas.builtin.linux_boot.line1".into(), "[    0.418205] nvme0: controller is down".into());
+    state
+        .custom
+        .insert("canvas.builtin.linux_boot.line2".into(), "[    1.920441] EXT4-fs error: mount failed".into());
+    state
+        .custom
+        .insert("canvas.builtin.linux_boot.line3".into(), "[    5.402718] powerd: entering S3 standby".into());
+
+    let duration = 6.8f32;
+    for &p in &[0.08f32, 0.18, 0.35, 0.65, 0.94] {
+        state.script_canvas = Some(saki_vm::ScriptCanvasView {
+            id: "builtin.linux_boot".into(),
+            elapsed: p * duration,
+            duration,
+            progress: p,
+        });
+        assert!(
+            screens::script_canvas::is_exclusive_script_canvas(&state),
+            "builtin.linux_boot 必须被判定为独占全屏画布"
+        );
+        let frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+        assert!(
+            frame.draw_commands.iter().any(|c| matches!(c, UiDrawCommand::Quad { .. })),
+            "p={p} linux_boot 应至少输出背景与图形 Quad"
+        );
+        if p >= 0.30 && p < 0.96 {
+            let glyph_runs = frame
+                .draw_commands
+                .iter()
+                .filter(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty()))
+                .count();
+            assert!(
+                glyph_runs >= 3,
+                "p={p} linux_boot 终端阶段应输出顶栏/日志/底栏字形，实际={glyph_runs}"
+            );
+        }
+        if (p - 0.18).abs() < 1e-4 {
+            let has_white_flash = frame.draw_commands.iter().any(|c| {
+                matches!(
+                    c,
+                    UiDrawCommand::Quad { color, texture: None, .. }
+                        if color[0] > 0.95 && color[1] > 0.95 && color[2] > 0.95 && color[3] > 0.7
+                )
+            });
+            assert!(has_white_flash, "p=0.18 撞击阶段应包含纯白冲击闪光");
+        }
+        let png = renderer
+            .render_offscreen_png(1280, 720, None, None, &frame.draw_commands)
+            .expect("wgpu 离屏渲染 builtin.linux_boot 应成功");
+        assert!(png.len() > 1024, "p={p} linux_boot 离屏 PNG 过小: {}", png.len());
+    }
+}
+
+#[test]
+fn slider_matrix_hover_invert_magnetic_bar_dissolve_veil_and_matrix_wipe_work() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("headless wgpu renderer");
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "native_ui_enhancements_test".into(),
+        baked_with_chrome: false,
+        fonts: vec![],
+        screens: vec![
+            CompiledScreen {
+                id: "dialogue".into(),
+                source_file: "dialogue.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "dlg_root".into(),
+                    tag: "section".into(),
+                    classes: vec![],
+                    rect: [0.0, 0.0, 1280.0, 720.0],
+                    style: NodeVisualStyle {
+                        opacity: 1.0,
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![
+                        CompiledNode {
+                            id: "veil".into(),
+                            tag: "div".into(),
+                            classes: vec!["dlg-dissolve-veil".into()],
+                            rect: [0.0, 472.0, 1280.0, 248.0],
+                            style: NodeVisualStyle {
+                                opacity: 1.0,
+                                ..Default::default()
+                            },
+                            static_text: None,
+                            image_src: None,
+                            baked_skin: None,
+                            binding: NodeBinding::default(),
+                            children: vec![],
+                        },
+                        CompiledNode {
+                            id: "qbar".into(),
+                            tag: "div".into(),
+                            classes: vec!["magnetic-bar".into()],
+                            rect: [120.0, 670.0, 320.0, 30.0],
+                            style: NodeVisualStyle {
+                                opacity: 1.0,
+                                ..Default::default()
+                            },
+                            static_text: None,
+                            image_src: None,
+                            baked_skin: None,
+                            binding: NodeBinding::default(),
+                            children: vec![
+                                CompiledNode {
+                                    id: "btn_auto".into(),
+                                    tag: "button".into(),
+                                    classes: vec!["hover-invert-sweep".into()],
+                                    rect: [120.0, 670.0, 80.0, 24.0],
+                                    style: NodeVisualStyle {
+                                        color: [1.0, 1.0, 1.0, 0.85],
+                                        font_size: 13.0,
+                                        opacity: 1.0,
+                                        ..Default::default()
+                                    },
+                                    static_text: Some("自动".into()),
+                                    image_src: None,
+                                    baked_skin: None,
+                                    binding: NodeBinding {
+                                        action: Some("toggle_auto".into()),
+                                        widget: Some("button".into()),
+                                        ..Default::default()
+                                    },
+                                    children: vec![],
+                                },
+                                CompiledNode {
+                                    id: "btn_confirm".into(),
+                                    tag: "button".into(),
+                                    classes: vec![],
+                                    rect: [210.0, 670.0, 80.0, 24.0],
+                                    style: NodeVisualStyle {
+                                        color: [1.0, 1.0, 1.0, 0.85],
+                                        font_size: 13.0,
+                                        opacity: 1.0,
+                                        ..Default::default()
+                                    },
+                                    static_text: Some("确认".into()),
+                                    image_src: None,
+                                    baked_skin: None,
+                                    binding: NodeBinding {
+                                        action: Some("confirm_accept".into()),
+                                        widget: Some("button".into()),
+                                        ..Default::default()
+                                    },
+                                    children: vec![],
+                                },
+                            ],
+                        },
+                    ],
+                }],
+            },
+            CompiledScreen {
+                id: "settings".into(),
+                source_file: "settings.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "set_root".into(),
+                    tag: "section".into(),
+                    classes: vec![],
+                    rect: [0.0, 0.0, 1280.0, 720.0],
+                    style: NodeVisualStyle {
+                        opacity: 1.0,
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![CompiledNode {
+                        id: "vol_matrix".into(),
+                        tag: "div".into(),
+                        classes: vec!["slider-matrix".into()],
+                        rect: [200.0, 200.0, 354.0, 30.0],
+                        style: NodeVisualStyle {
+                            opacity: 1.0,
+                            ..Default::default()
+                        },
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            widget: Some("slider".into()),
+                            model: Some("settings.master_volume".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    }],
+                }],
+            },
+        ],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        std::path::PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        std::collections::HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = true;
+    state.ui_transition = Some("matrix_wipe".into());
+
+    // 首帧建立命中区并验证 V2-C 溶解遮罩输出 MaskedBackdrop + VerticalGradient + 微粒
+    let f0 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let backdrop_cnt = f0
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::MaskedBackdrop { .. }))
+        .count();
+    let grad_cnt = f0
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::VerticalGradient { .. }))
+        .count();
+    assert!(backdrop_cnt >= 3, "dlg-dissolve-veil 应输出多段羽化 MaskedBackdrop，实际={backdrop_cnt}");
+    assert!(grad_cnt >= 4, "dlg-dissolve-veil 应输出多段纯黑 VerticalGradient，实际={grad_cnt}");
+
+    // 悬停到 .hover-invert-sweep 按钮，推进 hover_t > 0.5，验证纯白反相横扫 PushClip + 3×3 微方点 + 磁吸标尺
+    let mut cmds = Vec::new();
+    ui.on_pointer_move(160.0, 682.0, &mut cmds);
+    let mut f_hov = ui.build_frame(0.08, (1280, 720), &state, &custom, &mut renderer);
+    for _ in 0..4 {
+        f_hov = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    }
+    let has_sweep_clip = f_hov
+        .draw_commands
+        .iter()
+        .any(|c| matches!(c, UiDrawCommand::PushClip(r) if (r[0] - 120.0).abs() < 1.0 && (r[1] - 670.0).abs() < 1.0));
+    let has_corner_dot = f_hov.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[0] - 117.0).abs() < 0.5 && (rect[1] - 667.0).abs() < 0.5
+                    && (rect[2] - 3.0).abs() < 0.5 && color[0] > 0.95 && color[3] > 0.2
+        )
+    });
+    let has_magnetic_rail = f_hov.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[0] - 120.0).abs() < 2.0 && (rect[2] - 80.0).abs() < 2.0
+                    && (rect[3] - 2.0).abs() < 0.2 && color[0] > 0.95 && color[3] > 0.5
+        )
+    });
+    assert!(has_sweep_clip, "hover-invert-sweep 悬停时应发射 PushClip 反相横扫");
+    assert!(has_corner_dot, "hover-invert-sweep 在 hover_t > 0.35 时应绘左上 3×3 微方点");
+    assert!(has_magnetic_rail, "magnetic-bar 应在底沿绘制 2px 纯白磁吸滑动标尺");
+
+    // 点击 confirm_accept 按钮 -> 触发 UiSoundKind::Confirm
+    let _ = ui.take_ui_sounds();
+    ui.on_pointer_move(250.0, 682.0, &mut cmds);
+    let _ = ui.take_ui_sounds();
+    assert!(ui.on_pointer_down(250.0, 682.0, &mut cmds));
+    assert!(ui.on_pointer_up(250.0, 682.0, &state, &mut cmds));
+    assert_eq!(ui.take_ui_sounds(), vec![UiSoundKind::Confirm]);
+
+    // 切屏到 Settings：验证 20×12 方块矩阵波浪全局转场 + .slider-matrix 20 格滑块
+    state.screen = ActiveScreen::Settings;
+    state.settings.master_volume = 0.5;
+    let f_set = ui.build_frame(0.08, (1280, 720), &state, &custom, &mut renderer);
+    let matrix_slider_cells = f_set
+        .draw_commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { rect, border_width, .. }
+                    if rect[1] >= 195.0 && rect[1] <= 230.0 && rect[0] >= 198.0 && rect[0] <= 560.0
+                        && (*border_width - 1.0).abs() < 0.1
+            )
+        })
+        .count();
+    assert_eq!(
+        matrix_slider_cells, 20,
+        "slider-matrix 应精确绘制 20 枚硬切方格，实际={matrix_slider_cells}"
+    );
+    let wipe_tiles = f_set
+        .draw_commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { rect, border_width, texture: None, .. }
+                    if *border_width == 0.0 && rect[2] >= 20.0 && rect[2] <= 70.0 && rect[3] >= 15.0 && rect[3] <= 66.0
+            )
+        })
+        .count();
+    assert!(
+        wipe_tiles >= 20,
+        "ui_transition=matrix_wipe 切屏时应渲染 20×12 方块矩阵波浪擦除，实际方格数={wipe_tiles}"
+    );
+
+    // 验证 slider-matrix 满幅点击定位（左端 0.0、右端 1.0）
+    cmds.clear();
+    assert!(ui.on_pointer_down(200.0, 215.0, &mut cmds));
+    assert_eq!(
+        cmds.pop(),
+        Some(UiCommand::SetVolume {
+            channel: "master".into(),
+            value: 0.0,
+        })
+    );
+    ui.on_pointer_move(554.0, 215.0, &mut cmds);
+    assert_eq!(
+        cmds.pop(),
+        Some(UiCommand::SetVolume {
+            channel: "master".into(),
+            value: 1.0,
+        })
+    );
+    ui.on_pointer_up(554.0, 215.0, &state, &mut cmds);
 }

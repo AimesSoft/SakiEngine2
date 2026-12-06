@@ -64,7 +64,7 @@ pub struct NativeUiRuntime {
     mouse_down: bool,
     hovered_uid: Option<String>,
     pressed_uid: Option<String>,
-    dragging_slider: Option<(String, String, [f32; 4])>, // (uid, model, rect)
+    dragging_slider: Option<(String, String, [f32; 4], bool)>, // (uid, model, rect, is_matrix)
     last_slider_ratio: f32,
     last_slider_cmd_ratio: f32,
     open_dropdown: Option<OpenDropdown>,
@@ -90,6 +90,8 @@ pub struct NativeUiRuntime {
     history_pending_scroll_bottom: bool,
     leaving_screen: Option<LeavingScreen>,
     curtain_timer: Option<(f32, f32)>, // (elapsed, total_duration)
+    matrix_wipe_timer: Option<(f32, f32)>, // (elapsed, total_duration) for 20x12 matrix_wipe
+    magnetic_bar_rails: HashMap<String, [f32; 3]>, // bar_uid -> [cur_x, cur_w, cur_alpha]
 
     last_settings_tab: String,
     last_help_tab: String,

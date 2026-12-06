@@ -1151,9 +1151,13 @@ impl EmbeddedGameSession {
                     if ui.close_open_dropdown() {
                         return;
                     }
-                    if self.vm.ui.screen == ActiveScreen::Dialogue {
+                    if self.vm.ui.confirm.is_some() {
+                        self.vm.play_ui_sound(UiSoundKind::Cancel);
+                        self.pending_commands.push(UiCommand::ConfirmCancel);
+                    } else if self.vm.ui.screen == ActiveScreen::Dialogue {
                         self.pending_commands.push(UiCommand::ToggleHideUi);
                     } else if self.vm.ui.screen != ActiveScreen::MainMenu {
+                        self.vm.play_ui_sound(UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::CloseOverlay);
                     }
                 }
@@ -1271,6 +1275,7 @@ impl EmbeddedGameSession {
                     if self.vm.ui.video_playing {
                         self.pending_commands.push(UiCommand::SkipVideo);
                     } else if self.vm.ui.confirm.is_some() {
+                        self.vm.play_ui_sound(UiSoundKind::Confirm);
                         self.pending_commands.push(UiCommand::ConfirmAccept);
                     } else if self.vm.ui.screen == ActiveScreen::Gallery {
                         if self.vm.ui.gallery.viewer_kind.as_deref() == Some("film") {
@@ -1370,11 +1375,13 @@ impl EmbeddedGameSession {
                     if self.vm.ui.video_playing {
                         self.pending_commands.push(UiCommand::SkipVideo);
                     } else if self.vm.ui.confirm.is_some() {
+                        self.vm.play_ui_sound(UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::ConfirmCancel);
                     } else if self.vm.ui.screen == ActiveScreen::Dialogue {
                         self.pending_commands
                             .push(UiCommand::OpenScreen(ActiveScreen::Settings));
                     } else if self.vm.ui.screen != ActiveScreen::MainMenu {
+                        self.vm.play_ui_sound(UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::CloseOverlay);
                     }
                 }

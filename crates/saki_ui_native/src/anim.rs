@@ -33,6 +33,15 @@ pub(crate) fn ease_out_back(t: f32) -> f32 {
     1.0 + c3 * (c - 1.0).powi(3) + c1 * (c - 1.0).powi(2)
 }
 
+pub(crate) fn ease_out_expo(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    if c >= 1.0 {
+        1.0
+    } else {
+        1.0 - 2.0_f32.powf(-10.0 * c)
+    }
+}
+
 pub(crate) fn ease_out_expo_soft(t: f32) -> f32 {
     // 逼近原版 cubic-bezier(0.16, 0.82, 0.28, 1) 的顺滑减速曲线
     let c = t.clamp(0.0, 1.0);

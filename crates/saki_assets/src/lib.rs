@@ -1710,6 +1710,9 @@ pub struct ProjectConfig {
     /// 项目默认场景转场类型（如 `"pixel"` / `"fade"` / `"diss"`）。
     #[serde(default)]
     pub default_scene_transition: Option<String>,
+    /// 原生 UI 切屏转场风格（如 `"matrix_wipe"` 启用 20×12 方块矩阵波浪擦除；缺省 `None` 保持既有转场）。
+    #[serde(default)]
+    pub ui_transition: Option<String>,
     /// 项目首次启动默认 BGM 音量（`0.0..=1.0`，例如 `0.5`）。
     #[serde(default)]
     pub default_bgm_volume: Option<f32>,
@@ -1771,6 +1774,7 @@ impl Default for ProjectConfig {
             custom_cursor: false,
             lock_light_mode: false,
             default_scene_transition: None,
+            ui_transition: None,
             default_bgm_volume: None,
             save_thumbnail_include_ui: false,
             font_fallbacks: Vec::new(),

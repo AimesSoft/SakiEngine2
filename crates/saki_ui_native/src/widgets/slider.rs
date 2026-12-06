@@ -3,7 +3,7 @@ use saki_vm::UiState;
 
 use crate::anim::ease_out_cubic;
 use crate::geom::lerp_color;
-use crate::theme::lerp_sks_dark_color;
+use crate::theme::{has_class, lerp_sks_dark_color};
 use crate::widgets::WidgetRenderArgs;
 use crate::NativeUiRuntime;
 
@@ -26,6 +26,62 @@ impl NativeUiRuntime {
             .map(|m| state.resolve_f32(m))
             .unwrap_or(0.5)
             .clamp(0.0, 1.0);
+        if has_class(node, "slider-matrix") {
+            // 20 格硬切黑白方块矩阵滑块（每第 5 格加高标尺节奏 + 前沿填充格内嵌 4×4 黑色镂空内角点）
+            const CELLS: usize = 20;
+            let is_drag = self
+                .dragging_slider
+                .as_ref()
+                .is_some_and(|(du, _, _, _)| du == args.uid);
+            let glow_t = if is_drag { 1.0 } else { own_hover_t };
+            let gap = ((rect[2] * 0.017).round()).clamp(2.0, 6.0);
+            let cell_w = ((rect[2] - gap * (CELLS as f32 - 1.0)) / (CELLS as f32)).max(3.0);
+            let total_w = cell_w * (CELLS as f32) + gap * (CELLS as f32 - 1.0);
+            let start_x = rect[0] + ((rect[2] - total_w) * 0.5).max(0.0);
+            let bottom_y = rect[1] + rect[3] - 2.0;
+            let base_h = (rect[3] - 6.0).clamp(12.0, 24.0);
+            let major_h = (base_h + 4.0).min(rect[3].max(16.0));
+            let filled_count = ((ratio * CELLS as f32).round() as usize).min(CELLS);
+            let frontier = filled_count.checked_sub(1);
+
+            for i in 0..CELLS {
+                let is_major = (i + 1) % 5 == 0;
+                let h = if is_major { major_h } else { base_h };
+                let cx = (start_x + (i as f32) * (cell_w + gap)).round();
+                let cy = (bottom_y - h).round();
+                let filled = i < filled_count;
+                let (fill_col, bd_col) = if filled {
+                    ([1.0, 1.0, 1.0, alpha], [1.0, 1.0, 1.0, alpha])
+                } else {
+                    (
+                        [0.0, 0.0, 0.0, 0.48 * alpha],
+                        [1.0, 1.0, 1.0, (0.30 + 0.24 * glow_t) * alpha],
+                    )
+                };
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [cx, cy, cell_w.round().max(3.0), h],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: fill_col,
+                    border_color: bd_col,
+                    border_width: 1.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                if frontier == Some(i) {
+                    let dot_s = 4.0f32.min((cell_w - 4.0).max(2.0));
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [cx + 3.0, cy + 3.0, dot_s, dot_s],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [0.0, 0.0, 0.0, alpha],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                }
+            }
+            return;
+        }
         let star_opt = self.find_optional_asset_cached("images/range_star_thumb.png");
         if let Some(star_key) = star_opt {
             // 1:1 复刻原版 style.03-settings.css input[type="range"]：
@@ -76,7 +132,7 @@ impl NativeUiRuntime {
             let is_drag = self
                 .dragging_slider
                 .as_ref()
-                .is_some_and(|(du, _, _)| du == args.uid);
+                .is_some_and(|(du, _, _, _)| du == args.uid);
             let glow_t = if is_drag { 1.0 } else { own_hover_t };
             let halo = 36.0 + 10.0 * glow_t;
             cmds.push(UiDrawCommand::RadialGlow {
@@ -137,7 +193,7 @@ impl NativeUiRuntime {
             let is_drag = self
                 .dragging_slider
                 .as_ref()
-                .is_some_and(|(du, _, _)| du == args.uid);
+                .is_some_and(|(du, _, _, _)| du == args.uid);
             let glow_t = if is_drag { 1.0 } else { own_hover_t };
             let glow_ease = ease_out_cubic(glow_t);
 

@@ -303,6 +303,9 @@ pub struct GameVm {
     saved_menu_bgm_pos: f64,
     gallery_music_rng: u64,
     ui_sound_paths: HashMap<UiSoundKind, String>,
+    canvas_sound_paths: HashMap<String, String>,
+    canvas_cue_canvas_id: Option<String>,
+    canvas_cue_last_progress: f32,
     main_menu_enter_sound_path: Option<String>,
     main_menu_bgm_path: Option<String>,
     main_menu_bgm_active: bool,
@@ -682,6 +685,9 @@ impl GameVm {
             saved_menu_bgm_pos: 0.0,
             gallery_music_rng: 0x9e37_79b9_7f4a_7c15,
             ui_sound_paths: HashMap::new(),
+            canvas_sound_paths: HashMap::new(),
+            canvas_cue_canvas_id: None,
+            canvas_cue_last_progress: -1.0,
             main_menu_enter_sound_path: None,
             main_menu_bgm_path: None,
             main_menu_bgm_active: false,
@@ -694,6 +700,7 @@ impl GameVm {
         vm.scene.transition_aliases = vm.project_config.transition_aliases.clone();
         vm.apply_project_config_to_scene();
         vm.ui.speaker_styles = vm.project_config.dialogue_speaker_styles.clone();
+        vm.ui.ui_transition = vm.project_config.ui_transition.clone();
         for (k, v) in &vm.project_config.defines {
             vm.vars.entry(k.clone()).or_insert_with(|| save::json_to_value(v));
         }
@@ -1144,6 +1151,15 @@ impl GameVm {
                     "audio/ui_button.wav",
                     "audio/ui_button.ogg",
                     "audio/ui_button.mp3",
+                    "Assets/sound/ui_button.wav",
+                    "Assets/sound/ui_button.ogg",
+                    "Assets/sound/ui_button.mp3",
+                    "assets/sound/ui_button.wav",
+                    "assets/sound/ui_button.ogg",
+                    "assets/sound/ui_button.mp3",
+                    "sound/ui_button.wav",
+                    "sound/ui_button.ogg",
+                    "sound/ui_button.mp3",
                 ],
             ),
             (
@@ -1156,6 +1172,15 @@ impl GameVm {
                     "audio/ui_hover.wav",
                     "audio/ui_hover.ogg",
                     "audio/ui_hover.mp3",
+                    "Assets/sound/ui_hover.wav",
+                    "Assets/sound/ui_hover.ogg",
+                    "Assets/sound/ui_hover.mp3",
+                    "assets/sound/ui_hover.wav",
+                    "assets/sound/ui_hover.ogg",
+                    "assets/sound/ui_hover.mp3",
+                    "sound/ui_hover.wav",
+                    "sound/ui_hover.ogg",
+                    "sound/ui_hover.mp3",
                 ],
             ),
             (
@@ -1168,6 +1193,15 @@ impl GameVm {
                     "audio/ui_switch.wav",
                     "audio/ui_switch.ogg",
                     "audio/ui_switch.mp3",
+                    "Assets/sound/ui_switch.wav",
+                    "Assets/sound/ui_switch.ogg",
+                    "Assets/sound/ui_switch.mp3",
+                    "assets/sound/ui_switch.wav",
+                    "assets/sound/ui_switch.ogg",
+                    "assets/sound/ui_switch.mp3",
+                    "sound/ui_switch.wav",
+                    "sound/ui_switch.ogg",
+                    "sound/ui_switch.mp3",
                 ],
             ),
             (
@@ -1180,6 +1214,78 @@ impl GameVm {
                     "audio/ui_slider.wav",
                     "audio/ui_slider.ogg",
                     "audio/ui_slider.mp3",
+                    "Assets/sound/ui_slider.wav",
+                    "Assets/sound/ui_slider.ogg",
+                    "Assets/sound/ui_slider.mp3",
+                    "assets/sound/ui_slider.wav",
+                    "assets/sound/ui_slider.ogg",
+                    "assets/sound/ui_slider.mp3",
+                    "sound/ui_slider.wav",
+                    "sound/ui_slider.ogg",
+                    "sound/ui_slider.mp3",
+                ],
+            ),
+            (
+                UiSoundKind::Confirm,
+                "confirm",
+                &[
+                    "assets/audio/ui_confirm.wav",
+                    "assets/audio/ui_confirm.ogg",
+                    "assets/audio/ui_confirm.mp3",
+                    "audio/ui_confirm.wav",
+                    "audio/ui_confirm.ogg",
+                    "audio/ui_confirm.mp3",
+                    "Assets/sound/ui_confirm.wav",
+                    "Assets/sound/ui_confirm.ogg",
+                    "Assets/sound/ui_confirm.mp3",
+                    "assets/sound/ui_confirm.wav",
+                    "assets/sound/ui_confirm.ogg",
+                    "assets/sound/ui_confirm.mp3",
+                    "sound/ui_confirm.wav",
+                    "sound/ui_confirm.ogg",
+                    "sound/ui_confirm.mp3",
+                ],
+            ),
+            (
+                UiSoundKind::Cancel,
+                "cancel",
+                &[
+                    "assets/audio/ui_cancel.wav",
+                    "assets/audio/ui_cancel.ogg",
+                    "assets/audio/ui_cancel.mp3",
+                    "audio/ui_cancel.wav",
+                    "audio/ui_cancel.ogg",
+                    "audio/ui_cancel.mp3",
+                    "Assets/sound/ui_cancel.wav",
+                    "Assets/sound/ui_cancel.ogg",
+                    "Assets/sound/ui_cancel.mp3",
+                    "assets/sound/ui_cancel.wav",
+                    "assets/sound/ui_cancel.ogg",
+                    "assets/sound/ui_cancel.mp3",
+                    "sound/ui_cancel.wav",
+                    "sound/ui_cancel.ogg",
+                    "sound/ui_cancel.mp3",
+                ],
+            ),
+            (
+                UiSoundKind::Toast,
+                "toast",
+                &[
+                    "assets/audio/ui_toast.wav",
+                    "assets/audio/ui_toast.ogg",
+                    "assets/audio/ui_toast.mp3",
+                    "audio/ui_toast.wav",
+                    "audio/ui_toast.ogg",
+                    "audio/ui_toast.mp3",
+                    "Assets/sound/ui_toast.wav",
+                    "Assets/sound/ui_toast.ogg",
+                    "Assets/sound/ui_toast.mp3",
+                    "assets/sound/ui_toast.wav",
+                    "assets/sound/ui_toast.ogg",
+                    "assets/sound/ui_toast.mp3",
+                    "sound/ui_toast.wav",
+                    "sound/ui_toast.ogg",
+                    "sound/ui_toast.mp3",
                 ],
             ),
         ];
@@ -1203,6 +1309,29 @@ impl GameVm {
                 self.ui_sound_paths.insert(kind, found);
             }
         }
+        // 演出节拍伴音键（仅当 `saki.config.json -> audio.ui_sounds` 显式配置了对应键且资源存在时加载，零副作用）
+        const CANVAS_CUE_KEYS: &[&str] = &[
+            "clock_tick",
+            "clock_invert",
+            "linux_static",
+            "impact_crash",
+            "linux_key",
+            "linux_error",
+        ];
+        for &cue_key in CANVAS_CUE_KEYS {
+            if let Some(path) = self
+                .project_config
+                .audio
+                .ui_sounds
+                .get(cue_key)
+                .filter(|p| !p.trim().is_empty() && self.assets.exists(p))
+                .cloned()
+            {
+                self.audio
+                    .preload_ui_clip_from_store(self.assets.as_ref(), &path);
+                self.canvas_sound_paths.insert(cue_key.to_string(), path);
+            }
+        }
         let configured_enter = self
             .project_config
             .audio
@@ -1218,6 +1347,15 @@ impl GameVm {
             "audio/ui_main_enter.wav",
             "audio/ui_main_enter.ogg",
             "audio/ui_main_enter.mp3",
+            "Assets/sound/ui_main_enter.wav",
+            "Assets/sound/ui_main_enter.ogg",
+            "Assets/sound/ui_main_enter.mp3",
+            "assets/sound/ui_main_enter.wav",
+            "assets/sound/ui_main_enter.ogg",
+            "assets/sound/ui_main_enter.mp3",
+            "sound/ui_main_enter.wav",
+            "sound/ui_main_enter.ogg",
+            "sound/ui_main_enter.mp3",
         ];
         let enter_resolved = configured_enter.or_else(|| {
             main_in_candidates
@@ -1248,12 +1386,19 @@ impl GameVm {
         self.main_menu_enter_sound_path.as_deref()
     }
 
-    /// 播放 UI 交互音效（Button 1.0 / Hover 0.48 / Switch 0.9 / Slider 0.72）。
+    /// 播放 UI 交互音效（Button 1.0 / Hover 0.48 / Switch 0.9 / Slider 0.72 / Confirm 0.95 / Cancel 0.88 / Toast 0.78）。
+    /// 当未单独配置 `Confirm` / `Cancel` 音效时自动回退至 `Button`，保证旧项目 100% 向后兼容。
     pub fn play_ui_sound(&self, kind: UiSoundKind) -> bool {
         if self.ui.settings.all_muted {
             return false;
         }
-        let Some(path) = self.ui_sound_paths.get(&kind) else {
+        let path = self.ui_sound_paths.get(&kind).or_else(|| match kind {
+            UiSoundKind::Confirm | UiSoundKind::Cancel => {
+                self.ui_sound_paths.get(&UiSoundKind::Button)
+            }
+            _ => None,
+        });
+        let Some(path) = path else {
             return false;
         };
         let scale = match kind {
@@ -1261,6 +1406,9 @@ impl GameVm {
             UiSoundKind::Hover => 0.48,
             UiSoundKind::Switch => 0.9,
             UiSoundKind::Slider => 0.72,
+            UiSoundKind::Confirm => 0.95,
+            UiSoundKind::Cancel => 0.88,
+            UiSoundKind::Toast => 0.78,
         };
         self.audio
             .play_ui_sound_from_store(self.assets.as_ref(), path, scale)
@@ -1268,6 +1416,97 @@ impl GameVm {
 
     pub fn ui_sound_path(&self, kind: UiSoundKind) -> Option<&str> {
         self.ui_sound_paths.get(&kind).map(String::as_str)
+    }
+
+    /// 播放脚本画布演出节拍伴音（仅当 `audio.ui_sounds` 中配置了对应键才触发）。
+    pub fn play_canvas_sound(&self, key: &str, scale: f32) -> bool {
+        if self.ui.settings.all_muted {
+            return false;
+        }
+        let Some(path) = self.canvas_sound_paths.get(key) else {
+            return false;
+        };
+        self.audio
+            .play_ui_sound_from_store(self.assets.as_ref(), path, scale)
+    }
+
+    pub fn canvas_sound_path(&self, key: &str) -> Option<&str> {
+        self.canvas_sound_paths.get(key).map(String::as_str)
+    }
+
+    /// 在 `tick` 中检测活跃脚本画布进度单调跨越关键节拍点时自动触发对应伴音（零副作用）。
+    fn dispatch_script_canvas_audio_cues(&mut self) {
+        let Some(cv) = self.scene.active_canvas.as_ref() else {
+            self.canvas_cue_canvas_id = None;
+            self.canvas_cue_last_progress = -1.0;
+            return;
+        };
+        let cur_id = cv.id.clone();
+        let cur_p = if cv.duration > 0.0 {
+            (cv.elapsed / cv.duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let prev_p = if self.canvas_cue_canvas_id.as_deref() == Some(cur_id.as_str())
+            && cur_p + 0.05 >= self.canvas_cue_last_progress
+        {
+            self.canvas_cue_last_progress
+        } else {
+            -1.0
+        };
+        self.canvas_cue_canvas_id = Some(cur_id.clone());
+        self.canvas_cue_last_progress = cur_p;
+
+        if self.is_skipping() || self.canvas_sound_paths.is_empty() {
+            return;
+        }
+        let crossed = |mark: f32| prev_p < mark && cur_p >= mark;
+        match cur_id.as_str() {
+            "builtin.clock_shift" => {
+                if crossed(0.28) {
+                    self.play_canvas_sound("clock_tick", 0.92);
+                }
+                if crossed(0.52) {
+                    self.play_canvas_sound("clock_invert", 0.96);
+                }
+            }
+            "builtin.linux_boot" => {
+                if crossed(0.01) {
+                    self.play_canvas_sound("linux_static", 0.80);
+                }
+                let impact_mark = self
+                    .ui
+                    .custom
+                    .get("canvas.builtin.linux_boot.impact_at")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .map(|v| (v - 0.02).clamp(0.05, 0.40))
+                    .unwrap_or(0.16);
+                if crossed(impact_mark) {
+                    self.play_canvas_sound("impact_crash", 0.96);
+                }
+                if crossed(0.26) {
+                    self.play_canvas_sound("linux_error", 0.88);
+                }
+                let custom_lines = (1..=8)
+                    .filter(|i| {
+                        self.ui
+                            .custom
+                            .get(&format!("canvas.builtin.linux_boot.line{i}"))
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+                    .count();
+                let line_count = if custom_lines > 0 { custom_lines } else { 5 };
+                let step = 0.56 / (line_count.max(1) as f32);
+                for idx in 0..line_count {
+                    let line_start = 0.26 + (idx as f32) * step;
+                    if crossed(line_start) {
+                        self.play_canvas_sound("linux_key", 0.50);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// 探测项目主菜单 BGM（优先使用 `ProjectConfig.audio.main_menu_bgm`，否则探测通用 `main_menu.*`）。
@@ -2277,6 +2516,84 @@ impl GameVm {
                     "빠른 저장이 없습니다"
                 } else {
                     "没有快速存档"
+                }
+            }
+            "auto_on" => {
+                if is_zhc {
+                    "自動播放：已開啟"
+                } else if is_en {
+                    "Auto Play: ON"
+                } else if is_jp {
+                    "オート再生：オン"
+                } else if is_ko {
+                    "자동 재생: 켜짐"
+                } else {
+                    "自动播放：已开启"
+                }
+            }
+            "auto_off" => {
+                if is_zhc {
+                    "自動播放：已關閉"
+                } else if is_en {
+                    "Auto Play: OFF"
+                } else if is_jp {
+                    "オート再生：オフ"
+                } else if is_ko {
+                    "자동 재생: 꺼짐"
+                } else {
+                    "自动播放：已关闭"
+                }
+            }
+            "skip_on" => {
+                if is_zhc {
+                    "快進模式：已開啟"
+                } else if is_en {
+                    "Skip Mode: ON"
+                } else if is_jp {
+                    "スキップ：オン"
+                } else if is_ko {
+                    "스킵 모드: 켜짐"
+                } else {
+                    "快进模式：已开启"
+                }
+            }
+            "skip_off" => {
+                if is_zhc {
+                    "快進模式：已關閉"
+                } else if is_en {
+                    "Skip Mode: OFF"
+                } else if is_jp {
+                    "スキップ：オフ"
+                } else if is_ko {
+                    "스킵 모드: 꺼짐"
+                } else {
+                    "快进模式：已关闭"
+                }
+            }
+            "hide_ui_on" => {
+                if is_zhc {
+                    "已隱藏介面"
+                } else if is_en {
+                    "UI Hidden"
+                } else if is_jp {
+                    "UI を非表示にしました"
+                } else if is_ko {
+                    "UI 숨김"
+                } else {
+                    "已隐藏界面"
+                }
+            }
+            "hide_ui_off" => {
+                if is_zhc {
+                    "已恢復介面"
+                } else if is_en {
+                    "UI Restored"
+                } else if is_jp {
+                    "UI を表示しました"
+                } else if is_ko {
+                    "UI 복원"
+                } else {
+                    "已恢复界面"
                 }
             }
             _ => {
@@ -4198,6 +4515,8 @@ impl GameVm {
             UiCommand::ToggleAuto => {
                 if self.ui.dialogue.auto_mode {
                     self.stop_auto_mode();
+                    let msg = self.localized_quick_toast("auto_off");
+                    self.show_toast(msg);
                 } else if self.can_start_auto_mode() {
                     self.ui.dialogue.auto_mode = true;
                     self.ui.settings.auto_forward_enabled = true;
@@ -4206,6 +4525,8 @@ impl GameVm {
                     self.toggle_skip_mode = false;
                     self.hold_skip_mode = false;
                     self.sync_skip_mode();
+                    let msg = self.localized_quick_toast("auto_on");
+                    self.show_toast(msg);
                 }
             }
             UiCommand::ToggleSkip => {
@@ -4217,6 +4538,11 @@ impl GameVm {
                     if !self.ui.dialogue.typewriter_done {
                         self.reveal_all_text();
                     }
+                    let msg = self.localized_quick_toast("skip_on");
+                    self.show_toast(msg);
+                } else {
+                    let msg = self.localized_quick_toast("skip_off");
+                    self.show_toast(msg);
                 }
             }
             UiCommand::SetHoldSkip(active) => {
@@ -4243,6 +4569,11 @@ impl GameVm {
                 if !self.ui.dialogue.hidden {
                     self.scene.camera_zoom = 1.0;
                     self.scene.camera_pan = [0.0, 0.0];
+                    let msg = self.localized_quick_toast("hide_ui_off");
+                    self.show_toast(msg);
+                } else {
+                    let msg = self.localized_quick_toast("hide_ui_on");
+                    self.show_toast(msg);
                 }
             }
             UiCommand::QuickSave => {
@@ -5981,6 +6312,7 @@ impl GameVm {
         let had_cinematic = self.scene.cinematic_video.is_some();
         let mut ctx = self.eval_ctx();
         self.scene.tick(dt, &mut ctx);
+        self.dispatch_script_canvas_audio_cues();
         self.sync_script_canvas_view();
         if had_cinematic && self.scene.cinematic_video.is_none() {
             self.pending_events.push(UiEvent::StopCinematicVideo);
@@ -9034,6 +9366,7 @@ impl GameVm {
             message: msg.to_string(),
             remaining_secs: 2.6,
         });
+        self.play_ui_sound(UiSoundKind::Toast);
     }
 
     fn sync_audio_volumes(&self) {
@@ -17445,5 +17778,152 @@ return
         vm.tick(0.04); // 2 字："0见"
         assert_eq!(vm.ui.dialogue.text, "温度36.5度，12:30见");
         assert!(vm.ui.dialogue.typewriter_done);
+    }
+
+    #[test]
+    fn toggle_auto_skip_hide_ui_emit_localized_toast_and_canvas_cues_load() {
+        let mut store = saki_assets::MemoryAssetStore::new();
+        // 最小合法 16-bit PCM WAV（单声道 8kHz 2 采样）
+        let wav: Vec<u8> = {
+            let mut b = Vec::with_capacity(48);
+            b.extend_from_slice(b"RIFF");
+            b.extend_from_slice(&(40u32).to_le_bytes());
+            b.extend_from_slice(b"WAVE");
+            b.extend_from_slice(b"fmt ");
+            b.extend_from_slice(&(16u32).to_le_bytes());
+            b.extend_from_slice(&(1u16).to_le_bytes());
+            b.extend_from_slice(&(1u16).to_le_bytes());
+            b.extend_from_slice(&(8000u32).to_le_bytes());
+            b.extend_from_slice(&(16000u32).to_le_bytes());
+            b.extend_from_slice(&(2u16).to_le_bytes());
+            b.extend_from_slice(&(16u16).to_le_bytes());
+            b.extend_from_slice(b"data");
+            b.extend_from_slice(&(4u32).to_le_bytes());
+            b.extend_from_slice(&[0u8; 4]);
+            b
+        };
+        store
+            .insert_bytes("Assets/sound/ui_confirm.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/ui_cancel.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/ui_toast.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/sfx_clock_tick.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/sfx_clock_invert.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/sfx_linux_static.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/sfx_impact_crash.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/sfx_linux_key.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/sfx_linux_error.wav", wav.clone())
+            .unwrap();
+        store
+            .insert_bytes(
+                "saki.config.json",
+                br#"{
+                    "ui_transition": "matrix_wipe",
+                    "audio": {
+                        "ui_sounds": {
+                            "clock_tick": "Assets/sound/sfx_clock_tick.wav",
+                            "clock_invert": "Assets/sound/sfx_clock_invert.wav",
+                            "linux_static": "Assets/sound/sfx_linux_static.wav",
+                            "impact_crash": "Assets/sound/sfx_impact_crash.wav",
+                            "linux_key": "Assets/sound/sfx_linux_key.wav",
+                            "linux_error": "Assets/sound/sfx_linux_error.wav"
+                        }
+                    }
+                }"#
+                .to_vec(),
+            )
+            .unwrap();
+        store
+            .insert_bytes(
+                "script.rpy",
+                b"label start:\n    \"Line one.\"\n    \"Line two.\"\n    return\n".to_vec(),
+            )
+            .unwrap();
+
+        let assets: Arc<dyn AssetStore> = Arc::new(store);
+        let saves: Box<dyn SaveStorage> = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm = GameVm::load_from_store(assets, saves, AudioEngine::new()).unwrap();
+
+        // 1. 验证 ui_transition 与全套新音效/伴音正确加载
+        assert_eq!(vm.ui.ui_transition.as_deref(), Some("matrix_wipe"));
+        assert_eq!(vm.ui_sound_path(UiSoundKind::Confirm), Some("Assets/sound/ui_confirm.wav"));
+        assert_eq!(vm.ui_sound_path(UiSoundKind::Cancel), Some("Assets/sound/ui_cancel.wav"));
+        assert_eq!(vm.ui_sound_path(UiSoundKind::Toast), Some("Assets/sound/ui_toast.wav"));
+        assert_eq!(vm.canvas_sound_path("clock_tick"), Some("Assets/sound/sfx_clock_tick.wav"));
+        assert_eq!(vm.canvas_sound_path("clock_invert"), Some("Assets/sound/sfx_clock_invert.wav"));
+        assert_eq!(vm.canvas_sound_path("linux_static"), Some("Assets/sound/sfx_linux_static.wav"));
+        assert_eq!(vm.canvas_sound_path("impact_crash"), Some("Assets/sound/sfx_impact_crash.wav"));
+        assert_eq!(vm.canvas_sound_path("linux_key"), Some("Assets/sound/sfx_linux_key.wav"));
+        assert_eq!(vm.canvas_sound_path("linux_error"), Some("Assets/sound/sfx_linux_error.wav"));
+
+        // 2. 验证 ToggleAuto / ToggleSkip / ToggleHideUi 自动弹出中英双语 Toast
+        vm.dispatch(UiCommand::StartGame, None);
+        vm.ui.settings.script_language = "zhs".into();
+        vm.dispatch(UiCommand::ToggleAuto, None);
+        assert!(vm.ui.dialogue.auto_mode);
+        assert_eq!(
+            vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+            Some("自动播放：已开启")
+        );
+        vm.dispatch(UiCommand::ToggleAuto, None);
+        assert!(!vm.ui.dialogue.auto_mode);
+        assert_eq!(
+            vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+            Some("自动播放：已关闭")
+        );
+
+        vm.ui.settings.script_language = "en".into();
+        vm.dispatch(UiCommand::ToggleSkip, None);
+        assert!(vm.ui.dialogue.skip_mode);
+        assert_eq!(
+            vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+            Some("Skip Mode: ON")
+        );
+        vm.dispatch(UiCommand::ToggleSkip, None);
+        assert_eq!(
+            vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+            Some("Skip Mode: OFF")
+        );
+
+        vm.dispatch(UiCommand::ToggleHideUi, None);
+        assert!(vm.ui.dialogue.hidden);
+        assert_eq!(
+            vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+            Some("UI Hidden")
+        );
+        vm.dispatch(UiCommand::ToggleHideUi, None);
+        assert!(!vm.ui.dialogue.hidden);
+        assert_eq!(
+            vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+            Some("UI Restored")
+        );
+
+        // 3. 验证画布节拍伴音推进不崩溃且单调追踪进度
+        vm.scene.start_script_canvas("builtin.clock_shift", 3.8, false, true);
+        for _ in 0..40 {
+            vm.tick(0.08);
+        }
+        assert!(vm.canvas_cue_last_progress >= 0.52);
+
+        vm.scene.start_script_canvas("builtin.linux_boot", 6.8, false, true);
+        for _ in 0..50 {
+            vm.tick(0.08);
+        }
+        assert!(vm.canvas_cue_last_progress >= 0.40);
     }
 }

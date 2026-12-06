@@ -265,6 +265,8 @@ impl NativeUiRuntime {
             history_pending_scroll_bottom: false,
             leaving_screen: None,
             curtain_timer: None,
+            matrix_wipe_timer: None,
+            magnetic_bar_rails: HashMap::new(),
             last_settings_tab: String::new(),
             last_help_tab: String::new(),
             last_gallery_tab: String::new(),

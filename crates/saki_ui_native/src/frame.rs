@@ -85,6 +85,7 @@ fn root_render_ctx(
         inherited_hover_t: 0.0,
         inherited_hover_color: None,
         inherited_hover_text_glow: None,
+        inherited_hover_invert_clip: None,
         inherited_selected: false,
         inherited_active_color: None,
         inherited_active_text_glow: None,
@@ -374,9 +375,21 @@ impl NativeUiRuntime {
             self.open_dropdown = None;
             self.hovered_uid = None;
             if !self.last_screen.is_empty() {
+                let use_matrix_wipe = state
+                    .ui_transition
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("matrix_wipe"));
                 let is_major_cut = (self.last_screen == "main_menu" && active_id == "dialogue")
                     || (self.last_screen == "dialogue" && active_id == "main_menu");
-                if is_major_cut {
+                if use_matrix_wipe {
+                    self.matrix_wipe_timer = Some((0.0, 0.34));
+                    self.curtain_timer = None;
+                    self.leaving_screen = Some(LeavingScreen {
+                        screen_id: self.last_screen.clone(),
+                        elapsed: 0.0,
+                        duration: 0.18,
+                    });
+                } else if is_major_cut {
                     self.curtain_timer = Some((0.0, 0.44));
                     self.leaving_screen = Some(LeavingScreen {
                         screen_id: self.last_screen.clone(),
@@ -412,6 +425,12 @@ impl NativeUiRuntime {
             *el += dt;
             if *el >= *dur {
                 self.curtain_timer = None;
+            }
+        }
+        if let Some((el, dur)) = self.matrix_wipe_timer.as_mut() {
+            *el += dt;
+            if *el >= *dur {
+                self.matrix_wipe_timer = None;
             }
         }
 
@@ -1261,8 +1280,60 @@ impl NativeUiRuntime {
             }
         }
 
-        // 7. 主菜单 <-> 剧情切幕黑幕转场（.screen-transition，220ms 渐黑 + 220ms 揭幕）
-        if let Some((el, dur)) = self.curtain_timer {
+        // 7. 切屏转场：支持 20×12 方块矩阵波浪全局转场（ui_transition == "matrix_wipe"）或默认黑幕转场（.screen-transition）
+        if let Some((el, dur)) = self.matrix_wipe_timer {
+            let cols = 20usize;
+            let rows = 12usize;
+            let [fx, fy, fw, fh] = full_rect;
+            let cw = fw / cols as f32;
+            let ch = fh / rows as f32;
+            let mid = dur * 0.48;
+            let wipe_hash = |a: i32, b: i32| -> f32 {
+                let mut x = (a as u32)
+                    .wrapping_mul(374_761_393)
+                    .wrapping_add((b as u32).wrapping_mul(668_265_263));
+                x = (x ^ (x >> 13)).wrapping_mul(1_274_126_177);
+                x ^= x >> 16;
+                (x & 0x00FF_FFFF) as f32 / 16_777_216.0
+            };
+            for r in 0..rows {
+                for c in 0..cols {
+                    let diag = (c as f32 / (cols - 1) as f32) * 0.65
+                        + (r as f32 / (rows - 1) as f32) * 0.35;
+                    let jitter = wipe_hash(c as i32 * 3, r as i32 * 5) * 0.14;
+                    let phase_offset = (diag + jitter) * 0.115;
+                    let local = if el < mid {
+                        ((el - phase_offset * 0.6) / 0.095).clamp(0.0, 1.0)
+                    } else {
+                        1.0 - (((el - mid) - phase_offset * 0.6) / 0.105).clamp(0.0, 1.0)
+                    };
+                    if local <= 0.01 {
+                        continue;
+                    }
+                    let size_w = cw * local;
+                    let size_h = ch * local;
+                    let x = fx + c as f32 * cw + (cw - size_w) * 0.5;
+                    let y = fy + r as f32 * ch + (ch - size_h) * 0.5;
+                    let is_flash = local > 0.25
+                        && local < 0.72
+                        && wipe_hash(c as i32 + 19, r as i32 + 47) > 0.82;
+                    let color = if is_flash {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 1.0]
+                    };
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [x.floor(), y.floor(), size_w.ceil() + 1.0, size_h.ceil() + 1.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                }
+            }
+        } else if let Some((el, dur)) = self.curtain_timer {
             let half = dur * 0.5;
             let a = if el < half {
                 ease_out_cubic((el / half).clamp(0.0, 1.0))

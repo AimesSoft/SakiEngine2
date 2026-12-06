@@ -19,6 +19,7 @@ pub(super) struct TextNodeRenderArgs<'a> {
     pub(super) is_dynamic_speaker_badge: bool,
     pub(super) eff_widget_str: Option<&'a str>,
     pub(super) item_ctx: Option<&'a CustomListItem>,
+    pub(super) hover_invert_clip: Option<[f32; 4]>,
     pub(super) ctx: RenderCtx,
 }
 
@@ -315,6 +316,31 @@ impl NativeUiRuntime {
         );
         if !glyphs.is_empty() {
             cmds.push(UiDrawCommand::GlyphRun { glyphs });
+        }
+        // `.hover-invert-sweep` 悬停反相切割文字层：在横扫裁剪框内用纯黑重绘文字实现实时 XOR 反相
+        if let Some(sweep_clip) = args.hover_invert_clip {
+            let inv_glyphs = self.text.layout_text(
+                &txt,
+                rect,
+                text_pad,
+                font_family,
+                scaled_font_size,
+                eff_font_weight.max(600),
+                scaled_line_height,
+                node.style.letter_spacing * eff_scale[0],
+                text_align,
+                [0.0, 0.0, 0.0, alpha],
+                None,
+                char_blur,
+                vcenter,
+                no_wrap,
+                ctx.pixel_scale,
+            );
+            if !inv_glyphs.is_empty() {
+                cmds.push(UiDrawCommand::PushClip(sweep_clip));
+                cmds.push(UiDrawCommand::GlyphRun { glyphs: inv_glyphs });
+                cmds.push(UiDrawCommand::PopClip);
+            }
         }
         if let Some([cx, cy, ch]) = caret_pos {
             if is_tw_preview_bind {
