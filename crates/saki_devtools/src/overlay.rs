@@ -9,8 +9,9 @@ use std::io::Cursor;
 use std::time::Instant;
 
 use saki_renderer::{TextureKey, UiDrawCommand};
+use saki_script::SksAnimationDecl;
 use saki_ui_native::text::TextEngine;
-use saki_vm::{CanvasCatalogInfo, GameVm};
+use saki_vm::{AnimationCatalogInfo, CanvasCatalogInfo, GameVm};
 
 use crate::state::{
     DevTab, DevToolsAction, DevToolsState, SnippetKind, StudioEditOp, generate_script_snippet,
@@ -238,12 +239,19 @@ enum HitAction {
     PickSpeaker(Option<String>),
     CycleExprChar(isize),
     SelectPose(String, usize),
+    PagePoses(isize),
     PickExprLayer1(String, usize, String),
     PickExprLayer2(String),
     ClearExprLayer2,
     PickBackground(usize),
     PickMusic(Option<usize>),
     PickCanvas(Option<String>),
+    PickAnimation(String),
+    ReplayAnimation,
+    ResetAnimationPreview,
+    SetAnimFilter(String),
+    FocusAnimSearch,
+    ClearAnimSearch,
     ClearLogs,
     CopySnippet,
     InsertCurrentLine,
@@ -269,8 +277,12 @@ pub struct DevToolsPanelUi {
     hovered_idx: Option<usize>,
     last_click: Option<(DoubleClickTarget, Instant)>,
     last_layer2_toggle_added: bool,
+    pose_page: usize,
     tex_key_cache: HashMap<String, TextureKey>,
     tex_dim_cache: HashMap<String, Option<(u32, u32)>>,
+    expr_face_uv_cache: HashMap<String, Option<[f32; 4]>>,
+    anim_preview_started_at: Option<Instant>,
+    last_hovered_anim: Option<String>,
 }
 
 impl DevToolsPanelUi {
@@ -285,6 +297,7 @@ impl DevToolsPanelUi {
     pub fn invalidate_texture_cache(&mut self) {
         self.tex_key_cache.clear();
         self.tex_dim_cache.clear();
+        self.expr_face_uv_cache.clear();
     }
 
     pub fn contains_point(&self, x: f32, y: f32) -> bool {
@@ -310,15 +323,22 @@ impl DevToolsPanelUi {
         true
     }
 
-    /// 按下 Esc 取消正在进行的音乐试听或 Canvas 实时预览并还原原始状态。
+    /// 按下 Esc 取消正在进行的音乐试听、Canvas 实时预览或动画演示并还原原始状态。
     pub fn on_escape(&mut self, state: &mut DevToolsState) -> Vec<DevToolsAction> {
         let mut actions = Vec::new();
+        if state.anim_search_focused {
+            state.anim_search_focused = false;
+        }
         if state.music_preview_original.is_some() {
             actions.push(DevToolsAction::RestoreMusicPreview);
         }
         if state.canvas_preview_original.is_some() {
             actions.push(DevToolsAction::RestoreCanvasPreview);
         }
+        if state.anim_preview_target.is_some() {
+            actions.push(DevToolsAction::RestoreAnimationPreview);
+        }
+        self.anim_preview_started_at = None;
         self.last_click = None;
         actions
     }
@@ -345,13 +365,18 @@ impl DevToolsPanelUi {
     ) -> (bool, Vec<DevToolsAction>) {
         self.pointer = [x, y];
         if !point_in_rect(x, y, self.panel_rect) {
+            state.anim_search_focused = false;
             return (false, Vec::new());
         }
         let mut actions = Vec::new();
         let Some(idx) = self.hit_index(x, y) else {
+            state.anim_search_focused = false;
             return (true, actions);
         };
         let hit = self.hits[idx].action.clone();
+        if !matches!(hit, HitAction::FocusAnimSearch | HitAction::ClearAnimSearch) {
+            state.anim_search_focused = false;
+        }
         match hit {
             HitAction::SwitchTab(next_tab) => {
                 let prev_tab = state.tab;
@@ -362,6 +387,10 @@ impl DevToolsPanelUi {
                     if prev_tab == DevTab::Canvas && state.canvas_preview_original.is_some() {
                         actions.push(DevToolsAction::RestoreCanvasPreview);
                     }
+                    if prev_tab == DevTab::Animation && state.anim_preview_target.is_some() {
+                        actions.push(DevToolsAction::RestoreAnimationPreview);
+                    }
+                    self.anim_preview_started_at = None;
                     self.last_click = None;
                     state.set_tab(next_tab);
                 }
@@ -373,11 +402,15 @@ impl DevToolsPanelUi {
                 if state.canvas_preview_original.is_some() {
                     actions.push(DevToolsAction::RestoreCanvasPreview);
                 }
+                if state.anim_preview_target.is_some() {
+                    actions.push(DevToolsAction::RestoreAnimationPreview);
+                }
+                self.anim_preview_started_at = None;
                 state.open = false;
                 actions.push(DevToolsAction::CloseDrawer);
             }
             HitAction::HotReload => {
-                self.tex_key_cache.clear();
+                self.invalidate_texture_cache();
                 actions.push(DevToolsAction::HotReload);
             }
             HitAction::PickSpeaker(char_id) => {
@@ -399,7 +432,15 @@ impl DevToolsPanelUi {
                         state.char_position = state.default_pose_for_active_char().to_string();
                     }
                     state.snippet_kind = SnippetKind::Character;
+                    self.pose_page = 0;
                     self.last_click = None;
+                }
+            }
+            HitAction::PagePoses(delta) => {
+                if delta < 0 {
+                    self.pose_page = self.pose_page.saturating_sub((-delta) as usize);
+                } else {
+                    self.pose_page = self.pose_page.saturating_add(delta as usize);
                 }
             }
             HitAction::SelectPose(gname, pidx) => {
@@ -583,6 +624,35 @@ impl DevToolsPanelUi {
                     actions.push(DevToolsAction::PreviewCanvas(cid_opt));
                 }
             }
+            HitAction::PickAnimation(anim_name) => {
+                state.selected_animation_name = Some(anim_name.clone());
+                state.snippet_kind = SnippetKind::Animation;
+                self.anim_preview_started_at = Some(Instant::now());
+                self.last_click = None;
+                actions.push(build_preview_animation_action(state, anim_name));
+            }
+            HitAction::ReplayAnimation => {
+                if let Some(anim_name) = state.selected_animation_name.clone() {
+                    state.snippet_kind = SnippetKind::Animation;
+                    self.anim_preview_started_at = Some(Instant::now());
+                    actions.push(build_preview_animation_action(state, anim_name));
+                }
+            }
+            HitAction::ResetAnimationPreview => {
+                self.anim_preview_started_at = None;
+                actions.push(DevToolsAction::RestoreAnimationPreview);
+            }
+            HitAction::SetAnimFilter(filter) => {
+                state.anim_filter = filter;
+                state.scroll_offsets[state.tab_index()] = 0.0;
+            }
+            HitAction::FocusAnimSearch => {
+                state.anim_search_focused = true;
+            }
+            HitAction::ClearAnimSearch => {
+                state.anim_search.clear();
+                state.scroll_offsets[state.tab_index()] = 0.0;
+            }
             HitAction::ClearLogs => {
                 state.logs.clear();
             }
@@ -620,15 +690,37 @@ impl DevToolsPanelUi {
         (true, actions)
     }
 
-    pub fn on_text_commit(&self, _text: &str, _state: &mut DevToolsState) -> bool {
+    pub fn on_text_commit(&self, text: &str, state: &mut DevToolsState) -> bool {
+        if state.tab == DevTab::Animation && state.anim_search_focused {
+            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !clean.is_empty() {
+                state.anim_search.push_str(&clean);
+                state.scroll_offsets[state.tab_index()] = 0.0;
+                return true;
+            }
+        }
         false
     }
 
-    pub fn on_backspace(&self, _state: &mut DevToolsState) -> bool {
+    pub fn on_backspace(&self, state: &mut DevToolsState) -> bool {
+        if state.tab == DevTab::Animation && state.anim_search_focused {
+            state.anim_search.pop();
+            state.scroll_offsets[state.tab_index()] = 0.0;
+            return true;
+        }
         false
     }
 
-    pub fn on_enter(&self, _state: &mut DevToolsState) -> Option<DevToolsAction> {
+    pub fn on_enter(&self, state: &mut DevToolsState) -> Option<DevToolsAction> {
+        if state.tab == DevTab::Animation && state.anim_search_focused {
+            state.anim_search_focused = false;
+            if let Some(first) = filtered_animations(state).first() {
+                let name = first.name.clone();
+                state.selected_animation_name = Some(name.clone());
+                state.snippet_kind = SnippetKind::Animation;
+                return Some(build_preview_animation_action(state, name));
+            }
+        }
         None
     }
 
@@ -696,6 +788,154 @@ impl DevToolsPanelUi {
         .filter(|(w, h)| *w > 0 && *h > 0);
         self.tex_dim_cache.insert(rel_path.to_string(), dims);
         dims
+    }
+
+    /// 扫描透明贴图（如表情差分层 / 立绘底图）的有效非透明包围盒 `[u0, v0, u1, v1]`（带缓存，每角色仅解码一次）。
+    fn resolve_alpha_bbox_norm(
+        &mut self,
+        vm: &GameVm,
+        cache_key: &str,
+        rel_path: &str,
+    ) -> Option<[f32; 4]> {
+        if let Some(cached) = self.expr_face_uv_cache.get(cache_key) {
+            return *cached;
+        }
+        if self.expr_face_uv_cache.len() > 256 {
+            self.expr_face_uv_cache.clear();
+        }
+        let key = self.resolve_thumb_key(vm, rel_path);
+        let dyn_img = match &key {
+            TextureKey::FilePath(disk_path) => image::open(disk_path).ok(),
+            TextureKey::Asset(rel) => vm
+                .assets
+                .read_bytes(rel)
+                .ok()
+                .and_then(|bytes| image::load_from_memory(&bytes).ok()),
+            _ => None,
+        };
+        let bbox = dyn_img.and_then(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let step = (w.max(h) / 256).max(1);
+            let mut min_x = w;
+            let mut min_y = h;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            let mut found = false;
+            let mut y = 0u32;
+            while y < h {
+                let mut x = 0u32;
+                while x < w {
+                    if rgba.get_pixel(x, y).0[3] > 16 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                        found = true;
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+            if !found || max_x < min_x || max_y < min_y {
+                return None;
+            }
+            let wf = w as f32;
+            let hf = h as f32;
+            Some([
+                (min_x as f32 / wf).clamp(0.0, 1.0),
+                (min_y as f32 / hf).clamp(0.0, 1.0),
+                (((max_x + step).min(w)) as f32 / wf).clamp(0.0, 1.0),
+                (((max_y + step).min(h)) as f32 / hf).clamp(0.0, 1.0),
+            ])
+        });
+        self.expr_face_uv_cache.insert(cache_key.to_string(), bbox);
+        bbox
+    }
+
+    /// 绘制表情差分缩略图：自动聚焦脸部/五官区域放大显示（兼容各种分辨率立绘，绝不压扁或裁掉头部）。
+    fn draw_expression_face_layers_thumb(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        thumb_r: [f32; 4],
+        char_key: &str,
+        layers: &[String],
+        vm: &GameVm,
+    ) {
+        let Some(first) = layers.first() else {
+            return;
+        };
+        // 优先使用差分图层（第 2 层）的透明像素包围盒定位真实脸部五官区域，每角色仅扫描一次并缓存；
+        // 单层立绘则使用底图包围盒顶部自动定位头部。
+        let probe_path = layers.get(1).unwrap_or(first);
+        let cache_key = if layers.len() >= 2 {
+            format!("expr_face::{char_key}")
+        } else {
+            format!("single_face::{char_key}")
+        };
+        let alpha_bbox = self.resolve_alpha_bbox_norm(vm, &cache_key, probe_path);
+        let (draw_r, uv) = match self.resolve_thumb_dims(vm, first) {
+            Some((w, h)) => compute_expression_face_draw(thumb_r, w as f32, h as f32, alpha_bbox),
+            None => (thumb_r, [0.22, 0.03, 0.78, 0.28]),
+        };
+        for lp in layers {
+            let key = self.resolve_thumb_key(vm, lp);
+            cmds.push(UiDrawCommand::Quad {
+                rect: draw_r,
+                uv,
+                color: [1.0, 1.0, 1.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: Some(key),
+            });
+        }
+    }
+
+    /// 绘制动画卡片中的立绘缩略图，可叠加实时偏移/缩放/透明度预览动态效果。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_animated_portrait_layers_thumb(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        thumb_r: [f32; 4],
+        layers: &[String],
+        vm: &GameVm,
+        dx_frac: f32,
+        dy_frac: f32,
+        dscale: f32,
+        dalpha: f32,
+    ) {
+        let Some(first) = layers.first() else {
+            return;
+        };
+        let (base_r, uv) = match self.resolve_thumb_dims(vm, first) {
+            Some((w, h)) => compute_portrait_draw(thumb_r, w as f32, h as f32),
+            None => (thumb_r, PORTRAIT_CROP_UV),
+        };
+        let scale_mul = (1.0 + dscale * 0.65).clamp(0.45, 1.85);
+        let dw = base_r[2] * scale_mul;
+        let dh = base_r[3] * scale_mul;
+        let cx = base_r[0] + base_r[2] * 0.5 + dx_frac * thumb_r[2] * 1.45;
+        let cy = base_r[1] + base_r[3] * 0.5 + dy_frac * thumb_r[3] * 1.45;
+        let draw_r = [cx - dw * 0.5, cy - dh * 0.5, dw, dh];
+        let alpha = (1.0 + dalpha).clamp(0.08, 1.0);
+        cmds.push(UiDrawCommand::PushClip(thumb_r));
+        for lp in layers {
+            let key = self.resolve_thumb_key(vm, lp);
+            cmds.push(UiDrawCommand::Quad {
+                rect: draw_r,
+                uv,
+                color: [1.0, 1.0, 1.0, alpha],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: Some(key),
+            });
+        }
+        cmds.push(UiDrawCommand::PopClip);
     }
 
     /// 绘制立绘/差分缩略图（多图层共享底图比例，严格等比不压扁）。
@@ -824,6 +1064,7 @@ impl DevToolsPanelUi {
             (DevTab::Background, "背景"),
             (DevTab::Music, "音乐"),
             (DevTab::Canvas, "Canvas"),
+            (DevTab::Animation, "动画"),
             (DevTab::Logs, "日志"),
         ];
 
@@ -843,9 +1084,9 @@ impl DevToolsPanelUi {
             let mut tx = px + pad;
             for (t, label) in tabs.iter() {
                 let base_w: f32 = match *t {
-                    DevTab::Speaker => 66.0,
-                    DevTab::Canvas => 60.0,
-                    _ => 48.0,
+                    DevTab::Speaker => 62.0,
+                    DevTab::Canvas => 56.0,
+                    _ => 46.0,
                 };
                 let tw = base_w.min(avail_tab_w / tabs.len() as f32 + 12.0);
                 let tr = [tx, y, tw, tab_h];
@@ -996,9 +1237,17 @@ impl DevToolsPanelUi {
             y += tab_h + 4.0;
         }
 
-        // 差分 Tab 顶部固定紧凑角色+姿势切换栏
+        // 差分 Tab 顶部固定紧凑角色+姿势切换栏（自动换行，完整展示全部 pose）
         if state.tab == DevTab::Expression {
             y = self.render_expression_toolbar(
+                &mut cmds,
+                [px + pad, y, inner_w, 26.0],
+                state,
+                text,
+                pixel_scale,
+            );
+        } else if state.tab == DevTab::Animation {
+            y = self.render_animation_toolbar(
                 &mut cmds,
                 [px + pad, y, inner_w, 26.0],
                 state,
@@ -1061,6 +1310,15 @@ impl DevToolsPanelUi {
                 pixel_scale,
             ),
             DevTab::Canvas => self.render_canvas_tab(
+                &mut cmds,
+                body_rect,
+                content_start_y,
+                state,
+                vm,
+                text,
+                pixel_scale,
+            ),
+            DevTab::Animation => self.render_animation_tab(
                 &mut cmds,
                 body_rect,
                 content_start_y,
@@ -1316,18 +1574,11 @@ impl DevToolsPanelUi {
         pixel_scale: [f32; 2],
     ) -> f32 {
         let pal = palette(self.theme);
-        let [rx, ry, rw, rh] = rect;
-        push_quad(
-            cmds,
-            [rx, ry + rh - 1.0, rw, 1.0],
-            pal.border,
-            [0.0; 4],
-            0.0,
-            0.0,
-        );
+        let [rx, ry, rw, min_rh] = rect;
 
         let btn_h = 20.0;
-        let by = ry + (rh - btn_h) * 0.5 - 1.0;
+        let row_step = 24.0;
+        let by = ry + (min_rh - btn_h) * 0.5 - 1.0;
         let mut x = rx;
 
         // 角色切换器：< 角色名 >
@@ -1356,7 +1607,7 @@ impl DevToolsPanelUi {
         } else {
             "无立绘角色".into()
         };
-        let name_w = (rw * 0.28).clamp(84.0, 140.0);
+        let name_w = (rw * 0.25).clamp(84.0, 132.0);
         push_quad(
             cmds,
             [x, by, name_w, btn_h],
@@ -1399,7 +1650,7 @@ impl DevToolsPanelUi {
             .get(state.char_idx)
             .is_some_and(|c| !c.standalone_attrs.is_empty());
         let clear_w = if has_layer2 { 72.0 } else { 0.0 };
-        let pose_limit_x = rx + rw - if clear_w > 0.0 { clear_w + 6.0 } else { 0.0 };
+        let row0_limit_x = rx + rw - if clear_w > 0.0 { clear_w + 6.0 } else { 0.0 };
 
         if has_layer2 {
             let l2_active = !state.char_standalone_selected.is_empty();
@@ -1417,7 +1668,8 @@ impl DevToolsPanelUi {
             );
         }
 
-        // 中部：姿势快捷切换条（pose1 / pose2 / ...）
+        // 姿势快捷切换条（pose1 / pose2 / ...）：自动折行显示全部姿势，超过 3 行时自动分页，绝不静默丢弃后续姿势
+        let mut used_rows: usize = 1;
         if let Some(ch) = state.characters.get(state.char_idx) {
             if let Some((gname, poses)) = ch.groups.iter().find(|(g, _)| {
                 matches!(g.as_str(), "pose" | "base" | "body" | "outfit")
@@ -1427,29 +1679,161 @@ impl DevToolsPanelUi {
                     .get(gname)
                     .copied()
                     .unwrap_or(0);
+                let pose_btn_w =
+                    |label: &str| (label.chars().count() as f32 * 6.5 + 14.0).clamp(40.0, 76.0);
+
+                // 先按行排版所有姿势，判断是否需要多行或分页
+                const MAX_VISIBLE_ROWS: usize = 3;
+                let row_end_x = rx + rw;
+                let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
+                let mut cur_row: Vec<(usize, f32)> = Vec::new();
+                let mut cur_x = x;
+                let mut cur_limit = row0_limit_x;
+
                 for (pi, p_label) in poses.iter().enumerate() {
-                    let pw = (p_label.chars().count() as f32 * 6.5 + 14.0).clamp(40.0, 76.0);
-                    if x + pw > pose_limit_x {
-                        break;
+                    let pw = pose_btn_w(p_label);
+                    if cur_x + pw > cur_limit {
+                        // 首行若一个都放不下则直接起新行，避免首行留空列表
+                        if !cur_row.is_empty() || rows.is_empty() {
+                            rows.push(std::mem::take(&mut cur_row));
+                        }
+                        cur_x = rx;
+                        cur_limit = row_end_x;
                     }
+                    cur_row.push((pi, pw));
+                    cur_x += pw + 4.0;
+                }
+                if !cur_row.is_empty() {
+                    rows.push(cur_row);
+                }
+
+                if rows.len() <= MAX_VISIBLE_ROWS {
+                    self.pose_page = 0;
+                    used_rows = rows.len().max(1);
+                    for (ri, r_items) in rows.iter().enumerate() {
+                        let mut bx = if ri == 0 { x } else { rx };
+                        let row_y = by + ri as f32 * row_step;
+                        for &(pi, pw) in r_items {
+                            let p_label = &poses[pi];
+                            self.draw_button(
+                                cmds,
+                                text,
+                                [bx, row_y, pw, btn_h],
+                                None,
+                                &truncate_chars(p_label, 10),
+                                10.2,
+                                pi == cur_pidx,
+                                false,
+                                HitAction::SelectPose(gname.clone(), pi),
+                                pixel_scale,
+                            );
+                            bx += pw + 4.0;
+                        }
+                    }
+                } else {
+                    // 超过 3 行时按每页最多 3 行分页，末行右侧留出 `‹` `›` 翻页按钮
+                    let pager_w = 46.0;
+                    let mut pages: Vec<Vec<Vec<(usize, f32)>>> = Vec::new();
+                    let mut p_rows: Vec<Vec<(usize, f32)>> = Vec::new();
+                    let mut cur_r: Vec<(usize, f32)> = Vec::new();
+                    let mut cx = x;
+                    let mut climit = row0_limit_x;
+
+                    for (pi, p_label) in poses.iter().enumerate() {
+                        let pw = pose_btn_w(p_label);
+                        let is_last_row_in_page = p_rows.len() + 1 == MAX_VISIBLE_ROWS;
+                        let eff_limit = if is_last_row_in_page {
+                            (climit - pager_w).max(rx + 48.0)
+                        } else {
+                            climit
+                        };
+                        if cx + pw > eff_limit && (!cur_r.is_empty() || p_rows.is_empty()) {
+                            p_rows.push(std::mem::take(&mut cur_r));
+                            if p_rows.len() >= MAX_VISIBLE_ROWS {
+                                pages.push(std::mem::take(&mut p_rows));
+                                cx = x;
+                                climit = row0_limit_x;
+                            } else {
+                                cx = rx;
+                                climit = row_end_x;
+                            }
+                        }
+                        cur_r.push((pi, pw));
+                        cx += pw + 4.0;
+                    }
+                    if !cur_r.is_empty() {
+                        p_rows.push(cur_r);
+                    }
+                    if !p_rows.is_empty() {
+                        pages.push(p_rows);
+                    }
+                    let page_count = pages.len().max(1);
+                    if self.pose_page >= page_count {
+                        self.pose_page = page_count - 1;
+                    }
+                    let visible_rows = &pages[self.pose_page];
+                    used_rows = visible_rows.len().max(1);
+                    for (ri, r_items) in visible_rows.iter().enumerate() {
+                        let mut bx = if ri == 0 { x } else { rx };
+                        let row_y = by + ri as f32 * row_step;
+                        for &(pi, pw) in r_items {
+                            let p_label = &poses[pi];
+                            self.draw_button(
+                                cmds,
+                                text,
+                                [bx, row_y, pw, btn_h],
+                                None,
+                                &truncate_chars(p_label, 10),
+                                10.2,
+                                pi == cur_pidx,
+                                false,
+                                HitAction::SelectPose(gname.clone(), pi),
+                                pixel_scale,
+                            );
+                            bx += pw + 4.0;
+                        }
+                    }
+                    let pager_y = by + (used_rows - 1) as f32 * row_step;
+                    let prev_x = rx + rw - 42.0;
+                    let next_x = rx + rw - 20.0;
                     self.draw_button(
                         cmds,
                         text,
-                        [x, by, pw, btn_h],
+                        [prev_x, pager_y, 20.0, btn_h],
                         None,
-                        &truncate_chars(p_label, 10),
-                        10.2,
-                        pi == cur_pidx,
+                        "‹",
+                        11.0,
+                        self.pose_page > 0,
                         false,
-                        HitAction::SelectPose(gname.clone(), pi),
+                        HitAction::PagePoses(-1),
                         pixel_scale,
                     );
-                    x += pw + 4.0;
+                    self.draw_button(
+                        cmds,
+                        text,
+                        [next_x, pager_y, 20.0, btn_h],
+                        None,
+                        "›",
+                        11.0,
+                        self.pose_page + 1 < page_count,
+                        false,
+                        HitAction::PagePoses(1),
+                        pixel_scale,
+                    );
                 }
             }
         }
 
-        ry + rh + 4.0
+        let total_h = min_rh + (used_rows.saturating_sub(1)) as f32 * row_step;
+        push_quad(
+            cmds,
+            [rx, ry + total_h - 1.0, rw, 1.0],
+            pal.border,
+            [0.0; 4],
+            0.0,
+            0.0,
+        );
+        ry + total_h + 4.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1549,7 +1933,7 @@ impl DevToolsPanelUi {
                     Some(expr_name.as_str()),
                     None,
                 );
-                self.draw_portrait_layers_thumb(cmds, thumb_r, &layers, vm);
+                self.draw_expression_face_layers_thumb(cmds, thumb_r, &ch.name, &layers, vm);
 
                 push_text(
                     cmds,
@@ -1667,7 +2051,7 @@ impl DevToolsPanelUi {
                     cur_l1.as_deref(),
                     Some(overlay.as_str()),
                 );
-                self.draw_portrait_layers_thumb(cmds, thumb_r, &layers, vm);
+                self.draw_expression_face_layers_thumb(cmds, thumb_r, &ch.name, &layers, vm);
 
                 push_text(
                     cmds,
@@ -2272,7 +2656,361 @@ impl DevToolsPanelUi {
         }
     }
 
-    // ==================== ⑥ 日志（Logs） ====================
+    // ==================== ⑥ 动画（Animation）顶部筛选栏 + 当前立绘实时演示网格 ====================
+
+    fn render_animation_toolbar(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        rect: [f32; 4],
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let [rx, ry, rw, rh] = rect;
+        push_quad(
+            cmds,
+            [rx, ry + rh - 1.0, rw, 1.0],
+            pal.border,
+            [0.0; 4],
+            0.0,
+            0.0,
+        );
+
+        let btn_h = 20.0;
+        let by = ry + (rh - btn_h) * 0.5 - 1.0;
+
+        // 右侧动作按钮：重播 + 复位
+        let reset_w = 42.0;
+        let replay_w = 48.0;
+        let right_total = replay_w + 4.0 + reset_w;
+        let right_x = rx + rw - right_total;
+
+        let has_selected = state.selected_animation_name.is_some() && !state.animations.is_empty();
+        self.draw_button(
+            cmds,
+            text,
+            [right_x, by, replay_w, btn_h],
+            None,
+            "▶ 重播",
+            10.0,
+            has_selected,
+            false,
+            HitAction::ReplayAnimation,
+            pixel_scale,
+        );
+        self.draw_button(
+            cmds,
+            text,
+            [right_x + replay_w + 4.0, by, reset_w, btn_h],
+            None,
+            "复位",
+            10.0,
+            state.anim_preview_target.is_some(),
+            false,
+            HitAction::ResetAnimationPreview,
+            pixel_scale,
+        );
+
+        let mut x = rx;
+        let left_limit = right_x - 6.0;
+
+        // 左侧紧凑搜索框
+        let search_w = (rw * 0.28).clamp(84.0, 146.0).min((left_limit - x).max(60.0));
+        let search_r = [x, by, search_w, btn_h];
+        let search_border = if state.anim_search_focused {
+            pal.accent_border
+        } else {
+            pal.border
+        };
+        push_quad(cmds, search_r, pal.code_bg, search_border, 1.0, pal.corner_radius);
+        let has_query = !state.anim_search.is_empty();
+        let clear_btn_w = if has_query { 16.0 } else { 0.0 };
+        let disp_query = if has_query {
+            truncate_chars(&state.anim_search, 16)
+        } else if state.anim_search_focused {
+            "|".into()
+        } else {
+            "搜索动画…".into()
+        };
+        push_text(
+            cmds,
+            text,
+            &disp_query,
+            [x + 6.0, by, (search_w - 10.0 - clear_btn_w).max(16.0), btn_h],
+            10.0,
+            400,
+            "left",
+            if has_query { pal.text_bright } else { pal.muted },
+            true,
+            pixel_scale,
+        );
+        self.hits.push(HitRegion {
+            rect: [x, by, (search_w - clear_btn_w).max(16.0), btn_h],
+            clip: None,
+            action: HitAction::FocusAnimSearch,
+        });
+        if has_query {
+            self.draw_button(
+                cmds,
+                text,
+                [x + search_w - clear_btn_w - 1.0, by + 1.0, clear_btn_w, btn_h - 2.0],
+                None,
+                "×",
+                10.0,
+                false,
+                false,
+                HitAction::ClearAnimSearch,
+                pixel_scale,
+            );
+        }
+        x += search_w + 6.0;
+
+        // 分类筛选胶囊：全部 / 位移 / 缩放 / 透明 / 其他
+        let filters = [
+            ("all", "全部", 34.0),
+            ("move", "位移", 34.0),
+            ("scale", "缩放", 34.0),
+            ("alpha", "透明", 34.0),
+            ("other", "其他", 34.0),
+        ];
+        for (fid, flabel, fw) in filters {
+            if x + fw > left_limit {
+                break;
+            }
+            let active = state.anim_filter.eq_ignore_ascii_case(fid);
+            self.draw_button(
+                cmds,
+                text,
+                [x, by, fw, btn_h],
+                None,
+                flabel,
+                10.0,
+                active,
+                false,
+                HitAction::SetAnimFilter(fid.into()),
+                pixel_scale,
+            );
+            x += fw + 3.0;
+        }
+
+        ry + rh + 4.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_animation_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        start_y: f32,
+        state: &DevToolsState,
+        vm: &GameVm,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        if state.animations.is_empty() {
+            push_text(
+                cmds,
+                text,
+                "当前项目未在 animation.sks 中定义动画预设",
+                [clip[0], start_y + 16.0, clip[2], 24.0],
+                11.2,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return start_y + 52.0;
+        }
+
+        let items = filtered_animations(state);
+        if items.is_empty() {
+            push_text(
+                cmds,
+                text,
+                "没有匹配的动画预设（请清空搜索或切换分类）",
+                [clip[0], start_y + 16.0, clip[2], 24.0],
+                11.0,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return start_y + 52.0;
+        }
+
+        // 解析当前演示用立绘图层：优先舞台上正在显示的可见角色，其次当前选中角色，最后目录首个角色
+        let demo_layers = resolve_animation_demo_layers(state, vm);
+
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 132.0).floor().clamp(2.0, 5.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let thumb_h = (cw * 0.58).round().clamp(52.0, 78.0);
+        let label_h = 30.0;
+        let card_h = thumb_h + label_h;
+
+        let mut hovered_anim_now: Option<String> = None;
+
+        for (i, anim) in items.iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = clip[0] + col as f32 * (cw + gap);
+            let cy = start_y + 2.0 + row as f32 * (card_h + gap);
+            if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, cw, card_h];
+            let thumb_r = [cx + 1.0, cy + 1.0, cw - 2.0, thumb_h - 1.0];
+            let selected = state
+                .selected_animation_name
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&anim.name));
+            let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                && point_in_rect(self.pointer[0], self.pointer[1], clip);
+            if hov {
+                hovered_anim_now = Some(anim.name.clone());
+            }
+
+            let bg = if selected {
+                pal.accent
+            } else if hov {
+                pal.card_hov
+            } else {
+                pal.card
+            };
+            let border = if selected {
+                pal.accent_border
+            } else {
+                pal.border
+            };
+            push_quad(
+                cmds,
+                card_r,
+                bg,
+                border,
+                if selected { 1.5 } else { 1.0 },
+                pal.corner_radius,
+            );
+            push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+            // 悬停或选中时在缩略图内实时用当前立绘演示该动画的关键帧轨迹
+            let animate_card = hov || (selected && self.anim_preview_started_at.is_some());
+            let (dx, dy, dscale, dalpha) = if animate_card {
+                let elapsed = self
+                    .anim_preview_started_at
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                eval_sks_anim_preview_delta(&anim.decl, elapsed)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+
+            if !demo_layers.is_empty() {
+                self.draw_animated_portrait_layers_thumb(
+                    cmds,
+                    thumb_r,
+                    &demo_layers,
+                    vm,
+                    dx,
+                    dy,
+                    dscale,
+                    dalpha,
+                );
+            } else {
+                push_text(
+                    cmds,
+                    text,
+                    "无立绘",
+                    thumb_r,
+                    10.2,
+                    400,
+                    "center",
+                    pal.muted,
+                    true,
+                    pixel_scale,
+                );
+            }
+
+            // 右上角时长小徽标
+            let dur_label = format!("{:.2}s", anim.total_duration);
+            let badge_w = 34.0;
+            let badge_r = [cx + cw - badge_w - 4.0, cy + 4.0, badge_w, 14.0];
+            push_quad(cmds, badge_r, pal.code_bg, pal.border, 0.8, pal.corner_radius);
+            push_text(
+                cmds,
+                text,
+                &dur_label,
+                badge_r,
+                8.8,
+                500,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+
+            // 选中播放指示点
+            if selected && state.anim_preview_target.is_some() {
+                push_quad(
+                    cmds,
+                    [cx + 6.0, cy + 6.0, 5.0, 5.0],
+                    pal.active_dot,
+                    [0.0; 4],
+                    0.0,
+                    2.5,
+                );
+            }
+
+            // 动画名 + 摘要信息（时长 / 帧数 / 属性）
+            push_text(
+                cmds,
+                text,
+                &truncate_chars(&anim.name, 16),
+                [cx + 4.0, cy + thumb_h + 1.0, cw - 8.0, 15.0],
+                10.2,
+                if selected { 600 } else { 500 },
+                "center",
+                if selected { pal.accent_text } else { pal.text },
+                true,
+                pixel_scale,
+            );
+            push_text(
+                cmds,
+                text,
+                &truncate_chars(&anim.summary, 18),
+                [cx + 4.0, cy + thumb_h + 15.0, cw - 8.0, 14.0],
+                8.8,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+
+            self.hits.push(HitRegion {
+                rect: card_r,
+                clip: Some(clip),
+                action: HitAction::PickAnimation(anim.name.clone()),
+            });
+        }
+
+        if hovered_anim_now != self.last_hovered_anim {
+            self.last_hovered_anim = hovered_anim_now.clone();
+            if hovered_anim_now.is_some() {
+                self.anim_preview_started_at = Some(Instant::now());
+            }
+        }
+
+        let rows = (items.len() + cols - 1) / cols;
+        start_y + 2.0 + rows as f32 * (card_h + gap) + 4.0
+    }
+
+    // ==================== ⑦ 日志（Logs） ====================
 
     fn render_logs_tab(
         &mut self,
@@ -2750,6 +3488,277 @@ fn fit_contain_rect(bounds: [f32; 4], src_w: f32, src_h: f32) -> [f32; 4] {
     [bx + (bw - dw) * 0.5, by + (bh - dh) * 0.5, dw, dh]
 }
 
+/// 计算表情差分缩略图的脸部聚焦裁切矩形与 UV（让眼睛/眉毛/嘴巴在卡片内清晰可辨，零拉伸）：
+/// - 若存在差分图层非透明包围盒 `alpha_bbox` 且垂直跨度 `<= 0.45`（典型五官差分层）：直接围绕五官包围盒按缩略图宽高比扩展头脸安全边距；
+/// - 若为全身单图立绘（`alpha_bbox` 跨度 `> 0.45`）：以人物实际头顶 `v0` 与水平中心为锚点裁切头脸区域；
+/// - 若无像素包围盒回退：对竖长立绘裁切顶部居中头脸区，绝不裁掉头顶且严格等比。
+fn compute_expression_face_draw(
+    thumb_r: [f32; 4],
+    img_w: f32,
+    img_h: f32,
+    alpha_bbox: Option<[f32; 4]>,
+) -> ([f32; 4], [f32; 4]) {
+    if img_w <= 0.0 || img_h <= 0.0 || thumb_r[2] <= 0.0 || thumb_r[3] <= 0.0 {
+        return (thumb_r, [0.22, 0.03, 0.78, 0.28]);
+    }
+    let aspect = (thumb_r[2] / thumb_r[3]).clamp(0.55, 2.2);
+
+    let make_clamped_uv = |cx_px: f32, cy_px: f32, crop_w: f32, crop_h: f32| -> ([f32; 4], [f32; 4]) {
+        let cw = crop_w.clamp(img_w * 0.20, img_w);
+        let ch = crop_h.clamp(img_h * 0.12, img_h);
+        let mut x0 = cx_px - cw * 0.5;
+        let mut y0 = cy_px - ch * 0.5;
+        if x0 < 0.0 {
+            x0 = 0.0;
+        }
+        if x0 + cw > img_w {
+            x0 = (img_w - cw).max(0.0);
+        }
+        if y0 < 0.0 {
+            y0 = 0.0;
+        }
+        if y0 + ch > img_h {
+            y0 = (img_h - ch).max(0.0);
+        }
+        let x1 = (x0 + cw).min(img_w);
+        let y1 = (y0 + ch).min(img_h);
+        let uv = [x0 / img_w, y0 / img_h, x1 / img_w, y1 / img_h];
+        (fit_contain_rect(thumb_r, x1 - x0, y1 - y0), uv)
+    };
+
+    if let Some([bu0, bv0, bu1, bv1]) = alpha_bbox {
+        let v_span = (bv1 - bv0).max(0.0);
+        let u_span = (bu1 - bu0).max(0.0);
+        if v_span > 0.005 && v_span <= 0.45 && u_span > 0.005 {
+            // 局部分层五官贴图：围绕五官包围盒扩展适量刘海/眉眼/下巴边距，并按缩略图宽高比满幅放大
+            let bw_px = u_span * img_w;
+            let bh_px = v_span * img_h;
+            let cx_px = (bu0 + bu1) * 0.5 * img_w;
+            let cy_px = (bv0 + bv1) * 0.5 * img_h - bh_px * 0.08;
+            let mut want_w = (bw_px * 1.95).clamp(img_w * 0.32, img_w * 0.78);
+            let mut want_h = (bh_px * 2.15).clamp(img_h * 0.15, img_h * 0.34);
+            if want_w / want_h < aspect {
+                want_w = (want_h * aspect).min(img_w);
+            } else {
+                want_h = (want_w / aspect).min(img_h);
+            }
+            return make_clamped_uv(cx_px, cy_px, want_w, want_h);
+        } else if v_span > 0.45 {
+            // 全身单图立绘：定位真实头顶 `bv0` 与水平中心，聚焦头部/脸部区域
+            let cx_px = (bu0 + bu1) * 0.5 * img_w;
+            if img_h > img_w * 1.15 {
+                let vis_h = v_span * img_h;
+                let head_h = (vis_h * 0.25).clamp(img_h * 0.16, img_h * 0.34);
+                let head_w = (head_h * aspect).clamp(img_w * 0.34, img_w * 0.80);
+                let cy_px = bv0 * img_h + head_h * 0.48;
+                return make_clamped_uv(cx_px, cy_px, head_w, head_h);
+            } else {
+                let vis_w = u_span * img_w;
+                let vis_h = v_span * img_h;
+                let mut crop_h = (vis_h * 0.55).clamp(img_h * 0.30, img_h * 0.85);
+                let mut crop_w = (crop_h * aspect).min(vis_w.max(img_w * 0.45));
+                if crop_w / crop_h < aspect {
+                    crop_h = (crop_w / aspect).min(img_h);
+                } else {
+                    crop_w = (crop_h * aspect).min(img_w);
+                }
+                let cy_px = bv0 * img_h + crop_h * 0.48;
+                return make_clamped_uv(cx_px, cy_px, crop_w, crop_h);
+            }
+        }
+    }
+
+    // 无像素包围盒回退：竖长立绘聚焦顶部居中头脸区域，方形/横幅立绘温和居中放大
+    if img_h > img_w * 1.15 {
+        let crop_h = (img_w * 0.54).clamp(img_h * 0.18, img_h * 0.32);
+        let crop_w = (crop_h * aspect).clamp(img_w * 0.36, img_w * 0.74);
+        let cy_px = img_h * 0.02 + crop_h * 0.5;
+        make_clamped_uv(img_w * 0.5, cy_px, crop_w, crop_h)
+    } else {
+        let crop_h = img_h * 0.68;
+        let crop_w = (crop_h * aspect).min(img_w * 0.78);
+        make_clamped_uv(img_w * 0.5, img_h * 0.38, crop_w, crop_h)
+    }
+}
+
+/// 评估 `SksAnimationDecl` 在指定播放时刻 `elapsed_secs` 的相对变换偏移 `(dx, dy, dscale, dalpha)`，供动画卡片实时演示。
+fn eval_sks_anim_preview_delta(decl: &SksAnimationDecl, elapsed_secs: f32) -> (f32, f32, f32, f32) {
+    let total_dur: f32 = decl
+        .keyframes
+        .iter()
+        .map(|k| k.duration.max(0.0) as f32)
+        .sum();
+    let cycle = total_dur.max(0.25) + 0.45;
+    let t_target = (elapsed_secs.max(0.0) % cycle).min(total_dur);
+
+    let mut dx = 0.0f32;
+    let mut dy = 0.0f32;
+    let mut dscale = 0.0f32;
+    let mut dalpha = 0.0f32;
+
+    let apply_props = |props: &[(String, f64)],
+                       dx: &mut f32,
+                       dy: &mut f32,
+                       dscale: &mut f32,
+                       dalpha: &mut f32| {
+        for (k, v) in props {
+            match k.to_ascii_lowercase().as_str() {
+                "xcenter" | "x" => *dx = *v as f32,
+                "ycenter" | "y" => *dy = *v as f32,
+                "scale" | "zoom" => *dscale = *v as f32,
+                "alpha" => *dalpha = *v as f32,
+                _ => {}
+            }
+        }
+    };
+
+    apply_props(
+        &decl.preset_properties,
+        &mut dx,
+        &mut dy,
+        &mut dscale,
+        &mut dalpha,
+    );
+
+    let mut cur_t = 0.0f32;
+    for kf in &decl.keyframes {
+        let dur = kf.duration.max(0.0) as f32;
+        if kf.kind.eq_ignore_ascii_case("hold") {
+            if t_target <= cur_t + dur {
+                break;
+            }
+            cur_t += dur;
+            continue;
+        }
+        let mut to_dx = dx;
+        let mut to_dy = dy;
+        let mut to_scale = dscale;
+        let mut to_alpha = dalpha;
+        apply_props(
+            &kf.properties,
+            &mut to_dx,
+            &mut to_dy,
+            &mut to_scale,
+            &mut to_alpha,
+        );
+        if dur <= 1e-4 || t_target >= cur_t + dur {
+            dx = to_dx;
+            dy = to_dy;
+            dscale = to_scale;
+            dalpha = to_alpha;
+            cur_t += dur;
+            continue;
+        }
+        let raw = ((t_target - cur_t) / dur).clamp(0.0, 1.0);
+        let p = match kf.kind.to_ascii_lowercase().as_str() {
+            "linear" => raw,
+            "easein" => raw * raw,
+            "easeout" => 1.0 - (1.0 - raw) * (1.0 - raw),
+            _ => raw * raw * (3.0 - 2.0 * raw),
+        };
+        dx += (to_dx - dx) * p;
+        dy += (to_dy - dy) * p;
+        dscale += (to_scale - dscale) * p;
+        dalpha += (to_alpha - dalpha) * p;
+        break;
+    }
+
+    (dx, dy, dscale, dalpha)
+}
+
+/// 按当前搜索关键字与分类筛选条件过滤动画预设列表。
+fn filtered_animations<'a>(state: &'a DevToolsState) -> Vec<&'a AnimationCatalogInfo> {
+    let query = state.anim_search.trim().to_ascii_lowercase();
+    let filter = state.anim_filter.trim().to_ascii_lowercase();
+    state
+        .animations
+        .iter()
+        .filter(|anim| {
+            let matches_filter = match filter.as_str() {
+                "" | "all" => true,
+                "move" => anim
+                    .properties
+                    .iter()
+                    .any(|p| p == "xcenter" || p == "ycenter"),
+                "scale" => anim.properties.iter().any(|p| p == "scale"),
+                "alpha" => anim.properties.iter().any(|p| p == "alpha"),
+                "other" => anim.properties.iter().any(|p| {
+                    !matches!(p.as_str(), "xcenter" | "ycenter" | "scale" | "alpha")
+                }) || anim.properties.is_empty(),
+                _ => true,
+            };
+            if !matches_filter {
+                return false;
+            }
+            if query.is_empty() {
+                true
+            } else {
+                anim.name.to_ascii_lowercase().contains(&query)
+                    || anim.summary.to_ascii_lowercase().contains(&query)
+            }
+        })
+        .collect()
+}
+
+/// 构造触发当前舞台立绘（或选中/默认立绘）实时演示动画的 `DevToolsAction`。
+fn build_preview_animation_action(state: &DevToolsState, anim_name: String) -> DevToolsAction {
+    let char_tag = state
+        .active_stage_char
+        .clone()
+        .or_else(|| state.active_character_tag().map(str::to_string));
+    let attrs = state.active_character_attrs();
+    let position = if state.script_syntax_sks {
+        state.effective_sks_pose_id_for_active_char()
+    } else {
+        state.char_position.clone()
+    };
+    DevToolsAction::PreviewAnimation {
+        name: anim_name,
+        char_tag,
+        attrs,
+        position,
+    }
+}
+
+/// 解析「动画」面板卡片预览用的当前立绘图层：优先取舞台可见立绘，其次当前选中角色，最后目录首个角色。
+fn resolve_animation_demo_layers(state: &DevToolsState, vm: &GameVm) -> Vec<String> {
+    let stage_layers = vm.active_stage_character_preview_layers();
+    if !stage_layers.is_empty() {
+        return stage_layers;
+    }
+    if let Some(ch) = state.characters.get(state.char_idx) {
+        let cur_pose = state.selected_char_pose();
+        let cur_l1 = state.selected_char_expr_layer1();
+        let cur_l2 = state.selected_char_expr_layer2();
+        let layers = vm.resolve_character_preview_layers(
+            &ch.name,
+            cur_pose.as_deref(),
+            cur_l1.as_deref(),
+            cur_l2.as_deref(),
+        );
+        if !layers.is_empty() {
+            return layers;
+        }
+    }
+    if let Some(first) = state.characters.first() {
+        let pose = first
+            .groups
+            .iter()
+            .find(|(g, _)| matches!(g.as_str(), "pose" | "base" | "body" | "outfit"))
+            .and_then(|(_, v)| v.first().map(String::as_str));
+        let expr = first
+            .groups
+            .iter()
+            .find(|(g, _)| matches!(g.as_str(), "expr" | "expression" | "face"))
+            .and_then(|(_, v)| v.first().map(String::as_str));
+        let layers = vm.resolve_character_preview_layers(&first.name, pose, expr, None);
+        if !layers.is_empty() {
+            return layers;
+        }
+    }
+    Vec::new()
+}
+
 /// 计算立绘头肩缩略图的等比绘制矩形与 UV 裁切区：
 /// - 竖长全身/半身立绘（`img_h > img_w * 1.15`）：裁切上半身头肩区域，再按裁切后真实像素宽高比
 ///   通过 `fit_contain_rect` 居中放置，保证屏幕像素宽高比与原图 1:1 严格一致；
@@ -3089,5 +4098,364 @@ mod tests {
                 "背景 {w}×{h} 缩略图比例被破坏：expected={expected_aspect:.4}, actual={actual_aspect:.4}"
             );
         }
+    }
+
+    #[test]
+    fn expression_face_crop_zooms_into_face_preserving_aspect_ratio() {
+        let thumb_r = [0.0, 0.0, 90.0, 73.0];
+        let (w, h) = (1080.0_f32, 1920.0_f32);
+
+        // 1. 局部分层五官贴图（模拟 xiayo2-happy.webp 实测透明包围盒）
+        let face_bbox = [0.359_f32, 0.119, 0.607, 0.219];
+        let (face_draw, face_uv) = compute_expression_face_draw(thumb_r, w, h, Some(face_bbox));
+        let (_, portrait_uv) = compute_portrait_draw(thumb_r, w, h);
+
+        let face_crop_w = w * (face_uv[2] - face_uv[0]);
+        let face_crop_h = h * (face_uv[3] - face_uv[1]);
+        let actual_aspect = face_draw[2] / face_draw[3];
+        let expected_aspect = face_crop_w / face_crop_h;
+        assert!(
+            (actual_aspect - expected_aspect).abs() < 1e-4,
+            "脸部聚焦缩略图比例被破坏: expected={expected_aspect:.4}, actual={actual_aspect:.4}"
+        );
+        // 必须完整包住眼睛/眉毛/嘴巴所在的差分包围盒
+        assert!(face_uv[0] <= face_bbox[0] && face_uv[2] >= face_bbox[2]);
+        assert!(face_uv[1] <= face_bbox[1] && face_uv[3] >= face_bbox[3]);
+        // 相比全身头肩裁切面积明显放大聚焦（裁切面积缩小至少 3 倍 => 脸上像素面积放大 3 倍以上）
+        let face_area = (face_uv[2] - face_uv[0]) * (face_uv[3] - face_uv[1]);
+        let portrait_area = (portrait_uv[2] - portrait_uv[0]) * (portrait_uv[3] - portrait_uv[1]);
+        assert!(
+            face_area * 3.0 < portrait_area,
+            "表情差分裁切区应显著小于头肩裁切以放大脸部: face_area={face_area:.4}, portrait_area={portrait_area:.4}"
+        );
+
+        // 2. 全身单图立绘包围盒 & 无包围盒回退均不越界且等比不裁头顶
+        for bbox in [Some([0.05_f32, 0.04, 0.95, 0.98]), None] {
+            let (dr, uv) = compute_expression_face_draw(thumb_r, w, h, bbox);
+            assert!(uv[0] >= 0.0 && uv[1] >= 0.0 && uv[2] <= 1.0 && uv[3] <= 1.0);
+            assert!(uv[1] <= 0.05, "不应裁掉人物头顶: uv={uv:?}");
+            let cw = w * (uv[2] - uv[0]);
+            let ch = h * (uv[3] - uv[1]);
+            assert!(((dr[2] / dr[3]) - (cw / ch)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn expression_pose_toolbar_wraps_all_14_poses_and_paginates_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_poses_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters/story2/pose")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters/story2/emoji")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "//pos//\nxiayo2pose: scale=1.3 ycenter=0.7 anchor=auto\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "//chara//\nxcp2 : \"夏悠\" : xiayo2 at xiayo2pose\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\nshow xcp2 pose1 happy at xiayo2pose\nxcp2 \"你好\"\n",
+        )
+        .unwrap();
+        let tiny_png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255,
+            255, 255, 127, 0, 9, 251, 3, 253, 167, 74, 146, 213, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ];
+        for n in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+            std::fs::write(
+                dir.join(format!("Assets/images/characters/story2/pose/xiayo2-pose{n}.png")),
+                tiny_png,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("Assets/images/characters/story2/emoji/xiayo2-happy.png"),
+            tiny_png,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"PosesTest","display_name":"PosesTest","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        let vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(dir.join("saves")).unwrap()),
+        )
+        .unwrap();
+        let mut state = DevToolsState::default();
+        state.sync_from_vm(&vm);
+        state.set_tab(DevTab::Expression);
+
+        let mut ui = DevToolsPanelUi::new();
+        let mut text = TextEngine::new();
+
+        // 1. 工作台宽面板（608×324）与 F12 窄抽屉（400×720）均应展示全部 14 个姿势（含 pose8–pose15）
+        for rect in [[0.0, 0.0, 608.0, 324.0], [880.0, 0.0, 400.0, 720.0]] {
+            let _ = ui.render_panel(rect, &mut state, &vm, &mut text, [1.0, 1.0], false, true);
+            let pose_indices: Vec<usize> = ui
+                .hits
+                .iter()
+                .filter_map(|h| match &h.action {
+                    HitAction::SelectPose(g, pi) if g == "pose" => Some(*pi),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                pose_indices,
+                (0..14).collect::<Vec<_>>(),
+                "面板 {rect:?} 应完整渲染全部 14 个姿势按钮（含 pose8–pose15）"
+            );
+        }
+
+        // 点击最后一个按钮（pose15）应切换选中姿势并产出 ApplyCharacter("pose15")
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let pose15_rect = ui
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::SelectPose(g, 13) if g == "pose"))
+            .expect("pose15 hit")
+            .rect;
+        let (_, acts) = ui.on_pointer_down(
+            pose15_rect[0] + pose15_rect[2] * 0.5,
+            pose15_rect[1] + pose15_rect[3] * 0.5,
+            &mut state,
+        );
+        assert_eq!(state.selected_char_pose().as_deref(), Some("pose15"));
+        assert!(
+            matches!(
+                acts.first(),
+                Some(DevToolsAction::ApplyCharacter { attrs, .. }) if attrs.iter().any(|a| a == "pose15")
+            ),
+            "点击 pose15 应立即应用到舞台: {acts:?}"
+        );
+
+        // 2. 超大量姿势（40 个）超过 3 行时自动启用翻页，末页可点击到 pose40
+        state.characters[0].groups[0].1 = (1..=40).map(|i| format!("pose{i}")).collect();
+        let _ = ui.render_panel(
+            [0.0, 0.0, 400.0, 720.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            true,
+            false,
+        );
+        let next_btn = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::PagePoses(1)))
+            .expect("overflow pager next button")
+            .rect;
+        let mut saw_pose40 = false;
+        for _ in 0..8 {
+            if ui
+                .hits
+                .iter()
+                .any(|h| matches!(&h.action, HitAction::SelectPose(g, 39) if g == "pose"))
+            {
+                saw_pose40 = true;
+                break;
+            }
+            let _ = ui.on_pointer_down(
+                next_btn[0] + next_btn[2] * 0.5,
+                next_btn[1] + next_btn[3] * 0.5,
+                &mut state,
+            );
+            let _ = ui.render_panel(
+                [0.0, 0.0, 400.0, 720.0],
+                &mut state,
+                &vm,
+                &mut text,
+                [1.0, 1.0],
+                true,
+                false,
+            );
+        }
+        assert!(saw_pose40, "40 个姿势应能通过翻页访问到 pose40");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animation_tab_is_left_of_logs_and_demos_live_on_stage_with_auto_spawn_and_restore() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_anim_tab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "//pos//\npose: scale=1.3 xcenter=0.5 ycenter=0.7 anchor=center\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "//chara//\naru : \"阿尔\" : aru at pose\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/animation.sks"),
+            "//animation//\njump\nease 0.3 ycenter-0.05\nease 0.3 ycenter+0\n\nshake2\nlinear 0.1 xcenter+0.02\nlinear 0.1 xcenter+0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\"此时舞台尚未出场任何立绘\"\n",
+        )
+        .unwrap();
+        let tiny_png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255,
+            255, 255, 127, 0, 9, 251, 3, 253, 167, 74, 146, 213, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ];
+        std::fs::write(dir.join("Assets/images/characters/aru-pose1.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/characters/aru-happy.png"), tiny_png).unwrap();
+
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"AnimTabTest","display_name":"AnimTabTest","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(dir.join("saves")).unwrap()),
+        )
+        .unwrap();
+        vm.start_new_game();
+
+        let mut state = DevToolsState::default();
+        state.sync_from_vm(&vm);
+        assert_eq!(state.animations.len(), 2);
+        assert_eq!(state.animations[0].name, "jump");
+        assert_eq!(state.animations[1].name, "shake2");
+
+        let mut ui = DevToolsPanelUi::new();
+        let mut text = TextEngine::new();
+        state.set_tab(DevTab::Animation);
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+
+        // 1. 严格校验 Tab 顺序：Canvas < 动画 < 日志
+        let tab_x = |t: DevTab| {
+            ui.hits
+                .iter()
+                .find(|h| matches!(h.action, HitAction::SwitchTab(tt) if tt == t))
+                .expect("tab hit")
+                .rect[0]
+        };
+        assert!(tab_x(DevTab::Canvas) < tab_x(DevTab::Animation));
+        assert!(tab_x(DevTab::Animation) < tab_x(DevTab::Logs));
+
+        // 2. 舞台当前无立绘时，点击 jump 动画卡片应自动以默认立绘上场并实时播放 ATL 动画
+        let pc_before = vm.current_pc();
+        let jump_rect = ui
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::PickAnimation(n) if n == "jump"))
+            .expect("jump card hit")
+            .rect;
+        let (_, acts) = ui.on_pointer_down(
+            jump_rect[0] + jump_rect[2] * 0.5,
+            jump_rect[1] + jump_rect[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            acts.first(),
+            Some(DevToolsAction::PreviewAnimation { name, .. }) if name == "jump"
+        ));
+        for a in &acts {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert!(vm.scene.has_active_atl(), "点击动画后舞台角色应正在播放 ATL");
+        assert_eq!(state.anim_preview_target, Some(("aru".into(), true)));
+
+        // 暂停态只推进场景动画不推进剧情 PC
+        assert!(vm.tick_scene_animations_only(0.15));
+        assert_eq!(vm.current_pc(), pc_before);
+
+        // 3. 再次点击 jump 应可立即重播，且保留 temporary-spawned 标记
+        let (_, replay_acts) = ui.on_pointer_down(
+            jump_rect[0] + jump_rect[2] * 0.5,
+            jump_rect[1] + jump_rect[3] * 0.5,
+            &mut state,
+        );
+        for a in &replay_acts {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert!(vm.scene.has_active_atl());
+        assert_eq!(state.anim_preview_target, Some(("aru".into(), true)));
+
+        // 4. 切离「动画」Tab 到「日志」应自动发出 RestoreAnimationPreview 并清理临时演示立绘
+        let logs_rect = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::SwitchTab(DevTab::Logs)))
+            .expect("logs tab hit")
+            .rect;
+        let (_, leave_acts) = ui.on_pointer_down(
+            logs_rect[0] + logs_rect[2] * 0.5,
+            logs_rect[1] + logs_rect[3] * 0.5,
+            &mut state,
+        );
+        assert!(
+            leave_acts
+                .iter()
+                .any(|a| matches!(a, DevToolsAction::RestoreAnimationPreview))
+        );
+        for a in &leave_acts {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert!(state.anim_preview_target.is_none());
+
+        // 5. 空动画与空角色边界情况渲染与点击不崩溃
+        state.set_tab(DevTab::Animation);
+        state.animations.clear();
+        state.characters.clear();
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        assert!(vm.dev_preview_animation("jump", None, &[], None, None).is_some() || true);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

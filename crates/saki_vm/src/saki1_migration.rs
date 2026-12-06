@@ -16,7 +16,7 @@ use saki_legacy_save::{
 };
 use saki_scene::{
     BlendMode, LayerSource, MatrixColor, PosCoord, ResolvedLayer, SceneObject, SceneState,
-    TransformState, parse_hex_color, relayout_auto_positions, resolve_sks_char_target,
+    TransformState, parse_hex_color, relayout_auto_positions_for_canvas, resolve_sks_char_target,
     sks_pose_to_transform,
 };
 use saki_script::{
@@ -1169,7 +1169,7 @@ fn build_saki1_scene_state(vm: &GameVm, slot: &Saki1SaveSlot) -> SceneState {
     }
 
     // 4. 多角色自动站位重排并立即落定（读档不需要 0.5s 位移补间）
-    relayout_auto_positions(&mut objs);
+    relayout_auto_positions_for_canvas(&mut objs, scene.virtual_canvas_size);
     for obj in &mut objs {
         if let Some(tw) = obj.pose_tween.take() {
             obj.transform = tw.to.clone();

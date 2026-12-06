@@ -335,6 +335,8 @@ pub struct EmbeddedGameSession {
     pub last_cinematic_nonce: u64,
     pub file_watcher: Option<ProjectFileWatcher>,
     pub paused: bool,
+    /// 工作台暂停态下由「动画」调试页触发的一次性实时舞台动画演示标记。
+    pub anim_preview_active: bool,
     pub pending_commands: Vec<UiCommand>,
     pub last_prefetched_pc: Option<(bool, usize)>,
     pub pointer_game: [f32; 2],
@@ -582,6 +584,7 @@ impl EmbeddedGameSession {
             last_cinematic_nonce: 0,
             file_watcher,
             paused: false,
+            anim_preview_active: false,
             pending_commands: Vec::new(),
             last_prefetched_pc: None,
             pointer_game: [init_w * 0.5, init_h * 0.5],
@@ -836,6 +839,9 @@ impl EmbeddedGameSession {
             self.vm.tick(eff_dt);
             self.pump_vm_events();
             self.sync_hold_skip();
+        } else if self.anim_preview_active {
+            // 暂停态下允许「动画」面板触发的立绘 ATL 动画实时播完，但不推进剧情与自动播放
+            self.anim_preview_active = self.vm.tick_scene_animations_only(dt);
         }
 
         if self.vm.ui.in_game {

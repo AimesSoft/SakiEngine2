@@ -3155,6 +3155,7 @@ impl LauncherApp {
             return false;
         }
         let mut applied_vm_action = false;
+        let mut keep_live_anim_preview = false;
         for act in dev_actions {
             match act {
                 DevToolsAction::ApplyStudioEdit(ref op) => {
@@ -3353,6 +3354,29 @@ impl LauncherApp {
                         }
                     }
                 }
+                DevToolsAction::PreviewAnimation { .. } => {
+                    applied_vm_action = true;
+                    keep_live_anim_preview = true;
+                    let mut toast_msg = None;
+                    if let Some(g) = self.game.as_mut() {
+                        toast_msg = apply_devtools_action(&act, &mut g.vm, &mut self.dev_state);
+                        g.anim_preview_active = g.vm.scene.has_active_atl();
+                    }
+                    if let Some(msg) = toast_msg {
+                        self.show_toast(&msg);
+                    }
+                }
+                DevToolsAction::RestoreAnimationPreview => {
+                    applied_vm_action = true;
+                    let mut toast_msg = None;
+                    if let Some(g) = self.game.as_mut() {
+                        g.anim_preview_active = false;
+                        toast_msg = apply_devtools_action(&act, &mut g.vm, &mut self.dev_state);
+                    }
+                    if let Some(msg) = toast_msg {
+                        self.show_toast(&msg);
+                    }
+                }
                 other => {
                     if !matches!(other, DevToolsAction::CloseDrawer) {
                         applied_vm_action = true;
@@ -3370,7 +3394,8 @@ impl LauncherApp {
         if applied_vm_action {
             if let Some(g) = self.game.as_mut() {
                 g.pump_vm_events();
-                if g.paused {
+                if g.paused && !keep_live_anim_preview {
+                    g.anim_preview_active = false;
                     g.vm.scene.settle_for_snapshot();
                 }
                 self.dev_state.sync_stage_from_vm(&g.vm);
@@ -4232,18 +4257,35 @@ impl AppController for LauncherApp {
             return;
         }
 
-        // 工作台按下 Esc 且舞台调试器处于音乐试听/Canvas 预览态时，立即还原原 BGM / Canvas
+        // 工作台按下 Esc 且舞台调试器处于音乐试听/Canvas 预览/动画演示或动画搜索聚焦态时，立即还原
         if self.in_workbench
             && matches!(key, AppKey::Escape)
             && (self.dev_state.music_preview_original.is_some()
-                || self.dev_state.canvas_preview_original.is_some())
+                || self.dev_state.canvas_preview_original.is_some()
+                || self.dev_state.anim_preview_target.is_some()
+                || self.dev_state.anim_search_focused)
         {
             let acts = self.dev_ui.on_escape(&mut self.dev_state);
-            if !acts.is_empty() {
-                self.pending_dev_actions.extend(acts);
-                self.clear_viewport_hold_skip();
-                return;
+            self.pending_dev_actions.extend(acts);
+            self.clear_viewport_hold_skip();
+            return;
+        }
+
+        // 舞台调试器动画搜索框键盘编辑（退格 / 回车）
+        if self.in_workbench && self.dev_state.anim_search_focused {
+            match key {
+                AppKey::Backspace => {
+                    let _ = self.dev_ui.on_backspace(&mut self.dev_state);
+                }
+                AppKey::Enter => {
+                    if let Some(act) = self.dev_ui.on_enter(&mut self.dev_state) {
+                        self.pending_dev_actions.push(act);
+                    }
+                }
+                _ => {}
             }
+            self.clear_viewport_hold_skip();
+            return;
         }
 
         // 搜索框聚焦（项目中心搜索 / 工作台对白搜索）

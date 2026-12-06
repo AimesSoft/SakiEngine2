@@ -1,5 +1,5 @@
 //! SakiEngine `.sks` 场景语义模块：
-//! - `SksAssetIndex`：兼容 `Assets/images/{backgrounds,characters,cg,items}` 与 `images/...`、`assets/...` 的无后缀资源索引；
+//! - `SksAssetIndex`：统一扫描 `images/` 任意子目录的无后缀资源索引（文件重名直接报错），并兼容 `Assets/` 虚拟根与 `gui/`、`movies/`、`music/`/`sound/`/`voice/`；
 //! - 角色两层差分组合与槽位合并（精准对齐原版 `CharacterLayerParser` + `CharacterExpressionLayers`）；
 //! - `poses.sks` 视口高度比例缩放与 `anchor=auto` 自动站位重排；
 //! - `animation.sks` 相对偏移关键帧到 `AtlStmt` 的精确转换；
@@ -193,33 +193,73 @@ pub struct SksCharacterLayerSet {
     pub overlays: Vec<String>,
 }
 
-fn split_trailing_number(s: &str) -> (&str, Option<u64>) {
-    let idx = s
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| c.is_ascii_digit())
-        .last()
-        .map(|(i, _)| i);
-    match idx {
-        Some(i) if i > 0 => match s[i..].parse::<u64>() {
-            Ok(n) => (&s[..i], Some(n)),
-            Err(_) => (s, None),
-        },
-        _ => (s, None),
+pub fn natural_token_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        let ad = ab[i].is_ascii_digit();
+        let bd = bb[j].is_ascii_digit();
+        if ad && bd {
+            let i0 = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let j0 = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na = &a[i0..i];
+            let nb = &b[j0..j];
+            let ord = match (na.parse::<u128>(), nb.parse::<u128>()) {
+                (Ok(x), Ok(y)) => x.cmp(&y),
+                _ => na.cmp(nb),
+            };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            let len_ord = na.len().cmp(&nb.len());
+            if len_ord != std::cmp::Ordering::Equal {
+                return len_ord;
+            }
+        } else {
+            let ca = ab[i].to_ascii_lowercase();
+            let cb = bb[j].to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+        }
     }
+    ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-fn natural_token_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let (pa, na) = split_trailing_number(a);
-    let (pb, nb) = split_trailing_number(b);
-    pa.cmp(pb)
-        .then_with(|| match (na, nb) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        })
-        .then_with(|| a.cmp(b))
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateImageAsset {
+    /// 冲突的小写无扩展名文件名（stem），如 `"kurokajitsu"`
+    pub stem: String,
+    /// 所有冲突的图片逻辑路径（已排序去重），如 `["Assets/images/backgrounds/foo.webp", "Assets/images/cg/foo.png"]`
+    pub paths: Vec<String>,
+}
+
+/// 将 `images/` 下的重名图片冲突格式化为清晰的多行中文错误信息。
+pub fn format_duplicate_image_errors(dups: &[DuplicateImageAsset]) -> String {
+    if dups.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(dups.len() * 3 + 1);
+    lines.push(format!(
+        "images/ 目录下存在 {} 处重名图片文件（同一文件名不允许跨子目录或以不同扩展名重复存在，请重命名或删除重复文件）：",
+        dups.len()
+    ));
+    for dup in dups {
+        lines.push(format!("  - 冲突文件名「{}」：", dup.stem));
+        for p in &dup.paths {
+            lines.push(format!("      * {p}"));
+        }
+    }
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -227,12 +267,28 @@ pub struct SksAssetIndex {
     /// 规范化去扩展名后的相对路径（小写） -> 真实 `AssetStore` 逻辑路径
     /// 例如 `"images/backgrounds/bg-school"` -> `"Assets/images/backgrounds/bg-school.webp"`
     by_rel_stem: HashMap<String, String>,
-    /// 按类别（`"backgrounds"`, `"characters"`, `"cg"`, `"items"`, `"music"`, `"sound"`, `"voice"`, `"movies"`）分组的 `(stem_lower, full_path)`
+    /// 所有位于 `images/` 任意子目录下的受支持图片文件：小写无扩展名文件名（stem） -> 逻辑路径
+    images_by_stem: HashMap<String, String>,
+    /// 按类别（`"backgrounds"`, `"characters"`, `"cg"`, `"items"`, `"anime"`, `"music"`, `"sound"`, `"voice"`, `"movies"`）分组的 `(stem_lower, full_path)`
     by_category: HashMap<String, Vec<(String, String)>>,
     /// 角色 ID（小写） -> 可用磁盘图层 token 列表（已排序）
     character_layers: HashMap<String, Vec<String>>,
     /// 角色特定姿势附加图层规则（由 `ProjectConfig.character_pose_overlays` 注入，key 为角色资源 ID 小写）
     pub pose_overlays: BTreeMap<String, Vec<saki_assets::PoseOverlayConfig>>,
+}
+
+fn prefer_logical_path(existing: &str, candidate: &str) -> bool {
+    let existing_has_assets = existing.to_ascii_lowercase().starts_with("assets/");
+    let cand_has_assets = candidate.to_ascii_lowercase().starts_with("assets/");
+    if cand_has_assets != existing_has_assets {
+        return cand_has_assets;
+    }
+    let existing_has_upper = existing.bytes().any(|b| b.is_ascii_uppercase());
+    let cand_has_upper = candidate.bytes().any(|b| b.is_ascii_uppercase());
+    if cand_has_upper != existing_has_upper {
+        return cand_has_upper;
+    }
+    candidate < existing
 }
 
 fn image_ext_priority(ext: &str) -> u8 {
@@ -251,6 +307,8 @@ fn is_anime_movie_image_path(path: &str) -> bool {
     lower.ends_with(".webp")
         || lower.ends_with(".gif")
         || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
         || lower.ends_with(".avif")
 }
 
@@ -387,53 +445,84 @@ impl SksAssetIndex {
             fname == id || fname.starts_with(&prefix)
         })
     }
+    /// 构建 SKS 资源索引并校验 `images/` 任意子目录下是否存在重名图片（忽略 `Assets/` 虚拟根别名）。
+    pub fn try_build_from_store(assets: &dyn AssetStore) -> Result<Self, Vec<DuplicateImageAsset>> {
+        let (index, duplicates) = Self::build_from_store_internal(assets);
+        if !duplicates.is_empty() {
+            return Err(duplicates);
+        }
+        Ok(index)
+    }
+
+    /// 构建 SKS 资源索引的兼容包装（存在重名图片时按排序首项兜底，新代码请使用 [`Self::try_build_from_store`]）。
     pub fn build_from_store(assets: &dyn AssetStore) -> Self {
+        Self::build_from_store_internal(assets).0
+    }
+
+    fn build_from_store_internal(assets: &dyn AssetStore) -> (Self, Vec<DuplicateImageAsset>) {
         let mut index = Self::default();
         let mut best_prio: HashMap<String, u8> = HashMap::new();
         let mut char_layer_sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // 去重 `Assets/` 虚拟根别名：`norm_full`（小写、不含 `assets/` 前缀、含扩展名）-> 选定逻辑路径
+        let mut unique_images: BTreeMap<String, String> = BTreeMap::new();
 
         for rel in assets.list_files() {
-            let norm = rel.replace('\\', "/");
+            let norm = rel.replace('\\', "/").trim_start_matches('/').to_string();
             let lower = norm.to_ascii_lowercase();
             let Some(dot) = lower.rfind('.') else {
                 continue;
             };
+            if lower.rfind('/').is_some_and(|s| dot <= s) {
+                continue;
+            }
             let ext = &lower[dot + 1..];
-            let prio = image_ext_priority(ext)
+            let img_prio = image_ext_priority(ext);
+            let prio = img_prio
                 .max(audio_ext_priority(ext))
                 .max(video_ext_priority(ext));
             if prio == 0 {
                 continue;
             }
+
+            let norm_full = lower.strip_prefix("assets/").unwrap_or(&lower);
             let stem_full = &lower[..dot];
             // 剥去可能的前导 `assets/` 前缀，生成标准逻辑键
-            let stripped = stem_full
-                .strip_prefix("assets/")
-                .unwrap_or(stem_full)
-                .to_string();
-
-            let should_update = best_prio
-                .get(&stripped)
-                .is_none_or(|&old| prio >= old);
-            if should_update {
-                best_prio.insert(stripped.clone(), prio);
-                index.by_rel_stem.insert(stripped.clone(), norm.clone());
+            let stripped = stem_full.strip_prefix("assets/").unwrap_or(stem_full);
+            let fname_stem = stripped.rsplit('/').next().unwrap_or(stripped);
+            if fname_stem.is_empty() {
+                continue;
             }
 
-            // 识别类别并登记
-            let (cat, sub_stem) = if let Some(s) = stripped.strip_prefix("images/backgrounds/") {
-                (Some("backgrounds"), s)
-            } else if let Some(s) = stripped.strip_prefix("images/bg/") {
-                (Some("backgrounds"), s)
-            } else if let Some(s) = stripped.strip_prefix("images/characters/") {
-                (Some("characters"), s)
-            } else if let Some(s) = stripped.strip_prefix("images/cg/") {
-                (Some("cg"), s)
-            } else if let Some(s) = stripped.strip_prefix("images/items/") {
-                (Some("items"), s)
-            } else if let Some(s) = stripped.strip_prefix("images/anime/") {
-                (Some("anime"), s)
-            } else if let Some(s) = stripped.strip_prefix("music/") {
+            // 所有位于 `images/` 下的受支持图片先按 `norm_full` 合并虚拟根别名，再统一建索引与查重
+            if img_prio > 0 && norm_full.starts_with("images/") {
+                unique_images
+                    .entry(norm_full.to_string())
+                    .and_modify(|existing| {
+                        if prefer_logical_path(existing, &norm) {
+                            *existing = norm.clone();
+                        }
+                    })
+                    .or_insert(norm);
+                continue;
+            }
+
+            // 非 `images/` 资源（`gui/`、`music/`、`sound/`、`voice/`、`movies/` 等）保持原有扩展名优先级逻辑，
+            // 同优先级下优先保留带 `Assets/` 前缀/原始大小写的逻辑路径，避免虚拟根别名覆盖
+            let should_update = match best_prio.get(stripped) {
+                None => true,
+                Some(&old) if prio > old => true,
+                Some(&old) if prio == old => index
+                    .by_rel_stem
+                    .get(stripped)
+                    .is_none_or(|existing| prefer_logical_path(existing, &norm)),
+                _ => false,
+            };
+            if should_update {
+                best_prio.insert(stripped.to_string(), prio);
+                index.by_rel_stem.insert(stripped.to_string(), norm.clone());
+            }
+
+            let (cat, sub_stem) = if let Some(s) = stripped.strip_prefix("music/") {
                 (Some("music"), s)
             } else if let Some(s) = stripped.strip_prefix("sound/") {
                 (Some("sound"), s)
@@ -459,25 +548,91 @@ impl SksAssetIndex {
                 } else {
                     list.push((sub_stem.to_string(), norm.clone()));
                 }
+            }
+        }
 
-                if c == "characters" {
-                    let fname = sub_stem.rsplit('/').next().unwrap_or(sub_stem);
-                    if let Some(dash) = fname.find('-') {
-                        let res_id = &fname[..dash];
-                        let layer_part = &fname[dash + 1..];
-                        if !res_id.is_empty() && !layer_part.is_empty() {
-                            let entry = char_layer_sets.entry(res_id.to_string()).or_default();
-                            let token = if layer_part.starts_with('-') {
-                                format!("-{layer_part}")
-                            } else {
-                                layer_part.to_string()
-                            };
-                            if !entry.contains(&token) {
-                                entry.push(token);
-                            }
-                        }
+        // 统一索引去重后的 `images/` 图片，并检测任意跨目录/跨扩展名重名冲突
+        let mut stem_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (norm_full, norm_path) in &unique_images {
+            let Some(dot) = norm_full.rfind('.') else {
+                continue;
+            };
+            let ext = &norm_full[dot + 1..];
+            let prio = image_ext_priority(ext);
+            let stripped = &norm_full[..dot];
+            let fname_stem = stripped.rsplit('/').next().unwrap_or(stripped);
+            if fname_stem.is_empty() {
+                continue;
+            }
+
+            stem_paths
+                .entry(fname_stem.to_string())
+                .or_default()
+                .push(norm_path.clone());
+
+            let should_update = best_prio.get(stripped).is_none_or(|&old| prio >= old);
+            if should_update {
+                best_prio.insert(stripped.to_string(), prio);
+                index
+                    .by_rel_stem
+                    .insert(stripped.to_string(), norm_path.clone());
+            }
+
+            // 保留子目录分类元数据（画廊 / CG 鉴赏 / Studio 素材库）
+            let (cat, sub_stem) = if let Some(s) = stripped.strip_prefix("images/backgrounds/") {
+                (Some("backgrounds"), s)
+            } else if let Some(s) = stripped.strip_prefix("images/bg/") {
+                (Some("backgrounds"), s)
+            } else if let Some(s) = stripped.strip_prefix("images/characters/") {
+                (Some("characters"), s)
+            } else if let Some(s) = stripped.strip_prefix("images/cg/") {
+                (Some("cg"), s)
+            } else if let Some(s) = stripped.strip_prefix("images/items/") {
+                (Some("items"), s)
+            } else if let Some(s) = stripped.strip_prefix("images/anime/") {
+                (Some("anime"), s)
+            } else {
+                (None, "")
+            };
+
+            if let Some(c) = cat {
+                let list = index.by_category.entry(c.to_string()).or_default();
+                if let Some(existing) = list.iter_mut().find(|(k, _)| k == sub_stem) {
+                    if should_update {
+                        existing.1 = norm_path.clone();
+                    }
+                } else {
+                    list.push((sub_stem.to_string(), norm_path.clone()));
+                }
+            }
+
+            // 全 `images/` 自动发现多层立绘（文件名含 `-`，不限于 `images/characters/`）
+            if let Some(dash) = fname_stem.find('-') {
+                let res_id = &fname_stem[..dash];
+                let layer_part = &fname_stem[dash + 1..];
+                if !res_id.is_empty() && !layer_part.is_empty() {
+                    let entry = char_layer_sets.entry(res_id.to_string()).or_default();
+                    let token = if layer_part.starts_with('-') {
+                        format!("-{layer_part}")
+                    } else {
+                        layer_part.to_string()
+                    };
+                    if !entry.contains(&token) {
+                        entry.push(token);
                     }
                 }
+            }
+        }
+
+        let mut duplicates = Vec::new();
+        for (stem, mut paths) in stem_paths {
+            paths.sort();
+            paths.dedup();
+            if let Some(first) = paths.first() {
+                index.images_by_stem.insert(stem.clone(), first.clone());
+            }
+            if paths.len() >= 2 {
+                duplicates.push(DuplicateImageAsset { stem, paths });
             }
         }
 
@@ -488,7 +643,7 @@ impl SksAssetIndex {
             v.sort();
             index.character_layers.insert(k, v);
         }
-        index
+        (index, duplicates)
     }
 
     pub fn find_by_rel_stem(&self, rel_without_ext: &str) -> Option<&str> {
@@ -504,7 +659,60 @@ impl SksAssetIndex {
         self.by_rel_stem.get(&with_images).map(String::as_str)
     }
 
-    pub fn find_background(&self, raw_name: &str) -> Option<&str> {
+    fn lookup_image_stem(&self, stem: &str) -> Option<&str> {
+        let lower = stem.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if let Some(p) = self.images_by_stem.get(&lower) {
+            return Some(p.as_str());
+        }
+        let dash = lower.replace(' ', "-");
+        if dash != lower {
+            if let Some(p) = self.images_by_stem.get(&dash) {
+                return Some(p.as_str());
+            }
+        }
+        let under = lower.replace(' ', "_");
+        if under != lower && under != dash {
+            if let Some(p) = self.images_by_stem.get(&under) {
+                return Some(p.as_str());
+            }
+        }
+        None
+    }
+
+    fn lookup_images_by_stem_variants(&self, target: &str) -> Option<&str> {
+        if target.is_empty() {
+            return None;
+        }
+        let dash = target.replace(' ', "-");
+        let under = target.replace(' ', "_");
+        let no_bg_dash = dash.strip_prefix("bg-").unwrap_or(&dash);
+        let no_bg_under = under.strip_prefix("bg_").unwrap_or(&under);
+        let bg_dash = format!("bg-{no_bg_dash}");
+        let bg_under = format!("bg_{no_bg_under}");
+
+        for cand in [
+            target,
+            dash.as_str(),
+            under.as_str(),
+            no_bg_dash,
+            no_bg_under,
+            bg_dash.as_str(),
+            bg_under.as_str(),
+        ] {
+            if !cand.is_empty() {
+                if let Some(p) = self.images_by_stem.get(cand) {
+                    return Some(p.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    /// 统一在 `images/` 任意子目录中查找图片（兼容显式子路径、`bg-`/`bg_` 前缀变体与空格转连字符/下划线）。
+    pub fn find_image(&self, raw_name: &str) -> Option<&str> {
         let name = raw_name
             .trim()
             .replace('\\', "/")
@@ -513,74 +721,59 @@ impl SksAssetIndex {
         if name.is_empty() {
             return None;
         }
-        let dash = name.replace(' ', "-");
-        let under = name.replace(' ', "_");
-        let no_bg_dash = dash.strip_prefix("bg-").unwrap_or(&dash);
-        let no_bg_under = under.strip_prefix("bg_").unwrap_or(&under);
 
-        let candidates = [
-            format!("images/backgrounds/{dash}"),
-            format!("images/backgrounds/{under}"),
-            format!("images/backgrounds/{name}"),
-            format!("images/backgrounds/{no_bg_dash}"),
-            format!("images/backgrounds/{no_bg_under}"),
-            format!("images/backgrounds/bg-{no_bg_dash}"),
-            format!("images/bg/{no_bg_under}"),
-            format!("images/bg/{dash}"),
-            format!("images/{dash}"),
-            format!("images/{under}"),
-        ];
-        for cand in &candidates {
-            if let Some(p) = self.by_rel_stem.get(cand) {
-                return Some(p.as_str());
+        if name.contains('/') {
+            let rel = name.strip_prefix("assets/").unwrap_or(&name);
+            let rel = rel.strip_prefix("images/").unwrap_or(rel);
+            if rel.is_empty() || rel.ends_with('/') {
+                return None;
             }
-        }
-        // 在 backgrounds 分类里按文件名末尾匹配（兼容子目录）
-        if let Some(list) = self.by_category.get("backgrounds") {
-            for target in [dash.as_str(), under.as_str(), no_bg_dash, no_bg_under] {
-                if let Some((_, p)) = list
-                    .iter()
-                    .find(|(k, _)| k == target || k.ends_with(&format!("/{target}")))
-                {
+            let rel_dash = rel.replace(' ', "-");
+            let rel_under = rel.replace(' ', "_");
+            for cand in [rel_dash.as_str(), rel_under.as_str(), rel] {
+                let key = format!("images/{cand}");
+                if let Some(p) = self.by_rel_stem.get(&key) {
                     return Some(p.as_str());
                 }
             }
+            if let Some(last) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
+                if let Some(p) = self.lookup_images_by_stem_variants(last) {
+                    return Some(p);
+                }
+            }
+            return None;
         }
-        // 回退至 gui/ 目录（例如 `title` 命中 `Assets/gui/title.webp`）
-        let gui_candidates = [
+
+        self.lookup_images_by_stem_variants(&name)
+    }
+
+    pub fn find_background(&self, raw_name: &str) -> Option<&str> {
+        if let Some(p) = self.find_image(raw_name) {
+            return Some(p);
+        }
+        // 未命中 `images/` 时回退至 `gui/` 目录（例如 `title` 命中 `Assets/gui/title.webp`）
+        let name = raw_name
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        let name = name.strip_prefix("assets/").unwrap_or(&name);
+        let name = name.strip_prefix("gui/").unwrap_or(name);
+        if name.is_empty() {
+            return None;
+        }
+        let dash = name.replace(' ', "-");
+        let under = name.replace(' ', "_");
+        for cand in [
             format!("gui/{dash}"),
             format!("gui/{under}"),
             format!("gui/{name}"),
-        ];
-        for cand in &gui_candidates {
-            if let Some(p) = self.by_rel_stem.get(cand) {
-                return Some(p.as_str());
-            }
-        }
-        // 回退至 images/cg/ 目录（兼容 `scene jojo` / `scene cg_cp0_q1` 直接切单张 CG，含子目录与 `cg/` 前缀）
-        let no_cg_dash = dash.strip_prefix("cg/").unwrap_or(&dash);
-        let no_cg_under = under.strip_prefix("cg/").unwrap_or(&under);
-        let no_cg_name = name.strip_prefix("cg/").unwrap_or(&name);
-        for target in [no_cg_dash, no_cg_under, no_cg_name] {
-            if target.is_empty() {
-                continue;
-            }
-            let cand = format!("images/cg/{target}");
+        ] {
             if let Some(p) = self.by_rel_stem.get(&cand) {
                 return Some(p.as_str());
-            }
-        }
-        if let Some(list) = self.by_category.get("cg") {
-            for target in [no_cg_dash, no_cg_under, no_cg_name] {
-                if target.is_empty() {
-                    continue;
-                }
-                if let Some((_, p)) = list
-                    .iter()
-                    .find(|(k, _)| k == target || k.ends_with(&format!("/{target}")))
-                {
-                    return Some(p.as_str());
-                }
             }
         }
         None
@@ -595,22 +788,37 @@ impl SksAssetIndex {
         if name.is_empty() {
             return None;
         }
-        let dash = name.replace(' ', "-");
-        let under = name.replace(' ', "_");
-        for cat in ["anime", "movies", "cg", "backgrounds", "items"] {
-            if let Some(list) = self.by_category.get(cat) {
-                for cand in [name.as_str(), dash.as_str(), under.as_str()] {
-                    if let Some((_, p)) = list.iter().find(|(k, p)| {
-                        (k == cand || k.ends_with(&format!("/{cand}")))
-                            && (cat != "movies" || is_anime_movie_image_path(p))
-                    }) {
-                        return Some(p.as_str());
-                    }
+        // 1. 优先查 `movies/` 目录下的动图资源（保留 `Assets/movies/smoke.webp`，排除视频）
+        if let Some(list) = self.by_category.get("movies") {
+            let stripped = name.strip_prefix("assets/").unwrap_or(&name);
+            let stripped = stripped
+                .strip_prefix("movies/")
+                .or_else(|| stripped.strip_prefix("videos/"))
+                .unwrap_or(stripped);
+            let s_dash = stripped.replace(' ', "-");
+            let s_under = stripped.replace(' ', "_");
+            for cand in [stripped, s_dash.as_str(), s_under.as_str()] {
+                if cand.is_empty() {
+                    continue;
+                }
+                if let Some((_, p)) = list.iter().find(|(k, p)| {
+                    (k == cand || k.ends_with(&format!("/{cand}")))
+                        && is_anime_movie_image_path(p)
+                }) {
+                    return Some(p.as_str());
                 }
             }
         }
+        // 2. 通过 `find_image` 覆盖整个 `images/` 任意子目录
+        if let Some(p) = self.find_image(raw_name).filter(|p| !is_video_path(p)) {
+            return Some(p);
+        }
+        // 3. 兜底查其他非视频逻辑路径
+        let dash = name.replace(' ', "-");
+        let under = name.replace(' ', "_");
         self.find_by_rel_stem(&name)
             .or_else(|| self.find_by_rel_stem(&dash))
+            .or_else(|| self.find_by_rel_stem(&under))
             .filter(|p| !is_video_path(p))
     }
 
@@ -688,7 +896,7 @@ impl SksAssetIndex {
         None
     }
 
-    /// 按 SKS 规则解析角色多图层（支持 `items/`、`characters/<res>-<pose>`、两层差分 `--`、前景层与帽子层）。
+    /// 按 SKS 规则解析角色多图层（统一在 `images/` 任意子目录查找 `<res>-<pose>`、两层差分 `--`、前景层、配置附加层与单图兜底）。
     pub fn resolve_character_layers(
         &self,
         resource_id: &str,
@@ -700,37 +908,15 @@ impl SksAssetIndex {
             return Vec::new();
         }
 
-        // 1. 优先检查 items/<resource_id>（物件特写，兼容子目录）
-        let item_path = self
-            .find_by_rel_stem(&format!("images/items/{res_lower}"))
-            .or_else(|| {
-                let suffix = format!("/{res_lower}");
-                self.by_category.get("items").and_then(|list| {
-                    list.iter()
-                        .find(|(k, _)| k == &res_lower || k.ends_with(&suffix))
-                        .map(|(_, p)| p.as_str())
-                })
-            });
-        if let Some(item_path) = item_path {
-            return vec![make_plain_layer(item_path, false)];
-        }
-
-        let char_list = self
-            .by_category
-            .get("characters")
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let find_in_characters = |stem: &str| -> Option<&str> {
-            let direct_key = format!("images/characters/{stem}");
-            if let Some(p) = self.by_rel_stem.get(&direct_key) {
-                return Some(p.as_str());
+        // 1. 无 pose/expression 且未发现多层立绘时，直接匹配 `images/` 任意子目录中的单图道具/角色
+        if pose.is_none()
+            && expression.is_none()
+            && !self.character_layers.contains_key(&res_lower)
+        {
+            if let Some(single_path) = self.lookup_image_stem(&res_lower) {
+                return vec![make_plain_layer(single_path, false)];
             }
-            let suffix = format!("/{stem}");
-            char_list
-                .iter()
-                .find(|(k, _)| k == stem || k.ends_with(&suffix))
-                .map(|(_, p)| p.as_str())
-        };
+        }
 
         let avail = self
             .character_layers
@@ -742,7 +928,7 @@ impl SksAssetIndex {
 
         // 2. 底层 pose
         let mut actual_pose = pose.unwrap_or("pose1").to_ascii_lowercase();
-        let mut pose_path = find_in_characters(&format!("{res_lower}-{actual_pose}"));
+        let mut pose_path = self.lookup_image_stem(&format!("{res_lower}-{actual_pose}"));
         if pose_path.is_none() {
             if let Some(fallback_pose) = avail.iter().find(|t| {
                 !t.starts_with('-')
@@ -751,7 +937,7 @@ impl SksAssetIndex {
                     && *t != "hat"
             }) {
                 actual_pose = fallback_pose.clone();
-                pose_path = find_in_characters(&format!("{res_lower}-{actual_pose}"));
+                pose_path = self.lookup_image_stem(&format!("{res_lower}-{actual_pose}"));
             }
         }
         if let Some(p) = pose_path {
@@ -765,7 +951,7 @@ impl SksAssetIndex {
                 let expr_name = layer.name.to_ascii_lowercase();
                 let found: Option<&str>;
                 if layer.level <= 1 {
-                    let mut f = find_in_characters(&format!("{res_lower}-{expr_name}"));
+                    let mut f = self.lookup_image_stem(&format!("{res_lower}-{expr_name}"));
                     // 第一层缺图时回退首个可用非 pose 差分
                     if f.is_none() {
                         if let Some(def_tok) = avail.iter().find(|t| {
@@ -774,7 +960,7 @@ impl SksAssetIndex {
                                 && *t != "hat"
                                 && !t.ends_with("-foreground")
                         }) {
-                            f = find_in_characters(&format!("{res_lower}-{def_tok}"));
+                            f = self.lookup_image_stem(&format!("{res_lower}-{def_tok}"));
                         }
                     }
                     found = f;
@@ -782,8 +968,9 @@ impl SksAssetIndex {
                     let dashes = "-".repeat(layer.level);
                     let canonical = format!("{res_lower}{dashes}{expr_name}");
                     let legacy = format!("{res_lower}-{expr_name}");
-                    found = find_in_characters(&canonical)
-                        .or_else(|| find_in_characters(&legacy));
+                    found = self
+                        .lookup_image_stem(&canonical)
+                        .or_else(|| self.lookup_image_stem(&legacy));
                 }
                 if let Some(p) = found {
                     layers.push((layer.level, make_plain_layer(p, false)));
@@ -797,14 +984,14 @@ impl SksAssetIndex {
                     && *t != "hat"
                     && !t.ends_with("-foreground")
             }) {
-                if let Some(p) = find_in_characters(&format!("{res_lower}-{def_tok}")) {
+                if let Some(p) = self.lookup_image_stem(&format!("{res_lower}-{def_tok}")) {
                     layers.push((1, make_plain_layer(p, false)));
                 }
             }
         }
 
         // 4. 姿势前景层（`<res>-<pose>-foreground`）
-        if let Some(p) = find_in_characters(&format!("{res_lower}-{actual_pose}-foreground")) {
+        if let Some(p) = self.lookup_image_stem(&format!("{res_lower}-{actual_pose}-foreground")) {
             layers.push((98, make_plain_layer(p, false)));
         }
 
@@ -823,16 +1010,16 @@ impl SksAssetIndex {
                     layers.push((99 + idx, make_plain_layer(path, false)));
                 } else if !rule.overlay_suffix.is_empty() {
                     let suffix = rule.overlay_suffix.trim().to_ascii_lowercase();
-                    if let Some(p) = find_in_characters(&format!("{res_lower}-{suffix}")) {
+                    if let Some(p) = self.lookup_image_stem(&format!("{res_lower}-{suffix}")) {
                         layers.push((99 + idx, make_plain_layer(p, false)));
                     }
                 }
             }
         }
 
-        // 若以上均未命中，兜底查找直接匹配的单一角色图 `characters/<res>`（兼容子目录）
+        // 若以上均未命中，兜底查找整个 `images/` 下直接匹配的单图 `<res>`
         if layers.is_empty() {
-            if let Some(p) = find_in_characters(&res_lower) {
+            if let Some(p) = self.lookup_image_stem(&res_lower) {
                 layers.push((0, make_plain_layer(p, false)));
             }
         }
@@ -841,7 +1028,7 @@ impl SksAssetIndex {
         layers.into_iter().map(|(_, l)| l).collect()
     }
 
-    /// 解析 SKS `cg` 命令的全屏插画图层（优先在 `images/cg/` 查找，支持差分叠加与回退）。
+    /// 解析 SKS `cg` 命令的全屏插画图层（统一在 `images/` 任意子目录查找，支持差分叠加与回退）。
     pub fn resolve_cg_layers(
         &self,
         resource_id: &str,
@@ -849,27 +1036,23 @@ impl SksAssetIndex {
         expression: Option<&str>,
     ) -> Vec<ResolvedLayer> {
         let res_lower = resource_id.trim().to_ascii_lowercase();
-        let cg_list = self.by_category.get("cg").map(Vec::as_slice).unwrap_or(&[]);
-
-        let find_in_cg = |target_name: &str| -> Option<&str> {
-            cg_list
-                .iter()
-                .find(|(k, _)| k == target_name || k.ends_with(&format!("/{target_name}")))
-                .map(|(_, p)| p.as_str())
-        };
+        if res_lower.is_empty() {
+            return Vec::new();
+        }
 
         let mut layers = Vec::new();
-        // 1. 尝试直接匹配单张 CG 或 pose 底图
+        // 1. 尝试在全 `images/` 匹配单张 CG 或 pose 底图
         if let Some(p_tok) = pose {
-            let candidate = format!("{res_lower}-{}", p_tok.to_ascii_lowercase());
-            if let Some(p) = find_in_cg(&candidate) {
+            let candidate = format!("{res_lower}-{}", p_tok.trim().to_ascii_lowercase());
+            if let Some(p) = self.lookup_image_stem(&candidate) {
                 layers.push(make_plain_layer(p, true));
             }
         }
         if layers.is_empty() {
-            if let Some(p) = find_in_cg(&res_lower)
-                .or_else(|| find_in_cg(&format!("{res_lower}-pose1")))
-                .or_else(|| find_in_cg(&format!("{res_lower}-base")))
+            if let Some(p) = self
+                .lookup_image_stem(&res_lower)
+                .or_else(|| self.lookup_image_stem(&format!("{res_lower}-pose1")))
+                .or_else(|| self.lookup_image_stem(&format!("{res_lower}-base")))
             {
                 layers.push(make_plain_layer(p, true));
             }
@@ -883,16 +1066,17 @@ impl SksAssetIndex {
                 let cand_canonical = format!("{res_lower}{dashes}{en}");
                 let cand_single = format!("{res_lower}-{en}");
                 let cand_under = format!("{res_lower}_{en}");
-                if let Some(p) = find_in_cg(&cand_canonical)
-                    .or_else(|| find_in_cg(&cand_single))
-                    .or_else(|| find_in_cg(&cand_under))
+                if let Some(p) = self
+                    .lookup_image_stem(&cand_canonical)
+                    .or_else(|| self.lookup_image_stem(&cand_single))
+                    .or_else(|| self.lookup_image_stem(&cand_under))
                 {
                     layers.push(make_plain_layer(p, true));
                 }
             }
         }
 
-        // 3. 若 cg/ 目录未找到，回退到角色多层解析并设为铺满视口
+        // 3. 若未直接命中，回退到角色多层解析并设为铺满视口
         if layers.is_empty() {
             let mut ch = self.resolve_character_layers(resource_id, pose, expression);
             for l in &mut ch {
@@ -1149,6 +1333,17 @@ pub fn parse_sks_transition_with_aliases(
     }
 }
 
+/// 自动站位重排时对特定目标对象的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayoutTargetBehavior<'a> {
+    /// 常规调用（对所有角色沿用现有 `is_just_spawned` 判断）。
+    Default,
+    /// 指定 tag 为本次刚新出场或刚复活对象：直接将 `base_transform.xpos` 与 `transform.xpos` 落位到目标槽位，不挂 `pose_tween`。
+    SnapTransform(&'a str),
+    /// 指定 tag 为本次正在 `apply_sks_show` 的已在场未隐藏对象：仅更新其 `base_transform.xpos`，不在此处为它挂 `pose_tween`（交由 `apply_sks_show` 后续统一做 `pose_changed`/`use_pose_tween` 与 ATL 编译）。
+    UpdateBaseOnly(&'a str),
+}
+
 /// 对图层中所有 `auto_position == true` 且非隐藏的非背景立绘执行 SKS 智能站位分布（默认 `1280×720` 画布）。
 pub fn relayout_auto_positions(objs: &mut [SceneObject]) {
     relayout_auto_positions_for_canvas(objs, [crate::VIRTUAL_WIDTH, crate::VIRTUAL_HEIGHT]);
@@ -1156,6 +1351,19 @@ pub fn relayout_auto_positions(objs: &mut [SceneObject]) {
 
 /// 按指定虚拟画布尺寸对图层中所有 `auto_position == true` 且非隐藏的非背景立绘执行 SKS 智能站位分布。
 pub fn relayout_auto_positions_for_canvas(objs: &mut [SceneObject], canvas_size: [f32; 2]) {
+    relayout_auto_positions_for_canvas_with_behavior(
+        objs,
+        canvas_size,
+        RelayoutTargetBehavior::Default,
+    );
+}
+
+/// 按指定虚拟画布尺寸与目标对象策略执行 SKS 智能站位分布，并在移动已有角色时同步平移其活跃 `atl`。
+pub fn relayout_auto_positions_for_canvas_with_behavior(
+    objs: &mut [SceneObject],
+    canvas_size: [f32; 2],
+    behavior: RelayoutTargetBehavior<'_>,
+) {
     let canvas_w = if canvas_size[0] > 0.0 {
         canvas_size[0]
     } else {
@@ -1197,6 +1405,28 @@ pub fn relayout_auto_positions_for_canvas(objs: &mut [SceneObject], canvas_size:
         };
         let target_xpos = PosCoord::Fraction(xcenter);
         let obj = &mut objs[obj_idx];
+        let obj_key = obj.alias.as_deref().unwrap_or(obj.tag.as_str());
+        let is_snap_target = matches!(
+            behavior,
+            RelayoutTargetBehavior::SnapTransform(tag) if obj_key == tag || obj.tag == tag
+        );
+        let is_update_base_only = matches!(
+            behavior,
+            RelayoutTargetBehavior::UpdateBaseOnly(tag) if obj_key == tag || obj.tag == tag
+        );
+        if is_snap_target {
+            obj.transform.xpos = target_xpos;
+            if let Some(base) = obj.base_transform.as_mut() {
+                base.xpos = target_xpos;
+            }
+            continue;
+        }
+        if is_update_base_only {
+            if let Some(base) = obj.base_transform.as_mut() {
+                base.xpos = target_xpos;
+            }
+            continue;
+        }
         let cur_target = obj
             .pose_tween
             .as_ref()
@@ -1210,6 +1440,11 @@ pub fn relayout_auto_positions_for_canvas(objs: &mut [SceneObject], canvas_size:
         if !differs {
             continue;
         }
+        let old_x_frac = match cur_target {
+            PosCoord::Fraction(f) => f,
+            PosCoord::Pixels(px) => px / canvas_w,
+        };
+        let delta_x = xcenter - old_x_frac;
         let is_just_spawned = obj.transform.alpha == 0.0
             && obj
                 .opacity_tween
@@ -1220,7 +1455,13 @@ pub fn relayout_auto_positions_for_canvas(objs: &mut [SceneObject], canvas_size:
             if let Some(base) = obj.base_transform.as_mut() {
                 base.xpos = target_xpos;
             }
+            if let Some(atl) = obj.atl.as_mut() {
+                atl.offset_xpos(delta_x, canvas_w);
+            }
         } else {
+            if let Some(atl) = obj.atl.as_mut() {
+                atl.offset_xpos(delta_x, canvas_w);
+            }
             if let Some(base) = obj.base_transform.as_mut() {
                 base.xpos = target_xpos;
             }
@@ -1600,6 +1841,32 @@ mod tests {
         assert_eq!(heroine.expressions, vec!["happy"]);
         assert_eq!(heroine.overlays, vec!["--blush"]);
 
+        // 14 个带两位数编号的姿势（模拟 xiayo2 pose1..4, pose6..15）与中段数字自然排序
+        let multi_store = MemAssetStore {
+            files: [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                .into_iter()
+                .map(|n| format!("Assets/images/characters/story2/pose/xiayo2-pose{n}.webp"))
+                .chain([
+                    "Assets/images/characters/story2/pose/xiayo2-pose1-foreground.webp".into(),
+                    "Assets/images/characters/story2/pose/xiayo2-pose6-foreground.webp".into(),
+                ])
+                .collect(),
+        };
+        let multi_idx = SksAssetIndex::build_from_store(&multi_store);
+        let multi_chars = multi_idx.list_character_layers();
+        let xiayo2 = multi_chars.get("xiayo2").expect("xiayo2 layers");
+        assert_eq!(
+            xiayo2.poses,
+            vec![
+                "pose1", "pose2", "pose3", "pose4", "pose6", "pose7", "pose8", "pose9",
+                "pose10", "pose11", "pose12", "pose13", "pose14", "pose15"
+            ]
+        );
+        assert_eq!(
+            natural_token_cmp("pose2_alt", "pose10_alt"),
+            std::cmp::Ordering::Less
+        );
+
         let cgs = index.list_cg_groups();
         assert_eq!(
             cgs,
@@ -1622,63 +1889,232 @@ mod tests {
     }
 
     #[test]
-    fn find_background_falls_back_to_cg_while_preserving_priority_and_nested_paths() {
-        let store = MemAssetStore {
+    fn try_build_from_store_rejects_duplicate_images_and_ignores_virtual_root_aliases() {
+        // 1. 跨目录重名 + 同目录不同扩展名重名 + 大小写不同重名，全部报错且给出完整路径
+        let dup_store = MemAssetStore {
             files: vec![
-                "images/backgrounds/shared.png".into(),
-                "images/cg/shared.webp".into(),
-                "gui/title.webp".into(),
-                "images/cg/title.webp".into(),
-                "images/cg/jojo.png".into(),
-                "images/cg/jojo.webp".into(),
-                "images/cg/cg_cp0_q1.avif".into(),
-                "images/cg/cg_cp0_q1.jpg".into(),
-                "images/cg/cg_cp0_q1.webp".into(),
-                "images/cg/chapter1/cgchan.webp".into(),
-                "images/cg/shincg7/shincg7-pose1.webp".into(),
+                "Assets/images/backgrounds/shared.png".into(),
+                "images/backgrounds/shared.png".into(), // 虚拟根别名应先合并，不在报错中重复出现
+                "Assets/images/cg/shared.webp".into(),
+                "images/bg/sky.webp".into(),
+                "images/bg/sky.png".into(),
+                "images/custom/Foo.png".into(),
+                "images/other/foo.webp".into(),
+                "Assets/images/.gitkeep".into(),
+                "Assets/images/bg/.DS_Store".into(),
             ],
         };
-        let index = SksAssetIndex::build_from_store(&store);
-
-        // 1. 同名文件优先命中 images/backgrounds/ 与 gui/
+        let err = SksAssetIndex::try_build_from_store(&dup_store)
+            .expect_err("存在重名图片时必须返回 Err");
         assert_eq!(
-            index.find_background("shared"),
-            Some("images/backgrounds/shared.png")
+            err,
+            vec![
+                DuplicateImageAsset {
+                    stem: "foo".into(),
+                    paths: vec![
+                        "images/custom/Foo.png".into(),
+                        "images/other/foo.webp".into(),
+                    ],
+                },
+                DuplicateImageAsset {
+                    stem: "shared".into(),
+                    paths: vec![
+                        "Assets/images/backgrounds/shared.png".into(),
+                        "Assets/images/cg/shared.webp".into(),
+                    ],
+                },
+                DuplicateImageAsset {
+                    stem: "sky".into(),
+                    paths: vec![
+                        "images/bg/sky.png".into(),
+                        "images/bg/sky.webp".into(),
+                    ],
+                },
+            ]
         );
-        assert_eq!(index.find_background("title"), Some("gui/title.webp"));
+        let msg = format_duplicate_image_errors(&err);
+        assert!(msg.contains("foo"));
+        assert!(msg.contains("shared"));
+        assert!(msg.contains("sky"));
+        assert!(msg.contains("Assets/images/backgrounds/shared.png"));
+        assert!(msg.contains("Assets/images/cg/shared.webp"));
+        assert!(msg.contains("images/bg/sky.png"));
+        assert!(msg.contains("images/bg/sky.webp"));
 
-        // 2. 仅存在于 images/cg/ 时自动回退，且遵循扩展名优先级 webp > png > jpg > avif 与大小写不敏感
-        assert_eq!(index.find_background("jojo"), Some("images/cg/jojo.webp"));
-        assert_eq!(index.find_background("JOJO"), Some("images/cg/jojo.webp"));
+        // 2. 同一物理文件的虚拟根别名（Assets/images/... 与 images/...）不会被误判为重名
+        let alias_store = MemAssetStore {
+            files: vec![
+                "Assets/images/bg/room.webp".into(),
+                "images/bg/room.webp".into(),
+                "Assets/images/bg/.gitkeep".into(),
+                "images/bg/.gitkeep".into(),
+                "Assets/gui/title.webp".into(),
+                "gui/title.webp".into(),
+            ],
+        };
+        let index = SksAssetIndex::try_build_from_store(&alias_store)
+            .expect("虚拟根别名不应被误判为重名");
         assert_eq!(
-            index.find_background("cg_cp0_q1"),
-            Some("images/cg/cg_cp0_q1.webp")
+            index.find_background("room"),
+            Some("Assets/images/bg/room.webp")
+        );
+        assert_eq!(
+            index.find_background("title"),
+            Some("Assets/gui/title.webp")
+        );
+    }
+
+    #[test]
+    fn find_image_and_scene_show_cg_resolve_arbitrary_images_subdirectories() {
+        let store = MemAssetStore {
+            files: vec![
+                "Assets/images/backgrounds/school.webp".into(),
+                "Assets/images/bg/bg_night.webp".into(),
+                "Assets/gui/title.webp".into(),
+                "Assets/images/cg/jojo.webp".into(),
+                "Assets/images/cg/chapter1/cgchan.webp".into(),
+                "Assets/images/cg/shincg7/shincg7-pose1.webp".into(),
+                "Assets/images/items/xiayo-water.webp".into(),
+                "Assets/images/items/chapter1/photo_card.webp".into(),
+                "Assets/images/custom/food/kurokajitsu.webp".into(),
+                "Assets/images/story/heroine-pose1.webp".into(),
+                "Assets/images/story/heroine-happy.webp".into(),
+                "Assets/images/story/heroine--blush.webp".into(),
+                "Assets/images/art/ending-1.webp".into(),
+                "Assets/images/fx/snowfall.webp".into(),
+            ],
+        };
+        let index = SksAssetIndex::try_build_from_store(&store)
+            .expect("无重名图片应构建成功");
+
+        // 1. scene / find_background 覆盖整个 images/ 任意子目录，并保留 gui/ 回退与 bg_ 前缀兼容
+        assert_eq!(
+            index.find_background("school"),
+            Some("Assets/images/backgrounds/school.webp")
+        );
+        assert_eq!(
+            index.find_background("night"),
+            Some("Assets/images/bg/bg_night.webp")
+        );
+        assert_eq!(
+            index.find_background("kurokajitsu"),
+            Some("Assets/images/custom/food/kurokajitsu.webp")
+        );
+        assert_eq!(
+            index.find_background("KUROKAJITSU"),
+            Some("Assets/images/custom/food/kurokajitsu.webp")
+        );
+        assert_eq!(
+            index.find_background("jojo"),
+            Some("Assets/images/cg/jojo.webp")
+        );
+        assert_eq!(
+            index.find_background("JOJO"),
+            Some("Assets/images/cg/jojo.webp")
+        );
+        assert_eq!(
+            index.find_background("xiayo water"),
+            Some("Assets/images/items/xiayo-water.webp")
+        );
+        assert_eq!(
+            index.find_background("title"),
+            Some("Assets/gui/title.webp")
         );
 
-        // 3. 兼容 `cg/` 前缀写法与嵌套子目录
+        // 2. 兼容显式前缀与嵌套子目录写法
         assert_eq!(
             index.find_background("cg/jojo"),
-            Some("images/cg/jojo.webp")
+            Some("Assets/images/cg/jojo.webp")
         );
         assert_eq!(
             index.find_background("cgchan"),
-            Some("images/cg/chapter1/cgchan.webp")
+            Some("Assets/images/cg/chapter1/cgchan.webp")
         );
         assert_eq!(
             index.find_background("chapter1/cgchan"),
-            Some("images/cg/chapter1/cgchan.webp")
+            Some("Assets/images/cg/chapter1/cgchan.webp")
         );
         assert_eq!(
             index.find_background("cg/chapter1/cgchan"),
-            Some("images/cg/chapter1/cgchan.webp")
+            Some("Assets/images/cg/chapter1/cgchan.webp")
         );
         assert_eq!(
             index.find_background("cg/cgchan"),
-            Some("images/cg/chapter1/cgchan.webp")
+            Some("Assets/images/cg/chapter1/cgchan.webp")
+        );
+        assert_eq!(
+            index.find_background("items/xiayo water"),
+            Some("Assets/images/items/xiayo-water.webp")
+        );
+        assert_eq!(
+            index.find_background("photo_card"),
+            Some("Assets/images/items/chapter1/photo_card.webp")
+        );
+        assert_eq!(
+            index.find_background("chapter1/photo_card"),
+            Some("Assets/images/items/chapter1/photo_card.webp")
+        );
+        assert_eq!(
+            index.find_background("items/chapter1/photo_card"),
+            Some("Assets/images/items/chapter1/photo_card.webp")
+        );
+        assert_eq!(
+            index.find_background("items/photo_card"),
+            Some("Assets/images/items/chapter1/photo_card.webp")
+        );
+        assert_eq!(index.find_background("items/"), None);
+        // 多层差分 CG 不存在同名底图时不会被 find_background 误匹配 `-pose1`
+        assert_eq!(index.find_background("shincg7"), None);
+
+        // 3. show（resolve_character_layers）支持 images/ 任意子目录里的单图道具与多层立绘
+        let prop_layers = index.resolve_character_layers("kurokajitsu", None, None);
+        assert_eq!(
+            layer_paths(&prop_layers),
+            vec!["Assets/images/custom/food/kurokajitsu.webp"]
+        );
+        assert!(!prop_layers[0].fit_to_viewport);
+
+        let heroine_layers =
+            index.resolve_character_layers("heroine", Some("pose1"), Some("happy --blush"));
+        assert_eq!(
+            layer_paths(&heroine_layers),
+            vec![
+                "Assets/images/story/heroine-pose1.webp",
+                "Assets/images/story/heroine-happy.webp",
+                "Assets/images/story/heroine--blush.webp",
+            ]
+        );
+        let char_set = index.list_character_layers();
+        let heroine_meta = char_set.get("heroine").expect("自定义子目录立绘应被自动枚举");
+        assert_eq!(heroine_meta.poses, vec!["pose1"]);
+        assert_eq!(heroine_meta.expressions, vec!["happy"]);
+        assert_eq!(heroine_meta.overlays, vec!["--blush"]);
+
+        // 4. cg（resolve_cg_layers）支持 images/ 任意子目录里的插画与差分
+        let cg_by_pose = index.resolve_cg_layers("ending", Some("1"), None);
+        assert_eq!(layer_paths(&cg_by_pose), vec!["Assets/images/art/ending-1.webp"]);
+        assert!(cg_by_pose[0].fit_to_viewport);
+
+        let cg_by_expr = index.resolve_cg_layers("ending", None, Some("1"));
+        assert_eq!(layer_paths(&cg_by_expr), vec!["Assets/images/art/ending-1.webp"]);
+        assert!(cg_by_expr[0].fit_to_viewport);
+
+        let cg_direct = index.resolve_cg_layers("ending-1", None, None);
+        assert_eq!(layer_paths(&cg_direct), vec!["Assets/images/art/ending-1.webp"]);
+        assert!(cg_direct[0].fit_to_viewport);
+
+        // 5. find_anime 也能找到任意 images/ 子目录下的动图
+        assert_eq!(
+            index.find_anime("snowfall"),
+            Some("Assets/images/fx/snowfall.webp")
         );
 
-        // 4. 多层差分 CG 不存在同名底图时不会误匹配 `-pose1`
-        assert_eq!(index.find_background("shincg7"), None);
+        // 6. 子目录分类元数据仍保持不串目录（画廊/CG 鉴赏不受污染）
+        let bg_names = index.list_background_names();
+        assert!(bg_names.iter().any(|n| n == "school"));
+        assert!(!bg_names.iter().any(|n| n.contains("kurokajitsu")));
+        assert!(!index.has_cg("kurokajitsu"));
+        assert!(index.has_cg("jojo"));
     }
 
     #[test]

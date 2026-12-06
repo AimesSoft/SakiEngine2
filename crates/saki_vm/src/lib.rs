@@ -26,11 +26,12 @@ use saki_script::{
     parse_script_file, resolve_localized_text,
 };
 use saki_scene::{
-    BlendMode, CinematicPresetParams, CinematicVideoState, DisplayableCatalog, ImageEntry,
-    LayerSource, MatrixColor, OutfitPanelState, PosCoord, ResolvedLayer, SceneObject, SceneState,
-    SksAssetIndex, SquintOverlayState, TransformState, TransitionKind,
-    lighting_preview_matrixcolor, parse_hex_color, parse_sks_transition_with_aliases,
-    relayout_auto_positions, resolve_sks_char_target,
+    AtlRunner, BlendMode, CinematicPresetParams, CinematicVideoState, DisplayableCatalog,
+    ImageEntry, LayerSource, MatrixColor, OutfitPanelState, PosCoord, ResolvedLayer, SceneObject,
+    SceneState, SksAssetIndex, SquintOverlayState, TransformState, TransitionKind,
+    lighting_preview_matrixcolor, natural_token_cmp, parse_hex_color,
+    parse_sks_transition_with_aliases, relayout_auto_positions_for_canvas,
+    resolve_sks_char_target, sks_animation_to_atl_with_canvas,
 };
 use saki_steam::{LocalPlatformServices, PlatformServices};
 
@@ -91,6 +92,20 @@ pub struct CanvasCatalogInfo {
     pub blocking: bool,
     pub duration_secs: f32,
     pub layers: Vec<String>,
+}
+
+/// 调试面板动画预设目录条目（来自 `animation.sks` / VM 动画表）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationCatalogInfo {
+    pub name: String,
+    pub total_duration: f32,
+    pub keyframe_count: usize,
+    /// 涉及的主要属性标识（去重保序，如 `["ycenter", "scale"]`）。
+    pub properties: Vec<String>,
+    /// 简明摘要文案（如 `"0.60s · 2帧 · 纵移/缩放"`）。
+    pub summary: String,
+    /// 原始动画声明（供舞台与预览卡片实时求值）。
+    pub decl: saki_script::SksAnimationDecl,
 }
 
 #[derive(Debug, Clone)]
@@ -9718,9 +9733,103 @@ impl GameVm {
             .collect()
     }
 
+    /// 列出当前项目已加载的全部动画预设（来自 `animation.sks` / `catalog.sks_animations`，自然序排列）。
+    pub fn list_catalog_animations(&self) -> Vec<AnimationCatalogInfo> {
+        let mut items: Vec<AnimationCatalogInfo> = self
+            .catalog
+            .sks_animations
+            .values()
+            .map(|decl| {
+                let total_duration: f32 = decl
+                    .keyframes
+                    .iter()
+                    .map(|kf| kf.duration.max(0.0) as f32)
+                    .sum();
+                let keyframe_count = decl.keyframes.len();
+                let mut properties: Vec<String> = Vec::new();
+                let mut push_prop = |raw: &str| {
+                    let lower = raw.to_ascii_lowercase();
+                    let canon = match lower.as_str() {
+                        "xcenter" | "x" => "xcenter",
+                        "ycenter" | "y" => "ycenter",
+                        "scale" | "zoom" => "scale",
+                        "alpha" => "alpha",
+                        "rotation" | "rotate" => "rotation",
+                        "reveal" | "reveal_bottom" | "revealbottom" => "reveal",
+                        "maskreveal" | "mask_reveal" => "maskReveal",
+                        other => other,
+                    };
+                    if !properties.iter().any(|p| p == canon) {
+                        properties.push(canon.to_string());
+                    }
+                };
+                for (k, _) in &decl.preset_properties {
+                    push_prop(k);
+                }
+                for kf in &decl.keyframes {
+                    for (k, _) in &kf.properties {
+                        push_prop(k);
+                    }
+                }
+                let prop_labels: Vec<&str> = properties
+                    .iter()
+                    .map(|p| match p.as_str() {
+                        "xcenter" => "横移",
+                        "ycenter" => "纵移",
+                        "scale" => "缩放",
+                        "alpha" => "透明",
+                        "rotation" => "旋转",
+                        "reveal" => "揭示",
+                        "maskReveal" => "去蒙版",
+                        other => other,
+                    })
+                    .collect();
+                let summary = if prop_labels.is_empty() {
+                    format!("{total_duration:.2}s · {keyframe_count}帧")
+                } else {
+                    format!(
+                        "{total_duration:.2}s · {keyframe_count}帧 · {}",
+                        prop_labels.join("/")
+                    )
+                };
+                AnimationCatalogInfo {
+                    name: decl.name.clone(),
+                    total_duration,
+                    keyframe_count,
+                    properties,
+                    summary,
+                    decl: decl.clone(),
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| natural_token_cmp(&a.name, &b.name));
+        items
+    }
+
     /// 返回当前激活的 Canvas ID（若有）。
     pub fn active_canvas_id(&self) -> Option<&str> {
         self.scene.active_canvas.as_ref().map(|c| c.id.as_str())
+    }
+
+    /// 返回舞台上最近可见立绘角色的真实图片图层路径（若舞台无可见角色返回空，供调试面板动画预览卡片复用）。
+    pub fn active_stage_character_preview_layers(&self) -> Vec<String> {
+        let Some(objs) = self.scene.layers.get("master") else {
+            return Vec::new();
+        };
+        let Some(obj) = objs
+            .iter()
+            .rev()
+            .find(|o| !o.is_scene_bg && !o.is_cg && !o.hiding)
+        else {
+            return Vec::new();
+        };
+        obj.layers
+            .iter()
+            .filter_map(|l| match &l.source {
+                LayerSource::Image(p) if !p.is_empty() => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// 解析指定角色在给定 pose / 第一层差分 / 第二层叠加差分下的真实图片图层路径（兼容 SKS 与 Ren'Py，供调试面板缩略图复用）。
@@ -11079,11 +11188,11 @@ impl GameVm {
                 }
                 Stmt::SksHide {
                     character,
-                    immediate,
+                    immediate: _,
                 } => {
                     if step_idx >= stage_replay_from_step {
                         self.scene
-                            .apply_sks_hide(&character, immediate, &self.catalog);
+                            .apply_sks_hide(&character, true, &self.catalog);
                         self.sync_script_canvas_view();
                         self.scene.clear_pending_transition_snapshot();
                     }
@@ -11655,6 +11764,7 @@ impl GameVm {
             );
 
             let uses_auto_matrix = self.scene.uses_auto_lighting_matrix();
+            let canvas_size = self.scene.virtual_canvas_size;
             if let Some(objs) = self.scene.layers.get_mut("master") {
                 if let Some(obj) = objs.iter_mut().find(|o| {
                     !o.is_scene_bg
@@ -11693,7 +11803,7 @@ impl GameVm {
                         obj.auto_lighting_mc = MatrixColor::default();
                     }
                 }
-                relayout_auto_positions(objs);
+                relayout_auto_positions_for_canvas(objs, canvas_size);
             }
             self.apply_dev_transition(transition);
             return;
@@ -11982,6 +12092,169 @@ impl GameVm {
                 self.sync_script_canvas_view();
             }
         }
+    }
+
+    /// 舞台实时预览指定 `animation.sks` 动画：
+    /// - 优先作用于舞台上当前可见角色（若 `preferred_char` 已在场则优先选它，否则选最近出场的可见立绘）；
+    /// - 若舞台当前无可见立绘，自动以 `preferred_char` 或目录首个可用角色立绘临时上场演示；
+    /// - 每次调用均先从 `base_transform` 复位再起播，确保重复点击立即重播、切换动画无残留形变；
+    /// - 返回 `Some((实际演示角色 tag, 是否为预览临时上场))`，无动画或无可用角色时返回 `None` 绝不崩溃。
+    pub fn dev_preview_animation(
+        &mut self,
+        anim_name: &str,
+        preferred_char: Option<&str>,
+        fallback_attrs: &[String],
+        fallback_pos: Option<&str>,
+        repeat_count: Option<i32>,
+    ) -> Option<(String, bool)> {
+        let trimmed = anim_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let anim = self
+            .catalog
+            .sks_animations
+            .get(trimmed)
+            .or_else(|| {
+                self.catalog
+                    .sks_animations
+                    .values()
+                    .find(|a| a.name.eq_ignore_ascii_case(trimmed))
+            })?
+            .clone();
+
+        self.ensure_in_game_stage();
+
+        let preferred_clean = preferred_char.map(str::trim).filter(|s| !s.is_empty());
+        let preferred_target = preferred_clean.map(|p| {
+            let (slot, res, _, _, _) = resolve_sks_char_target(p, &self.catalog.sks_characters);
+            (p.to_string(), slot, res)
+        });
+
+        let find_visible_char_idx = |objs: &[SceneObject]| -> Option<usize> {
+            if let Some((raw, slot, res)) = &preferred_target {
+                if let Some(i) = objs.iter().rposition(|o| {
+                    !o.is_scene_bg
+                        && !o.is_cg
+                        && !o.hiding
+                        && (o.tag.eq_ignore_ascii_case(raw)
+                            || o.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(raw))
+                            || o.tag.eq_ignore_ascii_case(slot)
+                            || o.sks_resource_id
+                                .as_deref()
+                                .is_some_and(|r| r.eq_ignore_ascii_case(res)))
+                }) {
+                    return Some(i);
+                }
+            }
+            objs.iter()
+                .rposition(|o| !o.is_scene_bg && !o.is_cg && !o.hiding)
+        };
+
+        let existing_idx = self
+            .scene
+            .layers
+            .get("master")
+            .and_then(|objs| find_visible_char_idx(objs));
+
+        let mut spawned_new = false;
+        let target_idx = if let Some(i) = existing_idx {
+            i
+        } else {
+            let fallback_tag = preferred_clean.map(str::to_string).or_else(|| {
+                self.list_catalog_layered_images()
+                    .into_iter()
+                    .find(|c| {
+                        let low = c.name.to_ascii_lowercase();
+                        !(low.starts_with("cg") || low == "hidden_end" || low.starts_with("end"))
+                    })
+                    .map(|c| c.name)
+            })?;
+            let spawn_attrs: Vec<String> = if !fallback_attrs.is_empty() {
+                fallback_attrs.to_vec()
+            } else {
+                self.list_catalog_layered_images()
+                    .into_iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&fallback_tag))
+                    .map(|c| {
+                        c.groups
+                            .iter()
+                            .filter_map(|(_, opts)| opts.first().cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            self.dev_set_character(&fallback_tag, &spawn_attrs, fallback_pos, Some("none"));
+            spawned_new = true;
+            self.scene
+                .layers
+                .get("master")
+                .and_then(|objs| find_visible_char_idx(objs))?
+        };
+
+        let stage_size = self.scene.active_stage_size();
+        let mut ctx = self.eval_ctx();
+        let objs = self.scene.layers.get_mut("master")?;
+        let obj = objs.get_mut(target_idx)?;
+        obj.hiding = false;
+        obj.pose_tween = None;
+        if let Some(tw) = obj.opacity_tween.take() {
+            obj.transform.alpha = tw.to;
+        }
+        let base = obj
+            .base_transform
+            .get_or_insert_with(|| obj.transform.clone())
+            .clone();
+        obj.transform = base.clone();
+        let atl = sks_animation_to_atl_with_canvas(&base, &anim, repeat_count, stage_size);
+        let runner = if atl.is_empty() {
+            None
+        } else {
+            let mut r = AtlRunner::new(atl);
+            r.tick(0.0, &mut obj.transform, &mut ctx);
+            (!r.finished).then_some(r)
+        };
+        obj.atl = runner;
+        Some((obj.tag.clone(), spawned_new))
+    }
+
+    /// 退出动画预览或按下复位/Esc 时，还原被预览角色的基准变换（若是为预览临时上场的立绘则一并移除）。
+    pub fn dev_restore_animation_preview(
+        &mut self,
+        target_tag: Option<&str>,
+        remove_spawned: bool,
+    ) {
+        let Some(tag) = target_tag.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if remove_spawned {
+            self.dev_clear_character(Some(tag));
+            return;
+        }
+        if let Some(objs) = self.scene.layers.get_mut("master") {
+            if let Some(obj) = objs.iter_mut().find(|o| {
+                !o.is_scene_bg
+                    && !o.is_cg
+                    && (o.tag.eq_ignore_ascii_case(tag)
+                        || o.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(tag)))
+            }) {
+                obj.atl = None;
+                obj.pose_tween = None;
+                if let Some(base) = obj.base_transform.clone() {
+                    obj.transform = base;
+                }
+            }
+        }
+    }
+
+    /// 仅推进场景对象 ATL 动画与补间（不推进剧情 PC、自动播放或对白打字机），用于工作台暂停态下的实时动画演示。
+    pub fn tick_scene_animations_only(&mut self, dt: f32) -> bool {
+        let dt = dt.clamp(0.0, 0.1);
+        if dt > 0.0 {
+            let mut ctx = self.eval_ctx();
+            self.scene.tick(dt, &mut ctx);
+        }
+        self.scene.has_active_atl()
     }
 
     /// 调试面板操作：安全返回标题主菜单。

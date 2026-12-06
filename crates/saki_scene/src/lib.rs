@@ -12,9 +12,11 @@ use saki_script::{
 };
 
 pub use sks_scene::{
-    AnimeOverlayState, FilterAnimKind, SceneFilterKind, SceneFilterState, ShakeState,
-    SksAssetIndex, SksCharacterLayerSet, merge_sks_expression, parse_sks_transition,
-    parse_sks_transition_with_aliases, relayout_auto_positions, relayout_auto_positions_for_canvas,
+    AnimeOverlayState, DuplicateImageAsset, FilterAnimKind, RelayoutTargetBehavior,
+    SceneFilterKind, SceneFilterState, ShakeState, SksAssetIndex, SksCharacterLayerSet,
+    format_duplicate_image_errors, merge_sks_expression, natural_token_cmp, parse_sks_transition,
+    parse_sks_transition_with_aliases, relayout_auto_positions,
+    relayout_auto_positions_for_canvas, relayout_auto_positions_for_canvas_with_behavior,
     resolve_sks_char_target, sks_animation_to_atl, sks_animation_to_atl_with_canvas,
     sks_pose_to_transform, sks_pose_to_transform_for_canvas,
 };
@@ -269,6 +271,73 @@ impl TransformState {
         }
     }
 
+    /// 仅把 `properties` 列表实际涉及的变换字段从 `src` 增量回写到 `self`，避免只动画部分属性（如 `ypos`）时覆盖外部并发驱动的 `xpos`/`alpha`/`silhouette_color` 等状态。
+    pub fn copy_properties_from(
+        &mut self,
+        src: &TransformState,
+        properties: &[(String, Expr)],
+    ) {
+        for (name, _) in properties {
+            match name.as_str() {
+                "xpos" => self.xpos = src.xpos,
+                "ypos" => self.ypos = src.ypos,
+                "xanchor" => self.xanchor = src.xanchor,
+                "yanchor" => self.yanchor = src.yanchor,
+                "xalign" => {
+                    self.xpos = src.xpos;
+                    self.xanchor = src.xanchor;
+                }
+                "yalign" => {
+                    self.ypos = src.ypos;
+                    self.yanchor = src.yanchor;
+                }
+                "xcenter" => {
+                    self.xpos = src.xpos;
+                    self.xanchor = src.xanchor;
+                }
+                "ycenter" => {
+                    self.ypos = src.ypos;
+                    self.yanchor = src.yanchor;
+                }
+                "align" => {
+                    self.xpos = src.xpos;
+                    self.xanchor = src.xanchor;
+                    self.ypos = src.ypos;
+                    self.yanchor = src.yanchor;
+                }
+                "pos" => {
+                    self.xpos = src.xpos;
+                    self.ypos = src.ypos;
+                }
+                "anchor" => {
+                    self.xanchor = src.xanchor;
+                    self.yanchor = src.yanchor;
+                }
+                "xoffset" => self.xoffset = src.xoffset,
+                "yoffset" => self.yoffset = src.yoffset,
+                "offset" => {
+                    self.xoffset = src.xoffset;
+                    self.yoffset = src.yoffset;
+                }
+                "zoom" => self.zoom = src.zoom,
+                "xzoom" => self.xzoom = src.xzoom,
+                "yzoom" => self.yzoom = src.yzoom,
+                "viewport_height_scale" => self.viewport_height_scale = src.viewport_height_scale,
+                "alpha" => self.alpha = src.alpha,
+                "rotate" | "rotation" => self.rotate = src.rotate,
+                "blur" => self.blur = src.blur,
+                "mask_reveal" | "maskReveal" | "maskreveal" => self.mask_reveal = src.mask_reveal,
+                "reveal_bottom" | "reveal" | "revealBottom" => {
+                    self.reveal_bottom = src.reveal_bottom
+                }
+                "silhouette_color" => self.silhouette_color = src.silhouette_color,
+                "crop" => self.crop = src.crop,
+                "matrixcolor" => self.matrixcolor = src.matrixcolor.clone(),
+                _ => {}
+            }
+        }
+    }
+
     pub fn lerp(&self, target: &TransformState, t: f32) -> TransformState {
         self.lerp_with_canvas(target, t, [VIRTUAL_WIDTH, VIRTUAL_HEIGHT])
     }
@@ -390,6 +459,58 @@ impl AtlRunner {
         }
     }
 
+    /// 按画布比例同步平移活跃 ATL 状态（`start_state`/`end_state` 及 `program` 中的水平位置字面量），防止自动站位重排后活跃动画把角色拉回旧槽位。
+    pub fn offset_xpos(&mut self, delta_fraction: f32, canvas_w: f32) {
+        if delta_fraction.abs() <= 1e-6 {
+            return;
+        }
+        let canvas_w = if canvas_w > 0.0 {
+            canvas_w
+        } else {
+            VIRTUAL_WIDTH
+        };
+        let shift_coord = |coord: &mut PosCoord| match coord {
+            PosCoord::Fraction(f) => *f += delta_fraction,
+            PosCoord::Pixels(px) => *px += delta_fraction * canvas_w,
+        };
+        if let Some(start) = self.start_state.as_mut() {
+            shift_coord(&mut start.xpos);
+        }
+        if let Some(end) = self.end_state.as_mut() {
+            shift_coord(&mut end.xpos);
+        }
+        let shift_props = |props: &mut Vec<(String, Expr)>| {
+            for (k, expr) in props.iter_mut() {
+                match k.as_str() {
+                    "xalign" => match expr {
+                        Expr::Float(v) => *v += delta_fraction as f64,
+                        Expr::Int(i) => *expr = Expr::Float(*i as f64 + delta_fraction as f64),
+                        _ => {}
+                    },
+                    "xpos" | "xcenter" => match expr {
+                        Expr::Float(v) => *v += delta_fraction as f64,
+                        Expr::Int(i) => {
+                            if *i == 0 || *i == 1 {
+                                *expr = Expr::Float(*i as f64 + delta_fraction as f64);
+                            } else {
+                                *i += (delta_fraction * canvas_w).round() as i64;
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        };
+        for stmt in &mut self.program {
+            match stmt {
+                AtlStmt::Properties(props) => shift_props(props),
+                AtlStmt::Interpolate { properties, .. } => shift_props(properties),
+                AtlStmt::Pause(_) | AtlStmt::Repeat(_) => {}
+            }
+        }
+    }
+
     pub fn tick(&mut self, dt: f32, state: &mut TransformState, ctx: &mut dyn EvalContext) {
         if self.finished || self.program.is_empty() {
             return;
@@ -447,7 +568,7 @@ impl AtlRunner {
                             }
                         }
                         if dur <= 0.0 {
-                            *state = target;
+                            state.copy_properties_from(&target, &properties);
                             self.pc += 1;
                             continue;
                         }
@@ -461,7 +582,7 @@ impl AtlRunner {
                     if remaining_dt >= need {
                         remaining_dt -= need;
                         if let Some(end) = self.end_state.take() {
-                            *state = end;
+                            state.copy_properties_from(&end, &properties);
                         }
                         self.start_state = None;
                         self.duration = 0.0;
@@ -472,7 +593,8 @@ impl AtlRunner {
                         let raw_t = (self.elapsed / self.duration).clamp(0.0, 1.0);
                         let eased = apply_warper(&self.warper, raw_t);
                         if let (Some(start), Some(end)) = (&self.start_state, &self.end_state) {
-                            *state = start.lerp(end, eased);
+                            let lerped = start.lerp(end, eased);
+                            state.copy_properties_from(&lerped, &properties);
                         }
                         break;
                     }
@@ -2194,6 +2316,17 @@ impl SceneState {
         }
     }
 
+    /// 返回当前场景是否存在仍在运行的立绘/对象 ATL 动画或补间（用于工作台暂停态下的动画实时预览）。
+    pub fn has_active_atl(&self) -> bool {
+        self.layers.values().any(|objs| {
+            objs.iter().any(|o| {
+                o.atl.as_ref().is_some_and(|r| !r.finished)
+                    || o.pose_tween.is_some()
+                    || o.opacity_tween.is_some()
+            })
+        })
+    }
+
     /// 在同背景回滚时，为前后角色叠加表情局部溶解与站位/姿态补间过渡。
     pub fn apply_rollback_character_transitions(&mut self, live_prev: &SceneState) {
         if self.current_sks_scene_info().2 != live_prev.current_sks_scene_info().2 {
@@ -2910,9 +3043,10 @@ impl SceneState {
                 }
             })
         };
+        let active_existing_idx = existing_idx.filter(|&i| !objs[i].hiding);
         let resolved_pose_id: Option<String> = if let Some(p) = position {
             Some(p.to_string())
-        } else if let Some(idx) = existing_idx {
+        } else if let Some(idx) = active_existing_idx {
             objs[idx]
                 .sks_pose_id
                 .clone()
@@ -2926,7 +3060,7 @@ impl SceneState {
             } else {
                 (TransformState::default(), false)
             }
-        } else if let Some(idx) = existing_idx {
+        } else if let Some(idx) = active_existing_idx {
             (
                 objs[idx]
                     .base_transform
@@ -2946,9 +3080,9 @@ impl SceneState {
             (tf, true)
         };
 
-        // 仅当显式指定了新 position 或首次出场时更新基准位置；否则继承旧基准
+        // 仅当显式指定了新 position 或首次出场（或隐藏复活）时更新基准位置；否则继承在场未隐藏角色的旧基准
         if position.is_none() {
-            if let Some(idx) = existing_idx {
+            if let Some(idx) = active_existing_idx {
                 if let Some(base) = objs[idx].base_transform.clone() {
                     transform = base;
                     auto_position = objs[idx].auto_position;
@@ -2967,7 +3101,7 @@ impl SceneState {
             }
         }
 
-        let base_transform = transform.clone();
+        let base_transform = transform;
         let eff_anim = animation.or(def_anim.as_deref());
         let eff_rep = repeat_count.or(def_anim_rep);
 
@@ -2975,26 +3109,12 @@ impl SceneState {
             let old_tf = objs[idx].transform.clone();
             let prev_layers = objs[idx].layers.clone();
             let was_hiding = objs[idx].hiding;
-            let pose_changed = transforms_pose_differ_for_canvas(&old_tf, &base_transform, canvas_size);
-
-            let runner = eff_anim
-                .and_then(|an_name| catalog.sks_animations.get(an_name))
-                .and_then(|anim| {
-                    let atl = sks_animation_to_atl_with_canvas(
-                        &base_transform,
-                        anim,
-                        eff_rep,
-                        canvas_size,
-                    );
-                    if atl.is_empty() {
-                        return None;
-                    }
-                    let mut r = AtlRunner::new(atl);
-                    if !pose_changed || was_hiding {
-                        r.tick(0.0, &mut transform, ctx);
-                    }
-                    (!r.finished).then_some(r)
-                });
+            let had_opacity_tween = objs[idx].opacity_tween.is_some();
+            let target_key = objs[idx]
+                .alias
+                .as_deref()
+                .unwrap_or(objs[idx].tag.as_str())
+                .to_string();
 
             if layers != prev_layers {
                 objs[idx].previous_layers = Some(prev_layers);
@@ -3002,57 +3122,86 @@ impl SceneState {
                 objs[idx].local_dissolve_duration = 0.30;
             }
             objs[idx].layers = layers;
-            if pose_changed && !was_hiding {
+            objs[idx].hiding = false;
+            objs[idx].auto_position = auto_position;
+            objs[idx].base_transform = Some(base_transform);
+            objs[idx].pose_tween = None;
+            objs[idx].atl = None;
+            objs[idx].sks_resource_id = Some(resource_id);
+            objs[idx].sks_pose = final_pose;
+            objs[idx].sks_expression = final_expr;
+            objs[idx].sks_pose_id = resolved_pose_id;
+            objs[idx].auto_lighting_mc = MatrixColor::default();
+
+            let relayout_behavior = if was_hiding {
+                RelayoutTargetBehavior::SnapTransform(&target_key)
+            } else {
+                RelayoutTargetBehavior::UpdateBaseOnly(&target_key)
+            };
+            relayout_auto_positions_for_canvas_with_behavior(objs, canvas_size, relayout_behavior);
+
+            let final_base = objs[idx]
+                .base_transform
+                .clone()
+                .unwrap_or_else(|| objs[idx].transform.clone());
+            let mut transform = final_base.clone();
+
+            let pose_changed = transforms_pose_differ_for_canvas(&old_tf, &final_base, canvas_size);
+            let resolved_anim = eff_anim.and_then(|an_name| catalog.sks_animations.get(an_name));
+            // 动画本身带有非零几何起点预设（如 xcenter+0.20 滑移、scale+0.40 缩回）时，
+            // 由动画自身完整接管从预设起点到目标基准态的过渡，不能先挂隐式 pose_tween 再推迟 atl，
+            // 否则会出现先滑到目标位、0.30s 后又闪回动画起点重播一次的双重位移 bug。
+            let anim_has_geom_preset = resolved_anim.is_some_and(sks_animation_has_geometry_preset);
+            let use_pose_tween = pose_changed && !was_hiding && !anim_has_geom_preset;
+
+            let runner = resolved_anim.and_then(|anim| {
+                let atl = sks_animation_to_atl_with_canvas(
+                    &final_base,
+                    anim,
+                    eff_rep,
+                    canvas_size,
+                );
+                if atl.is_empty() {
+                    return None;
+                }
+                let mut r = AtlRunner::new(atl);
+                if !use_pose_tween {
+                    r.tick(0.0, &mut transform, ctx);
+                }
+                (!r.finished).then_some(r)
+            });
+
+            let target_alpha = if use_pose_tween {
+                final_base.alpha
+            } else {
+                transform.alpha
+            };
+            if use_pose_tween {
                 objs[idx].pose_tween = Some(PoseTween {
                     from: old_tf.clone(),
-                    to: base_transform.clone(),
+                    to: final_base,
                     elapsed: 0.0,
                     duration: 0.30,
                 });
                 objs[idx].transform = old_tf.clone();
             } else {
                 objs[idx].transform = transform;
-                if was_hiding || objs[idx].opacity_tween.is_some() {
+                if was_hiding || had_opacity_tween {
                     objs[idx].transform.alpha = old_tf.alpha;
                 }
                 objs[idx].pose_tween = None;
             }
             if was_hiding {
-                objs[idx].hiding = false;
                 objs[idx].opacity_tween = Some(OpacityTween {
                     from: old_tf.alpha,
-                    to: base_transform.alpha,
+                    to: target_alpha,
                     elapsed: 0.0,
                     duration: 0.30,
                 });
+                objs[idx].transform.alpha = old_tf.alpha;
             }
-            objs[idx].base_transform = Some(base_transform);
             objs[idx].atl = runner;
-            objs[idx].auto_position = auto_position;
-            objs[idx].sks_resource_id = Some(resource_id);
-            objs[idx].sks_pose = final_pose;
-            objs[idx].sks_expression = final_expr;
-            objs[idx].sks_pose_id = resolved_pose_id;
-            objs[idx].auto_lighting_mc = MatrixColor::default();
         } else {
-            let runner = eff_anim
-                .and_then(|an_name| catalog.sks_animations.get(an_name))
-                .and_then(|anim| {
-                    let atl = sks_animation_to_atl_with_canvas(
-                        &base_transform,
-                        anim,
-                        eff_rep,
-                        canvas_size,
-                    );
-                    if atl.is_empty() {
-                        return None;
-                    }
-                    let mut r = AtlRunner::new(atl);
-                    r.tick(0.0, &mut transform, ctx);
-                    (!r.finished).then_some(r)
-                });
-            let target_alpha = transform.alpha;
-            transform.alpha = 0.0;
             self.next_zorder += 1;
             let zorder = self.next_zorder;
             objs.push(SceneObject {
@@ -3060,9 +3209,9 @@ impl SceneState {
                 alias: None,
                 attributes: Vec::new(),
                 layers,
-                transform,
+                transform: base_transform.clone(),
                 base_transform: Some(base_transform),
-                atl: runner,
+                atl: None,
                 zorder,
                 is_scene_bg: false,
                 parallax_depth: 0.65,
@@ -3077,18 +3226,54 @@ impl SceneState {
                 sks_expression: final_expr,
                 sks_pose_id: resolved_pose_id,
                 pose_tween: None,
-                opacity_tween: Some(OpacityTween {
+                opacity_tween: None,
+                auto_lighting_mc: MatrixColor::default(),
+            });
+            objs.sort_by_key(|o| o.zorder);
+
+            relayout_auto_positions_for_canvas_with_behavior(
+                objs,
+                canvas_size,
+                RelayoutTargetBehavior::SnapTransform(&slot_tag),
+            );
+
+            if let Some(new_idx) = objs
+                .iter()
+                .position(|o| o.zorder == zorder && o.tag == slot_tag)
+            {
+                let final_base = objs[new_idx]
+                    .base_transform
+                    .clone()
+                    .unwrap_or_else(|| objs[new_idx].transform.clone());
+                let mut transform = final_base.clone();
+                let runner = eff_anim
+                    .and_then(|an_name| catalog.sks_animations.get(an_name))
+                    .and_then(|anim| {
+                        let atl = sks_animation_to_atl_with_canvas(
+                            &final_base,
+                            anim,
+                            eff_rep,
+                            canvas_size,
+                        );
+                        if atl.is_empty() {
+                            return None;
+                        }
+                        let mut r = AtlRunner::new(atl);
+                        r.tick(0.0, &mut transform, ctx);
+                        (!r.finished).then_some(r)
+                    });
+                let target_alpha = transform.alpha;
+                transform.alpha = 0.0;
+                objs[new_idx].transform = transform;
+                objs[new_idx].atl = runner;
+                objs[new_idx].opacity_tween = Some(OpacityTween {
                     from: 0.0,
                     to: target_alpha,
                     elapsed: 0.0,
                     duration: 0.30,
-                }),
-                auto_lighting_mc: MatrixColor::default(),
-            });
-            objs.sort_by_key(|o| o.zorder);
+                });
+            }
         }
-
-        relayout_auto_positions_for_canvas(objs, canvas_size);
 
         if self.uses_auto_lighting_matrix() {
             let lighting_mc =
@@ -4400,6 +4585,16 @@ fn transforms_pose_differ_for_canvas(
         || vhs_diff
 }
 
+fn sks_animation_has_geometry_preset(anim: &saki_script::SksAnimationDecl) -> bool {
+    anim.preset_properties.iter().any(|(k, delta)| {
+        delta.abs() > 1e-6
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "xcenter" | "x" | "ycenter" | "y" | "scale"
+            )
+    })
+}
+
 fn apply_pose_geometry(dst: &mut TransformState, src: &TransformState) {
     dst.xpos = src.xpos;
     dst.ypos = src.ypos;
@@ -5342,28 +5537,48 @@ mod tests {
             }
         }
 
-        let store = MemStore(vec![
+        let dup_store = MemStore(vec![
             "images/backgrounds/conflict.webp".into(),
             "images/cg/conflict.webp".into(),
+        ]);
+        let dup_err = SksAssetIndex::try_build_from_store(&dup_store)
+            .expect_err("跨目录重名图片必须报错");
+        assert_eq!(dup_err.len(), 1);
+        assert_eq!(dup_err[0].stem, "conflict");
+        assert_eq!(
+            dup_err[0].paths,
+            vec![
+                "images/backgrounds/conflict.webp".to_string(),
+                "images/cg/conflict.webp".to_string(),
+            ]
+        );
+
+        let store = MemStore(vec![
+            "images/backgrounds/school.webp".into(),
             "images/cg/jojo.webp".into(),
             "images/cg/cg_cp0_q1.webp".into(),
+            "images/custom/food/kurokajitsu.webp".into(),
+            "images/story/heroine-pose1.webp".into(),
+            "images/story/heroine-happy.webp".into(),
+            "images/art/ending-1.webp".into(),
         ]);
         let mut catalog = DisplayableCatalog::default();
-        catalog.sks_assets = SksAssetIndex::build_from_store(&store);
+        catalog.sks_assets = SksAssetIndex::try_build_from_store(&store)
+            .expect("无重名图片应构建成功");
         let mut ctx = MapEvalContext::default();
         let mut scene = SceneState::default();
 
-        // 1. 同名时优先命中 images/backgrounds/
-        scene.apply_sks_scene("conflict", &[], None, None, &catalog, &mut ctx);
-        let conflict_objs = &scene.layers["master"];
-        assert_eq!(conflict_objs.len(), 1);
-        assert!(conflict_objs[0].is_scene_bg);
-        assert_eq!(conflict_objs[0].layers.len(), 1);
+        // 1. 标准 backgrounds/ 与自定义子目录均可在 scene 中直接命中
+        scene.apply_sks_scene("school", &[], None, None, &catalog, &mut ctx);
+        let school_objs = &scene.layers["master"];
+        assert_eq!(school_objs.len(), 1);
+        assert!(school_objs[0].is_scene_bg);
+        assert_eq!(school_objs[0].layers.len(), 1);
         assert_eq!(
-            conflict_objs[0].layers[0].source,
-            LayerSource::Image("images/backgrounds/conflict.webp".into())
+            school_objs[0].layers[0].source,
+            LayerSource::Image("images/backgrounds/school.webp".into())
         );
-        assert!(conflict_objs[0].layers[0].fit_to_viewport);
+        assert!(school_objs[0].layers[0].fit_to_viewport);
 
         // 2. 仅存在于 images/cg/ 的单张 CG：`scene jojo with diss` 路径
         scene.apply_sks_scene("jojo", &[], None, None, &catalog, &mut ctx);
@@ -5381,7 +5596,7 @@ mod tests {
         );
         assert!(jojo_objs[0].layers[0].fit_to_viewport);
 
-        // 3. `cg_cp0_q1` 同样正常创建全屏背景对象
+        // 3. `cg_cp0_q1` 与任意子目录 `kurokajitsu` 同样正常创建全屏背景对象
         scene.apply_sks_scene("cg_cp0_q1", &[], None, None, &catalog, &mut ctx);
         let q1_objs = &scene.layers["master"];
         assert_eq!(q1_objs.len(), 1);
@@ -5391,6 +5606,112 @@ mod tests {
             LayerSource::Image("images/cg/cg_cp0_q1.webp".into())
         );
         assert!(q1_objs[0].layers[0].fit_to_viewport);
+
+        scene.apply_sks_scene("kurokajitsu", &[], None, None, &catalog, &mut ctx);
+        let custom_bg_objs = &scene.layers["master"];
+        assert_eq!(
+            custom_bg_objs[0].layers[0].source,
+            LayerSource::Image("images/custom/food/kurokajitsu.webp".into())
+        );
+
+        // 4. show 与 cg 同样自动命中 images/ 任意子目录中的多层立绘与插画
+        scene.apply_sks_show(
+            "heroine",
+            Some("pose1"),
+            Some("happy"),
+            None,
+            None,
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        let heroine_obj = scene.layers["master"]
+            .iter()
+            .find(|o| o.tag == "heroine")
+            .expect("heroine 应出场");
+        let heroine_paths: Vec<&str> = heroine_obj
+            .layers
+            .iter()
+            .filter_map(|l| match &l.source {
+                LayerSource::Image(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            heroine_paths,
+            vec![
+                "images/story/heroine-pose1.webp",
+                "images/story/heroine-happy.webp",
+            ]
+        );
+
+        scene.apply_sks_cg("ending", Some("1"), None, None, None, None, &catalog, &mut ctx);
+        let cg_obj = scene.layers["master"]
+            .iter()
+            .find(|o| o.is_cg)
+            .expect("ending CG 应出场");
+        assert_eq!(
+            cg_obj.layers[0].source,
+            LayerSource::Image("images/art/ending-1.webp".into())
+        );
+        assert!(cg_obj.layers[0].fit_to_viewport);
+    }
+
+    #[test]
+    fn apply_sks_scene_resolves_items_fallback_to_image_layer() {
+        use saki_assets::{AssetError, AssetStore};
+        use std::path::PathBuf;
+
+        struct MemStore(Vec<String>);
+        impl AssetStore for MemStore {
+            fn read_bytes(&self, _: &str) -> Result<Vec<u8>, AssetError> {
+                Ok(Vec::new())
+            }
+            fn exists(&self, p: &str) -> bool {
+                self.0.iter().any(|f| f == p)
+            }
+            fn list_files(&self) -> Vec<String> {
+                self.0.clone()
+            }
+            fn resolve_disk_path(&self, _: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let store = MemStore(vec![
+            "images/items/kurokajitsu.webp".into(),
+            "images/items/xiayo-water.webp".into(),
+        ]);
+        let mut catalog = DisplayableCatalog::default();
+        catalog.sks_assets = SksAssetIndex::build_from_store(&store);
+        let mut ctx = MapEvalContext::default();
+        let mut scene = SceneState::default();
+
+        // 1. 直接写物件名 `kurokajitsu` 解析为全屏图片图层而非空图层
+        scene.apply_sks_scene("kurokajitsu", &[], None, None, &catalog, &mut ctx);
+        let kuro_objs = &scene.layers["master"];
+        assert_eq!(kuro_objs.len(), 1);
+        assert_eq!(kuro_objs[0].tag, "bg");
+        assert!(kuro_objs[0].is_scene_bg);
+        assert_eq!(kuro_objs[0].layers.len(), 1);
+        assert_eq!(
+            kuro_objs[0].layers[0].source,
+            LayerSource::Image("images/items/kurokajitsu.webp".into())
+        );
+        assert!(kuro_objs[0].layers[0].fit_to_viewport);
+
+        // 2. 带空格物件名 `xiayo water` 通过连字符规范化命中 `images/items/xiayo-water.webp`
+        scene.apply_sks_scene("xiayo water", &[], None, None, &catalog, &mut ctx);
+        let water_objs = &scene.layers["master"];
+        assert_eq!(water_objs.len(), 1);
+        assert_eq!(water_objs[0].tag, "bg");
+        assert!(water_objs[0].is_scene_bg);
+        assert_eq!(water_objs[0].layers.len(), 1);
+        assert_eq!(
+            water_objs[0].layers[0].source,
+            LayerSource::Image("images/items/xiayo-water.webp".into())
+        );
+        assert!(water_objs[0].layers[0].fit_to_viewport);
     }
 
     #[test]
@@ -5889,5 +6210,713 @@ mod tests {
         scene.apply_sks_show("aru", None, Some("happy"), None, None, None, &catalog, &mut ctx);
         let obj = scene.layers["master"].iter().find(|o| o.tag == "aru").unwrap();
         assert_eq!(obj.sks_pose_id.as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn sks_show_with_geometric_preset_animation_skips_pose_tween_without_flicker() {
+        use saki_script::{SksAnimKeyframe, SksAnimationDecl, SksCharacterDecl, SksPoseDecl};
+
+        let mut catalog = DisplayableCatalog::default();
+        catalog.sks_poses.insert(
+            "cp2center".into(),
+            SksPoseDecl {
+                id: "cp2center".into(),
+                scale: 1.3,
+                xcenter: 0.5,
+                ycenter: 0.7,
+                anchor: "center".into(),
+            },
+        );
+        catalog.sks_poses.insert(
+            "cp2left2".into(),
+            SksPoseDecl {
+                id: "cp2left2".into(),
+                scale: 1.3,
+                xcenter: 0.3,
+                ycenter: 0.7,
+                anchor: "center".into(),
+            },
+        );
+        catalog.sks_poses.insert(
+            "cp2right2".into(),
+            SksPoseDecl {
+                id: "cp2right2".into(),
+                scale: 1.3,
+                xcenter: 0.7,
+                ycenter: 0.7,
+                anchor: "center".into(),
+            },
+        );
+        catalog.sks_characters.insert(
+            "xcp2".into(),
+            SksCharacterDecl {
+                id: "xcp2".into(),
+                display_name: "夏悠".into(),
+                resource_id: "xiayo2".into(),
+                default_pose_id: Some("cp2center".into()),
+                slot_id: None,
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        catalog.sks_characters.insert(
+            "xk".into(),
+            SksCharacterDecl {
+                id: "xk".into(),
+                display_name: "萧可".into(),
+                resource_id: "shioke".into(),
+                default_pose_id: Some("cp2right2".into()),
+                slot_id: None,
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        catalog.sks_animations.insert(
+            "cp2from_center_to_left2".into(),
+            SksAnimationDecl {
+                name: "cp2from_center_to_left2".into(),
+                profile: "saki".into(),
+                preset_properties: vec![("xcenter".into(), 0.20)],
+                keyframes: vec![SksAnimKeyframe {
+                    kind: "ease".into(),
+                    duration: 0.25,
+                    properties: vec![("xcenter".into(), 0.0)],
+                }],
+            },
+        );
+        catalog.sks_animations.insert(
+            "cp2enter_right2".into(),
+            SksAnimationDecl {
+                name: "cp2enter_right2".into(),
+                profile: "saki".into(),
+                preset_properties: vec![("xcenter".into(), 0.20)],
+                keyframes: vec![SksAnimKeyframe {
+                    kind: "ease".into(),
+                    duration: 0.30,
+                    properties: vec![("xcenter".into(), 0.0)],
+                }],
+            },
+        );
+        catalog.sks_animations.insert(
+            "cp2grow".into(),
+            SksAnimationDecl {
+                name: "cp2grow".into(),
+                profile: "saki".into(),
+                preset_properties: vec![],
+                keyframes: vec![SksAnimKeyframe {
+                    kind: "ease".into(),
+                    duration: 0.20,
+                    properties: vec![("ycenter".into(), 0.15), ("scale".into(), 0.40)],
+                }],
+            },
+        );
+        catalog.sks_animations.insert(
+            "cp2shrink".into(),
+            SksAnimationDecl {
+                name: "cp2shrink".into(),
+                profile: "saki".into(),
+                preset_properties: vec![("scale".into(), 0.40), ("ycenter".into(), 0.15)],
+                keyframes: vec![SksAnimKeyframe {
+                    kind: "ease".into(),
+                    duration: 0.20,
+                    properties: vec![("scale".into(), 0.0), ("ycenter".into(), 0.0)],
+                }],
+            },
+        );
+
+        let mut scene = SceneState::default();
+        let mut ctx = MapEvalContext::default();
+
+        // 1. 夏悠已在场居中，并完成出场淡入
+        scene.apply_sks_show(
+            "xcp2",
+            Some("pose1"),
+            Some("tameiki2"),
+            Some("cp2center"),
+            None,
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        for _ in 0..8 {
+            scene.tick(0.05, &mut ctx);
+        }
+        {
+            let x = scene.layers["master"].iter().find(|o| o.tag == "xcp2").unwrap();
+            assert!((x.transform.xpos.as_f32_raw() - 0.5).abs() < 1e-4);
+            assert!(x.pose_tween.is_none());
+            assert!(x.atl.is_none());
+        }
+
+        // 2. 连续执行：夏悠左移 + 萧可右侧入场
+        scene.apply_sks_show(
+            "xcp2",
+            Some("pose1"),
+            Some("ciallo"),
+            Some("cp2left2"),
+            Some("cp2from_center_to_left2"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        scene.apply_sks_show(
+            "xk",
+            Some("pose1"),
+            Some("unhappy"),
+            Some("cp2right2"),
+            Some("cp2enter_right2"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+
+        let mut prev_x = {
+            let x = scene.layers["master"].iter().find(|o| o.tag == "xcp2").unwrap();
+            assert!(
+                x.pose_tween.is_none(),
+                "带非零几何起点预设的动画不得额外挂载隐式 pose_tween"
+            );
+            assert!(x.atl.is_some());
+            let x0 = x.transform.xpos.as_f32_raw();
+            assert!(
+                (x0 - 0.5).abs() < 1e-4,
+                "第 0 帧应无缝停在 preset 起点 0.5，实际 {x0}"
+            );
+            x0
+        };
+
+        // 推进 0.60s（覆盖 0.25s 位移 + 原 0.30s pose_tween 冲突点）：必须单调左移到 0.3，无闪回
+        for step in 1..=12 {
+            scene.tick(0.05, &mut ctx);
+            let x = scene.layers["master"].iter().find(|o| o.tag == "xcp2").unwrap();
+            let cur_x = x.transform.xpos.as_f32_raw();
+            assert!(
+                cur_x <= prev_x + 1e-4,
+                "第 {step} 帧出现闪回跳变：prev_x={prev_x}, cur_x={cur_x}"
+            );
+            assert!(
+                cur_x >= 0.3 - 1e-4 && cur_x <= 0.5 + 1e-4,
+                "第 {step} 帧越界：cur_x={cur_x}"
+            );
+            if step >= 5 {
+                assert!(
+                    (cur_x - 0.3).abs() < 1e-4,
+                    "0.25s 后应稳定在 cp2left2(0.3)，第 {step} 帧 cur_x={cur_x}"
+                );
+                assert!(x.atl.is_none(), "0.25s 后位移动画应已结束");
+            }
+            prev_x = cur_x;
+        }
+
+        // 3. 放大停留后再执行带几何起点预设的 cp2shrink：同样不得先 pose_tween 缩回再闪回放大重播
+        scene.apply_sks_show(
+            "xcp2",
+            Some("pose1"),
+            Some("smile"),
+            Some("cp2center"),
+            None,
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        scene.settle_for_snapshot();
+        scene.apply_sks_show(
+            "xcp2",
+            Some("pose1"),
+            Some("smile"),
+            Some("cp2center"),
+            Some("cp2grow"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        for _ in 0..6 {
+            scene.tick(0.05, &mut ctx);
+        }
+        {
+            let x = scene.layers["master"].iter().find(|o| o.tag == "xcp2").unwrap();
+            assert!((x.transform.viewport_height_scale.unwrap() - 1.7).abs() < 1e-4);
+            assert!((x.transform.ypos.as_f32_raw() - 0.85).abs() < 1e-4);
+        }
+
+        scene.apply_sks_show(
+            "xcp2",
+            Some("pose1"),
+            Some("smile"),
+            Some("cp2center"),
+            Some("cp2shrink"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        let mut prev_scale = {
+            let x = scene.layers["master"].iter().find(|o| o.tag == "xcp2").unwrap();
+            assert!(x.pose_tween.is_none());
+            let s0 = x.transform.viewport_height_scale.unwrap();
+            assert!((s0 - 1.7).abs() < 1e-4, "cp2shrink 第 0 帧应无缝衔接 1.7，实际 {s0}");
+            s0
+        };
+        for step in 1..=10 {
+            scene.tick(0.05, &mut ctx);
+            let x = scene.layers["master"].iter().find(|o| o.tag == "xcp2").unwrap();
+            let cur_scale = x.transform.viewport_height_scale.unwrap();
+            assert!(
+                cur_scale <= prev_scale + 1e-4,
+                "cp2shrink 第 {step} 帧出现放大回弹：prev={prev_scale}, cur={cur_scale}"
+            );
+            if step >= 4 {
+                assert!((cur_scale - 1.3).abs() < 1e-4);
+            }
+            prev_scale = cur_scale;
+        }
+    }
+
+    fn build_auto_position_regression_catalog() -> DisplayableCatalog {
+        use saki_script::SksAnimKeyframe;
+        let mut catalog = DisplayableCatalog::default();
+        catalog.sks_poses.insert(
+            "auto_pose".into(),
+            SksPoseDecl {
+                id: "auto_pose".into(),
+                scale: 1.3,
+                xcenter: 0.5,
+                ycenter: 0.7,
+                anchor: "auto".into(),
+            },
+        );
+        catalog.sks_poses.insert(
+            "xiayo1pose".into(),
+            SksPoseDecl {
+                id: "xiayo1pose".into(),
+                scale: 1.3,
+                xcenter: 0.5,
+                ycenter: 0.7,
+                anchor: "auto".into(),
+            },
+        );
+        catalog.sks_poses.insert(
+            "fixed_left".into(),
+            SksPoseDecl {
+                id: "fixed_left".into(),
+                scale: 1.3,
+                xcenter: 0.2,
+                ycenter: 0.7,
+                anchor: "center".into(),
+            },
+        );
+        for (id, res) in [("ls", "ls_res"), ("lg", "lg_res"), ("x", "x_res")] {
+            catalog.sks_characters.insert(
+                id.into(),
+                SksCharacterDecl {
+                    id: id.into(),
+                    display_name: id.into(),
+                    resource_id: res.into(),
+                    default_pose_id: None,
+                    slot_id: None,
+                    default_animation: None,
+                    default_animation_repeat: None,
+                },
+            );
+        }
+        catalog.sks_animations.insert(
+            "jump".into(),
+            SksAnimationDecl {
+                name: "jump".into(),
+                profile: "saki".into(),
+                preset_properties: vec![],
+                keyframes: vec![
+                    SksAnimKeyframe {
+                        kind: "ease".into(),
+                        duration: 0.10,
+                        properties: vec![("ycenter".into(), -0.06)],
+                    },
+                    SksAnimKeyframe {
+                        kind: "ease".into(),
+                        duration: 0.10,
+                        properties: vec![("ycenter".into(), 0.0)],
+                    },
+                ],
+            },
+        );
+        catalog.sks_animations.insert(
+            "shake".into(),
+            SksAnimationDecl {
+                name: "shake".into(),
+                profile: "saki".into(),
+                preset_properties: vec![],
+                keyframes: vec![
+                    SksAnimKeyframe {
+                        kind: "ease".into(),
+                        duration: 0.05,
+                        properties: vec![("xcenter".into(), 0.02)],
+                    },
+                    SksAnimKeyframe {
+                        kind: "ease".into(),
+                        duration: 0.05,
+                        properties: vec![("xcenter".into(), -0.02)],
+                    },
+                    SksAnimKeyframe {
+                        kind: "ease".into(),
+                        duration: 0.05,
+                        properties: vec![("xcenter".into(), 0.0)],
+                    },
+                ],
+            },
+        );
+        catalog
+    }
+
+    #[test]
+    fn sks_auto_position_three_chars_with_jump_no_overlap_and_preserve_fade_in() {
+        let catalog = build_auto_position_regression_catalog();
+        let mut ctx = MapEvalContext::default();
+
+        // 路径 1：实时逐帧推进（复现 cp0_001.sks:371-383，ls -> lg an jump -> x an jump）
+        let mut live = SceneState::default();
+        live.apply_sks_show("ls", None, None, Some("xiayo1pose"), None, None, &catalog, &mut ctx);
+        live.tick(0.05, &mut ctx);
+        live.apply_sks_show(
+            "lg",
+            None,
+            None,
+            Some("xiayo1pose"),
+            Some("jump"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        // 推进 0.05s：jump 正在播，但 lg 的淡入 alpha 不得被 jump 覆盖为 1.0
+        live.tick(0.05, &mut ctx);
+        {
+            let lg = live.layers["master"].iter().find(|o| o.tag == "lg").unwrap();
+            assert!(
+                lg.transform.alpha < 0.5,
+                "新出场角色 lg 的 opacity_tween 淡入不得被 jump 覆盖成 1.0，实际 alpha={}",
+                lg.transform.alpha
+            );
+            assert!(
+                (lg.transform.xpos.as_f32_raw() - 0.75).abs() < 1e-4,
+                "第 2 个自动站位角色 lg 出场即应落在 0.75，实际 {}",
+                lg.transform.xpos.as_f32_raw()
+            );
+        }
+
+        live.apply_sks_show(
+            "x",
+            None,
+            None,
+            Some("xiayo1pose"),
+            Some("jump"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        live.tick(0.05, &mut ctx);
+        {
+            let x = live.layers["master"].iter().find(|o| o.tag == "x").unwrap();
+            assert!(
+                x.transform.alpha < 0.5,
+                "新出场角色 x 的 opacity_tween 淡入不得被 jump 覆盖成 1.0，实际 alpha={}",
+                x.transform.alpha
+            );
+            assert!(
+                (x.transform.xpos.as_f32_raw() - 0.80).abs() < 1e-4,
+                "第 3 个自动站位角色 x 出场即应落在 0.80，实际 {}",
+                x.transform.xpos.as_f32_raw()
+            );
+        }
+
+        // 继续推进至 0.85s（16 * 0.05 = 0.80s），所有 pose_tween/opacity_tween/jump 均收束
+        for _ in 0..16 {
+            live.tick(0.05, &mut ctx);
+        }
+        let get_x = |s: &SceneState, tag: &str| {
+            s.layers["master"]
+                .iter()
+                .find(|o| o.tag == tag)
+                .unwrap()
+                .transform
+                .xpos
+                .as_f32_raw()
+        };
+        assert!((get_x(&live, "ls") - 0.20).abs() < 1e-4, "ls 应为 0.20，实际 {}", get_x(&live, "ls"));
+        assert!((get_x(&live, "lg") - 0.50).abs() < 1e-4, "lg 应为 0.50，实际 {}", get_x(&live, "lg"));
+        assert!((get_x(&live, "x") - 0.80).abs() < 1e-4, "x 应为 0.80，实际 {}", get_x(&live, "x"));
+
+        // 路径 2：连续入场后直接 settle_for_snapshot()
+        let mut snap = SceneState::default();
+        snap.apply_sks_show("ls", None, None, Some("xiayo1pose"), None, None, &catalog, &mut ctx);
+        snap.apply_sks_show(
+            "lg",
+            None,
+            None,
+            Some("xiayo1pose"),
+            Some("jump"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        snap.apply_sks_show(
+            "x",
+            None,
+            None,
+            Some("xiayo1pose"),
+            Some("jump"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        snap.settle_for_snapshot();
+        assert!((get_x(&snap, "ls") - 0.20).abs() < 1e-4, "snapshot ls 应为 0.20，实际 {}", get_x(&snap, "ls"));
+        assert!((get_x(&snap, "lg") - 0.50).abs() < 1e-4, "snapshot lg 应为 0.50，实际 {}", get_x(&snap, "lg"));
+        assert!((get_x(&snap, "x") - 0.80).abs() < 1e-4, "snapshot x 应为 0.80，实际 {}", get_x(&snap, "x"));
+    }
+
+    #[test]
+    fn sks_auto_position_second_char_with_xcenter_shake_stays_at_target_slot() {
+        let catalog = build_auto_position_regression_catalog();
+        let mut ctx = MapEvalContext::default();
+        let mut scene = SceneState::default();
+
+        scene.apply_sks_show("ls", None, None, Some("xiayo1pose"), None, None, &catalog, &mut ctx);
+        scene.settle_for_snapshot();
+        scene.apply_sks_show(
+            "lg",
+            None,
+            None,
+            Some("xiayo1pose"),
+            Some("shake"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+
+        let mut saw_right = false;
+        let mut saw_left = false;
+        for step in 1..=12 {
+            scene.tick(0.025, &mut ctx);
+            let lg = scene.layers["master"].iter().find(|o| o.tag == "lg").unwrap();
+            let x = lg.transform.xpos.as_f32_raw();
+            assert!(
+                (0.73 - 1e-4..=0.77 + 1e-4).contains(&x),
+                "第 {step} 帧 lg 应围绕目标槽位 0.75 震动，不得偏回 0.50，实际 x={x}"
+            );
+            if x > 0.75 + 0.005 {
+                saw_right = true;
+            }
+            if x < 0.75 - 0.005 {
+                saw_left = true;
+            }
+        }
+        assert!(saw_right && saw_left, "shake 应在 0.75 两侧产生水平震动");
+        let lg = scene.layers["master"].iter().find(|o| o.tag == "lg").unwrap();
+        assert!(lg.atl.is_none(), "0.30s 后 0.15s shake 应已结束");
+        assert!(
+            (lg.transform.xpos.as_f32_raw() - 0.75).abs() < 1e-4,
+            "shake 结束后 lg 应停在 0.75，实际 {}",
+            lg.transform.xpos.as_f32_raw()
+        );
+    }
+
+    #[test]
+    fn sks_auto_position_relayout_shifts_active_looping_jump_and_shake() {
+        let catalog = build_auto_position_regression_catalog();
+        let mut ctx = MapEvalContext::default();
+
+        // 1. 无限循环 jump
+        let mut scene_jump = SceneState::default();
+        scene_jump.apply_sks_show(
+            "ls",
+            None,
+            None,
+            Some("xiayo1pose"),
+            Some("jump"),
+            Some(0),
+            &catalog,
+            &mut ctx,
+        );
+        scene_jump.tick(0.05, &mut ctx);
+        scene_jump.apply_sks_show(
+            "lg",
+            None,
+            None,
+            Some("xiayo1pose"),
+            None,
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        // 推进 0.50s 结束 pose_tween
+        for _ in 0..10 {
+            scene_jump.tick(0.05, &mut ctx);
+        }
+        // 继续播循环 jump 若干帧，ls 必须稳定停在 0.25 绝不闪回 0.50
+        for step in 1..=10 {
+            scene_jump.tick(0.05, &mut ctx);
+            let ls = scene_jump.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+            assert!(ls.pose_tween.is_none());
+            assert!(ls.atl.is_some(), "repeat 0 循环动画应保持活跃");
+            let x = ls.transform.xpos.as_f32_raw();
+            assert!(
+                (x - 0.25).abs() < 1e-4,
+                "循环 jump 第 {step} 帧 ls 不得闪回 0.50，期望 0.25 实际 {x}"
+            );
+        }
+
+        // 2. 无限循环 shake（含 xcenter 绝对目标帧）
+        let mut scene_shake = SceneState::default();
+        scene_shake.apply_sks_show(
+            "ls",
+            None,
+            None,
+            Some("xiayo1pose"),
+            Some("shake"),
+            Some(0),
+            &catalog,
+            &mut ctx,
+        );
+        scene_shake.tick(0.025, &mut ctx);
+        scene_shake.apply_sks_show(
+            "lg",
+            None,
+            None,
+            Some("xiayo1pose"),
+            None,
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        // 推进 0.50s 结束 pose_tween
+        for _ in 0..10 {
+            scene_shake.tick(0.05, &mut ctx);
+        }
+        // 继续播循环 shake 若干帧，ls 必须围绕新槽位 0.25 震动，绝不闪回 0.50
+        let mut saw_right = false;
+        let mut saw_left = false;
+        for step in 1..=12 {
+            scene_shake.tick(0.025, &mut ctx);
+            let ls = scene_shake.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+            assert!(ls.pose_tween.is_none());
+            assert!(ls.atl.is_some());
+            let x = ls.transform.xpos.as_f32_raw();
+            assert!(
+                (0.23 - 1e-4..=0.27 + 1e-4).contains(&x),
+                "循环 shake 第 {step} 帧 ls 应围绕 0.25 震动而非闪回 0.50，实际 x={x}"
+            );
+            if x > 0.25 + 0.005 {
+                saw_right = true;
+            }
+            if x < 0.25 - 0.005 {
+                saw_left = true;
+            }
+        }
+        assert!(saw_right && saw_left, "平移后的循环 shake 仍应在 0.25 两侧正常震动");
+    }
+
+    #[test]
+    fn sks_auto_position_existing_char_reshow_with_auto_pose_no_spurious_pose_tween() {
+        let catalog = build_auto_position_regression_catalog();
+        let mut ctx = MapEvalContext::default();
+        let mut scene = SceneState::default();
+
+        scene.apply_sks_show("ls", None, None, Some("xiayo1pose"), None, None, &catalog, &mut ctx);
+        scene.apply_sks_show("lg", None, None, Some("xiayo1pose"), None, None, &catalog, &mut ctx);
+        scene.settle_for_snapshot();
+        {
+            let ls = scene.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+            assert!((ls.transform.xpos.as_f32_raw() - 0.25).abs() < 1e-4);
+        }
+
+        // 已在场的自动站位角色 ls（当前 0.25）再次执行 show ls at xiayo1pose an jump
+        scene.apply_sks_show(
+            "ls",
+            None,
+            None,
+            Some("xiayo1pose"),
+            Some("jump"),
+            None,
+            &catalog,
+            &mut ctx,
+        );
+        {
+            let ls = scene.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+            assert!(
+                ls.pose_tween.is_none(),
+                "已在场自动站位角色重申相同自动站位 pose 时不应产生空转 pose_tween"
+            );
+            assert!(ls.atl.is_some(), "jump 动画应立即挂载");
+            assert!((ls.transform.xpos.as_f32_raw() - 0.25).abs() < 1e-4);
+        }
+
+        // 仅推进 0.05s：jump 应立刻产生垂直位移，而不是被 0.30s 空转 pose_tween 卡住
+        scene.tick(0.05, &mut ctx);
+        let ls = scene.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+        assert!(
+            ls.transform.ypos.as_f32_raw() < 0.70 - 0.01,
+            "jump 应在 0.05s 内立刻生效，实际 ypos={}",
+            ls.transform.ypos.as_f32_raw()
+        );
+        assert!((ls.transform.xpos.as_f32_raw() - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sks_hide_revival_within_fadeout_window_uses_default_auto_position() {
+        let catalog = build_auto_position_regression_catalog();
+        let mut ctx = MapEvalContext::default();
+
+        // 场景 A：固定站位角色 hide（非 immediate）后在 0.10s 淡出窗口内不带 at 重新 show
+        let mut revival = SceneState::default();
+        revival.apply_sks_show("ls", None, None, Some("fixed_left"), None, None, &catalog, &mut ctx);
+        revival.settle_for_snapshot();
+        {
+            let ls = revival.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+            assert!(!ls.auto_position);
+            assert!((ls.transform.xpos.as_f32_raw() - 0.20).abs() < 1e-4);
+        }
+        revival.apply_sks_hide("ls", false, &catalog);
+        revival.tick(0.10, &mut ctx);
+        {
+            let ls = revival.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+            assert!(ls.hiding, "0.10s 时角色应仍在 0.25s 淡出窗口内");
+            assert!(ls.transform.alpha > 0.0 && ls.transform.alpha < 1.0);
+        }
+        revival.apply_sks_show("ls", None, None, None, None, None, &catalog, &mut ctx);
+        {
+            let ls = revival.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+            assert!(!ls.hiding);
+            assert!(
+                ls.auto_position,
+                "淡出窗口内不带 at 复活时应走默认 auto_position=true，而非继承退场前固定站位"
+            );
+            assert_eq!(ls.sks_pose_id.as_deref(), Some("auto_pose"));
+            assert!(ls.pose_tween.is_none());
+            assert!((ls.transform.xpos.as_f32_raw() - 0.50).abs() < 1e-4);
+            assert!(
+                (ls.base_transform.as_ref().unwrap().xpos.as_f32_raw() - 0.50).abs() < 1e-4
+            );
+            assert!(ls.opacity_tween.is_some());
+        }
+
+        // 场景 B：等淡出彻底结束后再不带 at 重新 show，二者终态语义应完全一致
+        let mut respawn = SceneState::default();
+        respawn.apply_sks_show("ls", None, None, Some("fixed_left"), None, None, &catalog, &mut ctx);
+        respawn.settle_for_snapshot();
+        respawn.apply_sks_hide("ls", false, &catalog);
+        for _ in 0..4 {
+            respawn.tick(0.08, &mut ctx);
+        }
+        assert!(
+            respawn.layers["master"].iter().all(|o| o.tag != "ls"),
+            "超过 0.25s 后隐藏对象应已被移除"
+        );
+        respawn.apply_sks_show("ls", None, None, None, None, None, &catalog, &mut ctx);
+
+        revival.settle_for_snapshot();
+        respawn.settle_for_snapshot();
+        let ls_a = revival.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+        let ls_b = respawn.layers["master"].iter().find(|o| o.tag == "ls").unwrap();
+        assert_eq!(ls_a.auto_position, ls_b.auto_position);
+        assert_eq!(ls_a.sks_pose_id, ls_b.sks_pose_id);
+        assert!((ls_a.transform.xpos.as_f32_raw() - ls_b.transform.xpos.as_f32_raw()).abs() < 1e-4);
     }
 }

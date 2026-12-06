@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use chrono::Local;
-use saki_vm::{CanvasCatalogInfo, GameVm, LayeredImageCatalogInfo};
+use saki_vm::{AnimationCatalogInfo, CanvasCatalogInfo, GameVm, LayeredImageCatalogInfo};
 
-/// 舞台调试器顶部分页（五大可视化预览板块 + 日志）。
+/// 舞台调试器顶部分页（六大可视化预览板块 + 日志）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevTab {
     /// 当前角色（切换对白说话人 / 旁白）
@@ -19,6 +19,8 @@ pub enum DevTab {
     Music,
     /// Canvas（扫镜 / 像素雨 / 暗角纱幕等自定义画布实时预览）
     Canvas,
+    /// 动画（`animation.sks` 全部预设 + 当前立绘实时演示）
+    Animation,
     /// 日志
     Logs,
 }
@@ -31,6 +33,7 @@ pub enum SnippetKind {
     Cg,
     Music,
     Canvas,
+    Animation,
     Cinematic,
 }
 
@@ -98,6 +101,15 @@ pub enum DevToolsAction {
     PreviewCanvas(Option<String>),
     /// 切换 Tab 或按 Esc 时还原预览前的原 Canvas。
     RestoreCanvasPreview,
+    /// 动画卡片单击/重播：用当前舞台立绘（或当前/默认角色立绘）实时播放动画预设。
+    PreviewAnimation {
+        name: String,
+        char_tag: Option<String>,
+        attrs: Vec<String>,
+        position: String,
+    },
+    /// 切换 Tab、按 Esc 或点击复位时停止动画预览并还原角色基准姿态。
+    RestoreAnimationPreview,
     ApplyBackground {
         name: String,
         lighting: String,
@@ -189,6 +201,19 @@ pub struct DevToolsState {
     /// 预览 Canvas 前记录的原始 Canvas（`Some(orig)` 表示正在预览中，切换 Tab / Esc 时还原）。
     pub canvas_preview_original: Option<Option<String>>,
 
+    // 6. 动画（Animation）目录与实时演示状态
+    pub animations: Vec<AnimationCatalogInfo>,
+    /// 当前选中的动画预设名称。
+    pub selected_animation_name: Option<String>,
+    /// 动画分类筛选（`"all" | "move" | "scale" | "alpha" | "other"`）。
+    pub anim_filter: String,
+    /// 动画名称搜索关键字。
+    pub anim_search: String,
+    /// 动画搜索框是否聚焦。
+    pub anim_search_focused: bool,
+    /// 当前动画预览目标 `(char_tag, spawned_for_preview)`，用于切换 Tab / Esc / 复位时干净还原。
+    pub anim_preview_target: Option<(String, bool)>,
+
     // 兼容保留字段（CG / 后期滤镜 / 标签 / 变量）
     pub cgs: Vec<(String, Vec<String>)>,
     pub cg_group_idx: usize,
@@ -206,7 +231,7 @@ pub struct DevToolsState {
     pub insert_auto_reload: bool,
     pub script_syntax_sks: bool,
     pub last_status: String,
-    pub scroll_offsets: [f32; 6],
+    pub scroll_offsets: [f32; 7],
 
     /// 当前舞台上实际可见的角色（`None` 表示场上当前无立绘，但保留 `characters` 候选目录）。
     pub active_stage_char: Option<String>,
@@ -250,6 +275,12 @@ impl Default for DevToolsState {
             selected_canvas_id: None,
             active_stage_canvas: None,
             canvas_preview_original: None,
+            animations: Vec::new(),
+            selected_animation_name: None,
+            anim_filter: "all".into(),
+            anim_search: String::new(),
+            anim_search_focused: false,
+            anim_preview_target: None,
             cgs: Vec::new(),
             cg_group_idx: 0,
             cg_variant_idx: 0,
@@ -265,7 +296,7 @@ impl Default for DevToolsState {
             insert_auto_reload: true,
             script_syntax_sks: false,
             last_status: String::new(),
-            scroll_offsets: [0.0; 6],
+            scroll_offsets: [0.0; 7],
             active_stage_char: None,
             active_stage_cg: None,
             last_stage_signature: String::new(),
@@ -292,6 +323,7 @@ impl DevToolsState {
             DevTab::Background => SnippetKind::Background,
             DevTab::Music => SnippetKind::Music,
             DevTab::Canvas => SnippetKind::Canvas,
+            DevTab::Animation => SnippetKind::Animation,
             DevTab::Logs => self.snippet_kind,
         };
     }
@@ -449,6 +481,19 @@ impl DevToolsState {
         }
 
         self.canvases = vm.list_catalog_canvases();
+
+        self.animations = vm.list_catalog_animations();
+        if let Some(sel) = self.selected_animation_name.as_deref() {
+            if !self
+                .animations
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(sel))
+            {
+                self.selected_animation_name = self.animations.first().map(|a| a.name.clone());
+            }
+        } else {
+            self.selected_animation_name = self.animations.first().map(|a| a.name.clone());
+        }
 
         self.labels = vm.list_labels();
         self.last_stage_signature.clear();
@@ -1102,7 +1147,7 @@ impl DevToolsState {
             DevTab::Canvas => Some(StudioEditOp::SwitchCanvas {
                 canvas_id: self.selected_canvas_id.clone(),
             }),
-            DevTab::Logs => None,
+            DevTab::Animation | DevTab::Logs => None,
         }
     }
 
@@ -1113,7 +1158,8 @@ impl DevToolsState {
             DevTab::Background => 2,
             DevTab::Music => 3,
             DevTab::Canvas => 4,
-            DevTab::Logs => 5,
+            DevTab::Animation => 5,
+            DevTab::Logs => 6,
         }
     }
 }
@@ -1392,6 +1438,33 @@ pub fn generate_sks_snippet(state: &DevToolsState) -> String {
             Some(id) if !id.trim().is_empty() => format!("canvas {id}"),
             _ => "hide canvas".into(),
         },
+        SnippetKind::Animation => match state.selected_animation_name.as_deref() {
+            Some(anim) if !anim.trim().is_empty() => {
+                if let Some(tag) = state
+                    .active_stage_char
+                    .as_deref()
+                    .or_else(|| state.active_character_tag())
+                {
+                    let attrs = state.active_character_attrs();
+                    let mut cmd = format!("show {tag}");
+                    if !attrs.is_empty() {
+                        cmd.push(' ');
+                        cmd.push_str(&attrs.join(" "));
+                    }
+                    let pos = state.effective_sks_pose_id_for_active_char();
+                    if !pos.is_empty() {
+                        cmd.push_str(" at ");
+                        cmd.push_str(&pos);
+                    }
+                    cmd.push_str(" an ");
+                    cmd.push_str(anim);
+                    cmd
+                } else {
+                    format!("an {anim}")
+                }
+            }
+            _ => "// 当前项目未定义动画预设".into(),
+        },
         SnippetKind::Cinematic => {
             if let Some(clip) = &state.active_cinematic {
                 format!("fx {clip}")
@@ -1468,6 +1541,20 @@ pub fn generate_rpy_snippet(state: &DevToolsState) -> String {
         SnippetKind::Canvas => match state.selected_canvas_id.as_deref() {
             Some(id) if !id.trim().is_empty() => format!("canvas {id}"),
             _ => "hide canvas".into(),
+        },
+        SnippetKind::Animation => match state.selected_animation_name.as_deref() {
+            Some(anim) if !anim.trim().is_empty() => {
+                if let Some(tag) = state
+                    .active_stage_char
+                    .as_deref()
+                    .or_else(|| state.active_character_tag())
+                {
+                    format!("show {tag} at {anim}")
+                } else {
+                    format!("at {anim}")
+                }
+            }
+            _ => "# 未选中动画".into(),
         },
         SnippetKind::Cinematic => {
             if let Some(clip) = &state.active_cinematic {
@@ -1596,6 +1683,45 @@ pub fn apply_devtools_action(
             if let Some(orig) = state.canvas_preview_original.take() {
                 vm.dev_preview_canvas(orig.as_deref());
                 let msg = "已还原原 Canvas".to_string();
+                state.push_log(msg.clone());
+                Some(msg)
+            } else {
+                None
+            }
+        }
+        DevToolsAction::PreviewAnimation {
+            name,
+            char_tag,
+            attrs,
+            position,
+        } => {
+            let prev_spawned = state.anim_preview_target.clone();
+            let pos_opt = (!position.trim().is_empty()).then_some(position.as_str());
+            if let Some((actual_tag, newly_spawned)) =
+                vm.dev_preview_animation(name, char_tag.as_deref(), attrs, pos_opt, None)
+            {
+                let was_spawned = newly_spawned
+                    || prev_spawned
+                        .as_ref()
+                        .is_some_and(|(t, sp)| *sp && t.eq_ignore_ascii_case(&actual_tag));
+                state.anim_preview_target = Some((actual_tag.clone(), was_spawned));
+                let msg = format!("演示动画: {name} ({actual_tag})");
+                state.push_log(msg.clone());
+                Some(msg)
+            } else {
+                let msg = if state.characters.is_empty() {
+                    format!("当前项目无可用立绘，无法舞台演示动画: {name}")
+                } else {
+                    format!("未找到动画预设: {name}")
+                };
+                state.push_log(msg.clone());
+                Some(msg)
+            }
+        }
+        DevToolsAction::RestoreAnimationPreview => {
+            if let Some((tag, spawned)) = state.anim_preview_target.take() {
+                vm.dev_restore_animation_preview(Some(tag.as_str()), spawned);
+                let msg = "已复位动画预览".to_string();
                 state.push_log(msg.clone());
                 Some(msg)
             } else {
