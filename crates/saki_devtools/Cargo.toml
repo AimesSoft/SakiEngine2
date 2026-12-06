@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+image.workspace = true
 notify.workspace = true
 saki_assets = { path = "../saki_assets" }
 saki_renderer = { path = "../saki_renderer" }

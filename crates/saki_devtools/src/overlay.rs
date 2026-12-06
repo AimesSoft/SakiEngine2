@@ -5,6 +5,7 @@
 //! 2. 启动器（`saki_launcher`）工作台右下角的五大可视化预览面板（当前角色 / 差分 / 背景 / 音乐 / Canvas + 日志）。
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::time::Instant;
 
 use saki_renderer::{TextureKey, UiDrawCommand};
@@ -269,6 +270,7 @@ pub struct DevToolsPanelUi {
     last_click: Option<(DoubleClickTarget, Instant)>,
     last_layer2_toggle_added: bool,
     tex_key_cache: HashMap<String, TextureKey>,
+    tex_dim_cache: HashMap<String, Option<(u32, u32)>>,
 }
 
 impl DevToolsPanelUi {
@@ -282,6 +284,7 @@ impl DevToolsPanelUi {
 
     pub fn invalidate_texture_cache(&mut self) {
         self.tex_key_cache.clear();
+        self.tex_dim_cache.clear();
     }
 
     pub fn contains_point(&self, x: f32, y: f32) -> bool {
@@ -665,6 +668,92 @@ impl DevToolsPanelUi {
             .unwrap_or_else(|| TextureKey::Asset(cleaned.to_string()));
         self.tex_key_cache.insert(rel_path.to_string(), key.clone());
         key
+    }
+
+    /// 轻量读取图片头尺寸（仅解析文件头，不解码像素）并缓存，用于缩略图严格保持原始宽高比。
+    fn resolve_thumb_dims(&mut self, vm: &GameVm, rel_path: &str) -> Option<(u32, u32)> {
+        if let Some(cached) = self.tex_dim_cache.get(rel_path) {
+            return *cached;
+        }
+        if self.tex_dim_cache.len() > 1024 {
+            self.tex_dim_cache.clear();
+        }
+        let key = self.resolve_thumb_key(vm, rel_path);
+        let dims = match &key {
+            TextureKey::FilePath(disk_path) => image::image_dimensions(disk_path).ok(),
+            TextureKey::Asset(rel) => vm
+                .assets
+                .read_bytes(rel)
+                .ok()
+                .and_then(|bytes| {
+                    image::ImageReader::new(Cursor::new(bytes))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|r| r.into_dimensions().ok())
+                }),
+            _ => None,
+        }
+        .filter(|(w, h)| *w > 0 && *h > 0);
+        self.tex_dim_cache.insert(rel_path.to_string(), dims);
+        dims
+    }
+
+    /// 绘制立绘/差分缩略图（多图层共享底图比例，严格等比不压扁）。
+    fn draw_portrait_layers_thumb(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        thumb_r: [f32; 4],
+        layers: &[String],
+        vm: &GameVm,
+    ) {
+        let Some(first) = layers.first() else {
+            return;
+        };
+        let (draw_r, uv) = match self.resolve_thumb_dims(vm, first) {
+            Some((w, h)) => compute_portrait_draw(thumb_r, w as f32, h as f32),
+            None => (thumb_r, PORTRAIT_CROP_UV),
+        };
+        for lp in layers {
+            let key = self.resolve_thumb_key(vm, lp);
+            cmds.push(UiDrawCommand::Quad {
+                rect: draw_r,
+                uv,
+                color: [1.0, 1.0, 1.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: Some(key),
+            });
+        }
+    }
+
+    /// 绘制背景或整图缩略图（严格按源像素宽高比等比缩放，不压扁不变形）。
+    fn draw_full_layers_thumb(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        thumb_r: [f32; 4],
+        layers: &[String],
+        vm: &GameVm,
+    ) {
+        let Some(first) = layers.first() else {
+            return;
+        };
+        let draw_r = match self.resolve_thumb_dims(vm, first) {
+            Some((w, h)) => fit_contain_rect(thumb_r, w as f32, h as f32),
+            None => thumb_r,
+        };
+        for lp in layers {
+            let key = self.resolve_thumb_key(vm, lp);
+            cmds.push(UiDrawCommand::Quad {
+                rect: draw_r,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: Some(key),
+            });
+        }
     }
 
     /// 渲染游戏内 `F12` 右侧毛玻璃调试抽屉（宽度 400px，贴右边缘）。
@@ -1152,18 +1241,7 @@ impl DevToolsPanelUi {
                 push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
 
                 if !sp.portrait_layers.is_empty() {
-                    for lp in &sp.portrait_layers {
-                        let key = self.resolve_thumb_key(vm, lp);
-                        cmds.push(UiDrawCommand::Quad {
-                            rect: thumb_r,
-                            uv: PORTRAIT_CROP_UV,
-                            color: [1.0, 1.0, 1.0, 1.0],
-                            border_color: [0.0; 4],
-                            border_width: 0.0,
-                            radius: 0.0,
-                            texture: Some(key),
-                        });
-                    }
+                    self.draw_portrait_layers_thumb(cmds, thumb_r, &sp.portrait_layers, vm);
                 } else {
                     // 无立绘角色：显示首字居中徽章
                     let initial = sp
@@ -1471,18 +1549,7 @@ impl DevToolsPanelUi {
                     Some(expr_name.as_str()),
                     None,
                 );
-                for lp in &layers {
-                    let key = self.resolve_thumb_key(vm, lp);
-                    cmds.push(UiDrawCommand::Quad {
-                        rect: thumb_r,
-                        uv: PORTRAIT_CROP_UV,
-                        color: [1.0, 1.0, 1.0, 1.0],
-                        border_color: [0.0; 4],
-                        border_width: 0.0,
-                        radius: 0.0,
-                        texture: Some(key),
-                    });
-                }
+                self.draw_portrait_layers_thumb(cmds, thumb_r, &layers, vm);
 
                 push_text(
                     cmds,
@@ -1523,18 +1590,7 @@ impl DevToolsPanelUi {
                 pal.corner_radius,
             );
             push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
-            for lp in &layers {
-                let key = self.resolve_thumb_key(vm, lp);
-                cmds.push(UiDrawCommand::Quad {
-                    rect: thumb_r,
-                    uv: PORTRAIT_CROP_UV,
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 0.0,
-                    texture: Some(key),
-                });
-            }
+            self.draw_portrait_layers_thumb(cmds, thumb_r, &layers, vm);
             push_text(
                 cmds,
                 text,
@@ -1611,18 +1667,7 @@ impl DevToolsPanelUi {
                     cur_l1.as_deref(),
                     Some(overlay.as_str()),
                 );
-                for lp in &layers {
-                    let key = self.resolve_thumb_key(vm, lp);
-                    cmds.push(UiDrawCommand::Quad {
-                        rect: thumb_r,
-                        uv: PORTRAIT_CROP_UV,
-                        color: [1.0, 1.0, 1.0, 1.0],
-                        border_color: [0.0; 4],
-                        border_width: 0.0,
-                        radius: 0.0,
-                        texture: Some(key),
-                    });
-                }
+                self.draw_portrait_layers_thumb(cmds, thumb_r, &layers, vm);
 
                 push_text(
                     cmds,
@@ -1730,16 +1775,8 @@ impl DevToolsPanelUi {
             push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
 
             if let Some(img_path) = bg_info.image_path.as_deref() {
-                let key = self.resolve_thumb_key(vm, img_path);
-                cmds.push(UiDrawCommand::Quad {
-                    rect: thumb_r,
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 0.0,
-                    texture: Some(key),
-                });
+                let single = [img_path.to_string()];
+                self.draw_full_layers_thumb(cmds, thumb_r, &single, vm);
             } else if bg_info.id.eq_ignore_ascii_case("black") {
                 push_quad(cmds, thumb_r, [0.04, 0.04, 0.05, 1.0], [0.0; 4], 0.0, 0.0);
             } else if bg_info.id.eq_ignore_ascii_case("white") {
@@ -2178,18 +2215,7 @@ impl DevToolsPanelUi {
         let kind_low = cv.kind.trim().to_ascii_lowercase();
         let [tx, ty, tw, th] = thumb_r;
         if !cv.layers.is_empty() && (kind_low == "character_pan" || kind_low.is_empty()) {
-            for lp in &cv.layers {
-                let key = self.resolve_thumb_key(vm, lp);
-                cmds.push(UiDrawCommand::Quad {
-                    rect: thumb_r,
-                    uv: PORTRAIT_CROP_UV,
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 0.0,
-                    texture: Some(key),
-                });
-            }
+            self.draw_portrait_layers_thumb(cmds, thumb_r, &cv.layers, vm);
         } else if kind_low == "pixel_rain" {
             // 像素雨微缩纹样：深夜蓝底 + 冰蓝阶梯像素雨丝
             push_quad(cmds, thumb_r, [0.075, 0.114, 0.196, 1.0], [0.0; 4], 0.0, 0.0);
@@ -2242,18 +2268,7 @@ impl DevToolsPanelUi {
             });
             cmds.push(UiDrawCommand::PopClip);
         } else if !cv.layers.is_empty() {
-            for lp in &cv.layers {
-                let key = self.resolve_thumb_key(vm, lp);
-                cmds.push(UiDrawCommand::Quad {
-                    rect: thumb_r,
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 0.0,
-                    texture: Some(key),
-                });
-            }
+            self.draw_full_layers_thumb(cmds, thumb_r, &cv.layers, vm);
         }
     }
 
@@ -2723,6 +2738,42 @@ fn point_in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
     r[2] > 0.0 && r[3] > 0.0 && x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
 }
 
+/// 保持源像素宽高比，将 `src_w × src_h` 等比居中容纳在 `bounds` 内（零拉伸变形）。
+fn fit_contain_rect(bounds: [f32; 4], src_w: f32, src_h: f32) -> [f32; 4] {
+    let [bx, by, bw, bh] = bounds;
+    if bw <= 0.0 || bh <= 0.0 || src_w <= 0.0 || src_h <= 0.0 {
+        return bounds;
+    }
+    let scale = (bw / src_w).min(bh / src_h);
+    let dw = src_w * scale;
+    let dh = src_h * scale;
+    [bx + (bw - dw) * 0.5, by + (bh - dh) * 0.5, dw, dh]
+}
+
+/// 计算立绘头肩缩略图的等比绘制矩形与 UV 裁切区：
+/// - 竖长全身/半身立绘（`img_h > img_w * 1.15`）：裁切上半身头肩区域，再按裁切后真实像素宽高比
+///   通过 `fit_contain_rect` 居中放置，保证屏幕像素宽高比与原图 1:1 严格一致；
+/// - 近似方形或横幅立绘：不裁切高度，直接整图等比 `fit_contain_rect` 居中放置。
+fn compute_portrait_draw(thumb_r: [f32; 4], img_w: f32, img_h: f32) -> ([f32; 4], [f32; 4]) {
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return (thumb_r, PORTRAIT_CROP_UV);
+    }
+    if img_h > img_w * 1.15 {
+        let u0 = 0.04_f32;
+        let u1 = 0.96_f32;
+        let v0 = 0.01_f32;
+        // 按立绘高宽比自适应截取头肩区域（兼顾 1080×1920 常规立绘与 255×959 修长立绘）
+        let v1 = ((img_w * 1.05) / img_h).clamp(0.26, 0.48);
+        let uv = [u0, v0, u1, v1];
+        let crop_w = img_w * (u1 - u0);
+        let crop_h = img_h * (v1 - v0);
+        (fit_contain_rect(thumb_r, crop_w, crop_h), uv)
+    } else {
+        let uv = [0.0, 0.0, 1.0, 1.0];
+        (fit_contain_rect(thumb_r, img_w, img_h), uv)
+    }
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -2998,5 +3049,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_draw_preserves_exact_aspect_ratio_for_portraits_and_backgrounds() {
+        let box_r = [10.0, 20.0, 112.0, 74.0];
+
+        // 1. 常规竖长立绘（1080×1920）、少女蕾立绘（423×1049）、超修长立绘（255×959）、方图（1024×1024）
+        for (w, h) in [
+            (1080.0_f32, 1920.0_f32),
+            (423.0, 1049.0),
+            (255.0, 959.0),
+            (1024.0, 1024.0),
+            (1280.0, 720.0),
+        ] {
+            let (draw_r, uv) = compute_portrait_draw(box_r, w, h);
+            let crop_w = w * (uv[2] - uv[0]);
+            let crop_h = h * (uv[3] - uv[1]);
+            let expected_aspect = crop_w / crop_h;
+            let actual_aspect = draw_r[2] / draw_r[3];
+            assert!(
+                (actual_aspect - expected_aspect).abs() < 1e-4,
+                "立绘 {w}×{h} 缩略图比例被破坏：expected={expected_aspect:.4}, actual={actual_aspect:.4}"
+            );
+            assert!(draw_r[0] >= box_r[0] - 1e-4);
+            assert!(draw_r[1] >= box_r[1] - 1e-4);
+            assert!(draw_r[0] + draw_r[2] <= box_r[0] + box_r[2] + 1e-4);
+            assert!(draw_r[1] + draw_r[3] <= box_r[1] + box_r[3] + 1e-4);
+        }
+
+        // 2. 背景整图（16:9 / 25.5:9 超宽 / 4:3）严格保持原比例
+        let bg_box = [0.0, 0.0, 136.0, 76.0];
+        for (w, h) in [(1920.0_f32, 1080.0_f32), (2550.0, 900.0), (1024.0, 768.0)] {
+            let draw_r = fit_contain_rect(bg_box, w, h);
+            let expected_aspect = w / h;
+            let actual_aspect = draw_r[2] / draw_r[3];
+            assert!(
+                (actual_aspect - expected_aspect).abs() < 1e-4,
+                "背景 {w}×{h} 缩略图比例被破坏：expected={expected_aspect:.4}, actual={actual_aspect:.4}"
+            );
+        }
     }
 }

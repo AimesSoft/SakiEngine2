@@ -4014,6 +4014,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
+ "image",
  "notify",
  "saki_assets",
  "saki_renderer",
