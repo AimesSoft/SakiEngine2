@@ -12,8 +12,8 @@ use crate::anim::{
 };
 use crate::bindings::{build_list_items, eval_visibility, interpolate_item_template};
 use crate::geom::{
-    compute_cover_uv, draw_scrollbar_thumb, horizontal_flow_stride, is_horizontal_flow_child,
-    is_vertical_flow_child, point_in_rect,
+    compute_cover_uv, draw_scrollbar_thumb, horizontal_flow_stride, is_full_canvas_rect,
+    is_horizontal_flow_child, is_vertical_flow_child, point_in_rect, rect_intersect,
 };
 use crate::input::{normalize_keycap_name, parse_keycap_spec};
 use crate::render::chrome::ChromeRenderArgs;
@@ -24,7 +24,7 @@ use crate::theme::{
 };
 use crate::types::{
     CustomListItem, CustomUiData, DialogueVisualMode, DropdownMeta, HitTarget, MagneticBarRail,
-    RenderCtx, TabGliderState, THEME_ICON_SECS,
+    NodeLayoutDelta, RenderCtx, TabGliderState, THEME_ICON_SECS,
 };
 use crate::widgets::WidgetRenderArgs;
 use crate::NativeUiRuntime;
@@ -164,7 +164,270 @@ fn is_transparent_fullscreen_wrapper(node: &CompiledNode) -> bool {
             && node.binding.visible.is_none())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WidthSizingMode {
+    Auto,
+    Fixed,
+    LegacyUnknown,
+}
+
+#[inline]
+fn node_width_sizing_mode(node: &CompiledNode) -> WidthSizingMode {
+    if node.style.width_fixed {
+        WidthSizingMode::Fixed
+    } else if node.style.width_auto {
+        WidthSizingMode::Auto
+    } else {
+        WidthSizingMode::LegacyUnknown
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HorizontalAnchor {
+    Left,
+    Center,
+    Right,
+}
+
+#[inline]
+fn node_horizontal_anchor(node: &CompiledNode) -> HorizontalAnchor {
+    if node.style.right_anchored {
+        HorizontalAnchor::Right
+    } else if node.style.center_anchored {
+        HorizontalAnchor::Center
+    } else if matches!(node.style.text_align.as_str(), "right" | "end") {
+        HorizontalAnchor::Right
+    } else {
+        HorizontalAnchor::Left
+    }
+}
+
+fn is_node_conditionally_hidden(
+    node: &CompiledNode,
+    state: &UiState,
+    item_ctx: Option<&CustomListItem>,
+) -> bool {
+    node.binding.visible.as_deref().is_some_and(|v| {
+        let t = v.trim();
+        t != "custom.tw_cursor"
+            && t != "main_menu.is_light"
+            && t != "main_menu.is_dark"
+            && !eval_visibility(v, state, item_ctx)
+    })
+}
+
+fn nodes_share_horizontal_row(a: &CompiledNode, b: &CompiledNode) -> bool {
+    if a.rect[2] <= 0.0 || a.rect[3] <= 0.0 || b.rect[2] <= 0.0 || b.rect[3] <= 0.0 {
+        return false;
+    }
+    let ay0 = a.rect[1];
+    let ay1 = a.rect[1] + a.rect[3];
+    let by0 = b.rect[1];
+    let by1 = b.rect[1] + b.rect[3];
+    let overlap_y = ay1.min(by1) - ay0.max(by0);
+    let min_h = a.rect[3].min(b.rect[3]).max(1.0);
+    overlap_y >= min_h * 0.25
+}
+
 impl NativeUiRuntime {
+    /// 第一层自适应宽预测：递归计算 `width_auto` 胶囊/标牌（支持 1–3 层嵌套）在当前动态文本下所需的屏幕宽度。
+    /// 返回 `Some((needed_screen_w, has_dynamic_content))`；排除非九宫格 `baked_skin`、定宽节点与多行正文段落。
+    #[allow(clippy::too_many_arguments)]
+    fn predict_auto_width_screen(
+        &mut self,
+        node: &CompiledNode,
+        eff_scale: [f32; 2],
+        pixel_scale: [f32; 2],
+        state: &UiState,
+        item_ctx: Option<&CustomListItem>,
+        depth: usize,
+        allow_legacy_unknown: bool,
+    ) -> Option<(f32, bool)> {
+        if depth > 3
+            || is_full_canvas_rect(node.rect)
+            || is_node_conditionally_hidden(node, state, item_ctx)
+        {
+            return None;
+        }
+        let baked_w = node.rect[2] * eff_scale[0];
+        if node.style.width_fixed {
+            return Some((baked_w, false));
+        }
+        if !allow_legacy_unknown && node_width_sizing_mode(node) != WidthSizingMode::Auto {
+            return None;
+        }
+        if node
+            .baked_skin
+            .as_ref()
+            .is_some_and(|s| s.slice9.is_none())
+        {
+            return Some((baked_w, false));
+        }
+        if node.binding.for_source.is_some()
+            || matches!(
+                node.binding.widget.as_deref(),
+                Some(
+                    "slider"
+                        | "toggle"
+                        | "checkbox"
+                        | "dropdown"
+                        | "input"
+                        | "typewriter"
+                        | "flowchart_cards"
+                        | "flowchart_canvas"
+                        | "scroll"
+                )
+            )
+            || matches!(
+                node.binding.bind.as_deref(),
+                Some("dialogue.text" | "dialogue.rich_text" | "custom.typewriter_preview")
+            )
+        {
+            return Some((baked_w, false));
+        }
+
+        let mut best_w = baked_w;
+        let mut has_dyn = false;
+        if let Some(txt) = self.resolve_node_text(node, state, item_ctx) {
+            if !txt.is_empty() {
+                let scaled_fs = node.style.font_size * eff_scale[1];
+                let eff_lh = if node.style.line_height > 4.0 {
+                    node.style.line_height * eff_scale[1]
+                } else {
+                    scaled_fs * node.style.line_height.max(1.2)
+                };
+                let inner_h = (node.rect[3] - node.style.padding[0] - node.style.padding[2])
+                    .max(0.0)
+                    * eff_scale[1];
+                let is_multiline_para =
+                    txt.contains('\n') || (!node.style.no_wrap && inner_h > eff_lh * 1.65);
+                if !is_multiline_para {
+                    let font_family = Self::resolve_node_font_family(node, state);
+                    let eff_ls = node.style.letter_spacing * eff_scale[0];
+                    let opts = if crate::text::has_rich_size_tag(&txt) {
+                        crate::text::TextRenderOptions::rich()
+                    } else {
+                        crate::text::TextRenderOptions::plain()
+                    };
+                    let measured = self.text.measure_styled_text_width(
+                        &txt,
+                        font_family,
+                        scaled_fs,
+                        node.style.font_weight,
+                        eff_ls,
+                        pixel_scale,
+                        opts,
+                    );
+                    let h_pad = (node.style.padding[1] + node.style.padding[3]) * eff_scale[0];
+                    let needed = (measured + h_pad + 2.0).ceil();
+                    if needed > best_w {
+                        best_w = needed;
+                    }
+                    if node.binding.bind.is_some() {
+                        has_dyn = true;
+                    }
+                }
+            }
+        }
+
+        let mut flow_children: Vec<&CompiledNode> = node
+            .children
+            .iter()
+            .filter(|ch| {
+                !ch.style.out_of_flow
+                    && !is_full_canvas_rect(ch.rect)
+                    && ch.rect[2] > 0.0
+                    && ch.rect[3] > 0.0
+                    && !is_node_conditionally_hidden(ch, state, item_ctx)
+            })
+            .collect();
+        if !flow_children.is_empty() {
+            flow_children.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+            let single_row = flow_children.len() == 1
+                || flow_children.windows(2).all(|w| {
+                    nodes_share_horizontal_row(w[0], w[1])
+                        && w[0].rect[0] + w[0].rect[2] <= w[1].rect[0] + 2.0
+                });
+            if single_row {
+                let first = flow_children[0];
+                let last = flow_children[flow_children.len() - 1];
+                let left_inset = (first.rect[0] - node.rect[0])
+                    .max(node.style.padding[3])
+                    .max(0.0)
+                    * eff_scale[0];
+                let right_inset = ((node.rect[0] + node.rect[2]) - (last.rect[0] + last.rect[2]))
+                    .max(node.style.padding[1])
+                    .max(0.0)
+                    * eff_scale[0];
+                let mut child_w_sum = 0.0f32;
+                let mut gaps_sum = 0.0f32;
+                let mut children_has_dyn = false;
+                for (i, fc) in flow_children.iter().enumerate() {
+                    let fc_baked_w = fc.rect[2] * eff_scale[0];
+                    if let Some((cw, cdyn)) = self.predict_auto_width_screen(
+                        fc,
+                        eff_scale,
+                        pixel_scale,
+                        state,
+                        item_ctx,
+                        depth + 1,
+                        true,
+                    ) {
+                        child_w_sum += cw.max(fc_baked_w);
+                        children_has_dyn |= cdyn;
+                    } else {
+                        child_w_sum += fc_baked_w;
+                    }
+                    if i + 1 < flow_children.len() {
+                        let next = flow_children[i + 1];
+                        let gap = (next.rect[0] - (fc.rect[0] + fc.rect[2])).max(0.0);
+                        gaps_sum += gap * eff_scale[0];
+                    }
+                }
+                if children_has_dyn {
+                    let row_needed = (left_inset + child_w_sum + gaps_sum + right_inset).ceil();
+                    has_dyn = true;
+                    best_w = best_w.max(row_needed);
+                }
+            } else if depth <= 1 && node.style.width_auto && flow_children.len() <= 4 {
+                let mut max_row_w = baked_w;
+                let mut children_has_dyn = false;
+                for fc in &flow_children {
+                    let fc_baked_w = fc.rect[2] * eff_scale[0];
+                    if let Some((cw, cdyn)) = self.predict_auto_width_screen(
+                        fc,
+                        eff_scale,
+                        pixel_scale,
+                        state,
+                        item_ctx,
+                        depth + 1,
+                        true,
+                    ) {
+                        if cdyn {
+                            children_has_dyn = true;
+                            let left_i = (fc.rect[0] - node.rect[0])
+                                .max(node.style.padding[3])
+                                .max(0.0)
+                                * eff_scale[0];
+                            let right_i = ((node.rect[0] + node.rect[2])
+                                - (fc.rect[0] + fc.rect[2]))
+                                .max(node.style.padding[1])
+                                .max(0.0)
+                                * eff_scale[0];
+                            max_row_w = max_row_w.max((left_i + cw.max(fc_baked_w) + right_i).ceil());
+                        }
+                    }
+                }
+                if children_has_dyn {
+                    has_dyn = true;
+                    best_w = best_w.max(max_row_w);
+                }
+            }
+        }
+
+        Some((best_w, has_dyn))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_node(
         &mut self,
@@ -177,9 +440,9 @@ impl NativeUiRuntime {
         is_list_item_root: bool,
         renderer: &mut SakiRenderer,
         cmds: &mut Vec<UiDrawCommand>,
-    ) -> f32 {
+    ) -> NodeLayoutDelta {
         if state.is_sks_project && has_class(node, "dlg-next-arrow") {
-            return 0.0;
+            return NodeLayoutDelta::default();
         }
         // 在对白屏处于停顿/切景转场（`dialogue.visible == false`）期间，兜底隐藏所有承载对白正文或说话人的面板子树
         // （保留全屏点击区 `advance`、快捷菜单栏与 NVL 离场淡出通道，避免仅绑定 `!dialogue.hidden` 的皮肤透出旧台词或空框）。
@@ -193,7 +456,7 @@ impl NativeUiRuntime {
             && !is_transparent_fullscreen_wrapper(node)
             && node_contains_dialogue_content(node)
         {
-            return 0.0;
+            return NodeLayoutDelta::default();
         }
         let mut nvl_enter_alpha_mul = 1.0f32;
         let mut override_anim_elapsed: Option<f32> = None;
@@ -206,7 +469,7 @@ impl NativeUiRuntime {
                 let typing = self.is_tw_preview_typing(state);
                 let blink_on = ((self.clock * 2.2) as i32 % 2) == 0;
                 if !(typing && blink_on) {
-                    return 0.0;
+                    return NodeLayoutDelta::default();
                 }
             }
             let is_nvl_panel = trimmed == "dialogue.is_nvl_veil" || trimmed == "dialogue.is_nvl2";
@@ -226,12 +489,12 @@ impl NativeUiRuntime {
                 }
                 if has_class(node, "mm-bg-light") {
                     if t >= 0.999 {
-                        return 0.0;
+                        return NodeLayoutDelta::default();
                     }
                     theme_alpha_mul = 1.0;
                 } else if has_class(node, "mm-bg-dark") {
                     if t <= 0.001 {
-                        return 0.0;
+                        return NodeLayoutDelta::default();
                     }
                     theme_alpha_mul = t;
                 } else if ctx.in_mm_theme_btn && is_mm_theme_icon_node(node) {
@@ -245,7 +508,7 @@ impl NativeUiRuntime {
                         }
                     } else {
                         if icon_p >= 0.999 {
-                            return 0.0;
+                            return NodeLayoutDelta::default();
                         }
                         theme_alpha_mul = 1.0 - icon_p;
                         theme_rot_rad = (1.0 - icon_p) * std::f32::consts::TAU;
@@ -253,7 +516,7 @@ impl NativeUiRuntime {
                 } else {
                     theme_alpha_mul = if is_dark_node { t } else { 1.0 - t };
                     if theme_alpha_mul < 0.005 {
-                        return 0.0;
+                        return NodeLayoutDelta::default();
                     }
                 }
             } else if !is_visible_now {
@@ -302,13 +565,13 @@ impl NativeUiRuntime {
                         }
                     }
                 }
-                return 0.0;
+                return NodeLayoutDelta::default();
             }
 
             // ADV 面板在刚退出 NVL 的前半程暂缓显现，避免与淡出中的 NVL 叠字，随后重播入场动效
             if is_adv_panel && ctx.interactive {
                 if self.adv_delay_after_nvl > 0.0 {
-                    return 0.0;
+                    return NodeLayoutDelta::default();
                 }
                 override_anim_elapsed = Some(self.dialogue_mode_elapsed);
             }
@@ -505,7 +768,7 @@ impl NativeUiRuntime {
         let hist_jump_t = if is_hist_jump_reveal {
             let t = own_hover_t.max(ctx.inherited_hover_t);
             if t <= 0.005 {
-                return 0.0;
+                return NodeLayoutDelta::default();
             }
             anim_dx += (1.0 - t) * 8.0;
             anim_alpha *= t;
@@ -518,7 +781,7 @@ impl NativeUiRuntime {
         if has_class(node, "confirm-ok-tag") {
             let t = own_hover_t.max(ctx.inherited_hover_t);
             if t <= 0.005 {
-                return 0.0;
+                return NodeLayoutDelta::default();
             }
             anim_dx += (1.0 - t) * -10.0;
             anim_alpha *= t;
@@ -682,31 +945,92 @@ impl NativeUiRuntime {
             rect[3] = rect[3].max(58.0 * eff_scale[1]);
         }
 
-        // 说话人名牌动态宽度：对带不透明背景的 dialogue.speaker 按当前文本实测宽动态扩张（至少原烘焙宽或文本宽+12px）
+        // 第一层：自适应包裹盒动态撑宽（`width_auto` 胶囊/标牌/名牌/Toast，支持 1–3 层嵌套与安全水平边界夹紧）
+        let baked_rect = rect;
+        let mut expanded_self = false;
+        let sizing_mode = node_width_sizing_mode(node);
+        let can_auto_expand = sizing_mode == WidthSizingMode::Auto
+            || (sizing_mode == WidthSizingMode::LegacyUnknown
+                && ctx.in_expanded_auto_box
+                && node.children.is_empty()
+                && node.binding.bind.is_some());
+        if can_auto_expand && ctx.pill_width_override.is_none() {
+            if let Some((needed_w, has_dyn)) = self.predict_auto_width_screen(
+                node,
+                eff_scale,
+                ctx.pixel_scale,
+                state,
+                item_ctx,
+                0,
+                ctx.in_expanded_auto_box,
+            ) {
+                if has_dyn && needed_w > rect[2] + 0.5 {
+                    let raw_expand = needed_w - rect[2];
+                    let (min_x, max_x) = match ctx.avail_h_bounds {
+                        Some([lo, hi]) => (lo.min(rect[0]), hi.max(rect[0] + rect[2])),
+                        None => {
+                            let scr_lo = (ctx.full_rect[0] + 16.0).min(rect[0]);
+                            let scr_hi = (ctx.full_rect[0] + ctx.full_rect[2] - 16.0)
+                                .max(rect[0] + rect[2]);
+                            (scr_lo, scr_hi)
+                        }
+                    };
+                    let max_allowed_w = (max_x - min_x).max(rect[2]);
+                    match node_horizontal_anchor(node) {
+                        HorizontalAnchor::Left => {
+                            let avail_w = (max_x - rect[0]).max(rect[2]);
+                            rect[2] = (rect[2] + raw_expand).min(avail_w);
+                        }
+                        HorizontalAnchor::Right => {
+                            let baked_right = rect[0] + rect[2];
+                            let target_w = (rect[2] + raw_expand).min(max_allowed_w);
+                            let ideal_x = baked_right - target_w;
+                            rect[0] = ideal_x.clamp(min_x, (max_x - target_w).max(min_x));
+                            rect[2] = target_w;
+                        }
+                        HorizontalAnchor::Center => {
+                            let target_w = (rect[2] + raw_expand).min(max_allowed_w);
+                            let actual_expand = target_w - rect[2];
+                            let ideal_x = rect[0] - actual_expand * 0.5;
+                            rect[0] = ideal_x.clamp(min_x, (max_x - target_w).max(min_x));
+                            rect[2] = target_w;
+                        }
+                    }
+                    if rect[2] > baked_rect[2] + 0.5 {
+                        expanded_self = true;
+                    }
+                }
+            }
+        }
+
+        // 说话人名牌动态宽度（兼容旧清单 `LegacyUnknown`）：对带不透明背景的 dialogue.speaker 按实测宽动态扩张
         let is_speaker_badge = has_class(node, "dlg-speaker")
             || node.binding.bind.as_deref() == Some("dialogue.speaker");
         let is_dynamic_speaker_badge = node.binding.bind.as_deref() == Some("dialogue.speaker")
             && node.baked_skin.is_none()
             && node.style.background[3] > 0.5;
         if is_dynamic_speaker_badge && !state.dialogue.speaker.is_empty() {
-            let measured_w = self.text.measure_text_width(
+            let measured_w = self.text.measure_styled_text_width(
                 &state.dialogue.speaker,
                 &node.style.font_family,
                 node.style.font_size * eff_scale[1],
+                node.style.font_weight,
+                node.style.letter_spacing * eff_scale[0],
                 ctx.pixel_scale,
+                crate::text::TextRenderOptions::plain(),
             );
-            let char_cnt = state.dialogue.speaker.chars().count();
-            let ls_extra = if char_cnt > 1 {
-                node.style.letter_spacing.max(0.0) * eff_scale[0] * (char_cnt - 1) as f32
-            } else {
-                0.0
-            };
             let h_pad = ((node.style.padding[1] + node.style.padding[3]) * eff_scale[0]).max(12.0);
-            let needed_w = (measured_w + ls_extra + h_pad).ceil();
+            let mut needed_w = (measured_w + h_pad + 2.0).ceil();
+            if let Some([_, max_x]) = ctx.avail_h_bounds {
+                needed_w = needed_w.min((max_x - rect[0]).max(rect[2]));
+            }
             rect[2] = rect[2].max(needed_w);
+            if rect[2] > baked_rect[2] + 0.5 {
+                expanded_self = true;
+            }
         }
 
-        // Toast 动态宽度自适应：防止较长提示文案（如「已保存到档位 1-1」）贴死或溢出右框线
+        // Toast 动态宽度自适应（兼容旧清单 `LegacyUnknown`）：防止较长提示文案贴死或溢出右框线
         if let Some(toast_state) = &state.toast {
             if !toast_state.message.is_empty() {
                 let toast_child = node
@@ -714,13 +1038,16 @@ impl NativeUiRuntime {
                     .iter()
                     .find(|c| c.binding.bind.as_deref() == Some("toast.message"));
                 if let Some(tc) = toast_child {
-                    let measured_w = self.text.measure_text_width(
+                    let measured_w = self.text.measure_styled_text_width(
                         &toast_state.message,
                         &tc.style.font_family,
-                        tc.style.font_size,
+                        tc.style.font_size * eff_scale[1],
+                        tc.style.font_weight,
+                        tc.style.letter_spacing * eff_scale[0],
                         ctx.pixel_scale,
+                        crate::text::TextRenderOptions::plain(),
                     );
-                    let h_pad = (node.style.padding[1] + node.style.padding[3]).max(24.0);
+                    let h_pad = ((node.style.padding[1] + node.style.padding[3]) * eff_scale[0]).max(24.0);
                     let needed_w = (measured_w + h_pad + 4.0).ceil();
                     if needed_w > rect[2] {
                         let delta = needed_w - rect[2];
@@ -728,13 +1055,17 @@ impl NativeUiRuntime {
                             rect[0] = (rect[0] - delta).max(16.0);
                         }
                         rect[2] = needed_w;
+                        expanded_self = true;
                     }
                 } else if node.binding.bind.as_deref() == Some("toast.message") {
-                    let measured_w = self.text.measure_text_width(
+                    let measured_w = self.text.measure_styled_text_width(
                         &toast_state.message,
                         &node.style.font_family,
-                        node.style.font_size,
+                        node.style.font_size * eff_scale[1],
+                        node.style.font_weight,
+                        node.style.letter_spacing * eff_scale[0],
                         ctx.pixel_scale,
+                        crate::text::TextRenderOptions::plain(),
                     );
                     let needed_w = (measured_w + 4.0).ceil();
                     if needed_w > rect[2] {
@@ -743,10 +1074,15 @@ impl NativeUiRuntime {
                             rect[0] = (rect[0] - delta).max(28.0);
                         }
                         rect[2] = needed_w;
+                        expanded_self = true;
                     }
                 }
             }
         }
+
+        let inv_sx = 1.0 / eff_scale[0].max(0.01);
+        let left_shift_unscaled = (rect[0] - baked_rect[0]) * inv_sx;
+        let right_shift_unscaled = ((rect[0] + rect[2]) - (baked_rect[0] + baked_rect[2])) * inv_sx;
 
         // `.auto-hide-fade` 对话底栏自身热区（外扩 16px）自动半隐（0.34 <-> 1.0）
         let auto_hide_mul = if has_class(node, "auto-hide-fade") && !uid_prefix.starts_with("leave/")
@@ -791,7 +1127,7 @@ impl NativeUiRuntime {
             * ctx.alpha_mul)
             .clamp(0.0, 1.0);
         if alpha <= 0.004 {
-            return 0.0;
+            return NodeLayoutDelta::default();
         }
 
         // 注册交互命中区域（离场中的屏幕不注册命中区）
@@ -845,7 +1181,7 @@ impl NativeUiRuntime {
                 ));
         if is_flowchart_cards {
             self.render_flowchart_cards(node, rect, alpha, ctx, state, renderer, cmds);
-            return 0.0;
+            return NodeLayoutDelta::default();
         }
 
         // 原生交互式剧情流程图画布（`.fc-canvas` / `part="flowchart-canvas"`）
@@ -854,7 +1190,7 @@ impl NativeUiRuntime {
                 self.flowchart_canvas_rect = Some(rect);
             }
             self.render_flowchart_canvas(node, rect, alpha, ctx, state, cmds);
-            return 0.0;
+            return NodeLayoutDelta::default();
         }
 
         // 特殊装饰部位：选项左竖条（.choice-action::before，悬停时纵向展开 0.54 -> 1.0 且亮起）
@@ -879,7 +1215,7 @@ impl NativeUiRuntime {
                 radius: 1.0,
                 texture: None,
             });
-            return 0.0;
+            return NodeLayoutDelta::default();
         }
 
         // 鉴赏档案专用原生 GPU 合成舞台部位（同时兼容 `.gal-char-figure` 与 `.gal-np-cover` 类名）
@@ -905,7 +1241,7 @@ impl NativeUiRuntime {
                     }
                     self.render_gallery_character_stage(rect, alpha, false, state, renderer, cmds);
                     if is_sks_char_figure_shortcut {
-                        return 0.0;
+                        return NodeLayoutDelta::default();
                     }
                 }
                 "gallery-viewer-canvas" => {
@@ -924,7 +1260,7 @@ impl NativeUiRuntime {
                 }
                 "gallery-music-cover" => {
                     self.render_gallery_music_cover_part(node, rect, alpha, state, renderer, cmds);
-                    return 0.0;
+                    return NodeLayoutDelta::default();
                 }
                 _ => {}
             }
@@ -1026,7 +1362,7 @@ impl NativeUiRuntime {
             for _ in 0..extra_clips {
                 cmds.push(UiDrawCommand::PopClip);
             }
-            return 0.0;
+            return NodeLayoutDelta::default();
         }
 
         // `.hover-invert-sweep` / `.hover-invert-sweep-menu` 方向感知纯白反相横扫裁剪框（退场线性零拖尾）
@@ -1259,22 +1595,35 @@ impl NativeUiRuntime {
             for _ in 0..extra_clips {
                 cmds.push(UiDrawCommand::PopClip);
             }
-            return delta;
+            return NodeLayoutDelta {
+                dx: right_shift_unscaled.max(0.0),
+                dy: delta,
+            };
         }
 
-        // 普通滚动容器或子节点递归（向下传播交互容器的 hover/selected 发光与文字颜色）
+        // 普通滚动容器 / `overflow_hidden` 非全屏裁剪容器 / 子节点递归（向下传播交互容器的 hover/selected 发光与文字颜色）
         let is_scroll = node.style.overflow_scroll || eff_widget_str == Some("scroll");
+        let is_overflow_clip = !is_scroll
+            && node.style.overflow_hidden
+            && !is_full_canvas_rect(node.rect)
+            && rect[2] > 1.0
+            && rect[3] > 1.0;
         let scroll_y = if is_scroll {
             self.scroll_offsets.get(&uid).copied().unwrap_or(0.0)
         } else {
             0.0
         };
 
-        if is_scroll {
+        if is_scroll || is_overflow_clip {
             cmds.push(UiDrawCommand::PushClip(rect));
         }
 
-        let child_clip = if is_scroll { Some(rect) } else { ctx.clip };
+        let child_clip = if is_scroll || is_overflow_clip {
+            ctx.clip
+                .map_or(Some(rect), |prev| rect_intersect(prev, rect).or(Some(rect)))
+        } else {
+            ctx.clip
+        };
         let child_offset = [
             ctx.offset[0] + anim_dx + hover_dx + tip_dx + qm_dx + macro_dx,
             ctx.offset[1] + anim_dy + hover_dy - scroll_y,
@@ -1354,13 +1703,167 @@ impl NativeUiRuntime {
             || node.children.iter().any(|ch| ch.binding.for_source.is_some());
         let track_flow_dx = node.children.len() >= 2
             && node.children.iter().any(|ch| ch.binding.visible.is_some());
+
+        // 为流内子节点计算当前容器的内容区水平范围 `[parent_content_min_x, parent_content_max_x]`
+        let (eff_pad_l_unscaled, eff_pad_r_unscaled) = if expanded_self {
+            let mut min_l = f32::INFINITY;
+            let mut max_r = f32::NEG_INFINITY;
+            for ch in &node.children {
+                if !ch.style.out_of_flow
+                    && !is_full_canvas_rect(ch.rect)
+                    && ch.rect[2] > 0.0
+                    && ch.rect[3] > 0.0
+                    && !is_node_conditionally_hidden(ch, state, item_ctx)
+                {
+                    min_l = min_l.min(ch.rect[0]);
+                    max_r = max_r.max(ch.rect[0] + ch.rect[2]);
+                }
+            }
+            let pl = if min_l.is_finite() {
+                (min_l - node.rect[0]).max(node.style.padding[3]).max(0.0)
+            } else {
+                node.style.padding[3].max(0.0)
+            };
+            let pr = if max_r.is_finite() {
+                ((node.rect[0] + node.rect[2]) - max_r)
+                    .max(node.style.padding[1])
+                    .max(0.0)
+            } else {
+                node.style.padding[1].max(0.0)
+            };
+            (pl, pr)
+        } else {
+            (node.style.padding[3].max(0.0), node.style.padding[1].max(0.0))
+        };
+        let parent_content_min_x = rect[0] + eff_pad_l_unscaled * eff_scale[0];
+        let parent_content_max_x = (rect[0] + rect[2] - eff_pad_r_unscaled * eff_scale[0])
+            .max(parent_content_min_x);
+        let parent_baked_right = node.rect[0] + node.rect[2];
+
         let mut flow_dy = 0.0f32;
         let mut flow_dx = 0.0f32;
+        let mut expand_flow_dx = 0.0f32;
+        let mut prev_flow_child_idx: Option<usize> = None;
+        let mut prev_flow_rendered_right: Vec<(usize, f32)> = Vec::new();
+
         for (ci, ch) in node.children.iter().enumerate() {
+            let cond_hidden = is_node_conditionally_hidden(ch, state, item_ctx);
             let cur_flow_dy = if track_flow_dy { flow_dy } else { 0.0 };
             let is_h_flow = track_flow_dx && is_horizontal_flow_child(&node.children, ci);
             let cur_flow_dx = if is_h_flow { flow_dx } else { 0.0 };
-            let cur_child_offset = [child_offset[0] + cur_flow_dx, child_offset[1] + cur_flow_dy];
+
+            let (parent_exp_dx, child_avail_h_bounds) = if ch.style.out_of_flow {
+                // 脱离文档流装饰节点（如 `.modal-title-cut` 右上角 4×4 黑点）同步贴紧撑宽后的父盒边角
+                let ch_baked_right = ch.rect[0] + ch.rect[2];
+                let is_left_pinned = ch.rect[0] <= node.rect[0] + 4.0 && !ch.style.right_anchored;
+                let is_right_pinned = ch.style.right_anchored
+                    || (!is_left_pinned && ch_baked_right >= parent_baked_right - 8.0);
+                let exp_dx = if is_right_pinned {
+                    right_shift_unscaled
+                } else if ch.style.center_anchored {
+                    (left_shift_unscaled + right_shift_unscaled) * 0.5
+                } else {
+                    left_shift_unscaled
+                };
+                let bounds = if is_scroll || is_overflow_clip {
+                    Some([rect[0], rect[0] + rect[2]])
+                } else {
+                    let scr_lo = (ctx.full_rect[0] + 16.0).min(rect[0]);
+                    let scr_hi = (ctx.full_rect[0] + ctx.full_rect[2] - 16.0).max(rect[0] + rect[2]);
+                    Some([scr_lo, scr_hi])
+                };
+                (exp_dx, bounds)
+            } else {
+                // 流内子节点：按同排左侧已渲染兄弟与右侧停靠墙/紧密流式兄弟计算安全水平边界 `[avail_min_x, avail_max_x]`
+                if let Some(pi) = prev_flow_child_idx {
+                    let prev = &node.children[pi];
+                    let same_row = nodes_share_horizontal_row(prev, ch);
+                    let orig_gap = ch.rect[0] - (prev.rect[0] + prev.rect[2]);
+                    let is_tight_next = same_row
+                        && !ch.style.right_anchored
+                        && orig_gap >= -2.0
+                        && orig_gap <= 24.0;
+                    if !is_tight_next {
+                        expand_flow_dx = 0.0;
+                    }
+                } else {
+                    expand_flow_dx = 0.0;
+                }
+
+                let mut avail_min_x = parent_content_min_x;
+                let mut avail_max_x = parent_content_max_x;
+
+                for &(pi, p_right) in &prev_flow_rendered_right {
+                    let prev = &node.children[pi];
+                    if nodes_share_horizontal_row(prev, ch)
+                        && prev.rect[0] + prev.rect[2] <= ch.rect[0] + 2.0
+                    {
+                        let orig_gap = (ch.rect[0] - (prev.rect[0] + prev.rect[2])).max(0.0);
+                        let min_gap = orig_gap.min(12.0) * eff_scale[0];
+                        avail_min_x = avail_min_x.max(p_right + min_gap);
+                    }
+                }
+
+                // 枚举同排右侧可见流内兄弟，区分“停靠墙兄弟”与“同排紧密可顺推兄弟”
+                let mut right_sibs: Vec<&CompiledNode> = node.children[ci + 1..]
+                    .iter()
+                    .filter(|sib| {
+                        !sib.style.out_of_flow
+                            && !is_full_canvas_rect(sib.rect)
+                            && sib.rect[2] > 0.0
+                            && sib.rect[3] > 0.0
+                            && !is_node_conditionally_hidden(sib, state, item_ctx)
+                            && nodes_share_horizontal_row(ch, sib)
+                            && sib.rect[0] >= ch.rect[0] + ch.rect[2] - 2.0
+                    })
+                    .collect();
+                right_sibs.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+
+                let mut chain_prev_right = ch.rect[0] + ch.rect[2];
+                let mut downstream_w = 0.0f32;
+                let mut hit_wall = false;
+                for sib in right_sibs {
+                    let orig_gap = (sib.rect[0] - chain_prev_right).max(0.0);
+                    let is_wall =
+                        sib.style.right_anchored || sib.style.width_fixed || orig_gap > 24.0;
+                    if is_wall {
+                        let sib_screen_x = eff_origin[0]
+                            + (sib.rect[0] + child_offset[0] + left_shift_unscaled) * eff_scale[0];
+                        let min_gap = orig_gap.min(12.0) * eff_scale[0];
+                        avail_max_x = avail_max_x.min(sib_screen_x - min_gap - downstream_w);
+                        hit_wall = true;
+                        break;
+                    } else {
+                        downstream_w += (orig_gap + sib.rect[2]) * eff_scale[0];
+                        chain_prev_right = sib.rect[0] + sib.rect[2];
+                    }
+                }
+                if !hit_wall && downstream_w > 0.0 {
+                    avail_max_x = avail_max_x.min(parent_content_max_x - downstream_w);
+                }
+
+                let base_ch_right_screen = eff_origin[0]
+                    + (ch.rect[0]
+                        + ch.rect[2]
+                        + child_offset[0]
+                        + left_shift_unscaled
+                        + cur_flow_dx)
+                        * eff_scale[0];
+                let max_push_dx = (avail_max_x - base_ch_right_screen).max(0.0) * inv_sx;
+                let applied_expand_dx = expand_flow_dx.clamp(0.0, max_push_dx);
+                let exp_dx = left_shift_unscaled + applied_expand_dx;
+                let bounds = if avail_max_x >= avail_min_x {
+                    Some([avail_min_x, avail_max_x])
+                } else {
+                    Some([avail_min_x, avail_min_x])
+                };
+                (exp_dx, bounds)
+            };
+
+            let cur_child_offset = [
+                child_offset[0] + cur_flow_dx + parent_exp_dx,
+                child_offset[1] + cur_flow_dy,
+            ];
             let ch_is_deferred_tooltip = is_tooltip_node(ch) && ch.style.opacity <= 0.004;
             if ch_is_deferred_tooltip {
                 if sibling_hover_t <= 0.004 {
@@ -1424,13 +1927,8 @@ impl NativeUiRuntime {
             child_ctx.inherited_active_text_glow = child_active_glow;
             child_ctx.sibling_hover_t = sibling_hover_t;
             child_ctx.pill_width_override = child_pill_w;
-            let cond_hidden = ch.binding.visible.as_deref().is_some_and(|v| {
-                let t = v.trim();
-                t != "custom.tw_cursor"
-                    && t != "main_menu.is_light"
-                    && t != "main_menu.is_dark"
-                    && !eval_visibility(v, state, item_ctx)
-            });
+            child_ctx.avail_h_bounds = child_avail_h_bounds;
+            child_ctx.in_expanded_auto_box = expanded_self;
             let is_flow_hidden =
                 track_flow_dy && cond_hidden && is_vertical_flow_child(&node.children, ci);
             let is_h_flow_hidden = is_h_flow && cond_hidden;
@@ -1441,11 +1939,20 @@ impl NativeUiRuntime {
                 if is_flow_hidden {
                     flow_dy -= ch.rect[3];
                 } else {
-                    flow_dy += ch_delta;
+                    flow_dy += ch_delta.dy;
                 }
             }
             if is_h_flow_hidden {
                 flow_dx -= horizontal_flow_stride(&node.children, ci);
+            }
+            if !ch.style.out_of_flow && !cond_hidden && !is_full_canvas_rect(ch.rect) {
+                let ch_rendered_right = eff_origin[0]
+                    + (ch.rect[0] + ch.rect[2] + cur_child_offset[0] + ch_delta.dx) * eff_scale[0];
+                prev_flow_rendered_right.push((ci, ch_rendered_right));
+                prev_flow_child_idx = Some(ci);
+                if ch_delta.dx > 0.0 {
+                    expand_flow_dx += ch_delta.dx;
+                }
             }
         }
 
@@ -1584,6 +2091,8 @@ impl NativeUiRuntime {
                 cmds,
             );
             cmds.push(UiDrawCommand::PopClip);
+        } else if is_overflow_clip {
+            cmds.push(UiDrawCommand::PopClip);
         }
         for _ in 0..extra_clips {
             cmds.push(UiDrawCommand::PopClip);
@@ -1602,10 +2111,13 @@ impl NativeUiRuntime {
                 texture: None,
             });
         }
-        if !is_scroll && track_flow_dy {
-            flow_dy
-        } else {
-            0.0
+        NodeLayoutDelta {
+            dx: right_shift_unscaled.max(0.0),
+            dy: if !is_scroll && track_flow_dy {
+                flow_dy
+            } else {
+                0.0
+            },
         }
     }
 

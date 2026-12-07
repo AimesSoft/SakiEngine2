@@ -11,8 +11,8 @@ pub mod watcher;
 
 pub use overlay::{DevToolsPanelUi, DevToolsTheme, render_devtools_panel, render_ingame_overlay};
 pub use state::{
-    BackgroundCardInfo, DevTab, DevToolsAction, DevToolsState, SnippetKind, SpeakerCardInfo,
-    StudioEditOp, apply_devtools_action, generate_rpy_snippet, generate_script_snippet,
-    generate_sks_snippet,
+    BackgroundCardInfo, DevTab, DevToolsAction, DevToolsState, PoseFilter, SnippetKind,
+    SpeakerCardInfo, StudioEditOp, apply_devtools_action, generate_rpy_snippet,
+    generate_script_snippet, generate_sks_snippet,
 };
 pub use watcher::{AssetChange, ProjectFileWatcher};

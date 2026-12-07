@@ -1743,6 +1743,12 @@ pub struct ProjectConfig {
     /// 设置页打字机实时预览自定义示例台词（供 `custom.typewriter_preview` 使用）。
     #[serde(default)]
     pub preview_samples: Vec<String>,
+    /// 隐藏 UI 时是否启用舞台缩放与拖拽查看（默认开启）。
+    #[serde(default = "default_true")]
+    pub hidden_ui_scene_zoom: bool,
+    /// 隐藏 UI 时舞台查看的最大缩放倍率（默认 `3.0`，运行时钳制 `>= 1.0`）。
+    #[serde(default = "default_hidden_ui_scene_max_zoom")]
+    pub hidden_ui_scene_max_zoom: f32,
     #[serde(default)]
     pub custom: serde_json::Map<String, serde_json::Value>,
     #[serde(flatten)]
@@ -1856,6 +1862,21 @@ fn default_config_version() -> u32 {
     1
 }
 
+fn default_hidden_ui_scene_max_zoom() -> f32 {
+    3.0
+}
+
+impl ProjectConfig {
+    /// 获取钳制后的隐藏 UI 舞台最大缩放倍率（始终 `>= 1.0`）。
+    pub fn effective_hidden_ui_scene_max_zoom(&self) -> f32 {
+        if self.hidden_ui_scene_max_zoom.is_finite() {
+            self.hidden_ui_scene_max_zoom.max(1.0)
+        } else {
+            default_hidden_ui_scene_max_zoom()
+        }
+    }
+}
+
 impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
@@ -1897,6 +1918,8 @@ impl Default for ProjectConfig {
             script_extensions: ScriptExtensionsConfig::default(),
             flowchart: None,
             preview_samples: Vec::new(),
+            hidden_ui_scene_zoom: true,
+            hidden_ui_scene_max_zoom: default_hidden_ui_scene_max_zoom(),
             custom: serde_json::Map::new(),
             extra: serde_json::Map::new(),
         }
@@ -2424,13 +2447,33 @@ pub struct AudioProjectConfig {
     pub character_voice_aliases: BTreeMap<String, Vec<String>>,
 }
 
+/// 对话说话人条件样式覆盖规则（按声明顺序首条命中生效）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DialogueSpeakerStyleRule {
+    /// 要求全部满足的脚本布尔变量条件（变量名 -> 期望布尔值，未定义视为 false）
+    #[serde(default)]
+    pub when_vars: BTreeMap<String, bool>,
+    /// 命中任意一个当前 label 精确名或前缀即满足（空表示不限制）
+    #[serde(default)]
+    pub when_label_prefixes: Vec<String>,
+    /// 命中任意一个当前 label 精确名或前缀即排除本规则
+    #[serde(default)]
+    pub exclude_label_prefixes: Vec<String>,
+    #[serde(default)]
+    pub binary_tag: Option<String>,
+    #[serde(default)]
+    pub use_default_arrow: Option<bool>,
+}
+
 /// 对话说话人样式配置。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DialogueSpeakerStyleConfig {
     #[serde(default)]
     pub binary_tag: Option<String>,
     #[serde(default)]
     pub use_default_arrow: Option<bool>,
+    #[serde(default)]
+    pub rules: Vec<DialogueSpeakerStyleRule>,
 }
 
 /// 角色特定姿势附加图层规则。
@@ -5522,5 +5565,78 @@ mod tests {
         )
         .unwrap();
         assert!(bad_preview.validate().is_err());
+    }
+
+    #[test]
+    fn project_config_hidden_ui_scene_zoom_defaults_and_clamps() {
+        let minimal: ProjectConfig = serde_json::from_str(r#"{"version": 1}"#).unwrap();
+        assert!(minimal.hidden_ui_scene_zoom);
+        assert!((minimal.hidden_ui_scene_max_zoom - 3.0).abs() < 1e-6);
+        assert!((minimal.effective_hidden_ui_scene_max_zoom() - 3.0).abs() < 1e-6);
+
+        let clamped: ProjectConfig = serde_json::from_str(
+            r#"{"version": 1, "hidden_ui_scene_zoom": false, "hidden_ui_scene_max_zoom": 0.4}"#,
+        )
+        .unwrap();
+        assert!(!clamped.hidden_ui_scene_zoom);
+        assert!((clamped.effective_hidden_ui_scene_max_zoom() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dialogue_speaker_style_rules_backward_compat_and_roundtrip() {
+        let legacy_json = r#"{
+            "version": 1,
+            "dialogue_speaker_styles": {
+                "guide": {
+                    "binary_tag": "ai",
+                    "use_default_arrow": false
+                }
+            }
+        }"#;
+        let legacy: ProjectConfig =
+            serde_json::from_str(legacy_json).expect("legacy static speaker style should parse");
+        let guide = legacy.dialogue_speaker_styles.get("guide").unwrap();
+        assert_eq!(guide.binary_tag.as_deref(), Some("ai"));
+        assert_eq!(guide.use_default_arrow, Some(false));
+        assert!(guide.rules.is_empty());
+
+        let with_rules_json = r#"{
+            "version": 1,
+            "dialogue_speaker_styles": {
+                "guide": {
+                    "binary_tag": "ai",
+                    "use_default_arrow": false,
+                    "rules": [
+                        {
+                            "when_vars": { "flag_reveal": true },
+                            "binary_tag": "admin",
+                            "use_default_arrow": true
+                        },
+                        {
+                            "when_label_prefixes": ["arc2_"],
+                            "exclude_label_prefixes": ["arc2_flashback"],
+                            "binary_tag": "admin",
+                            "use_default_arrow": true
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let parsed: ProjectConfig =
+            serde_json::from_str(with_rules_json).expect("conditional speaker style should parse");
+        let roundtrip: ProjectConfig =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(
+            parsed.dialogue_speaker_styles,
+            roundtrip.dialogue_speaker_styles
+        );
+        let rules = &roundtrip.dialogue_speaker_styles["guide"].rules;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].when_vars.get("flag_reveal"), Some(&true));
+        assert_eq!(rules[1].when_label_prefixes, vec!["arc2_".to_string()]);
+        assert_eq!(
+            rules[1].exclude_label_prefixes,
+            vec!["arc2_flashback".to_string()]
+        );
     }
 }

@@ -25,7 +25,10 @@ mod web_impl {
     use saki_renderer::SakiRenderer;
     use saki_scene::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
     use saki_ui_native::{CustomUiData, NativeUiRuntime};
-    use saki_vm::{ActiveScreen, GameVm, GraphicsBackendChoice, UiCommand, UiEvent};
+    use saki_vm::{
+        ActiveScreen, GameVm, GraphicsBackendChoice, HiddenUiGestureAction, HiddenUiGestureState,
+        UiCommand, UiEvent,
+    };
 
     const SAKI_RUNTIME_STAMP: &str = concat!(
         "SAKI_RUNTIME_STAMP_V1{ver=",
@@ -128,6 +131,7 @@ mod web_impl {
         super_held: bool,
         hold_skip_sent: bool,
         pointer_pos: [f32; 2],
+        hidden_ui_gesture: HiddenUiGestureState,
         gallery_dragging: bool,
         gallery_last_ptr: [f32; 2],
         last_stage_click: Option<Instant>,
@@ -355,6 +359,7 @@ mod web_impl {
                 super_held: false,
                 hold_skip_sent: false,
                 pointer_pos: [640.0, 360.0],
+                hidden_ui_gesture: HiddenUiGestureState::new(),
                 gallery_dragging: false,
                 gallery_last_ptr: [640.0, 360.0],
                 last_stage_click: None,
@@ -418,6 +423,17 @@ mod web_impl {
             let nx = (vx / VIRTUAL_WIDTH) * 2.0 - 1.0;
             let ny = (vy / VIRTUAL_HEIGHT) * 2.0 - 1.0;
             self.vm.scene.set_mouse_position(nx, ny);
+            if self.vm.ui.screen == ActiveScreen::Dialogue
+                && self.vm.ui.dialogue.hidden
+                && self.hidden_ui_gesture.is_pointer_down()
+            {
+                if let HiddenUiGestureAction::Pan { dx, dy } =
+                    self.hidden_ui_gesture.on_pointer_move([vx, vy])
+                {
+                    self.vm.handle_hidden_ui_drag(dx, dy);
+                }
+                return;
+            }
             if self.gallery_dragging && self.vm.ui.screen == ActiveScreen::Gallery {
                 let dx = vx - self.gallery_last_ptr[0];
                 let dy = vy - self.gallery_last_ptr[1];
@@ -445,6 +461,15 @@ mod web_impl {
             }
             match button {
                 0 => {
+                    if self.vm.ui.screen == ActiveScreen::Dialogue
+                        && self.vm.ui.dialogue.hidden
+                        && self.vm.ui.confirm.is_none()
+                        && !self.vm.ui.video_playing
+                    {
+                        self.vm.cancel_hidden_ui_fling();
+                        self.hidden_ui_gesture.on_pointer_down([vx, vy]);
+                        return;
+                    }
                     let consumed = self.ui.on_pointer_down(vx, vy, &mut self.pending_commands);
                     self.flush_ui_sounds();
                     if !consumed && self.vm.ui.screen == ActiveScreen::Dialogue {
@@ -481,7 +506,12 @@ mod web_impl {
                     {
                         self.pending_commands.push(UiCommand::GalleryToggleViewerUi);
                     } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                        self.pending_commands.push(UiCommand::ToggleHideUi);
+                        self.hidden_ui_gesture.reset();
+                        if self.vm.ui.dialogue.hidden {
+                            self.pending_commands.push(UiCommand::ExitHiddenUi);
+                        } else {
+                            self.pending_commands.push(UiCommand::ToggleHideUi);
+                        }
                     } else if self.vm.ui.screen != ActiveScreen::MainMenu {
                         self.vm.play_ui_sound(saki_vm::UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::CloseOverlay);
@@ -497,6 +527,18 @@ mod web_impl {
                 return;
             }
             if button == 0 {
+                if self.hidden_ui_gesture.is_pointer_down() {
+                    match self.hidden_ui_gesture.on_pointer_up([vx, vy]) {
+                        HiddenUiGestureAction::ExitHiddenUi => {
+                            self.pending_commands.push(UiCommand::ExitHiddenUi);
+                        }
+                        HiddenUiGestureAction::Fling { vx, vy } => {
+                            self.vm.handle_hidden_ui_fling(vx, vy);
+                        }
+                        HiddenUiGestureAction::Pan { .. } | HiddenUiGestureAction::None => {}
+                    }
+                    return;
+                }
                 self.gallery_dragging = false;
                 self.ui
                     .on_pointer_up(vx, vy, &self.vm.ui, &mut self.pending_commands);
@@ -508,7 +550,20 @@ mod web_impl {
             if self.vm.ui.is_splash_blocking() {
                 return;
             }
-            if self.vm.ui.screen == ActiveScreen::Dialogue {
+            if self.vm.ui.screen == ActiveScreen::Dialogue
+                && self.vm.ui.confirm.is_none()
+                && !self.vm.ui.video_playing
+                && self.vm.ui.dialogue.hidden
+            {
+                self.vm
+                    .handle_hidden_ui_scroll(self.pointer_pos[0], self.pointer_pos[1], delta_y);
+                return;
+            }
+            if self.vm.ui.screen == ActiveScreen::Dialogue
+                && self.vm.ui.confirm.is_none()
+                && !self.vm.ui.video_playing
+                && !self.vm.ui.dialogue.hidden
+            {
                 if delta_y > 0.2 {
                     if self.vm.ui.settings.mouse_wheel_mode == "rollback" {
                         self.pending_commands.push(UiCommand::Rollback);
@@ -535,6 +590,7 @@ mod web_impl {
             if !focused {
                 self.ctrl_held = false;
                 self.super_held = false;
+                self.hidden_ui_gesture.reset();
                 self.sync_hold_skip();
             }
         }
@@ -580,7 +636,12 @@ mod web_impl {
                             self.pending_commands.push(UiCommand::GalleryMusicTogglePause);
                         }
                     } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                        self.pending_commands.push(UiCommand::Advance);
+                        if self.vm.ui.dialogue.hidden {
+                            self.hidden_ui_gesture.reset();
+                            self.pending_commands.push(UiCommand::ExitHiddenUi);
+                        } else {
+                            self.pending_commands.push(UiCommand::Advance);
+                        }
                     }
                 }
                 "ArrowLeft" if !has_cmd_mod => {
@@ -664,8 +725,13 @@ mod web_impl {
                         self.vm.play_ui_sound(saki_vm::UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::ConfirmCancel);
                     } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                        self.pending_commands
-                            .push(UiCommand::OpenScreen(ActiveScreen::Settings));
+                        if self.vm.ui.dialogue.hidden {
+                            self.hidden_ui_gesture.reset();
+                            self.pending_commands.push(UiCommand::ExitHiddenUi);
+                        } else {
+                            self.pending_commands
+                                .push(UiCommand::OpenScreen(ActiveScreen::Settings));
+                        }
                     } else if self.vm.ui.screen != ActiveScreen::MainMenu {
                         self.vm.play_ui_sound(saki_vm::UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::CloseOverlay);
@@ -710,6 +776,7 @@ mod web_impl {
                 }
                 k if !has_cmd_mod && k.eq_ignore_ascii_case("h") => {
                     if self.vm.ui.screen == ActiveScreen::Dialogue {
+                        self.hidden_ui_gesture.reset();
                         self.pending_commands.push(UiCommand::ToggleHideUi);
                     } else if self.vm.ui.screen == ActiveScreen::Gallery
                         && self.vm.ui.gallery.viewer_kind.is_some()
@@ -724,6 +791,10 @@ mod web_impl {
         /// 推进一帧逻辑、渲染至 Web Canvas 并返回给前端壳层的同步状态 JSON。
         pub fn tick_and_render(&mut self, dt_secs: f32) -> String {
             let dt = dt_secs.clamp(0.001, 0.05);
+            self.hidden_ui_gesture.tick(dt);
+            if !self.vm.ui.dialogue.hidden || self.vm.ui.screen != ActiveScreen::Dialogue {
+                self.hidden_ui_gesture.reset();
+            }
 
             let queued = std::mem::take(&mut self.pending_commands);
             for cmd in queued {

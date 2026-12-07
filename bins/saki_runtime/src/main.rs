@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
-use pixel_ui_host::{PixelUiRuntimeHost, app_key_to_pixel_ui_str};
+use pixel_ui_host::{
+    PixelUiRuntimeHost, app_key_to_pixel_ui_str, parse_aspect_ratio_setting,
+};
 use saki_app::{
     AppAction, AppController, AppCursor, AppKey, AppMenu, AppMenuBar, AppMenuEntry,
     AppMenuItemState, AppMenuShortcut, AppModifiers, CursorIcon, CustomCursorId, NativeCursorImage,
@@ -38,7 +40,10 @@ use saki_ui_compiler::{
 };
 use saki_ui_native::{CustomUiData, NativeUiRuntime};
 use saki_video::{VideoOpenOptions, VideoPlayer, VideoStatus, create_default_video_player};
-use saki_vm::{ActiveScreen, GameVm, GraphicsBackendChoice, UiCommand, UiEvent};
+use saki_vm::{
+    ActiveScreen, GameVm, GraphicsBackendChoice, HiddenUiGestureAction, HiddenUiGestureState,
+    UiCommand, UiEvent,
+};
 
 const SAKI_RUNTIME_STAMP: &str = concat!(
     "SAKI_RUNTIME_STAMP_V1{ver=",
@@ -111,6 +116,7 @@ struct RuntimeController {
     hold_skip_sent: bool,
     last_prefetched_pc: Option<(bool, usize)>,
     pointer_pos: [f32; 2],
+    hidden_ui_gesture: HiddenUiGestureState,
     gallery_dragging: bool,
     gallery_last_ptr: [f32; 2],
     last_stage_click: Option<Instant>,
@@ -614,7 +620,12 @@ impl RuntimeController {
                 if self.vm.ui.video_playing {
                     self.pending_commands.push(UiCommand::SkipVideo);
                 } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                    self.pending_commands.push(UiCommand::Advance);
+                    if self.vm.ui.dialogue.hidden {
+                        self.hidden_ui_gesture.reset();
+                        self.pending_commands.push(UiCommand::ExitHiddenUi);
+                    } else {
+                        self.pending_commands.push(UiCommand::Advance);
+                    }
                 }
             }
             "story.rollback" => {
@@ -634,6 +645,7 @@ impl RuntimeController {
             }
             "story.toggle_hide_ui" => {
                 if self.vm.ui.screen == ActiveScreen::Dialogue {
+                    self.hidden_ui_gesture.reset();
                     self.pending_commands.push(UiCommand::ToggleHideUi);
                 } else if self.vm.ui.screen == ActiveScreen::Gallery
                     && self.vm.ui.gallery.viewer_kind.is_some()
@@ -756,6 +768,53 @@ impl RuntimeController {
     }
 }
 
+/// 计算游戏运行时的默认窗口纵横比锁定值（所有 SakiEngine2 游戏默认开启锁比例）。
+///
+/// 优先级：
+/// 1. 若 `extended.settings.window_resize_mode` 显式设为 `"free"`，返回 `None` 解除比例锁；
+/// 2. 若 `settings.aspect_ratio` 显式设为 `"free"` 或 `"auto"`，返回 `None` 解除比例锁；
+/// 3. 否则解析 `settings.aspect_ratio`（如 `16:9` / `16:10` / `5:4` / 任意 `w:h`）；
+/// 4. 若为空或无法解析，回退到项目逻辑画布比例（`virtual_canvas_size().0 / virtual_canvas_size().1`，默认 `16:9`）。
+fn resolve_default_keep_window_aspect(vm: &GameVm) -> Option<f32> {
+    let mode = vm
+        .ui
+        .extended
+        .as_ref()
+        .map(|ext| ext.settings.window_resize_mode.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("keep_aspect");
+    if mode.eq_ignore_ascii_case("free") {
+        return None;
+    }
+    let raw_aspect = vm.ui.settings.aspect_ratio.trim();
+    if raw_aspect.eq_ignore_ascii_case("free") || raw_aspect.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if let Some(aspect) = parse_aspect_ratio_setting(raw_aspect) {
+        return Some(aspect);
+    }
+    let (vw, vh) = vm.project_config.virtual_canvas_size();
+    Some((vw / vh.max(1.0)).clamp(0.5, 4.0))
+}
+
+/// 按当前设置比例计算游戏运行时启动窗口初始逻辑尺寸（默认以 720p 为基准高度，严格匹配锁定比例且不低于最小尺寸 800×450）。
+fn resolve_default_initial_window_size(vm: &GameVm) -> (u32, u32) {
+    let Some(aspect) = resolve_default_keep_window_aspect(vm) else {
+        return (1280, 720);
+    };
+    let mut h = 720.0_f32;
+    let mut w = (h * aspect).round();
+    if w < 800.0 {
+        w = 800.0;
+        h = (w / aspect).round();
+    }
+    if h < 450.0 {
+        h = 450.0;
+        w = (h * aspect).round();
+    }
+    (w.round().max(800.0) as u32, h.round().max(450.0) as u32)
+}
+
 impl AppController for RuntimeController {
     fn window_title(&self) -> String {
         format!("{} — {}", self.vm.ui.game_title, default_brand_name())
@@ -765,7 +824,7 @@ impl AppController for RuntimeController {
         if let Some(p) = self.pixel_ui.as_ref() {
             p.initial_window_size(&self.vm)
         } else {
-            (1280, 720)
+            resolve_default_initial_window_size(&self.vm)
         }
     }
 
@@ -795,9 +854,11 @@ impl AppController for RuntimeController {
     }
 
     fn keep_window_aspect(&self) -> Option<f32> {
-        self.pixel_ui
-            .as_ref()
-            .and_then(|p| p.keep_window_aspect(&self.vm))
+        if let Some(p) = self.pixel_ui.as_ref() {
+            p.keep_window_aspect(&self.vm)
+        } else {
+            resolve_default_keep_window_aspect(&self.vm)
+        }
     }
 
     fn content_top_inset_px_for_size(
@@ -1040,6 +1101,10 @@ impl AppController for RuntimeController {
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
     ) {
+        self.hidden_ui_gesture.tick(dt);
+        if !self.vm.ui.dialogue.hidden || self.vm.ui.screen != ActiveScreen::Dialogue {
+            self.hidden_ui_gesture.reset();
+        }
         if self.pixel_ui.is_none() {
             if let Some(ui) = self.ui.as_mut() {
                 ui.check_hot_reload(renderer);
@@ -1135,6 +1200,10 @@ impl AppController for RuntimeController {
                         self.vm.show_toast(&msg);
                     }
                     applied_dev_action = true;
+                }
+                DevToolsAction::OpenPoseEditor { .. }
+                | DevToolsAction::OpenAnimationEditor { .. } => {
+                    self.vm.show_toast("站位与动画可视化编辑器仅在 Studio 工作台可用");
                 }
                 other => {
                     if let Some(msg) =
@@ -1353,6 +1422,17 @@ impl AppController for RuntimeController {
         let nx = ((vx / VIRTUAL_WIDTH) * 2.0 - 1.0).clamp(-1.0, 1.0);
         let ny = ((vy / VIRTUAL_HEIGHT) * 2.0 - 1.0).clamp(-1.0, 1.0);
         self.vm.scene.set_mouse_position(nx, ny);
+        if self.vm.ui.screen == ActiveScreen::Dialogue
+            && self.vm.ui.dialogue.hidden
+            && self.hidden_ui_gesture.is_pointer_down()
+        {
+            if let HiddenUiGestureAction::Pan { dx, dy } =
+                self.hidden_ui_gesture.on_pointer_move([vx, vy])
+            {
+                self.vm.handle_hidden_ui_drag(dx, dy);
+            }
+            return;
+        }
         if self.gallery_dragging && self.vm.ui.screen == ActiveScreen::Gallery {
             let dx = vx - self.gallery_last_ptr[0];
             let dy = vy - self.gallery_last_ptr[1];
@@ -1408,6 +1488,15 @@ impl AppController for RuntimeController {
         }
         match button {
             PointerButton::Left => {
+                if self.vm.ui.screen == ActiveScreen::Dialogue
+                    && self.vm.ui.dialogue.hidden
+                    && self.vm.ui.confirm.is_none()
+                    && !self.vm.ui.video_playing
+                {
+                    self.vm.cancel_hidden_ui_fling();
+                    self.hidden_ui_gesture.on_pointer_down([vx, vy]);
+                    return;
+                }
                 let consumed = self
                     .ui
                     .as_mut()
@@ -1471,7 +1560,12 @@ impl AppController for RuntimeController {
                 {
                     self.pending_commands.push(UiCommand::GalleryToggleViewerUi);
                 } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                    self.pending_commands.push(UiCommand::ToggleHideUi);
+                    self.hidden_ui_gesture.reset();
+                    if self.vm.ui.dialogue.hidden {
+                        self.pending_commands.push(UiCommand::ExitHiddenUi);
+                    } else {
+                        self.pending_commands.push(UiCommand::ToggleHideUi);
+                    }
                 } else if self.vm.ui.screen != ActiveScreen::MainMenu {
                     self.vm.play_ui_sound(saki_vm::UiSoundKind::Cancel);
                     self.pending_commands.push(UiCommand::CloseOverlay);
@@ -1493,6 +1587,18 @@ impl AppController for RuntimeController {
             return;
         }
         if button == PointerButton::Left {
+            if self.hidden_ui_gesture.is_pointer_down() {
+                match self.hidden_ui_gesture.on_pointer_up([vx, vy]) {
+                    HiddenUiGestureAction::ExitHiddenUi => {
+                        self.pending_commands.push(UiCommand::ExitHiddenUi);
+                    }
+                    HiddenUiGestureAction::Fling { vx, vy } => {
+                        self.vm.handle_hidden_ui_fling(vx, vy);
+                    }
+                    HiddenUiGestureAction::Pan { .. } | HiddenUiGestureAction::None => {}
+                }
+                return;
+            }
             self.gallery_dragging = false;
             self.flowchart_dragging = false;
             if let Some(ui) = self.ui.as_mut() {
@@ -1515,6 +1621,15 @@ impl AppController for RuntimeController {
             return;
         }
         if self.vm.ui.is_splash_blocking() {
+            return;
+        }
+        if self.vm.ui.screen == ActiveScreen::Dialogue
+            && self.vm.ui.confirm.is_none()
+            && !self.vm.ui.video_playing
+            && self.vm.ui.dialogue.hidden
+        {
+            self.vm
+                .handle_hidden_ui_scroll(self.pointer_pos[0], self.pointer_pos[1], delta_y);
             return;
         }
         if self.vm.ui.screen == ActiveScreen::Dialogue
@@ -1594,6 +1709,7 @@ impl AppController for RuntimeController {
             self.super_held = false;
             self.gallery_dragging = false;
             self.flowchart_dragging = false;
+            self.hidden_ui_gesture.reset();
             if let Some(ui) = self.ui.as_mut() {
                 ui.cancel_drag();
             }
@@ -1748,7 +1864,12 @@ impl AppController for RuntimeController {
                         self.pending_commands.push(UiCommand::GalleryMusicTogglePause);
                     }
                 } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                    self.pending_commands.push(UiCommand::Advance);
+                    if self.vm.ui.dialogue.hidden {
+                        self.hidden_ui_gesture.reset();
+                        self.pending_commands.push(UiCommand::ExitHiddenUi);
+                    } else {
+                        self.pending_commands.push(UiCommand::Advance);
+                    }
                 }
             }
             AppKey::Left if !has_cmd_mod => {
@@ -1830,8 +1951,13 @@ impl AppController for RuntimeController {
                     self.vm.play_ui_sound(saki_vm::UiSoundKind::Cancel);
                     self.pending_commands.push(UiCommand::ConfirmCancel);
                 } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                    self.pending_commands
-                        .push(UiCommand::OpenScreen(ActiveScreen::Settings));
+                    if self.vm.ui.dialogue.hidden {
+                        self.hidden_ui_gesture.reset();
+                        self.pending_commands.push(UiCommand::ExitHiddenUi);
+                    } else {
+                        self.pending_commands
+                            .push(UiCommand::OpenScreen(ActiveScreen::Settings));
+                    }
                 } else if self.vm.ui.screen != ActiveScreen::MainMenu {
                     self.vm.play_ui_sound(saki_vm::UiSoundKind::Cancel);
                     self.pending_commands.push(UiCommand::CloseOverlay);
@@ -1876,6 +2002,7 @@ impl AppController for RuntimeController {
             }
             AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("h") => {
                 if self.vm.ui.screen == ActiveScreen::Dialogue {
+                    self.hidden_ui_gesture.reset();
                     self.pending_commands.push(UiCommand::ToggleHideUi);
                 } else if self.vm.ui.screen == ActiveScreen::Gallery
                     && self.vm.ui.gallery.viewer_kind.is_some()
@@ -2369,6 +2496,13 @@ fn standalone_saves_dir(project_name: &str) -> PathBuf {
     std::env::temp_dir().join(&safe_name).join("saves")
 }
 
+/// 探测真实用户的 Downloads 目录，仅在交互式 `saki_runtime` 启动且未指定 `--saves-dir` 隔离时注入 `GameVm`。
+fn detect_user_downloads_dir() -> Option<PathBuf> {
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
+    let dl = PathBuf::from(home).join("Downloads");
+    dl.is_dir().then_some(dl)
+}
+
 fn is_saki1_migration_disabled() -> bool {
     env::var("SAKI_DISABLE_SAKI1_MIGRATION")
         .ok()
@@ -2423,6 +2557,11 @@ fn run() -> Result<()> {
     #[cfg(unix)]
     maybe_reexec_with_game_name(&args, &mode);
     let saves_dir_override = find_flag(&args, "--saves-dir").map(PathBuf::from);
+    let runtime_log_dir = if saves_dir_override.is_none() {
+        detect_user_downloads_dir()
+    } else {
+        None
+    };
     let explicit_devtools = args.iter().any(|a| a == "--devtools");
     let explicit_no_devtools = args.iter().any(|a| a == "--no-devtools");
 
@@ -2441,7 +2580,11 @@ fn run() -> Result<()> {
             let saves_dir = saves_dir_override
                 .unwrap_or_else(|| standalone_saves_dir(&peek_meta.name));
             let save_storage = Box::new(LocalSaveStorage::new(saves_dir.clone())?);
-            let vm = GameVm::load_standalone(content_root.clone(), save_storage)?;
+            let vm = GameVm::load_standalone_with_log_dir(
+                content_root.clone(),
+                save_storage,
+                runtime_log_dir,
+            )?;
             let uses_pixel_ui = vm.project_config.uses_pixel_ui();
             let ui = if uses_pixel_ui {
                 None
@@ -2484,7 +2627,11 @@ fn run() -> Result<()> {
             let meta = ProjectMeta::load_or_default(&project_root);
             let saves_dir = saves_dir_override.unwrap_or_else(|| meta.game_dir.join("saves"));
             let save_storage = Box::new(LocalSaveStorage::new(saves_dir.clone())?);
-            let vm = GameVm::load_project(project_root.clone(), save_storage)?;
+            let vm = GameVm::load_project_with_log_dir(
+                project_root.clone(),
+                save_storage,
+                runtime_log_dir,
+            )?;
             let uses_pixel_ui = vm.project_config.uses_pixel_ui();
 
             let mut asset_roots = vec![
@@ -2612,6 +2759,7 @@ fn run() -> Result<()> {
         hold_skip_sent: false,
         last_prefetched_pc: None,
         pointer_pos: [640.0, 360.0],
+        hidden_ui_gesture: HiddenUiGestureState::new(),
         gallery_dragging: false,
         gallery_last_ptr: [640.0, 360.0],
         last_stage_click: None,
@@ -2948,6 +3096,7 @@ mod tests {
             hold_skip_sent: false,
             last_prefetched_pc: None,
             pointer_pos: [640.0, 360.0],
+            hidden_ui_gesture: HiddenUiGestureState::new(),
             gallery_dragging: false,
             gallery_last_ptr: [640.0, 360.0],
             last_stage_click: None,
@@ -4241,6 +4390,7 @@ mod tests {
             hold_skip_sent: false,
             last_prefetched_pc: None,
             pointer_pos: [640.0, 360.0],
+            hidden_ui_gesture: HiddenUiGestureState::new(),
             gallery_dragging: false,
             gallery_last_ptr: [640.0, 360.0],
             last_stage_click: None,
@@ -4332,6 +4482,96 @@ mod tests {
         assert!(ctrl.pending_commands.contains(&UiCommand::OpenScreen(ActiveScreen::Gallery)));
         assert!(ctrl.pending_commands.contains(&UiCommand::SetFullscreen(true)));
         assert!(matches!(ctrl.app_actions.last(), Some(AppAction::MinimizeWindow)));
+
+        let _ = fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn runtime_controller_defaults_to_aspect_locked_window_for_declarative_ui() {
+        let Some(project_root) = test_sks_project_root() else {
+            return;
+        };
+        let meta = ProjectMeta::load_or_default(&project_root);
+        let tmp_saves = env::temp_dir().join(format!(
+            "saki_runtime_aspect_default_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_saves);
+        let storage = Box::new(LocalSaveStorage::new(tmp_saves.clone()).expect("tmp saves"));
+        let vm = GameVm::load_project(project_root.clone(), storage).expect("load SKS project");
+
+        let mut ctrl = RuntimeController {
+            vm,
+            ui: None,
+            pixel_ui: None,
+            custom_ui: CustomUiData::default(),
+            video: create_default_video_player(),
+            cinematic_video: create_default_video_player(),
+            cinematic_active: false,
+            last_cinematic_nonce: 0,
+            window_occluded: false,
+            video_paused_by_occlusion: false,
+            cinematic_paused_by_occlusion: false,
+            preferred_backend: GraphicsBackendChoice::Auto,
+            backend_settings_path: tmp_saves.join("graphics_backend.json"),
+            app_actions: Vec::new(),
+            pending_commands: Vec::new(),
+            initial_screen: None,
+            auto_start: false,
+            skip_splash: true,
+            auto_advance_steps: 0,
+            ctrl_held: false,
+            super_held: false,
+            hold_skip_sent: false,
+            last_prefetched_pc: None,
+            pointer_pos: [640.0, 360.0],
+            hidden_ui_gesture: HiddenUiGestureState::new(),
+            gallery_dragging: false,
+            gallery_last_ptr: [640.0, 360.0],
+            last_stage_click: None,
+            flowchart_dragging: false,
+            flowchart_last_ptr: [640.0, 360.0],
+            last_flowchart_click: None,
+            last_splash_click: None,
+            standalone_mode: false,
+            devtools_enabled: false,
+            devtools_state: DevToolsState::default(),
+            devtools_ui: DevToolsPanelUi::new(),
+            pending_dev_actions: Vec::new(),
+            file_watcher: None,
+            ui_rebaking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dev_project_root: project_root,
+            dev_project_meta: meta,
+            saves_dir: tmp_saves.clone(),
+            last_menu_state: None,
+        };
+
+        // 1. 声明式 UI 默认即为锁比例 16:9，初始尺寸 1280×720
+        ctrl.vm.ui.settings.aspect_ratio = "16:9".into();
+        assert!((ctrl.keep_window_aspect().expect("default aspect locked") - (16.0 / 9.0)).abs() < 1e-4);
+        assert_eq!(ctrl.initial_size(), (1280, 720));
+
+        // 2. 切换为 16:10 / 5:4 后，锁比例与初始尺寸即时跟随目标比例
+        ctrl.vm.ui.settings.aspect_ratio = "16:10".into();
+        assert!((ctrl.keep_window_aspect().expect("16:10 locked") - 1.6).abs() < 1e-4);
+        assert_eq!(ctrl.initial_size(), (1152, 720));
+
+        ctrl.vm.ui.settings.aspect_ratio = "5:4".into();
+        assert!((ctrl.keep_window_aspect().expect("5:4 locked") - 1.25).abs() < 1e-4);
+        assert_eq!(ctrl.initial_size(), (900, 720));
+
+        // 3. 显式设为 free / auto 时解除比例锁定
+        ctrl.vm.ui.settings.aspect_ratio = "free".into();
+        assert!(ctrl.keep_window_aspect().is_none());
+        assert_eq!(ctrl.initial_size(), (1280, 720));
+
+        ctrl.vm.ui.settings.aspect_ratio = "auto".into();
+        assert!(ctrl.keep_window_aspect().is_none());
+
+        // 4. 空串或无效值回退到项目逻辑画布默认比例（16:9）
+        ctrl.vm.ui.settings.aspect_ratio = "".into();
+        let (vw, vh) = ctrl.vm.project_config.virtual_canvas_size();
+        assert!((ctrl.keep_window_aspect().expect("fallback canvas aspect") - (vw / vh)).abs() < 1e-4);
 
         let _ = fs::remove_dir_all(&tmp_saves);
     }

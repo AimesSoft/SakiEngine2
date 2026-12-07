@@ -19,6 +19,7 @@ saki_vm = { path = "../saki_vm" }
 pollster.workspace = true
 
 [dev-dependencies]
+naga = { version = "29.0.4", features = ["wgsl-in", "glsl-out"] }
 saki_script = { path = "../saki_script" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

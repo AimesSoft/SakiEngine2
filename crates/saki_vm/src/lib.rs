@@ -27,11 +27,13 @@ use saki_script::{
 };
 use saki_scene::{
     AtlRunner, BlendMode, CinematicPresetParams, CinematicVideoState, DisplayableCatalog,
-    ImageEntry, LayerSource, MatrixColor, OutfitPanelState, PosCoord, ResolvedLayer, SceneObject,
-    SceneState, SksAssetIndex, SquintOverlayState, TransformState, TransitionKind,
-    format_duplicate_image_errors, lighting_preview_matrixcolor, natural_token_cmp,
-    parse_hex_color, parse_sks_transition_with_aliases, relayout_auto_positions_for_canvas,
-    resolve_sks_char_target, sks_animation_to_atl_with_canvas,
+    ImageEntry, LayerSource, MatrixColor, OutfitPanelState, PosCoord, PoseTween, ResolvedLayer,
+    SceneObject, SceneState, SksAssetIndex, SquintOverlayState, TransformState, TransitionKind,
+    eval_sks_animation_frame_with_canvas, format_duplicate_image_errors,
+    lighting_preview_matrixcolor, natural_token_cmp, parse_hex_color,
+    parse_sks_transition_with_aliases, relayout_auto_positions_for_canvas, resolve_sks_char_target,
+    sks_animation_to_atl_with_canvas, sks_pose_to_transform_for_canvas,
+    transforms_pose_differ_for_canvas,
 };
 use saki_steam::{LocalPlatformServices, PlatformServices};
 
@@ -177,6 +179,33 @@ pub struct AnimationCatalogInfo {
     pub decl: saki_script::SksAnimationDecl,
 }
 
+/// 调试面板与 Studio 站位预设目录条目（来自 `poses.sks` / VM 站位表）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoseCatalogInfo {
+    pub id: String,
+    pub decl: saki_script::ast::SksPoseDecl,
+    /// 简明中文/数值摘要（如 `"1.6x · (0.50, 0.80) · center"` 或 `"自适应 · (0.50, 1.00) · bottomCenter"`）。
+    pub summary: String,
+}
+
+/// 舞台立绘实时几何包围盒与锚点度量（与 `saki_renderer` 虚拟画布布局公式 100% 一致）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageCharacterMetrics {
+    pub tag: String,
+    pub canvas_size: [f32; 2],
+    /// `[x, y, w, h]`：游戏虚拟坐标系下的立绘渲染矩形。
+    pub draw_rect: [f32; 4],
+    /// `[pos_x, pos_y]`：锚点在虚拟画布上的像素坐标。
+    pub anchor_pos: [f32; 2],
+    /// `[ax_frac, ay_frac]`：锚点在立绘矩形内的归一化比例（如 `0.5, 0.5`）。
+    pub anchor_frac: [f32; 2],
+    /// 当前生效的视口高度缩放比（`viewport_height_scale`，或由 `draw_h / canvas_h` 推算）。
+    pub current_scale: f32,
+    pub base_xcenter: f32,
+    pub base_ycenter: f32,
+    pub base_scale: f32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum FlatOp {
     Node {
@@ -265,6 +294,7 @@ pub struct GameVm {
     pc: usize,
     call_stack: Vec<usize>,
     vars: BTreeMap<String, Value>,
+    initial_vars: BTreeMap<String, Value>,
     waiting_click: bool,
     waiting_transition: bool,
     waiting_canvas: bool,
@@ -314,6 +344,8 @@ pub struct GameVm {
     extended_rt: extended::ExtendedRuntime,
     persistent_dirty: bool,
     persistent_dirty_elapsed: f32,
+    image_dim_cache: std::sync::Mutex<HashMap<String, Option<(u32, u32)>>>,
+    log_dir_override: Option<PathBuf>,
 }
 
 impl GameVm {
@@ -457,6 +489,7 @@ impl GameVm {
             save_storage,
             audio,
             parsed_files,
+            None,
         )
     }
 
@@ -465,6 +498,15 @@ impl GameVm {
     pub fn load_standalone(
         content_root: PathBuf,
         save_storage: Box<dyn SaveStorage>,
+    ) -> Result<Self> {
+        Self::load_standalone_with_log_dir(content_root, save_storage, None)
+    }
+
+    /// 独立发布模式加载，允许真实运行时显式注入外部日志目录（如用户下载目录）。
+    pub fn load_standalone_with_log_dir(
+        content_root: PathBuf,
+        save_storage: Box<dyn SaveStorage>,
+        log_dir_override: Option<PathBuf>,
     ) -> Result<Self> {
         let game_subdir = content_root.join("game");
         let media_subdir = content_root.join("media");
@@ -509,12 +551,22 @@ impl GameVm {
             save_storage,
             AudioEngine::new(),
             parsed_files,
+            log_dir_override,
         )
     }
 
     pub fn load_project(
         project_root: PathBuf,
         save_storage: Box<dyn SaveStorage>,
+    ) -> Result<Self> {
+        Self::load_project_with_log_dir(project_root, save_storage, None)
+    }
+
+    /// 开发工程模式加载，允许真实运行时显式注入外部日志目录（如用户下载目录）。
+    pub fn load_project_with_log_dir(
+        project_root: PathBuf,
+        save_storage: Box<dyn SaveStorage>,
+        log_dir_override: Option<PathBuf>,
     ) -> Result<Self> {
         let project_meta = ProjectMeta::load_or_default(&project_root);
         let game_dir = project_meta.game_dir.clone();
@@ -589,6 +641,7 @@ impl GameVm {
             save_storage,
             AudioEngine::new(),
             parsed_files,
+            log_dir_override,
         )
     }
 
@@ -600,6 +653,7 @@ impl GameVm {
         save_storage: Box<dyn SaveStorage>,
         audio: AudioEngine,
         parsed_files: Vec<ScriptFile>,
+        log_dir_override: Option<PathBuf>,
     ) -> Result<Self> {
         let persistent = PersistentStore::load(save_storage.as_ref());
 
@@ -648,6 +702,7 @@ impl GameVm {
             pc: 0,
             call_stack: Vec::new(),
             vars: BTreeMap::new(),
+            initial_vars: BTreeMap::new(),
             waiting_click: false,
             waiting_transition: false,
             waiting_canvas: false,
@@ -697,6 +752,8 @@ impl GameVm {
             extended_rt: extended::ExtendedRuntime::default(),
             persistent_dirty: false,
             persistent_dirty_elapsed: 0.0,
+            image_dim_cache: std::sync::Mutex::new(HashMap::new()),
+            log_dir_override,
         };
 
         vm.scene.transition_aliases = vm.project_config.transition_aliases.clone();
@@ -1089,27 +1146,33 @@ impl GameVm {
         }
     }
 
-    /// 探测日志文件保存路径（优先 `~/Downloads/<project>_saki.log`，否则退回存档目录 `saki.log`）。
-    pub fn log_file_path(&self) -> PathBuf {
-        let filename = format!("{}_saki.log", self.sanitize_project_prefix());
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            let dl = PathBuf::from(home).join("Downloads");
-            if dl.is_dir() {
-                return dl.join(&filename);
-            }
+    /// 动态配置外部日志目录（传入 `Some(dir)` 时写入 `<dir>/<project>_saki.log`；传入 `None` 时严格回退到 `save_storage` 沙箱）。
+    pub fn set_log_dir(&mut self, dir: Option<PathBuf>) {
+        self.log_dir_override = dir;
+        self.sync_dev_log_file_path();
+    }
+
+    /// 探测日志文件保存路径：
+    /// 1. 若宿主显式注入了外部日志目录（如真实 `saki_runtime` 传入的用户下载目录），写入 `<dir>/<project>_saki.log`；
+    /// 2. 否则严格留在 `save_storage.root_dir()` 内（`saki.log`），绝不逃逸到宿主全局目录；
+    /// 3. 若 `save_storage` 为纯内存/无磁盘根目录（如测试 `MemorySaveStorage` 或 Web），返回 `None` 不落盘。
+    pub fn log_file_path(&self) -> Option<PathBuf> {
+        if let Some(ref dir) = self.log_dir_override {
+            let filename = format!("{}_saki.log", self.sanitize_project_prefix());
+            return Some(dir.join(filename));
         }
-        if let Some(dir) = self.save_storage.root_dir() {
-            return dir.join("saki.log");
-        }
-        std::env::temp_dir().join(&filename)
+        self.save_storage.root_dir().map(|dir| dir.join("saki.log"))
     }
 
     fn sync_dev_log_file_path(&mut self) {
-        let path = self.log_file_path();
-        self.ui.custom.insert(
-            "dev_log_file_path".into(),
-            format!("当前日志文件: {}", path.display()),
-        );
+        if let Some(path) = self.log_file_path() {
+            self.ui.custom.insert(
+                "dev_log_file_path".into(),
+                format!("当前日志文件: {}", path.display()),
+            );
+        } else {
+            self.ui.custom.remove("dev_log_file_path");
+        }
     }
 
     fn refresh_main_menu_copyright(&mut self) {
@@ -1133,7 +1196,9 @@ impl GameVm {
 
     fn write_file_log_line(&self, category: &str, message: &str) {
         use std::io::Write;
-        let path = self.log_file_path();
+        let Some(path) = self.log_file_path() else {
+            return;
+        };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1982,6 +2047,7 @@ impl GameVm {
                 })
         });
         self.ui.is_sks_project = has_sks_content || !self.catalog.sks_characters.is_empty();
+        self.initial_vars = self.vars.clone();
         self.rebuild_label_flow_graph();
         self.rebuild_flowchart_graph();
     }
@@ -2399,6 +2465,43 @@ impl GameVm {
         (plain, rich, waits, instant_ranges)
     }
 
+    fn collect_bool_vars(vars: &BTreeMap<String, Value>) -> BTreeMap<String, bool> {
+        vars.iter()
+            .filter_map(|(k, v)| match v {
+                Value::Bool(b) => Some((k.clone(), *b)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn current_exec_label(&self) -> Option<String> {
+        if self.ops.is_empty() {
+            return None;
+        }
+        let idx = self
+            .pc
+            .saturating_sub(1)
+            .min(self.ops.len().saturating_sub(1));
+        self.label_for_pc(idx).or_else(|| self.label_for_pc(self.pc))
+    }
+
+    fn sync_dialogue_style_context_with_label(&mut self, current_label: Option<String>) {
+        self.ui.script_bool_vars = Self::collect_bool_vars(&self.vars);
+        self.ui.current_label = current_label;
+        self.ui.dialogue.use_default_arrow = compute_use_default_arrow_with_context(
+            &self.ui.dialogue.speaker_id,
+            &self.ui.dialogue.speaker,
+            &self.ui.speaker_styles,
+            &self.ui.script_bool_vars,
+            self.ui.current_label.as_deref(),
+        );
+    }
+
+    fn sync_dialogue_style_context(&mut self) {
+        let current_label = self.current_exec_label();
+        self.sync_dialogue_style_context_with_label(current_label);
+    }
+
     fn refresh_active_sks_say_language(&mut self) {
         let Some(s) = self.active_sks_say.clone() else {
             return;
@@ -2408,11 +2511,7 @@ impl GameVm {
         let (clean_text, rich_text, _, _) = Self::prepare_sks_rich_dialogue(&localized);
         self.ui.dialogue.speaker = speaker_name.clone();
         self.ui.dialogue.speaker_id = s.character.clone().unwrap_or_default();
-        self.ui.dialogue.use_default_arrow = compute_use_default_arrow_with_styles(
-            &self.ui.dialogue.speaker_id,
-            &self.ui.dialogue.speaker,
-            &self.ui.speaker_styles,
-        );
+        self.sync_dialogue_style_context();
         self.ui.dialogue.speaker_color = speaker_color;
         self.ui.dialogue.full_text = clean_text.clone();
         self.ui.dialogue.rich_text = rich_text.clone();
@@ -2806,6 +2905,7 @@ impl GameVm {
         self.reset_scene_with_aliases(SceneState::default());
         self.scene.mouse_parallax_enabled = self.ui.settings.mouse_parallax;
         self.call_stack.clear();
+        self.vars = self.initial_vars.clone();
         self.current_say_snapshot = None;
         self.rollback_stack.clear();
         self.history_snapshots.clear();
@@ -2813,6 +2913,7 @@ impl GameVm {
         self.ui.history.clear();
         self.ui.choices.clear();
         self.ui.dialogue = DialogueState::default();
+        self.sync_dialogue_style_context_with_label(None);
         self.ui.in_game = true;
         self.ui.splash = None;
         self.main_menu_bgm_active = false;
@@ -2873,6 +2974,7 @@ impl GameVm {
             self.append_file_log("GAME", &format!("start_from_label -> {lbl}"));
             if let Some(&target_pc) = self.labels.get(&lbl) {
                 self.pc = target_pc;
+                self.sync_dialogue_style_context_with_label(Some(lbl.clone()));
                 if let Some(chapter_node_id) = self
                     .flowchart_graph
                     .find_node_by_target_label(&lbl)
@@ -4603,9 +4705,13 @@ impl GameVm {
         self.ui.return_screen = ActiveScreen::MainMenu;
         self.release_save_thumbnails();
         self.ui.choices.clear();
+        self.ui.dialogue.hidden = false;
+        self.ui.dialogue.scene_zoom_indicator_visible = false;
+        self.ui.dialogue.scene_zoom_indicator_timer = 0.0;
         self.ui.dialogue.web_text = None;
         self.ui.dialogue.web_text_preset = None;
         self.ui.dialogue.web_text_elapsed = 0.0;
+        self.scene.snap_camera_reset();
         self.ui.video_playing = false;
         self.ui.video_skip_hint = None;
         self.video_skip_arm_timer = 0.0;
@@ -4702,7 +4808,7 @@ impl GameVm {
                     self.ui.dialogue.auto_mode = true;
                     self.ui.settings.auto_forward_enabled = true;
                     self.auto_timer = 0.0;
-                    self.ui.dialogue.hidden = false;
+                    self.set_dialogue_hidden(false);
                     self.toggle_skip_mode = false;
                     self.hold_skip_mode = false;
                     self.sync_skip_mode();
@@ -4746,16 +4852,30 @@ impl GameVm {
                 self.jump_to_next_choice();
             }
             UiCommand::ToggleHideUi => {
-                self.ui.dialogue.hidden = !self.ui.dialogue.hidden;
+                let next = !self.ui.dialogue.hidden;
+                self.set_dialogue_hidden(next);
                 if !self.ui.dialogue.hidden {
-                    self.scene.camera_zoom = 1.0;
-                    self.scene.camera_pan = [0.0, 0.0];
                     let msg = self.localized_quick_toast("hide_ui_off");
                     self.show_toast(msg);
                 } else {
                     let msg = self.localized_quick_toast("hide_ui_on");
                     self.show_toast(msg);
                 }
+            }
+            UiCommand::ExitHiddenUi => {
+                self.exit_hidden_ui();
+            }
+            UiCommand::HiddenUiScroll { x, y, delta_y } => {
+                self.handle_hidden_ui_scroll(x, y, delta_y);
+            }
+            UiCommand::HiddenUiDrag { dx, dy } => {
+                self.handle_hidden_ui_drag(dx, dy);
+            }
+            UiCommand::HiddenUiFling { vx, vy } => {
+                self.handle_hidden_ui_fling(vx, vy);
+            }
+            UiCommand::HiddenUiCancelFling => {
+                self.cancel_hidden_ui_fling();
             }
             UiCommand::QuickSave => {
                 if !self.ui.in_game {
@@ -4791,6 +4911,7 @@ impl GameVm {
                     self.ui.return_screen = self.ui.screen;
                 }
                 if target != ActiveScreen::Dialogue {
+                    self.set_dialogue_hidden(false);
                     self.toggle_skip_mode = false;
                     self.stop_auto_mode();
                     self.sync_skip_mode();
@@ -5488,11 +5609,15 @@ impl GameVm {
                 let path = self.log_file_path();
                 if enabled {
                     self.ui.settings.file_logging = true;
-                    self.write_file_log_line(
-                        "LOG",
-                        &format!("file_logging enabled -> {}", path.display()),
-                    );
-                    self.show_toast(&format!("已开启日志记录：{}", path.display()));
+                    if let Some(ref path) = path {
+                        self.write_file_log_line(
+                            "LOG",
+                            &format!("file_logging enabled -> {}", path.display()),
+                        );
+                        self.show_toast(&format!("已开启日志记录：{}", path.display()));
+                    } else {
+                        self.show_toast("已开启日志记录（当前存储模式不写入本地文件）");
+                    }
                 } else {
                     if self.ui.settings.file_logging {
                         self.write_file_log_line("LOG", "file_logging disabled");
@@ -6633,6 +6758,23 @@ impl GameVm {
             }
         }
 
+        // 隐藏 UI 舞台缩放倍率角标 900ms 自动倒计时隐藏
+        if self.ui.dialogue.scene_zoom_indicator_visible {
+            if !self.ui.dialogue.hidden
+                || self.ui.screen != ActiveScreen::Dialogue
+                || self.scene.is_camera_resetting()
+            {
+                self.ui.dialogue.scene_zoom_indicator_visible = false;
+                self.ui.dialogue.scene_zoom_indicator_timer = 0.0;
+            } else {
+                self.ui.dialogue.scene_zoom_indicator_timer -= dt;
+                if self.ui.dialogue.scene_zoom_indicator_timer <= 0.0 {
+                    self.ui.dialogue.scene_zoom_indicator_visible = false;
+                    self.ui.dialogue.scene_zoom_indicator_timer = 0.0;
+                }
+            }
+        }
+
         if self.video_skip_arm_timer > 0.0 {
             self.video_skip_arm_timer = (self.video_skip_arm_timer - dt).max(0.0);
             if self.video_skip_arm_timer <= 0.0 {
@@ -6950,9 +7092,107 @@ impl GameVm {
         self.handle_advance_automated();
     }
 
+    /// 统一管理对话 UI 隐藏/恢复状态切换：
+    /// - 从隐藏 (`true`) 变为恢复 (`false`)：隐藏缩放倍率角标并启动 260ms `easeOutCubic` 镜头平滑复位动画；
+    /// - 从显示 (`false`) 变为隐藏 (`true`)：若上次退出后的复位动画仍在进行，立即瞬归 `(1.0, [0, 0])`。
+    pub fn set_dialogue_hidden(&mut self, hidden: bool) {
+        let was_hidden = self.ui.dialogue.hidden;
+        if hidden {
+            self.ui.dialogue.hidden = true;
+            if !was_hidden {
+                if self.scene.is_camera_resetting() {
+                    self.scene.snap_camera_reset();
+                }
+                self.ui.dialogue.scene_zoom_indicator_visible = false;
+                self.ui.dialogue.scene_zoom_indicator_timer = 0.0;
+            }
+        } else {
+            self.ui.dialogue.hidden = false;
+            self.ui.dialogue.scene_zoom_indicator_visible = false;
+            self.ui.dialogue.scene_zoom_indicator_timer = 0.0;
+            if was_hidden {
+                self.scene.start_camera_reset_anim();
+            }
+        }
+    }
+
+    /// 若当前处于隐藏 UI 状态，退出隐藏（恢复 UI + 启动 260ms 镜头复位 + 隐藏角标）并返回 `true`。
+    pub fn exit_hidden_ui(&mut self) -> bool {
+        if self.ui.dialogue.hidden {
+            self.set_dialogue_hidden(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 当前是否允许在隐藏 UI 模式下进行舞台缩放/拖拽查看。
+    pub fn can_interact_hidden_ui_scene(&self) -> bool {
+        self.ui.screen == ActiveScreen::Dialogue
+            && self.ui.dialogue.hidden
+            && self.project_config.hidden_ui_scene_zoom
+            && !self.scene.is_camera_resetting()
+            && self.ui.confirm.is_none()
+            && !self.ui.video_playing
+    }
+
+    fn show_scene_zoom_indicator(&mut self) {
+        if self.ui.dialogue.hidden
+            && self.project_config.hidden_ui_scene_zoom
+            && !self.scene.is_camera_resetting()
+        {
+            self.ui.dialogue.scene_zoom_indicator_visible = true;
+            self.ui.dialogue.scene_zoom_indicator_value = self.scene.camera_zoom;
+            self.ui.dialogue.scene_zoom_indicator_timer = 0.90;
+        }
+    }
+
+    /// 隐藏 UI 状态下处理鼠标滚轮（指针中心指数缩放 + 刷新 900ms 倍率角标）。
+    pub fn handle_hidden_ui_scroll(&mut self, x: f32, y: f32, delta_y: f32) -> bool {
+        if !self.can_interact_hidden_ui_scene() {
+            return false;
+        }
+        let [cw, ch] = self.scene.virtual_canvas_size;
+        let max_zoom = self.project_config.effective_hidden_ui_scene_max_zoom();
+        if self.scene.hidden_ui_zoom_at(x, y, delta_y, max_zoom, cw, ch) {
+            self.show_scene_zoom_indicator();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 隐藏 UI 状态下处理左键拖拽平移（边界钳制 + 刷新 900ms 倍率角标）。
+    pub fn handle_hidden_ui_drag(&mut self, dx: f32, dy: f32) -> bool {
+        if !self.can_interact_hidden_ui_scene() {
+            return false;
+        }
+        let [cw, ch] = self.scene.virtual_canvas_size;
+        if self.scene.hidden_ui_pan_by(dx, dy, cw, ch) {
+            self.show_scene_zoom_indicator();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 隐藏 UI 状态下处理拖拽松手后的惯性滑行速度（逻辑 `px/s`）。
+    pub fn handle_hidden_ui_fling(&mut self, vx: f32, vy: f32) -> bool {
+        if !self.can_interact_hidden_ui_scene() {
+            return false;
+        }
+        let [cw, ch] = self.scene.virtual_canvas_size;
+        self.scene.hidden_ui_fling(vx, vy, cw, ch)
+    }
+
+    /// 中断隐藏 UI 舞台拖拽松手惯性滑行（例如重新按下左键时）。
+    pub fn cancel_hidden_ui_fling(&mut self) {
+        self.scene.cancel_camera_fling();
+    }
+
     pub(crate) fn handle_advance_automated(&mut self) {
         if self.ui.dialogue.hidden {
-            self.ui.dialogue.hidden = false;
+            self.set_dialogue_hidden(false);
             return;
         }
         if self.ui.video_playing {
@@ -7190,7 +7430,7 @@ impl GameVm {
         self.pending_post_transition_pause = None;
         self.pending_scene_transition = false;
         self.pending_hide_transition = false;
-        self.ui.dialogue.hidden = false;
+        self.set_dialogue_hidden(false);
         self.audio.stop(AudioChannel::Voice, 0.0);
         self.audio.stop(AudioChannel::Sound, 0.0);
         self.reveal_all_text();
@@ -7312,12 +7552,17 @@ impl GameVm {
         self.call_stack = snap.call_stack.clone();
         self.vars = snap.vars.clone();
         self.reset_scene_with_aliases(snap.scene.clone());
+        self.scene.snap_camera_reset();
         self.scene.finish_transition();
         self.scene
             .apply_rollback_character_transitions(&live_prev_scene);
         snap.dialogue.visible = !snap.dialogue.full_text.is_empty()
             || !snap.dialogue.nvl_entries.is_empty();
+        snap.dialogue.hidden = false;
+        snap.dialogue.scene_zoom_indicator_visible = false;
+        snap.dialogue.scene_zoom_indicator_timer = 0.0;
         self.ui.dialogue = snap.dialogue.clone();
+        self.sync_dialogue_style_context();
         self.stop_auto_mode();
         self.sync_skip_mode();
         self.reveal_all_text();
@@ -7386,6 +7631,9 @@ impl GameVm {
             // 临时在当前位置展开执行选中分支
             let return_pc = self.pc;
             let branch_start = self.ops.len();
+            if let Some(menu_lbl) = self.label_for_pc(menu_pc) {
+                self.pc_labels.push((branch_start, menu_lbl));
+            }
             self.emit_nodes("<menu>", &body);
             self.ops.push(FlatOp::JumpUncond { target: return_pc });
             self.pc = branch_start;
@@ -7697,10 +7945,10 @@ impl GameVm {
                 self.pending_hide_transition = false;
                 self.scene.clear_pending_transition_snapshot();
                 if mode == "hide" {
-                    self.ui.dialogue.hidden = true;
+                    self.set_dialogue_hidden(true);
                     self.ui.dialogue.visible = false;
                 } else {
-                    self.ui.dialogue.hidden = false;
+                    self.set_dialogue_hidden(false);
                 }
                 false
             }
@@ -7792,14 +8040,10 @@ impl GameVm {
                         self.ui.dialogue.dialogue_shake_nonce.wrapping_add(1);
                 }
                 self.ui.dialogue.visible = true;
-                self.ui.dialogue.hidden = false;
+                self.set_dialogue_hidden(false);
                 self.ui.dialogue.speaker = speaker_name.clone();
                 self.ui.dialogue.speaker_id = who.clone().unwrap_or_default();
-                self.ui.dialogue.use_default_arrow = compute_use_default_arrow_with_styles(
-                    &self.ui.dialogue.speaker_id,
-                    &self.ui.dialogue.speaker,
-                    &self.ui.speaker_styles,
-                );
+                self.sync_dialogue_style_context();
                 self.ui.dialogue.speaker_color = speaker_color.clone();
                 self.ui.dialogue.full_text = clean_text.clone();
                 self.ui.dialogue.rich_text = clean_text.clone();
@@ -7928,15 +8172,11 @@ impl GameVm {
                     let clean = strip_renpy_text_tags(&clean_rich_text(&loc));
                     self.ui.dialogue.speaker = speaker;
                     self.ui.dialogue.speaker_id = who.clone().unwrap_or_default();
-                    self.ui.dialogue.use_default_arrow = compute_use_default_arrow_with_styles(
-                        &self.ui.dialogue.speaker_id,
-                        &self.ui.dialogue.speaker,
-                        &self.ui.speaker_styles,
-                    );
                     self.ui.dialogue.full_text = clean.clone();
                     self.ui.dialogue.rich_text = clean;
                     self.reveal_all_text();
                 }
+                self.sync_dialogue_style_context();
                 let visible_items: Vec<String> = self
                     .filter_visible_menu_items(items, &mut ctx)
                     .into_iter()
@@ -8539,14 +8779,10 @@ impl GameVm {
                 }
 
                 self.ui.dialogue.visible = true;
-                self.ui.dialogue.hidden = false;
+                self.set_dialogue_hidden(false);
                 self.ui.dialogue.speaker = speaker_name.clone();
                 self.ui.dialogue.speaker_id = s.character.clone().unwrap_or_default();
-                self.ui.dialogue.use_default_arrow = compute_use_default_arrow_with_styles(
-                    &self.ui.dialogue.speaker_id,
-                    &self.ui.dialogue.speaker,
-                    &self.ui.speaker_styles,
-                );
+                self.sync_dialogue_style_context();
                 let dialogue_tags = if !s.dialogue_tags.is_empty() {
                     s.dialogue_tags.clone()
                 } else if let Some(t) = s.dialogue_tag.as_ref().filter(|x| !x.trim().is_empty()) {
@@ -8688,6 +8924,7 @@ impl GameVm {
                     self.flush_persistent();
                 } else {
                     self.vars.insert(target.clone(), val);
+                    self.sync_dialogue_style_context();
                 }
                 false
             }
@@ -8705,6 +8942,7 @@ impl GameVm {
                         self.flush_persistent();
                     } else {
                         self.vars.insert(target.clone(), val);
+                        self.sync_dialogue_style_context();
                     }
                 }
                 false
@@ -9199,6 +9437,10 @@ impl GameVm {
                 }
                 self.ui.in_game = true;
                 self.ui.screen = ActiveScreen::Dialogue;
+                self.scene.snap_camera_reset();
+                self.ui.dialogue.hidden = false;
+                self.ui.dialogue.scene_zoom_indicator_visible = false;
+                self.ui.dialogue.scene_zoom_indicator_timer = 0.0;
                 self.release_save_thumbnails();
                 self.ui.video_playing = false;
                 self.ui.video_skip_hint = None;
@@ -9245,7 +9487,13 @@ impl GameVm {
                 );
                 self.restore_extended_state_after_load_or_rollback();
                 self.sync_script_canvas_view();
+                self.sync_dialogue_style_context_with_label(loaded_label.clone());
                 self.step_until_wait();
+                if self.pc == target_pc {
+                    self.sync_dialogue_style_context_with_label(loaded_label);
+                } else {
+                    self.sync_dialogue_style_context();
+                }
                 if self.ui.toast.is_none() {
                     self.ui.toast = preserved_toast;
                 }
@@ -9277,6 +9525,10 @@ impl GameVm {
                 );
                 self.ui.in_game = true;
                 self.ui.screen = ActiveScreen::Dialogue;
+                self.scene.snap_camera_reset();
+                self.ui.dialogue.hidden = false;
+                self.ui.dialogue.scene_zoom_indicator_visible = false;
+                self.ui.dialogue.scene_zoom_indicator_timer = 0.0;
                 self.release_save_thumbnails();
                 self.waiting_click = false;
                 self.waiting_transition = false;
@@ -9286,7 +9538,13 @@ impl GameVm {
                 self.toggle_skip_mode = false;
                 self.stop_auto_mode();
                 self.sync_skip_mode();
+                self.sync_dialogue_style_context_with_label(legacy_label.clone());
                 self.step_until_wait();
+                if self.pc == start_pc {
+                    self.sync_dialogue_style_context_with_label(legacy_label);
+                } else {
+                    self.sync_dialogue_style_context();
+                }
                 if self.ui.toast.is_none() {
                     self.ui.toast = preserved_toast;
                 }
@@ -10516,6 +10774,45 @@ impl GameVm {
         items
     }
 
+    /// 列出当前项目已加载的全部站位预设（来自 `poses.sks` / `catalog.sks_poses`，自然序排列）。
+    pub fn list_catalog_poses(&self) -> Vec<PoseCatalogInfo> {
+        let mut items: Vec<PoseCatalogInfo> = self
+            .catalog
+            .sks_poses
+            .iter()
+            .map(|(key, decl)| {
+                let id = if decl.id.trim().is_empty() {
+                    key.clone()
+                } else {
+                    decl.id.clone()
+                };
+                let scale_label = if decl.scale <= 0.0 {
+                    "自适应".to_string()
+                } else if (decl.scale * 10.0 - (decl.scale * 10.0).round()).abs() < 1e-4 {
+                    format!("{:.1}x", decl.scale)
+                } else {
+                    format!("{:.2}x", decl.scale)
+                };
+                let anchor_label = if decl.anchor.trim().is_empty() {
+                    "bottomCenter"
+                } else {
+                    decl.anchor.trim()
+                };
+                let summary = format!(
+                    "{scale_label} · ({:.2}, {:.2}) · {anchor_label}",
+                    decl.xcenter, decl.ycenter
+                );
+                PoseCatalogInfo {
+                    id,
+                    decl: decl.clone(),
+                    summary,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| natural_token_cmp(&a.id, &b.id));
+        items
+    }
+
     /// 返回当前激活的 Canvas ID（若有）。
     pub fn active_canvas_id(&self) -> Option<&str> {
         self.scene.active_canvas.as_ref().map(|c| c.id.as_str())
@@ -10885,6 +11182,13 @@ impl GameVm {
         self.node_id_to_pc.clear();
         self.file_line_to_pc.clear();
         self.script_files = script_files.clone();
+        let prev_vars = self.vars.clone();
+        self.vars.clear();
+        for (k, v) in &self.project_config.defines {
+            self.vars
+                .entry(k.clone())
+                .or_insert_with(|| save::json_to_value(v));
+        }
         self.compile_scripts(&parsed_files);
         self.sync_flowchart_unlocks();
 
@@ -10935,6 +11239,8 @@ impl GameVm {
             self.vars = snap.vars.clone();
             self.call_stack = snap.call_stack.clone();
             self.reset_scene_with_aliases(snap.scene.clone());
+        } else {
+            self.vars = prev_vars;
         }
         self.rebuild_story_state_up_to(target_pc, false, false);
 
@@ -11350,6 +11656,9 @@ impl GameVm {
         self.ui.dialogue.web_text_preset = None;
         self.ui.dialogue.web_text_elapsed = 0.0;
         self.ui.dialogue.hidden = false;
+        self.ui.dialogue.scene_zoom_indicator_visible = false;
+        self.ui.dialogue.scene_zoom_indicator_timer = 0.0;
+        self.scene.snap_camera_reset();
         self.ui.choices.clear();
         self.pending_voice = None;
         self.voice_sustain = false;
@@ -11815,6 +12124,15 @@ impl GameVm {
                         rb_dialogue.hidden = false;
                         rb_dialogue.speaker = speaker_name;
                         rb_dialogue.speaker_id = who.clone().unwrap_or_default();
+                        let rb_bool_vars = Self::collect_bool_vars(&self.vars);
+                        let rb_label = self.label_for_pc(pc);
+                        rb_dialogue.use_default_arrow = compute_use_default_arrow_with_context(
+                            &rb_dialogue.speaker_id,
+                            &rb_dialogue.speaker,
+                            &self.ui.speaker_styles,
+                            &rb_bool_vars,
+                            rb_label.as_deref(),
+                        );
                         rb_dialogue.speaker_color = speaker_color;
                         rb_dialogue.full_text = display_full.clone();
                         rb_dialogue.rich_text = display_full.clone();
@@ -12061,6 +12379,15 @@ impl GameVm {
                         rb_dialogue.hidden = false;
                         rb_dialogue.speaker = speaker_name;
                         rb_dialogue.speaker_id = s.character.clone().unwrap_or_default();
+                        let rb_bool_vars = Self::collect_bool_vars(&self.vars);
+                        let rb_label = self.label_for_pc(pc);
+                        rb_dialogue.use_default_arrow = compute_use_default_arrow_with_context(
+                            &rb_dialogue.speaker_id,
+                            &rb_dialogue.speaker,
+                            &self.ui.speaker_styles,
+                            &rb_bool_vars,
+                            rb_label.as_deref(),
+                        );
                         rb_dialogue.speaker_color = speaker_color;
                         rb_dialogue.full_text = clean_text.clone();
                         rb_dialogue.rich_text = rich_text;
@@ -12130,6 +12457,7 @@ impl GameVm {
         }
 
         self.scene.finish_transition();
+        self.sync_dialogue_style_context_with_label(self.label_for_pc(target_pc));
     }
 
     /// 开发者/剧本编辑器点击 `voice` 左侧播放图标时试听语音（不改变当前剧情位置与状态）。
@@ -12816,6 +13144,445 @@ impl GameVm {
         }
     }
 
+    fn find_visible_dev_character_idx(&self, preferred_char: Option<&str>) -> Option<usize> {
+        let objs = self.scene.layers.get("master")?;
+        let preferred_clean = preferred_char.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(p) = preferred_clean {
+            let (slot, res, _, _, _) = resolve_sks_char_target(p, &self.catalog.sks_characters);
+            if let Some(i) = objs.iter().rposition(|o| {
+                !o.is_scene_bg
+                    && !o.is_cg
+                    && !o.hiding
+                    && (o.tag.eq_ignore_ascii_case(p)
+                        || o.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(p))
+                        || o.tag.eq_ignore_ascii_case(&slot)
+                        || o.sks_resource_id
+                            .as_deref()
+                            .is_some_and(|r| r.eq_ignore_ascii_case(&res)))
+            }) {
+                return Some(i);
+            }
+        }
+        objs.iter()
+            .rposition(|o| !o.is_scene_bg && !o.is_cg && !o.hiding)
+    }
+
+    fn ensure_dev_preview_character_idx(
+        &mut self,
+        preferred_char: Option<&str>,
+        fallback_attrs: &[String],
+        fallback_pos: Option<&str>,
+    ) -> Option<(usize, bool)> {
+        self.ensure_in_game_stage();
+        if let Some(idx) = self.find_visible_dev_character_idx(preferred_char) {
+            return Some((idx, false));
+        }
+        let preferred_clean = preferred_char.map(str::trim).filter(|s| !s.is_empty());
+        let catalog_chars = self.list_catalog_layered_images();
+        let first_non_cg = catalog_chars
+            .iter()
+            .find(|c| {
+                let low = c.name.to_ascii_lowercase();
+                !(low.starts_with("cg") || low == "hidden_end" || low.starts_with("end"))
+            })
+            .map(|c| c.name.clone());
+
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(p) = preferred_clean {
+            candidates.push(p.to_string());
+        }
+        if let Some(first) = first_non_cg {
+            if !candidates.iter().any(|c| c.eq_ignore_ascii_case(&first)) {
+                candidates.push(first);
+            }
+        }
+
+        for candidate in candidates {
+            let spawn_attrs: Vec<String> = if !fallback_attrs.is_empty() {
+                fallback_attrs.to_vec()
+            } else {
+                catalog_chars
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&candidate))
+                    .map(|c| {
+                        c.groups
+                            .iter()
+                            .filter_map(|(_, opts)| opts.first().cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            self.dev_set_character(&candidate, &spawn_attrs, fallback_pos, Some("none"));
+            if let Some(idx) = self.find_visible_dev_character_idx(Some(&candidate)) {
+                return Some((idx, true));
+            }
+        }
+        None
+    }
+
+    fn probe_asset_image_dimensions(&self, path: &str) -> Option<(u32, u32)> {
+        if let Ok(cache) = self.image_dim_cache.lock() {
+            if let Some(cached) = cache.get(path) {
+                return *cached;
+            }
+        }
+        let dims = self.assets.read_bytes(path).ok().and_then(|bytes| {
+            image::ImageReader::new(std::io::Cursor::new(&bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+                .or_else(|| {
+                    saki_assets::decode_rgba8(&bytes)
+                        .ok()
+                        .map(|(w, h, _)| (w, h))
+                })
+                .filter(|&(w, h)| w > 0 && h > 0)
+        });
+        if let Ok(mut cache) = self.image_dim_cache.lock() {
+            cache.insert(path.to_string(), dims);
+        }
+        dims
+    }
+
+    /// 舞台实时预览指定 `poses.sks` 站位预设（按 ID 查找后调用 `dev_preview_pose_decl`）。
+    pub fn dev_preview_pose(
+        &mut self,
+        preferred_char: Option<&str>,
+        pose_id: &str,
+        smooth: bool,
+    ) -> Result<(String, bool), String> {
+        let trimmed = pose_id.trim();
+        if trimmed.is_empty() {
+            return Err("站位 ID 不能为空".to_string());
+        }
+        let decl = self
+            .catalog
+            .sks_poses
+            .get(trimmed)
+            .or_else(|| {
+                self.catalog.sks_poses.iter().find_map(|(k, v)| {
+                    (k.eq_ignore_ascii_case(trimmed) || v.id.eq_ignore_ascii_case(trimmed))
+                        .then_some(v)
+                })
+            })
+            .cloned()
+            .ok_or_else(|| format!("未找到站位预设: {trimmed}"))?;
+        self.dev_preview_pose_decl(preferred_char, &decl, smooth)
+    }
+
+    /// 舞台实时预览指定 `SksPoseDecl` 草稿：
+    /// - 若舞台无可见立绘则自动临时上场并标记 `spawned_new = true`；
+    /// - 保留原 `obj.base_transform` 供退出预览时无损恢复；
+    /// - `smooth == true` 且姿态有变化时挂 0.25s `PoseTween` 平滑过渡，`smooth == false` 时立即落位。
+    pub fn dev_preview_pose_decl(
+        &mut self,
+        preferred_char: Option<&str>,
+        decl: &saki_script::ast::SksPoseDecl,
+        smooth: bool,
+    ) -> Result<(String, bool), String> {
+        let (target_idx, spawned_new) = self
+            .ensure_dev_preview_character_idx(preferred_char, &[], None)
+            .ok_or_else(|| "当前舞台与资源目录均无可用角色立绘".to_string())?;
+
+        let stage_size = self.scene.active_stage_size();
+        let (target_tf, _) = sks_pose_to_transform_for_canvas(decl, stage_size);
+
+        let objs = self
+            .scene
+            .layers
+            .get_mut("master")
+            .ok_or_else(|| "场景 master 图层不存在".to_string())?;
+        let obj = objs
+            .get_mut(target_idx)
+            .ok_or_else(|| "目标立绘索引无效".to_string())?;
+
+        obj.hiding = false;
+        obj.atl = None;
+        if let Some(tw) = obj.opacity_tween.take() {
+            obj.transform.alpha = tw.to;
+        }
+        obj.base_transform
+            .get_or_insert_with(|| obj.transform.clone());
+
+        if smooth && transforms_pose_differ_for_canvas(&obj.transform, &target_tf, stage_size) {
+            obj.transform.alpha = target_tf.alpha;
+            obj.transform.rotate = target_tf.rotate;
+            obj.transform.reveal_bottom = target_tf.reveal_bottom;
+            obj.transform.mask_reveal = target_tf.mask_reveal;
+            let from = obj.transform.clone();
+            obj.pose_tween = Some(PoseTween {
+                from,
+                to: target_tf,
+                elapsed: 0.0,
+                duration: 0.25,
+            });
+        } else {
+            obj.pose_tween = None;
+            obj.transform = target_tf;
+        }
+
+        Ok((obj.tag.clone(), spawned_new))
+    }
+
+    /// 舞台实时播放未保存草稿 `SksAnimationDecl`（支持 `base_pose_override` 指定临时基准站位，且不覆盖 `obj.base_transform`）。
+    pub fn dev_preview_animation_decl(
+        &mut self,
+        preferred_char: Option<&str>,
+        decl: &saki_script::ast::SksAnimationDecl,
+        repeat_count: Option<i32>,
+        base_pose_override: Option<&saki_script::ast::SksPoseDecl>,
+    ) -> Result<(String, bool), String> {
+        let (target_idx, spawned_new) = self
+            .ensure_dev_preview_character_idx(preferred_char, &[], None)
+            .ok_or_else(|| "当前舞台与资源目录均无可用角色立绘".to_string())?;
+
+        let stage_size = self.scene.active_stage_size();
+        let mut ctx = self.eval_ctx();
+        let objs = self
+            .scene
+            .layers
+            .get_mut("master")
+            .ok_or_else(|| "场景 master 图层不存在".to_string())?;
+        let obj = objs
+            .get_mut(target_idx)
+            .ok_or_else(|| "目标立绘索引无效".to_string())?;
+
+        obj.hiding = false;
+        obj.pose_tween = None;
+        if let Some(tw) = obj.opacity_tween.take() {
+            obj.transform.alpha = tw.to;
+        }
+        let saved_base = obj
+            .base_transform
+            .get_or_insert_with(|| obj.transform.clone())
+            .clone();
+        let anim_base = match base_pose_override {
+            Some(pose_decl) => sks_pose_to_transform_for_canvas(pose_decl, stage_size).0,
+            None => saved_base,
+        };
+        obj.transform = anim_base.clone();
+        let atl = sks_animation_to_atl_with_canvas(&anim_base, decl, repeat_count, stage_size);
+        let runner = if atl.is_empty() {
+            None
+        } else {
+            let mut r = AtlRunner::new(atl);
+            r.tick(0.0, &mut obj.transform, &mut ctx);
+            (!r.finished).then_some(r)
+        };
+        obj.atl = runner;
+        Ok((obj.tag.clone(), spawned_new))
+    }
+
+    /// 静态定格到 `SksAnimationDecl` 的指定帧（`None` = 初始 `preset_properties`；`Some(i)` = 应用至第 `i` 个关键帧后的状态）。
+    pub fn dev_preview_animation_frame_decl(
+        &mut self,
+        preferred_char: Option<&str>,
+        decl: &saki_script::ast::SksAnimationDecl,
+        frame_index: Option<usize>,
+        base_pose_override: Option<&saki_script::ast::SksPoseDecl>,
+    ) -> Result<(String, bool), String> {
+        let (target_idx, spawned_new) = self
+            .ensure_dev_preview_character_idx(preferred_char, &[], None)
+            .ok_or_else(|| "当前舞台与资源目录均无可用角色立绘".to_string())?;
+
+        let stage_size = self.scene.active_stage_size();
+        let objs = self
+            .scene
+            .layers
+            .get_mut("master")
+            .ok_or_else(|| "场景 master 图层不存在".to_string())?;
+        let obj = objs
+            .get_mut(target_idx)
+            .ok_or_else(|| "目标立绘索引无效".to_string())?;
+
+        obj.hiding = false;
+        obj.atl = None;
+        obj.pose_tween = None;
+        if let Some(tw) = obj.opacity_tween.take() {
+            obj.transform.alpha = tw.to;
+        }
+        let saved_base = obj
+            .base_transform
+            .get_or_insert_with(|| obj.transform.clone())
+            .clone();
+        let anim_base = match base_pose_override {
+            Some(pose_decl) => sks_pose_to_transform_for_canvas(pose_decl, stage_size).0,
+            None => saved_base,
+        };
+        obj.transform =
+            eval_sks_animation_frame_with_canvas(&anim_base, decl, frame_index, stage_size);
+        Ok((obj.tag.clone(), spawned_new))
+    }
+
+    /// 退出站位预览时恢复角色基准变换（若是预览临时上场的立绘则移除）。
+    pub fn dev_restore_pose_preview(&mut self, char_tag: &str, remove_spawned: bool) {
+        self.dev_restore_animation_preview(Some(char_tag), remove_spawned);
+    }
+
+    /// 查询当前舞台预览立绘在游戏虚拟坐标系下的渲染矩形、锚点位置与基准站位参数（与 `saki_renderer` 公式一致）。
+    pub fn dev_get_character_stage_metrics(
+        &self,
+        preferred_char: Option<&str>,
+        base_pose_override: Option<&saki_script::ast::SksPoseDecl>,
+    ) -> Option<StageCharacterMetrics> {
+        let idx = self.find_visible_dev_character_idx(preferred_char)?;
+        let objs = self.scene.layers.get("master")?;
+        let obj = objs.get(idx)?;
+
+        let raw_canvas = self.scene.virtual_canvas_size;
+        let canvas_w = if raw_canvas[0] > 0.0 {
+            raw_canvas[0]
+        } else {
+            saki_scene::VIRTUAL_WIDTH
+        };
+        let canvas_h = if raw_canvas[1] > 0.0 {
+            raw_canvas[1]
+        } else {
+            saki_scene::VIRTUAL_HEIGHT
+        };
+
+        let mut resolved_source: Option<(f32, f32, f32, bool)> = None;
+        for layer in &obj.layers {
+            if let LayerSource::Image(p) = &layer.source {
+                if let Some((w, h)) = self.probe_asset_image_dimensions(p) {
+                    let full_w = w as f32;
+                    let full_h = h as f32;
+                    let (src_w, src_h) = if let Some([_, _, cw, ch]) = layer.crop {
+                        (cw.max(1.0).min(full_w), ch.max(1.0).min(full_h))
+                    } else {
+                        (full_w, full_h)
+                    };
+                    resolved_source = Some((src_w, src_h, layer.zoom, layer.fit_to_viewport));
+                    break;
+                }
+            }
+        }
+        let (src_w, src_h, layer_zoom_val, fit_to_viewport) = resolved_source.unwrap_or_else(|| {
+            let first = obj.layers.first();
+            (
+                512.0,
+                1024.0,
+                first.map(|l| l.zoom).unwrap_or(1.0),
+                first.map(|l| l.fit_to_viewport).unwrap_or(false),
+            )
+        });
+
+        let layer_tf = self.scene.layer_transforms.get("master").map(|(tf, _)| tf);
+        let layer_zoom = layer_tf.map(|tf| tf.zoom).unwrap_or(1.0);
+        let layer_xoff = layer_tf.map(|tf| tf.xoffset).unwrap_or(0.0);
+        let layer_yoff = layer_tf.map(|tf| tf.yoffset).unwrap_or(0.0);
+
+        let pnorm = self.scene.effective_mouse_parallax_norm();
+        let parallax_x = -pnorm[0] * 18.0 * obj.parallax_depth;
+        let parallax_y = -pnorm[1] * 10.0 * obj.parallax_depth;
+
+        let fit_scale = if let Some(vhs) = obj.transform.viewport_height_scale {
+            if vhs <= 0.0 {
+                (canvas_w / src_w.max(1.0)).min(canvas_h / src_h.max(1.0))
+            } else {
+                (canvas_h * vhs) / src_h.max(1.0)
+            }
+        } else if fit_to_viewport {
+            (canvas_w / src_w.max(1.0)).max(canvas_h / src_h.max(1.0))
+        } else {
+            1.0
+        };
+
+        let scale_x =
+            fit_scale * layer_zoom_val * obj.transform.zoom * obj.transform.xzoom * layer_zoom;
+        let scale_y =
+            fit_scale * layer_zoom_val * obj.transform.zoom * obj.transform.yzoom * layer_zoom;
+        let draw_w = src_w * scale_x.abs();
+        let draw_h = src_h * scale_y.abs();
+
+        let anchor_x = obj.transform.xanchor.resolve(draw_w);
+        let anchor_y = obj.transform.yanchor.resolve(draw_h);
+        let pos_x = obj.transform.xpos.resolve(canvas_w)
+            + obj.transform.xoffset
+            + parallax_x
+            + layer_xoff;
+        let pos_y = obj.transform.ypos.resolve(canvas_h)
+            + obj.transform.yoffset
+            + parallax_y
+            + layer_yoff;
+
+        let rx = pos_x - anchor_x;
+        let mut ry = pos_y - anchor_y;
+        let rw = draw_w;
+        let mut rh = draw_h;
+        let reveal_bottom = obj.transform.reveal_bottom.clamp(0.0, 1.0);
+        if reveal_bottom > 0.0001 && reveal_bottom < 0.9999 {
+            let new_h = rh * reveal_bottom;
+            let cut_top = rh - new_h;
+            ry += cut_top;
+            rh = new_h;
+        }
+
+        let ax_frac = match obj.transform.xanchor {
+            PosCoord::Fraction(f) => f,
+            PosCoord::Pixels(px) => px / draw_w.max(0.0001),
+        };
+        let ay_frac = match obj.transform.yanchor {
+            PosCoord::Fraction(f) => f,
+            PosCoord::Pixels(px) => px / draw_h.max(0.0001),
+        };
+
+        let current_scale = match obj.transform.viewport_height_scale {
+            Some(vhs) if vhs > 0.0 => {
+                let extra_y = (layer_zoom_val * obj.transform.zoom * obj.transform.yzoom * layer_zoom)
+                    .abs();
+                if (extra_y - 1.0).abs() < 1e-5 {
+                    vhs
+                } else {
+                    vhs * extra_y
+                }
+            }
+            _ => draw_h / canvas_h.max(1.0),
+        };
+
+        let base_tf = match base_pose_override {
+            Some(pose_decl) => sks_pose_to_transform_for_canvas(pose_decl, [canvas_w, canvas_h]).0,
+            None => obj
+                .base_transform
+                .clone()
+                .unwrap_or_else(|| obj.transform.clone()),
+        };
+        let base_xcenter = match base_tf.xpos {
+            PosCoord::Fraction(f) => f,
+            PosCoord::Pixels(px) => px / canvas_w.max(1.0),
+        };
+        let base_ycenter = match base_tf.ypos {
+            PosCoord::Fraction(f) => f,
+            PosCoord::Pixels(px) => px / canvas_h.max(1.0),
+        };
+        let base_scale = match base_tf.viewport_height_scale {
+            Some(vhs) if vhs > 0.0 => vhs,
+            Some(_) => 1.0,
+            None => {
+                let bfit = if fit_to_viewport {
+                    (canvas_w / src_w.max(1.0)).max(canvas_h / src_h.max(1.0))
+                } else {
+                    1.0
+                };
+                let bh =
+                    src_h * (bfit * layer_zoom_val * base_tf.zoom * base_tf.yzoom * layer_zoom).abs();
+                bh / canvas_h.max(1.0)
+            }
+        };
+
+        Some(StageCharacterMetrics {
+            tag: obj.tag.clone(),
+            canvas_size: [canvas_w, canvas_h],
+            draw_rect: [rx, ry, rw, rh],
+            anchor_pos: [pos_x, pos_y],
+            anchor_frac: [ax_frac, ay_frac],
+            current_scale,
+            base_xcenter,
+            base_ycenter,
+            base_scale,
+        })
+    }
+
     /// 舞台实时预览指定 `animation.sks` 动画：
     /// - 优先作用于舞台上当前可见角色（若 `preferred_char` 已在场则优先选它，否则选最近出场的可见立绘）；
     /// - 若舞台当前无可见立绘，自动以 `preferred_char` 或目录首个可用角色立绘临时上场演示；
@@ -12845,74 +13612,8 @@ impl GameVm {
             })?
             .clone();
 
-        self.ensure_in_game_stage();
-
-        let preferred_clean = preferred_char.map(str::trim).filter(|s| !s.is_empty());
-        let preferred_target = preferred_clean.map(|p| {
-            let (slot, res, _, _, _) = resolve_sks_char_target(p, &self.catalog.sks_characters);
-            (p.to_string(), slot, res)
-        });
-
-        let find_visible_char_idx = |objs: &[SceneObject]| -> Option<usize> {
-            if let Some((raw, slot, res)) = &preferred_target {
-                if let Some(i) = objs.iter().rposition(|o| {
-                    !o.is_scene_bg
-                        && !o.is_cg
-                        && !o.hiding
-                        && (o.tag.eq_ignore_ascii_case(raw)
-                            || o.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(raw))
-                            || o.tag.eq_ignore_ascii_case(slot)
-                            || o.sks_resource_id
-                                .as_deref()
-                                .is_some_and(|r| r.eq_ignore_ascii_case(res)))
-                }) {
-                    return Some(i);
-                }
-            }
-            objs.iter()
-                .rposition(|o| !o.is_scene_bg && !o.is_cg && !o.hiding)
-        };
-
-        let existing_idx = self
-            .scene
-            .layers
-            .get("master")
-            .and_then(|objs| find_visible_char_idx(objs));
-
-        let mut spawned_new = false;
-        let target_idx = if let Some(i) = existing_idx {
-            i
-        } else {
-            let fallback_tag = preferred_clean.map(str::to_string).or_else(|| {
-                self.list_catalog_layered_images()
-                    .into_iter()
-                    .find(|c| {
-                        let low = c.name.to_ascii_lowercase();
-                        !(low.starts_with("cg") || low == "hidden_end" || low.starts_with("end"))
-                    })
-                    .map(|c| c.name)
-            })?;
-            let spawn_attrs: Vec<String> = if !fallback_attrs.is_empty() {
-                fallback_attrs.to_vec()
-            } else {
-                self.list_catalog_layered_images()
-                    .into_iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&fallback_tag))
-                    .map(|c| {
-                        c.groups
-                            .iter()
-                            .filter_map(|(_, opts)| opts.first().cloned())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            self.dev_set_character(&fallback_tag, &spawn_attrs, fallback_pos, Some("none"));
-            spawned_new = true;
-            self.scene
-                .layers
-                .get("master")
-                .and_then(|objs| find_visible_char_idx(objs))?
-        };
+        let (target_idx, spawned_new) =
+            self.ensure_dev_preview_character_idx(preferred_char, fallback_attrs, fallback_pos)?;
 
         let stage_size = self.scene.active_stage_size();
         let mut ctx = self.eval_ctx();
@@ -12962,6 +13663,7 @@ impl GameVm {
             }) {
                 obj.atl = None;
                 obj.pose_tween = None;
+                obj.opacity_tween = None;
                 if let Some(base) = obj.base_transform.clone() {
                     obj.transform = base;
                 }
@@ -15131,7 +15833,7 @@ return
         let saves = base.join("saves");
         let mut vm = GameVm::load_project(
             base.clone(),
-            Box::new(LocalSaveStorage::new(saves).unwrap()),
+            Box::new(LocalSaveStorage::new(saves.clone()).unwrap()),
         )
         .expect("load gameplay test project");
 
@@ -15211,9 +15913,16 @@ return
         assert_eq!(vm.ui.screen, ActiveScreen::Dialogue);
         assert_eq!(vm.ui.dialogue.full_text, "第一章开始");
 
-        // 4. file_logging 真实落盘与关闭
+        // 4. file_logging 真实落盘与关闭（默认必须留在 save_storage 沙箱内，绝不逃逸到下载目录）
         vm.dispatch(UiCommand::SetFileLogging(true), None);
-        let log_path = vm.log_file_path();
+        let log_path = vm
+            .log_file_path()
+            .expect("使用 LocalSaveStorage 时应返回存档目录内的日志路径");
+        assert!(
+            log_path.starts_with(&saves),
+            "默认 GameVm 日志必须留在 save_storage 目录内，不得逃逸: {}",
+            log_path.display()
+        );
         assert!(log_path.is_file(), "开启 file_logging 后应创建真实日志文件");
         let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(log_content.contains("file_logging enabled"));
@@ -18949,5 +19658,447 @@ return
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_ui_zoom_drag_click_escape_and_indicator_lifecycle() {
+        let mut store = saki_assets::MemoryAssetStore::new();
+        store
+            .insert_bytes(
+                "script.rpy",
+                b"label start:\n    \"Line 1\"\n    \"Line 2\"\n    \"Line 3\"\n    return\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        let assets: Arc<dyn AssetStore> = Arc::new(store);
+        let saves: Box<dyn SaveStorage> = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm = GameVm::load_from_store(assets, saves, AudioEngine::new()).expect("init vm");
+        vm.dispatch(UiCommand::StartGame, None);
+        assert_eq!(vm.ui.screen, ActiveScreen::Dialogue);
+        assert_eq!(vm.ui.dialogue.full_text, "Line 1");
+        assert!(!vm.ui.dialogue.hidden);
+
+        // 1. 进入隐藏 UI，滚轮放大 + 倍率角标显示 + 900ms 自动隐藏
+        vm.dispatch(UiCommand::ToggleHideUi, None);
+        assert!(vm.ui.dialogue.hidden);
+        assert!(!vm.ui.dialogue.scene_zoom_indicator_visible);
+
+        assert!(vm.handle_hidden_ui_scroll(640.0, 360.0, 2.0));
+        assert!(vm.scene.camera_zoom > 1.3);
+        assert!(vm.ui.dialogue.scene_zoom_indicator_visible);
+        assert!((vm.ui.dialogue.scene_zoom_indicator_value - vm.scene.camera_zoom).abs() < 1e-5);
+
+        // 500ms 仍在显示期
+        for _ in 0..10 {
+            vm.tick(0.05);
+        }
+        assert!(vm.ui.dialogue.scene_zoom_indicator_visible);
+        // 再过 450ms（累计 950ms > 900ms）角标自动隐藏
+        for _ in 0..9 {
+            vm.tick(0.05);
+        }
+        assert!(!vm.ui.dialogue.scene_zoom_indicator_visible);
+
+        // 2. 共享手势状态机：左键拖拽 > 2px 仅平移与惯性，绝不恢复 UI，且刷新倍率角标
+        let mut gesture = HiddenUiGestureState::new();
+        gesture.on_pointer_down([640.0, 360.0]);
+        gesture.tick(0.016);
+        assert_eq!(
+            gesture.on_pointer_move([641.0, 360.5]),
+            HiddenUiGestureAction::None,
+            "位移 <= 2px 尚未进入拖拽态"
+        );
+        gesture.tick(0.016);
+        let pan_act = gesture.on_pointer_move([680.0, 390.0]);
+        match pan_act {
+            HiddenUiGestureAction::Pan { dx, dy } => {
+                assert!(vm.handle_hidden_ui_drag(dx, dy));
+            }
+            other => panic!("超过 2px 应输出 Pan，实际 {other:?}"),
+        }
+        assert!(vm.ui.dialogue.scene_zoom_indicator_visible);
+        assert!(vm.ui.dialogue.hidden);
+        gesture.tick(0.016);
+        match gesture.on_pointer_up([680.0, 390.0]) {
+            HiddenUiGestureAction::Fling { vx, vy } => {
+                let _ = vm.handle_hidden_ui_fling(vx, vy);
+            }
+            other => panic!("拖拽松手应输出 Fling 而非恢复 UI，实际 {other:?}"),
+        }
+        assert!(vm.ui.dialogue.hidden, "拖拽松手后必须保持隐藏 UI 状态");
+
+        // 3. 左键单击（位移 <= 2px）恢复 UI、隐藏角标、启动 260ms 复位动画且绝不推进剧情
+        gesture.on_pointer_down([500.0, 300.0]);
+        gesture.tick(0.016);
+        assert_eq!(
+            gesture.on_pointer_move([501.0, 301.0]),
+            HiddenUiGestureAction::None
+        );
+        assert_eq!(
+            gesture.on_pointer_up([501.0, 301.0]),
+            HiddenUiGestureAction::ExitHiddenUi
+        );
+        vm.dispatch(UiCommand::ExitHiddenUi, None);
+        assert!(!vm.ui.dialogue.hidden);
+        assert!(!vm.ui.dialogue.scene_zoom_indicator_visible);
+        assert!(vm.scene.is_camera_resetting(), "退出隐藏 UI 后应启动 260ms 平滑复位");
+        assert_eq!(vm.ui.dialogue.full_text, "Line 1", "单击恢复 UI 绝不推进剧情");
+
+        // 复位中途再次隐藏 UI：瞬归 1.0×
+        vm.tick(0.05);
+        assert!(vm.scene.is_camera_resetting());
+        vm.dispatch(UiCommand::ToggleHideUi, None);
+        assert!(vm.ui.dialogue.hidden);
+        assert!(!vm.scene.is_camera_resetting());
+        assert!((vm.scene.camera_zoom - 1.0).abs() < 1e-6);
+        assert_eq!(vm.scene.camera_pan, [0.0, 0.0]);
+
+        // 4. 隐藏态下放大后，切离对话屏（OpenScreen）也会统一退出隐藏并触发镜头复位
+        assert!(vm.handle_hidden_ui_scroll(640.0, 360.0, 3.0));
+        assert!(vm.scene.camera_zoom > 1.5);
+        vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Settings), None);
+        assert!(!vm.ui.dialogue.hidden);
+        assert!(!vm.ui.dialogue.scene_zoom_indicator_visible);
+        assert!(vm.scene.is_camera_resetting());
+    }
+
+    #[test]
+    fn dialogue_speaker_style_rules_vars_labels_rollback_reset_and_rebuild() {
+        let encode = |tag: &str| -> String {
+            tag.as_bytes()
+                .iter()
+                .flat_map(|b| {
+                    format!("{b:08b}")
+                        .chars()
+                        .map(|c| if c == '1' { '-' } else { '\\' })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+
+        let mut store = saki_assets::MemoryAssetStore::new();
+        let config_json = r#"{
+            "version": 1,
+            "defines": {
+                "init_keep_flag": true
+            },
+            "dialogue_speaker_styles": {
+                "guide": {
+                    "binary_tag": "ai",
+                    "use_default_arrow": false,
+                    "rules": [
+                        {
+                            "when_vars": { "flag_exposed": true, "flag_override_only_tag": true },
+                            "binary_tag": "root"
+                        },
+                        {
+                            "when_vars": { "flag_exposed": true },
+                            "binary_tag": "admin",
+                            "use_default_arrow": true
+                        },
+                        {
+                            "when_label_prefixes": ["arc2_"],
+                            "exclude_label_prefixes": ["arc2_flashback"],
+                            "binary_tag": "admin",
+                            "use_default_arrow": true
+                        }
+                    ]
+                }
+            }
+        }"#;
+        store
+            .insert_bytes("saki.config.json", config_json.as_bytes().to_vec())
+            .unwrap();
+        store
+            .insert_bytes(
+                "GameScript/configs/characters.sks",
+                b"guide : \"Guide\" : guide\n".to_vec(),
+            )
+            .unwrap();
+        let sks_script = r#"label start
+guide "揭示前对白"
+bool flag_exposed true
+guide "揭示后对白"
+bool flag_override_only_tag true
+guide "部分覆写对白"
+guide "第四句用于重建验证"
+return
+
+label arc1_001
+guide "第一章默认样式"
+return
+
+label arc2_001
+guide "第二章冷跳兜底"
+return
+
+label arc2_flashback_001
+guide "第二章回忆排除分支"
+return
+"#;
+        store
+            .insert_bytes(
+                "GameScript/labels/story.sks",
+                sks_script.as_bytes().to_vec(),
+            )
+            .unwrap();
+
+        let assets: Arc<dyn AssetStore> = Arc::new(store);
+        let saves: Box<dyn SaveStorage> = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm = GameVm::load_from_store(assets, saves, AudioEngine::new()).expect("init vm");
+
+        // 1. when_vars 未命中 -> 命中 -> 首条规则部分覆写继承基础 use_default_arrow
+        vm.dispatch(UiCommand::StartGame, None);
+        assert_eq!(vm.ui.dialogue.full_text, "揭示前对白");
+        assert_eq!(vm.ui.current_label.as_deref(), Some("start"));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("ai"));
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        vm.dispatch(UiCommand::Advance, None); // reveal
+        vm.dispatch(UiCommand::Advance, None); // bool flag_exposed true + "揭示后对白"
+        assert_eq!(vm.ui.dialogue.full_text, "揭示后对白");
+        assert_eq!(vm.ui.script_bool_vars.get("flag_exposed"), Some(&true));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("admin"));
+        assert!(vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        // 存档（flag_exposed=true）
+        vm.save_to_slot("1-1", None).expect("save slot 1-1");
+
+        // 推进到“部分覆写对白”：同时满足两条规则，首条命中仅覆写 binary_tag="root"，use_default_arrow 回退为基础 false
+        vm.dispatch(UiCommand::Advance, None); // reveal
+        vm.dispatch(UiCommand::Advance, None); // bool flag_override_only_tag true + "部分覆写对白"
+        assert_eq!(vm.ui.dialogue.full_text, "部分覆写对白");
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("root"));
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        // 2. Rollback 逐步回退：身份标签与箭头随快照变量精确恢复
+        vm.dispatch(UiCommand::Rollback, None);
+        assert_eq!(vm.ui.dialogue.full_text, "揭示后对白");
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("admin"));
+        assert!(vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        vm.dispatch(UiCommand::Rollback, None);
+        assert_eq!(vm.ui.dialogue.full_text, "揭示前对白");
+        assert_ne!(vm.ui.script_bool_vars.get("flag_exposed"), Some(&true));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("ai"));
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        // 3. 读档恢复（从 flag_exposed=false 状态读回 flag_exposed=true 存档）
+        vm.load_from_slot("1-1").expect("load slot 1-1");
+        assert_eq!(vm.ui.dialogue.full_text, "揭示后对白");
+        assert_eq!(vm.ui.script_bool_vars.get("flag_exposed"), Some(&true));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("admin"));
+        assert!(vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        // 4. start_from_label 重置运行期 bool 变量（不残留上一周目变量），保留 initial_vars 与 persistent
+        vm.persistent
+            .data
+            .insert("persist_marker".into(), Value::Bool(true));
+        vm.start_from_label(Some("start".into()));
+        assert_eq!(vm.ui.dialogue.full_text, "揭示前对白");
+        assert!(
+            !vm.vars.contains_key("flag_exposed"),
+            "start_from_label 必须清除上一周目残留的脚本变量"
+        );
+        assert_eq!(vm.vars.get("init_keep_flag"), Some(&Value::Bool(true)));
+        assert_eq!(
+            vm.persistent.data.get("persist_marker"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("ai"));
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        // 5. when_label_prefixes 与 exclude_label_prefixes（流程图冷跳兜底与分支隔离）
+        vm.start_from_label(Some("arc1_001".into()));
+        assert_eq!(vm.ui.current_label.as_deref(), Some("arc1_001"));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("ai"));
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        vm.start_from_label(Some("arc2_001".into()));
+        assert_eq!(vm.ui.current_label.as_deref(), Some("arc2_001"));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("admin"));
+        assert!(vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        vm.start_from_label(Some("arc2_flashback_001".into()));
+        assert_eq!(vm.ui.current_label.as_deref(), Some("arc2_flashback_001"));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("ai"));
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+
+        // 6. rebuild_story_state_up_to 重建回退栈时每条快照的 use_default_arrow 准确无误（SksSay）
+        vm.start_from_label(Some("arc1_001".into()));
+        // 跳转到第 7 行：`guide "第四句用于重建验证"`（前面依次经历 揭示前[false]、揭示后[true]、部分覆写[false]）
+        assert!(vm.jump_to_file_line("GameScript/labels/story.sks", 7));
+        assert_eq!(vm.ui.dialogue.full_text, "第四句用于重建验证");
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("root"));
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+        assert_eq!(vm.rollback_stack.len(), 3);
+        assert!(
+            !vm.rollback_stack[0].dialogue.use_default_arrow,
+            "重放第 1 句（flag_exposed=false）快照应为 false"
+        );
+        assert!(
+            vm.rollback_stack[1].dialogue.use_default_arrow,
+            "重放第 2 句（flag_exposed=true）快照应为 true"
+        );
+        assert!(
+            !vm.rollback_stack[2].dialogue.use_default_arrow,
+            "重放第 3 句（命中首条仅覆写 tag 规则）快照应为 false"
+        );
+
+        // 连续回退验证重建后的快照可无误还原
+        vm.dispatch(UiCommand::Rollback, None);
+        assert_eq!(vm.ui.dialogue.full_text, "部分覆写对白");
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+        vm.dispatch(UiCommand::Rollback, None);
+        assert_eq!(vm.ui.dialogue.full_text, "揭示后对白");
+        assert!(vm.ui.resolve_bool("dialogue.use_default_arrow"));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("admin"));
+        vm.dispatch(UiCommand::Rollback, None);
+        assert_eq!(vm.ui.dialogue.full_text, "揭示前对白");
+        assert!(!vm.ui.resolve_bool("dialogue.use_default_arrow"));
+        assert_eq!(vm.ui.resolve_string("dialogue.binary_id"), encode("ai"));
+    }
+
+    #[test]
+    fn rebuild_story_state_up_to_sets_use_default_arrow_for_rpy_say_snapshots() {
+        let mut store = saki_assets::MemoryAssetStore::new();
+        let config_json = r#"{
+            "version": 1,
+            "dialogue_speaker_styles": {
+                "g": {
+                    "binary_tag": "ai",
+                    "use_default_arrow": false,
+                    "rules": [
+                        {
+                            "when_vars": { "flag_exposed": true },
+                            "binary_tag": "admin",
+                            "use_default_arrow": true
+                        }
+                    ]
+                }
+            }
+        }"#;
+        store
+            .insert_bytes("saki.config.json", config_json.as_bytes().to_vec())
+            .unwrap();
+        let rpy_script = r#"define g = Character("Guide")
+label start:
+    g "Line before"
+    $ flag_exposed = True
+    g "Line after"
+    g "Target line"
+    return
+"#;
+        store
+            .insert_bytes("script.rpy", rpy_script.as_bytes().to_vec())
+            .unwrap();
+
+        let assets: Arc<dyn AssetStore> = Arc::new(store);
+        let saves: Box<dyn SaveStorage> = Box::new(saki_assets::MemorySaveStorage::default());
+        let mut vm = GameVm::load_from_store(assets, saves, AudioEngine::new()).expect("init vm");
+
+        assert!(vm.jump_to_file_line("script.rpy", 6));
+        assert_eq!(vm.ui.dialogue.full_text, "Target line");
+        assert!(vm.ui.resolve_bool("dialogue.use_default_arrow"));
+        assert_eq!(vm.rollback_stack.len(), 2);
+        assert!(!vm.rollback_stack[0].dialogue.use_default_arrow);
+        assert!(vm.rollback_stack[1].dialogue.use_default_arrow);
+    }
+
+    #[test]
+    fn file_logging_respects_save_storage_sandbox_and_explicit_log_dir() {
+        let dir_name = format!("saki_vm_log_sandbox_{}", std::process::id());
+        let base = std::env::temp_dir().join(&dir_name);
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(base.join("GameScript/labels")).unwrap();
+        std::fs::write(
+            base.join("project.json"),
+            r#"{"name":"LogSandboxProj","display_name":"Log Sandbox","start_label":"start"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("GameScript/labels/start.sks"),
+            "label start\n\"hello\"\nreturn\n",
+        )
+        .unwrap();
+
+        // 1. 默认 LocalSaveStorage：日志严格留在 saves 目录内，不得写入宿主 ~/Downloads
+        let saves_dir = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(saves_dir.clone()).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(vm.log_file_path(), Some(saves_dir.join("saki.log")));
+        vm.dispatch(UiCommand::SetFileLogging(true), None);
+        assert!(saves_dir.join("saki.log").is_file());
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let escaped = PathBuf::from(home)
+                .join("Downloads")
+                .join(format!("{dir_name}_saki.log"));
+            assert!(
+                !escaped.exists(),
+                "默认 GameVm 绝不允许在宿主 Downloads 目录创建日志: {}",
+                escaped.display()
+            );
+        }
+
+        // 2. 显式注入外部日志目录（模拟真实 saki_runtime 注入下载目录）：落盘到 <custom_dir>/<prefix>_saki.log，含启动 BOOT 日志
+        let explicit_dir = base.join("explicit_downloads");
+        std::fs::create_dir_all(&explicit_dir).unwrap();
+        let vm_injected = GameVm::load_project_with_log_dir(
+            base.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(saves_dir.clone()).unwrap()),
+            Some(explicit_dir.clone()),
+        )
+        .unwrap();
+        let injected_log = explicit_dir.join(format!("{dir_name}_saki.log"));
+        assert_eq!(vm_injected.log_file_path(), Some(injected_log.clone()));
+        assert!(
+            injected_log.is_file(),
+            "持久化 file_logging=true 且显式注入 log_dir 时，BOOT 日志应直接落盘到注入目录"
+        );
+        let injected_content = std::fs::read_to_string(&injected_log).unwrap();
+        assert!(injected_content.contains("[BOOT]"));
+
+        // 3. 纯内存 MemorySaveStorage（root_dir() == None）：不返回磁盘路径、不写盘、清空 dev_log_file_path
+        let mut mem_assets = saki_assets::MemoryAssetStore::default();
+        mem_assets
+            .insert_bytes(
+                "project.json",
+                br#"{"name":"MemLogSandbox","display_name":"Mem Sandbox","start_label":"start"}"#
+                    .to_vec(),
+            )
+            .unwrap();
+        mem_assets
+            .insert_bytes(
+                "GameScript/labels/start.sks",
+                b"label start\n\"hello\"\nreturn\n".to_vec(),
+            )
+            .unwrap();
+        let mut mem_vm = GameVm::load_from_store(
+            Arc::new(mem_assets),
+            Box::new(saki_assets::MemorySaveStorage::default()),
+            AudioEngine::new_software(48_000),
+        )
+        .unwrap();
+        assert_eq!(mem_vm.log_file_path(), None);
+        assert!(!mem_vm.ui.custom.contains_key("dev_log_file_path"));
+        mem_vm.dispatch(UiCommand::SetFileLogging(true), None);
+        assert!(mem_vm.ui.settings.file_logging);
+        assert_eq!(mem_vm.log_file_path(), None);
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let escaped = PathBuf::from(home)
+                .join("Downloads")
+                .join("MemLogSandbox_saki.log");
+            assert!(
+                !escaped.exists(),
+                "纯内存存储绝不允许向宿主 Downloads 写日志: {}",
+                escaped.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

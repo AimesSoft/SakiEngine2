@@ -499,6 +499,26 @@ impl ViewportTransform {
         ]
     }
 
+    /// 叠加左上角仿射镜头变换（`screen_xy = scene_xy * zoom + pan`），
+    /// 由 Pass 1 舞台全部图层统一承载缩放与平移，避免逐物体乘算导致的错位。
+    pub fn with_affine_camera(self, zoom: f32, pan: [f32; 2]) -> Self {
+        let z = if zoom.is_finite() && zoom > 0.0 {
+            zoom
+        } else {
+            1.0
+        };
+        let px = if pan[0].is_finite() { pan[0] } else { 0.0 };
+        let py = if pan[1].is_finite() { pan[1] } else { 0.0 };
+        Self {
+            scale_x: self.scale_x * z,
+            scale_y: self.scale_y * z,
+            off_x: self.off_x + px * self.scale_x,
+            off_y: self.off_y + py * self.scale_y,
+            target_w: self.target_w,
+            target_h: self.target_h,
+        }
+    }
+
     /// 反算覆盖完整物理 RT 的虚拟坐标矩形（用于全屏 RT blit，避免 Cover 二次裁切）。
     pub fn full_target_virtual_rect(&self) -> [f32; 4] {
         [
@@ -824,7 +844,7 @@ struct FrameGpuCache {
     scene_filter_buf: wgpu::Buffer,
     scene_filter_bg: Option<((u64, u64), wgpu::BindGroup)>,
     crt_overlay_buf: wgpu::Buffer,
-    crt_overlay_bg: Option<((u64, u64, u64, u64), wgpu::BindGroup)>,
+    crt_overlay_bg: Option<((u64, u64, u64, u64, bool), wgpu::BindGroup)>,
     cinematic_buf: wgpu::Buffer,
     cinematic_bg: Option<(u64, wgpu::BindGroup)>,
     ui_compose_blit_bg: Option<(u64, wgpu::BindGroup)>,
@@ -1290,13 +1310,14 @@ impl FrameGpuCache {
         queue: &wgpu::Queue,
         bgl: &wgpu::BindGroupLayout,
         u: &CrtOverlayUniform,
-        key: (u64, u64, u64, u64),
+        key: (u64, u64, u64, u64, bool),
         compose_view: &wgpu::TextureView,
         dyn_y_view: &wgpu::TextureView,
         dyn_uv_view: &wgpu::TextureView,
         stat_view: &wgpu::TextureView,
         linear_sampler: &wgpu::Sampler,
         nearest_sampler: &wgpu::Sampler,
+        static_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         queue.write_buffer(&self.crt_overlay_buf, 0, bytemuck::bytes_of(u));
         if let Some((k, bg)) = &self.crt_overlay_bg {
@@ -1335,6 +1356,10 @@ impl FrameGpuCache {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(static_sampler),
                 },
             ],
         });
@@ -1491,7 +1516,9 @@ impl FrameGpuCache {
         if self
             .crt_overlay_bg
             .as_ref()
-            .is_some_and(|((c, dy, du, st), _)| *c == id || *dy == id || *du == id || *st == id)
+            .is_some_and(|((c, dy, du, st, _), _)| {
+                *c == id || *dy == id || *du == id || *st == id
+            })
         {
             self.crt_overlay_bg = None;
         }
@@ -2268,6 +2295,8 @@ pub struct SakiRenderer {
     pub external_video_underlay: bool,
     /// 本帧最近一次 `UiDrawCommand::VideoRect` 的虚拟坐标 `[x, y, w, h]`（供 Web 宿主同步定位 `liberika` 画布）。
     pub last_video_rect: Option<[f32; 4]>,
+    /// 离屏缩略图截图期间强制抑制舞台镜头缩放/平移（固定 `zoom=1.0, pan=[0,0]`）。
+    suppress_scene_camera: bool,
 }
 
 /// 实时探测当前硬件与系统真正可用的 `wgpu` 图形后端列表（不依赖平台猜想，只返回能真实枚举到硬件适配器的后端）。
@@ -3349,6 +3378,12 @@ impl SakiRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let crt_overlay_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3514,6 +3549,7 @@ impl SakiRenderer {
             crt_video_gpu: None,
             external_video_underlay: false,
             last_video_rect: None,
+            suppress_scene_camera: false,
         })
     }
 
@@ -6693,6 +6729,32 @@ impl SakiRenderer {
         self.render_offscreen_png_with_video(width, height, scene, store, false, ui_commands)
     }
 
+    fn effective_scene_camera(&self, scene: Option<&SceneState>) -> (f32, [f32; 2]) {
+        if self.suppress_scene_camera {
+            return (1.0, [0.0, 0.0]);
+        }
+        scene
+            .map(|sc| {
+                let z = if sc.camera_zoom.is_finite() && sc.camera_zoom > 0.0 {
+                    sc.camera_zoom
+                } else {
+                    1.0
+                };
+                let px = if sc.camera_pan[0].is_finite() {
+                    sc.camera_pan[0]
+                } else {
+                    0.0
+                };
+                let py = if sc.camera_pan[1].is_finite() {
+                    sc.camera_pan[1]
+                } else {
+                    0.0
+                };
+                (z, [px, py])
+            })
+            .unwrap_or((1.0, [0.0, 0.0]))
+    }
+
     /// 离屏渲染完整一帧（支持指定 `video_active` 全屏视频通道）并回读为 PNG 字节。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn render_offscreen_png_with_video(
@@ -6711,6 +6773,8 @@ impl SakiRenderer {
             self.surface_format,
             "offscreen_capture",
         );
+        let prev_suppress = self.suppress_scene_camera;
+        self.suppress_scene_camera = true;
         self.render_frame(
             &rt.view,
             (width, height),
@@ -6719,6 +6783,7 @@ impl SakiRenderer {
             video_active,
             ui_commands,
         );
+        self.suppress_scene_camera = prev_suppress;
 
         let bytes_per_row_unpadded = width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -7292,21 +7357,15 @@ impl SakiRenderer {
             if reveal_bottom <= 0.0001 {
                 return None;
             }
-            let bleed_zoom = if obj.is_scene_bg && sc.mouse_parallax_enabled {
+            let pnorm = sc.effective_mouse_parallax_norm();
+            let parallax_active = sc.mouse_parallax_enabled && !sc.has_camera_transform();
+            let bleed_zoom = if obj.is_scene_bg && parallax_active {
                 1.008
             } else {
                 1.0
             };
-            let parallax_x = if sc.mouse_parallax_enabled {
-                -sc.mouse_norm[0] * 18.0 * obj.parallax_depth
-            } else {
-                0.0
-            };
-            let parallax_y = if sc.mouse_parallax_enabled {
-                -sc.mouse_norm[1] * 10.0 * obj.parallax_depth
-            } else {
-                0.0
-            };
+            let parallax_x = -pnorm[0] * 18.0 * obj.parallax_depth;
+            let parallax_y = -pnorm[1] * 10.0 * obj.parallax_depth;
             let apply_shake = !fx.shake_target_bg_only || obj.is_scene_bg;
             let shake_x = if apply_shake { fx.shake_offset[0] } else { 0.0 };
             let shake_y = if apply_shake { fx.shake_offset[1] } else { 0.0 };
@@ -7332,14 +7391,12 @@ impl SakiRenderer {
                             * obj.transform.zoom
                             * obj.transform.xzoom
                             * bleed_zoom
-                            * sc.camera_zoom
                             * layer_zoom;
                         let scale_y = cover_scale
                             * layer_zoom_val
                             * obj.transform.zoom
                             * obj.transform.yzoom
                             * bleed_zoom
-                            * sc.camera_zoom
                             * layer_zoom;
                         let draw_w = src_w * scale_x.abs();
                         let draw_h = src_h * scale_y.abs();
@@ -7347,13 +7404,11 @@ impl SakiRenderer {
                             + obj.transform.xoffset
                             + parallax_x
                             + shake_x
-                            + sc.camera_pan[0]
                             + layer_xoff;
                         let req_dy = (obj.transform.ypos.resolve(sh) - sh * 0.5)
                             + obj.transform.yoffset
                             + parallax_y
                             + shake_y
-                            + sc.camera_pan[1]
                             + layer_yoff;
                         let max_tx = ((draw_w - sw) * 0.5).max(0.0);
                         let max_ty = ((draw_h - sh) * 0.5).max(0.0);
@@ -7388,14 +7443,12 @@ impl SakiRenderer {
                         * obj.transform.zoom
                         * obj.transform.xzoom
                         * bleed_zoom
-                        * sc.camera_zoom
                         * layer_zoom;
                     let scale_y = fit_scale
                         * layer_zoom_val
                         * obj.transform.zoom
                         * obj.transform.yzoom
                         * bleed_zoom
-                        * sc.camera_zoom
                         * layer_zoom;
                     let draw_w = src_w * scale_x.abs();
                     let draw_h = src_h * scale_y.abs();
@@ -7405,13 +7458,11 @@ impl SakiRenderer {
                         + obj.transform.xoffset
                         + parallax_x
                         + shake_x
-                        + sc.camera_pan[0]
                         + layer_xoff;
                     let pos_y = obj.transform.ypos.resolve(canvas_h)
                         + obj.transform.yoffset
                         + parallax_y
                         + shake_y
-                        + sc.camera_pan[1]
                         + layer_yoff;
                     (
                         pos_x - anchor_x,
@@ -7933,6 +7984,8 @@ impl SakiRenderer {
         target_w: u32,
         target_h: u32,
         content_scissor: [u32; 4],
+        cam_zoom: f32,
+        cam_pan: [f32; 2],
     ) -> Option<(
         wgpu::BindGroup,
         u32,
@@ -7944,7 +7997,9 @@ impl SakiRenderer {
         }
         let tw = target_w.max(1);
         let th = target_h.max(1);
-        let ui_vt = self.ui_viewport_transform(tw, th);
+        let ui_vt = self
+            .ui_viewport_transform(tw, th)
+            .with_affine_camera(cam_zoom, cam_pan);
         let (ui_screen_bg, ui_screen_off) = self.create_screen_bg_for_viewport(ui_vt);
         let default_nearest = self.nearest_sampling;
 
@@ -8651,6 +8706,8 @@ impl SakiRenderer {
         content_scissor: [u32; 4],
         rt_w: f32,
         content_h: f32,
+        cam_zoom: f32,
+        cam_pan: [f32; 2],
         sc: &SceneState,
         fx: TransitionFrameEffects,
         objs: Option<&[SceneObject]>,
@@ -8714,7 +8771,7 @@ impl SakiRenderer {
                 .as_ref()
                 .map(|t| t.height.max(1))
                 .unwrap_or(content_h.round().max(1.0) as u32);
-            self.prepare_stage_chrome_batch(rt_w_u32, rt_h_u32, content_scissor)
+            self.prepare_stage_chrome_batch(rt_w_u32, rt_h_u32, content_scissor, cam_zoom, cam_pan)
         } else {
             None
         };
@@ -8871,14 +8928,17 @@ impl SakiRenderer {
         let rt_h = scene_rt.height.max(1) as f32;
         let inset_px = self.effective_content_top_inset_px(rt_h);
         let content_h = (rt_h - inset_px).max(1.0);
-        let scene_vt = self.scene_viewport_transform(scene_rt.width, scene_rt.height);
+        let (cam_zoom, cam_pan) = self.effective_scene_camera(scene);
+        let base_scene_vt = self.scene_viewport_transform(scene_rt.width, scene_rt.height);
+        let scene_vt = base_scene_vt.with_affine_camera(cam_zoom, cam_pan);
         let (screen_bg, screen_off) = self.create_screen_bg_for_viewport(scene_vt);
-        let full_scene_rect = scene_vt.full_target_virtual_rect();
+        let (base_screen_bg, base_screen_off) = self.create_screen_bg_for_viewport(base_scene_vt);
+        let full_scene_rect = base_scene_vt.full_target_virtual_rect();
         let content_virtual_rect = [
-            -scene_vt.off_x / scene_vt.scale_x,
-            (inset_px - scene_vt.off_y) / scene_vt.scale_y,
-            rt_w / scene_vt.scale_x,
-            content_h / scene_vt.scale_y,
+            -base_scene_vt.off_x / base_scene_vt.scale_x,
+            (inset_px - base_scene_vt.off_y) / base_scene_vt.scale_y,
+            rt_w / base_scene_vt.scale_x,
+            content_h / base_scene_vt.scale_y,
         ];
         let content_scissor = self.content_scissor_rect(scene_rt.width, scene_rt.height);
 
@@ -8890,6 +8950,7 @@ impl SakiRenderer {
         // Layer 4:   破框立绘与 CG 层 fg_draw_items（全游戏画布 content_scissor，绝不被舞台框裁切）
         let mut backdrop_op: Option<(wgpu::BindGroup, u32)> = None;
         let mut bg_draw_items: Vec<SceneDrawOp> = Vec::new();
+        let mut bg_uses_base_screen_bg = false;
         let mut stage_border_ops: Vec<(wgpu::BindGroup, u32)> = Vec::new();
         let mut fg_draw_items: Vec<SceneDrawOp> = Vec::new();
         let mut active_stage_layout: Option<StageLayout> = None;
@@ -8991,6 +9052,7 @@ impl SakiRenderer {
                             dyn_off,
                             is_mult: false,
                         });
+                        bg_uses_base_screen_bg = true;
                         if let Some(objs) = cur_objs {
                             fg_draw_items.extend(self.collect_layer_draw_items(
                                 objs,
@@ -9031,6 +9093,8 @@ impl SakiRenderer {
                             content_scissor,
                             rt_w,
                             content_h,
+                            cam_zoom,
+                            cam_pan,
                             sc,
                             fx,
                             from_objs,
@@ -9047,6 +9111,8 @@ impl SakiRenderer {
                             content_scissor,
                             rt_w,
                             content_h,
+                            cam_zoom,
+                            cam_pan,
                             sc,
                             fx,
                             cur_objs,
@@ -9074,6 +9140,7 @@ impl SakiRenderer {
                             dyn_off,
                             is_mult: false,
                         });
+                        bg_uses_base_screen_bg = true;
                     }
                     _ => {
                         // 常规渲染 / 全内容区遮罩转场（Fade/Flash/Blink/Wipe/Squint/BodyJolt） /
@@ -9181,6 +9248,18 @@ impl SakiRenderer {
                             ox -= 2.0 / canvas_w;
                             oy += 1.0 / canvas_h;
                         }
+                    }
+                    // 隐藏 UI 舞台缩放/平移时同步对全屏后期视频滤镜做 UV 仿射逆变换
+                    if (cam_zoom - 1.0).abs() > 0.0001
+                        || cam_pan[0].abs() > 0.0001
+                        || cam_pan[1].abs() > 0.0001
+                    {
+                        let sx_z = sx / cam_zoom;
+                        let sy_z = sy / cam_zoom;
+                        ox -= (cam_pan[0] / canvas_w.max(1.0)) * sx_z;
+                        oy -= (cam_pan[1] / canvas_h.max(1.0)) * sy_z;
+                        sx = sx_z;
+                        sy = sy_z;
                     }
                     let u = CinematicUniform {
                         params0: [
@@ -9441,7 +9520,13 @@ impl SakiRenderer {
             && !self.stage_chrome_commands.is_empty()
             && !matches!(transition_scope, TransitionScope::FullContentDissolve);
         let stage_chrome_batch = if should_draw_stage_chrome {
-            self.prepare_stage_chrome_batch(scene_rt.width, scene_rt.height, content_scissor)
+            self.prepare_stage_chrome_batch(
+                scene_rt.width,
+                scene_rt.height,
+                content_scissor,
+                cam_zoom,
+                cam_pan,
+            )
         } else {
             None
         };
@@ -9520,6 +9605,9 @@ impl SakiRenderer {
             Some(content_scissor)
         };
         if let Some(sc) = bg_scissor {
+            if bg_uses_base_screen_bg {
+                rpass.set_bind_group(0, &base_screen_bg, &[base_screen_off]);
+            }
             rpass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
             for op in &bg_draw_items {
                 match op {
@@ -9542,6 +9630,9 @@ impl SakiRenderer {
                         rpass.draw(0..6, 0..1);
                     }
                 }
+            }
+            if bg_uses_base_screen_bg {
+                rpass.set_bind_group(0, &screen_bg, &[screen_off]);
             }
         }
 
@@ -9897,18 +9988,30 @@ impl SakiRenderer {
             ],
             dyn_color_params,
         };
+        let static_sampler = if self.nearest_sampling {
+            &self.nearest_sampler
+        } else {
+            &self.linear_sampler
+        };
         let bg = self.gpu_cache.borrow_mut().get_crt_overlay_bg(
             &self.device,
             &self.queue,
             &self.crt_overlay_bgl,
             &u,
-            (compose_rt.id, dyn_y_id, dyn_uv_id, stat_id),
+            (
+                compose_rt.id,
+                dyn_y_id,
+                dyn_uv_id,
+                stat_id,
+                self.nearest_sampling,
+            ),
             &compose_rt.view,
             dyn_y_view,
             dyn_uv_view,
             &stat_view,
             &self.linear_sampler,
             &self.nearest_sampler,
+            static_sampler,
         );
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -11442,13 +11545,28 @@ impl SakiRenderer {
                                         &self.white_tex.view,
                                         default_nearest,
                                     );
+                                    let (anim_cam_zoom, anim_cam_pan) =
+                                        self.effective_scene_camera(scene);
+                                    let anim_rect = if (anim_cam_zoom - 1.0).abs() > 0.0001
+                                        || anim_cam_pan[0].abs() > 0.0001
+                                        || anim_cam_pan[1].abs() > 0.0001
+                                    {
+                                        [
+                                            fx0 * anim_cam_zoom + anim_cam_pan[0],
+                                            fy0 * anim_cam_zoom + anim_cam_pan[1],
+                                            fw * anim_cam_zoom,
+                                            fh * anim_cam_zoom,
+                                        ]
+                                    } else {
+                                        content_virtual_rect
+                                    };
                                     push_inst(
                                         &mut instances,
                                         &mut ops,
                                         0,
                                         anim_bg,
                                         QuadUniform {
-                                            rect: content_virtual_rect,
+                                            rect: anim_rect,
                                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                                             color: [1.0, 1.0, 1.0, 1.0],
                                             border_color: [0.0; 4],
@@ -16715,5 +16833,164 @@ mod tests {
         renderer.evict_texture("Assets/gui/temp_evict_probe.png");
         assert!(!renderer.has_texture(&k));
         assert!(renderer.cached_texture_bytes() < before);
+    }
+
+    #[test]
+    fn viewport_transform_with_affine_camera_matches_formula_and_offscreen_png_ignores_camera() {
+        let base = ViewportTransform::compute_with_canvas(
+            1280.0,
+            720.0,
+            1280.0,
+            720.0,
+            ViewportFit::Contain,
+        );
+        let zoomed = base.with_affine_camera(2.0, [-320.0, -180.0]);
+        let (px, py) = zoomed.virtual_to_physical(400.0, 250.0);
+        // screen_xy = scene_xy * zoom + pan
+        assert!((px - (400.0 * 2.0 - 320.0)).abs() < 1e-4);
+        assert!((py - (250.0 * 2.0 - 180.0)).abs() < 1e-4);
+
+        // 验证 render_offscreen_png（存档缩略图）强制使用 zoom=1.0, pan=[0,0]，忽略隐藏 UI 放大状态
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        let key = TextureKey::Asset("cam_offscreen_probe".into());
+        // 左半红、右半蓝的 2×1 纹理
+        renderer.upload_named_rgba(
+            key.clone(),
+            2,
+            1,
+            &[255, 0, 0, 255, 0, 0, 255, 255],
+        );
+        let mut sc = SceneState::default();
+        sc.layers.entry("master".into()).or_default().push(
+            saki_scene::SceneObject {
+                tag: "bg".into(),
+                alias: None,
+                attributes: vec![],
+                layers: vec![saki_scene::ResolvedLayer {
+                    source: saki_scene::LayerSource::Image("cam_offscreen_probe".into()),
+                    blend: saki_scene::BlendMode::Normal,
+                    zoom: 1.0,
+                    fit_to_viewport: true,
+                    crop: None,
+                    matrixcolor: saki_scene::MatrixColor::default(),
+                }],
+                transform: saki_scene::TransformState::scene_default(),
+                base_transform: None,
+                atl: None,
+                zorder: 0,
+                is_scene_bg: true,
+                parallax_depth: 0.0,
+                previous_layers: None,
+                local_dissolve_elapsed: 0.0,
+                local_dissolve_duration: 0.0,
+                hiding: false,
+                auto_position: false,
+                is_cg: false,
+                sks_resource_id: None,
+                sks_pose: None,
+                sks_expression: None,
+                sks_pose_id: None,
+                pose_tween: None,
+                opacity_tween: None,
+                auto_lighting_mc: saki_scene::MatrixColor::default(),
+            },
+        );
+        // 即使镜头被放大 3× 并停在左上角（仅露纯红区域），render_offscreen_png 仍应按 1.0× 截取完整画面（左红右蓝）
+        sc.camera_zoom = 3.0;
+        sc.camera_pan = [0.0, 0.0];
+        let png = renderer
+            .render_offscreen_png(64, 36, Some(&sc), None, &[])
+            .expect("render offscreen png");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        let left_px = img.get_pixel(8, 18).0;
+        let right_px = img.get_pixel(56, 18).0;
+        assert!(left_px[0] > 200 && left_px[2] < 30, "左半边应为红色，实际={left_px:?}");
+        assert!(right_px[2] > 200 && right_px[0] < 30, "右半边应为蓝色（未被 3× 缩放裁出），实际={right_px:?}");
+        assert!(!renderer.suppress_scene_camera, "离屏截图后 suppress_scene_camera 必须还原为 false");
+    }
+
+    #[test]
+    fn shaders_wgsl_compiles_all_entry_points_to_glsl_without_errors() {
+        let src = include_str!("shaders.wgsl");
+        let module = naga::front::wgsl::parse_str(src).expect("shaders.wgsl WGSL 解析失败");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        let info = validator
+            .validate(&module)
+            .expect("shaders.wgsl WGSL 校验失败");
+
+        let entry_points: Vec<_> = module
+            .entry_points
+            .iter()
+            .filter(|ep| {
+                matches!(
+                    ep.stage,
+                    naga::ShaderStage::Vertex | naga::ShaderStage::Fragment
+                )
+            })
+            .collect();
+        assert!(
+            !entry_points.is_empty(),
+            "shaders.wgsl 应至少包含 vertex / fragment 入口点"
+        );
+
+        let targets = [
+            naga::back::glsl::Version::Embedded {
+                version: 300,
+                is_webgl: false,
+            },
+            naga::back::glsl::Version::Embedded {
+                version: 300,
+                is_webgl: true,
+            },
+            naga::back::glsl::Version::Desktop(330),
+        ];
+
+        for version in targets {
+            let options = naga::back::glsl::Options {
+                version,
+                ..Default::default()
+            };
+            for ep in &entry_points {
+                let mut out = String::new();
+                let pipeline_options = naga::back::glsl::PipelineOptions {
+                    shader_stage: ep.stage,
+                    entry_point: ep.name.clone(),
+                    multiview: None,
+                };
+                let mut writer = naga::back::glsl::Writer::new(
+                    &mut out,
+                    &module,
+                    &info,
+                    &options,
+                    &pipeline_options,
+                    naga::proc::BoundsCheckPolicies::default(),
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "GLSL ({version:?}) Writer 初始化失败 [{:?} `{}`]: {e}",
+                        ep.stage, ep.name
+                    )
+                });
+                writer.write().unwrap_or_else(|e| {
+                    panic!(
+                        "GLSL ({version:?}) 编译失败 [{:?} `{}`]: {e}",
+                        ep.stage, ep.name
+                    )
+                });
+                assert!(
+                    !out.trim().is_empty(),
+                    "GLSL ({version:?}) 输出为空 [{:?} `{}`]",
+                    ep.stage,
+                    ep.name
+                );
+            }
+        }
     }
 }

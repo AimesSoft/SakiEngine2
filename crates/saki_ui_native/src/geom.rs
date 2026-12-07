@@ -1,7 +1,7 @@
 use saki_renderer::UiDrawCommand;
 use saki_ui_compiler::CompiledNode;
 
-use crate::text::TextEngine;
+use crate::text::{TextEngine, TextRenderOptions};
 use crate::theme::{is_hidden_scrollbar_list, lerp_sks_dark_color};
 
 pub(crate) fn point_in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
@@ -88,6 +88,165 @@ pub(crate) fn ellipsize_text_to_width(
         "…".to_string()
     } else {
         let mut out: String = chars[..lo].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 基于真实 `font_weight` 与 `letter_spacing` 精确二分截断单行文本并拼接 `"…"`，
+/// 严格保证返回字符串实测宽度 `<= max_w`（极窄容不下 `"…"` 时返回空串）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ellipsize_styled_text_to_width(
+    text_engine: &mut TextEngine,
+    raw: &str,
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    letter_spacing: f32,
+    max_w: f32,
+    pixel_scale: [f32; 2],
+) -> String {
+    if raw.is_empty() || max_w <= 2.0 {
+        return String::new();
+    }
+    let opts = TextRenderOptions::plain();
+    if text_engine.measure_styled_text_width(
+        raw,
+        font_family,
+        font_size,
+        font_weight,
+        letter_spacing,
+        pixel_scale,
+        opts,
+    ) <= max_w
+    {
+        return raw.to_string();
+    }
+    let ellipsis_w = text_engine.measure_styled_text_width(
+        "…",
+        font_family,
+        font_size,
+        font_weight,
+        letter_spacing,
+        pixel_scale,
+        opts,
+    );
+    if ellipsis_w > max_w {
+        return String::new();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if text_engine.measure_styled_text_width(
+            &cand,
+            font_family,
+            font_size,
+            font_weight,
+            letter_spacing,
+            pixel_scale,
+            opts,
+        ) <= max_w
+        {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".to_string()
+    } else {
+        let prefix: String = chars[..lo].iter().collect();
+        let mut out = prefix.trim_end().to_string();
+        out.push('…');
+        out
+    }
+}
+
+/// 对定高或裁剪多行文本按可用高度折算最大可见行数，在末行末尾二分截断并拼接 `"…"`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ellipsize_multiline_to_height(
+    text_engine: &mut TextEngine,
+    raw: &str,
+    max_w: f32,
+    max_h: f32,
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    line_height: f32,
+    letter_spacing: f32,
+    pixel_scale: [f32; 2],
+) -> String {
+    if raw.is_empty() || max_w <= 4.0 || max_h <= 2.0 {
+        return String::new();
+    }
+    let eff_line_h = if line_height > 4.0 {
+        line_height
+    } else {
+        font_size * line_height.max(1.2)
+    };
+    let max_lines = ((max_h + 1.0) / eff_line_h.max(1.0)).floor().max(1.0) as usize;
+    let allowed_h = max_lines as f32 * eff_line_h + 0.5;
+    let full_h = text_engine.measure_wrapped_height(
+        raw,
+        max_w,
+        font_family,
+        font_size,
+        font_weight,
+        line_height,
+        letter_spacing,
+        pixel_scale,
+    );
+    if full_h <= allowed_h {
+        return raw.to_string();
+    }
+    if max_lines == 1 {
+        let first_line = raw.lines().next().unwrap_or(raw);
+        return ellipsize_styled_text_to_width(
+            text_engine,
+            first_line,
+            font_family,
+            font_size,
+            font_weight,
+            letter_spacing,
+            max_w,
+            pixel_scale,
+        );
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let prefix: String = chars[..mid].iter().collect();
+        let trimmed = prefix.trim_end_matches(['\n', '\r']);
+        let mut cand = String::with_capacity(trimmed.len() + 3);
+        cand.push_str(trimmed);
+        cand.push('…');
+        let h = text_engine.measure_wrapped_height(
+            &cand,
+            max_w,
+            font_family,
+            font_size,
+            font_weight,
+            line_height,
+            letter_spacing,
+            pixel_scale,
+        );
+        if h <= allowed_h {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".to_string()
+    } else {
+        let prefix: String = chars[..lo].iter().collect();
+        let mut out = prefix.trim_end().to_string();
         out.push('…');
         out
     }

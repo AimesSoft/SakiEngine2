@@ -708,7 +708,7 @@ pub(crate) fn draw_dialogue_box(
             .and_then(|ext| ext.popup.as_ref())
             .is_none();
 
-    // 隐藏态：仅绘制底部细线与左下恢复按钮
+    // 隐藏态：仅绘制底部细线、左下恢复按钮与（缩放时的）左上角倍率角标
     if state.dialogue.hidden {
         let line_tex = rt.resolve_tex("gui/say/textbox_dontsee.png");
         push_pixel_image(cmds, layout.hidden_line, line_tex, 1.0);
@@ -723,7 +723,11 @@ pub(crate) fn draw_dialogue_box(
             true,
             interactive,
         );
+        draw_hidden_ui_zoom_indicator(rt, cmds, logical_w, logical_h, &dlg_font);
         return;
+    }
+    if rt.zoom_indicator_t > 0.005 {
+        draw_hidden_ui_zoom_indicator(rt, cmds, logical_w, logical_h, &dlg_font);
     }
 
     // 换句淡入（260ms easeInOut）与滚动状态重置（零分配比对，仅真正换句时才构造 key）
@@ -2009,5 +2013,115 @@ pub(crate) fn draw_status_indicator(
         true,
         rt.pixel_scale,
         Some(lang.bcp47()),
+    );
+}
+
+/// 像素 UI 隐藏态舞台缩放左上角倍率角标（纯视觉不注册热区，160ms 平滑进出）。
+fn draw_hidden_ui_zoom_indicator(
+    rt: &mut PixelUiRuntime,
+    cmds: &mut Vec<UiDrawCommand>,
+    logical_w: f32,
+    logical_h: f32,
+    font_stack: &str,
+) {
+    let t = rt.zoom_indicator_t.clamp(0.0, 1.0);
+    if t <= 0.005 {
+        return;
+    }
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let alpha = eased;
+    let s_ui = (logical_w / 1920.0).min(logical_h / 1080.0).max(0.5);
+    let scale = 0.88 + 0.12 * eased + (eased * std::f32::consts::PI).sin() * 0.025 * (1.0 - eased);
+
+    let base_w = 152.0 * s_ui;
+    let base_h = 48.0 * s_ui;
+    let base_x = 100.0 * s_ui;
+    let base_y = 20.0 * s_ui;
+    let w = base_w * scale;
+    let h = base_h * scale;
+    let x = base_x + (base_w - w) * 0.5;
+    let y = base_y + (base_h - h) * 0.5;
+    let radius = 10.0 * s_ui * scale;
+
+    // 柔和阴影
+    cmds.push(UiDrawCommand::Quad {
+        rect: [x, y + 4.0 * s_ui * scale, w, h],
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color: [0.0, 0.0, 0.0, 0.18 * alpha],
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        radius,
+        texture: None,
+    });
+    // 半透明主题胶囊 + 1px 细边框
+    cmds.push(UiDrawCommand::Quad {
+        rect: [x, y, w, h],
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color: [0.97, 0.96, 0.94, 0.90 * alpha],
+        border_color: [0.28, 0.36, 0.56, 0.30 * alpha],
+        border_width: (1.0 * s_ui).max(1.0),
+        radius,
+        texture: None,
+    });
+
+    // 左侧放大镜矢量图标
+    let icon_color = [0.14, 0.18, 0.28, 0.88 * alpha];
+    let lens_d = 16.0 * s_ui * scale;
+    let lens_x = x + 18.0 * s_ui * scale;
+    let lens_y = y + (h - lens_d) * 0.5 - 1.5 * s_ui * scale;
+    cmds.push(UiDrawCommand::Quad {
+        rect: [lens_x, lens_y, lens_d, lens_d],
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color: [0.0; 4],
+        border_color: icon_color,
+        border_width: (2.2 * s_ui * scale).max(1.4),
+        radius: lens_d * 0.5,
+        texture: None,
+    });
+    let handle_len = 7.5 * s_ui * scale;
+    let handle_thick = (2.2 * s_ui * scale).max(1.4);
+    cmds.push(UiDrawCommand::RotatedQuad {
+        rect: [
+            lens_x + lens_d * 0.86,
+            lens_y + lens_d * 0.86,
+            handle_len,
+            handle_thick,
+        ],
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color: icon_color,
+        rotation_rad: std::f32::consts::FRAC_PI_4,
+        texture: None,
+    });
+
+    let zoom_val = if rt.zoom_indicator_last_value.is_finite() && rt.zoom_indicator_last_value > 0.0
+    {
+        rt.zoom_indicator_last_value
+    } else {
+        1.0
+    };
+    let label = format!("{zoom_val:.2}×");
+    let text_rect = [
+        x + 40.0 * s_ui * scale,
+        y,
+        w - 48.0 * s_ui * scale,
+        h,
+    ];
+    push_pixel_text_styled(
+        cmds,
+        &mut rt.text,
+        &label,
+        text_rect,
+        font_stack,
+        (21.0 * s_ui * scale).max(11.0),
+        600,
+        1.1,
+        0.4,
+        "center",
+        [0.14, 0.18, 0.28, 0.96 * alpha],
+        &[],
+        true,
+        true,
+        rt.pixel_scale,
+        None,
     );
 }

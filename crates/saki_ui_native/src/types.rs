@@ -419,6 +419,15 @@ impl TypewriterFadeTracker {
     }
 }
 
+/// 单节点递归渲染后向上反馈的流式布局增量（虚拟未缩放坐标）：
+/// - `dx`：该节点因动态内容正向撑宽而产生的右缘增量（供父级向紧邻流式兄弟顺推）；
+/// - `dy`：该节点因垂直列表展开或条件隐藏折叠产生的纵向位移增量。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NodeLayoutDelta {
+    pub(crate) dx: f32,
+    pub(crate) dy: f32,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RenderCtx {
     pub(crate) offset: [f32; 2],
@@ -452,6 +461,10 @@ pub(crate) struct RenderCtx {
     pub(crate) full_rect: [f32; 4],
     pub(crate) in_quick_menu: bool,
     pub(crate) thumb_max_dim: Option<u32>,
+    /// 当前节点在屏幕坐标系中允许水平展开的安全边界 `[min_x, max_x]`（由父容器结合兄弟停靠墙计算传入）。
+    pub(crate) avail_h_bounds: Option<[f32; 2]>,
+    /// 父级 `width_auto` 容器已为当前动态内容正向撑宽（允许内部未显式标注 `width_auto` 的动态文本叶节点顺滑撑宽）。
+    pub(crate) in_expanded_auto_box: bool,
 }
 
 impl RenderCtx {
@@ -503,6 +516,8 @@ impl RenderCtx {
             pill_width_override: None,
             item_height_override: None,
             thumb_max_dim,
+            avail_h_bounds: None,
+            in_expanded_auto_box: false,
             ..self.with_offset_and_clip(offset, origin, scale, clip, alpha_mul, anim_elapsed)
         }
     }
@@ -537,6 +552,8 @@ impl RenderCtx {
             pill_width_override: None,
             item_height_override: None,
             in_quick_menu,
+            avail_h_bounds: None,
+            in_expanded_auto_box: false,
             ..self.with_offset_and_clip(offset, origin, scale, None, alpha_mul, anim_elapsed)
         }
     }
@@ -560,6 +577,8 @@ impl RenderCtx {
             in_mm_theme_btn,
             item_height_override: None,
             in_quick_menu,
+            avail_h_bounds: None,
+            in_expanded_auto_box: false,
             ..self.with_offset_and_clip(offset, origin, scale, clip, alpha_mul, anim_elapsed)
         }
     }

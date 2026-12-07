@@ -283,6 +283,8 @@ impl NativeUiRuntime {
             last_gallery_tab: String::new(),
             tab_elapsed: 0.0,
             dialogue_hide_t: 0.0,
+            zoom_indicator_t: 0.0,
+            zoom_indicator_last_value: 1.0,
             last_dialogue_mode: DialogueVisualMode::Hidden,
             dialogue_mode_elapsed: 0.0,
             nvl_cached_entries: Vec::new(),

@@ -391,6 +391,8 @@ struct MeasureCacheKey {
     text: String,
     font_family: String,
     font_size_tenths: u16,
+    font_weight: u16,
+    letter_spacing_tenths: i16,
     dpr_q: u16,
     parse_rich: bool,
     rich_size_clamp: Option<(u16, u16)>,
@@ -1112,17 +1114,41 @@ impl TextEngine {
         pixel_scale: [f32; 2],
         opts: TextRenderOptions<'_>,
     ) -> f32 {
+        self.measure_styled_text_width(text, font_family, font_size, 400, 0.0, pixel_scale, opts)
+    }
+
+    /// 精确测量带真实字重（`font_weight`）与字距（`letter_spacing`）的单行文本逻辑宽度（带 LRU 缓存）。
+    /// 解决粗体/高字距文本使用默认 `400 / 0.0` 测宽严重低估的问题，与 `layout_text_with_caret` 排版度量严格一致。
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_styled_text_width(
+        &mut self,
+        text: &str,
+        font_family: &str,
+        font_size: f32,
+        font_weight: u16,
+        letter_spacing: f32,
+        pixel_scale: [f32; 2],
+        opts: TextRenderOptions<'_>,
+    ) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
         let scale_x = pixel_scale[0].max(0.5);
         let scale_y = pixel_scale[1].max(0.5);
         let dpr = ((scale_x + scale_y) * 0.5).clamp(1.0, 4.0);
+        let clamped_weight = font_weight.clamp(100, 900);
+        let eff_ls = if letter_spacing.abs() > 0.01 {
+            letter_spacing
+        } else {
+            0.0
+        };
         let clamp_q = quantize_rich_size_clamp(opts.parse_rich, opts.rich_size_clamp);
         let mkey = MeasureCacheKey {
             text: text.to_string(),
             font_family: font_family.to_string(),
             font_size_tenths: (font_size.clamp(4.0, 256.0) * 10.0).round() as u16,
+            font_weight: clamped_weight,
+            letter_spacing_tenths: (eff_ls.clamp(-100.0, 200.0) * 10.0).round() as i16,
             dpr_q: (dpr * 100.0).round() as u16,
             parse_rich: opts.parse_rich,
             rich_size_clamp: clamp_q,
@@ -1151,9 +1177,9 @@ impl TextEngine {
             eff_text,
             dpr,
             font_size,
-            400.0,
+            clamped_weight as f32,
             font_size * 1.4,
-            0.0,
+            eff_ls,
             eff_locale,
             rich_ranges,
             None,

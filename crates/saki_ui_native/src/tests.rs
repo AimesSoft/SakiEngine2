@@ -7253,3 +7253,1017 @@ fn aspect_wireframe_renders_centered_ratio_label_and_confirm_detail_zero_height_
         "confirm.detail 即使烘焙 rect[3]==0 也应正常绘出副说明字形"
     );
 }
+
+#[test]
+fn hide_restore_dialogue_ui_200ms_ease_in_out_immediate_interaction_nvl_fade_and_zoom_badge() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let custom = CustomUiData::default();
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "hide_restore_200ms_test".into(),
+        baked_with_chrome: true,
+        fonts: vec![],
+        screens: vec![CompiledScreen {
+            id: "dialogue".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![
+                CompiledNode {
+                    id: "dlg_box".into(),
+                    tag: "div".into(),
+                    classes: vec!["dialogue-panel".into()],
+                    rect: [100.0, 520.0, 1080.0, 160.0],
+                    style: NodeVisualStyle {
+                        background: [0.10, 0.12, 0.18, 1.0],
+                        ..Default::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![],
+                },
+                CompiledNode {
+                    id: "qm_save".into(),
+                    tag: "button".into(),
+                    classes: vec![],
+                    rect: [1040.0, 640.0, 80.0, 32.0],
+                    style: NodeVisualStyle {
+                        background: [0.2, 0.3, 0.4, 1.0],
+                        ..Default::default()
+                    },
+                    static_text: Some("存档".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        action: Some("open:save".into()),
+                        widget: Some("button".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                },
+            ],
+        }],
+    };
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+
+    let mut state = UiState::default();
+    state.in_game = true;
+    state.is_sks_project = true;
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.hidden = false;
+    state.dialogue.nvl_mode = Some("nvl".into());
+    state.dialogue.nvl_entries = vec![saki_vm::NvlEntry {
+        who: "旁白".into(),
+        speaker_id: String::new(),
+        who_color: "#ffffff".into(),
+        text: "测试 NVL 淡隐淡显".into(),
+        rich_text: "测试 NVL 淡隐淡显".into(),
+        visible_chars: 11,
+        is_current: true,
+    }];
+
+    // 初始显示帧：dialogue_hide_t == 0.0，按钮可交互
+    let f0 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert_eq!(ui.dialogue_hide_t, 0.0);
+    assert!(!f0.draw_commands.is_empty());
+    let mut cmds = Vec::new();
+    assert!(ui.on_pointer_down(1080.0, 656.0, &mut cmds));
+    assert!(ui.on_pointer_up(1080.0, 656.0, &state, &mut cmds));
+    assert_eq!(cmds.pop(), Some(UiCommand::OpenScreen(ActiveScreen::Save)));
+
+    // 1. 切换隐藏 UI：首帧（dt=0.02s）立即不再拦截鼠标（interactive == false）
+    state.dialogue.hidden = true;
+    let f_hide_1 = ui.build_frame(0.02, (1280, 720), &state, &custom, &mut renderer);
+    assert!((ui.dialogue_hide_t - 0.10).abs() < 1e-4);
+    assert!(
+        !ui.on_pointer_down(1080.0, 656.0, &mut cmds),
+        "隐藏 UI 后应立即停止拦截鼠标，方便直接缩放/拖拽舞台"
+    );
+    // 隐藏过渡中途 NVL 与对话框均平滑淡出（仍有绘制且遮罩 alpha < 0.70）
+    let mid_nvl_quad = f_hide_1.draw_commands.iter().find_map(|c| match c {
+        UiDrawCommand::Quad { rect, color, .. }
+            if (rect[2] - 1280.0).abs() < 1.0 && (rect[3] - 720.0).abs() < 1.0 =>
+        {
+            Some(color[3])
+        }
+        _ => None,
+    });
+    assert!(
+        mid_nvl_quad.is_some_and(|a| a > 0.05 && a < 0.70),
+        "隐藏途中 NVL 遮罩应按 dialogue_alpha 平滑淡隐，实际={mid_nvl_quad:?}"
+    );
+
+    // 推进至 100ms（进度 0.5）：ease_in_out_cubic(0.5) == 0.5 -> dialogue_alpha == 0.5
+    let f_hide_100 = ui.build_frame(0.08, (1280, 720), &state, &custom, &mut renderer);
+    assert!((ui.dialogue_hide_t - 0.50).abs() < 1e-4);
+    let dlg_alpha_100 = f_hide_100.draw_commands.iter().find_map(|c| match c {
+        UiDrawCommand::Quad { rect, color, .. }
+            if (rect[0] - 100.0).abs() < 1.0 && (rect[2] - 1080.0).abs() < 1.0 =>
+        {
+            Some(color[3])
+        }
+        _ => None,
+    });
+    assert!(
+        dlg_alpha_100.is_some_and(|a: f32| (a - 0.5).abs() < 0.02),
+        "100ms 应精确过半约 50% 不透明，实际={dlg_alpha_100:?}"
+    );
+
+    // 推进至 200ms：dialogue_hide_t 严格到达 1.0（无指数拖尾），对话框与 NVL 均跳过绘制
+    let f_hide_200 = ui.build_frame(0.10, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        (ui.dialogue_hide_t - 1.0).abs() < 1e-6,
+        "200ms 必须精确到达 1.0，实际 {}",
+        ui.dialogue_hide_t
+    );
+    assert!(
+        f_hide_200.draw_commands.is_empty(),
+        "200ms 完全隐藏后对话框与 NVL 叠层应全部跳过绘制，实际仍有 {} 条命令",
+        f_hide_200.draw_commands.len()
+    );
+
+    // 2. 隐藏态显示左上角倍率角标（纯视觉不注册热区）
+    state.dialogue.scene_zoom_indicator_visible = true;
+    state.dialogue.scene_zoom_indicator_value = 2.25;
+    let f_badge = ui.build_frame(0.16, (1280, 720), &state, &custom, &mut renderer);
+    assert!((ui.zoom_indicator_t - 1.0).abs() < 1e-5);
+    let has_badge_quad = f_badge.draw_commands.iter().any(|c| {
+        matches!(c, UiDrawCommand::Quad { rect, .. } if rect[0] >= 60.0 && rect[0] <= 80.0 && rect[1] >= 14.0 && rect[1] <= 26.0)
+    });
+    let has_badge_text = f_badge
+        .draw_commands
+        .iter()
+        .any(|c| matches!(c, UiDrawCommand::GlyphRun { glyphs } if !glyphs.is_empty()));
+    assert!(has_badge_quad && has_badge_text, "左上角应绘制倍率角标胶囊与文字");
+    assert!(
+        !ui.on_pointer_down(95.0, 32.0, &mut cmds),
+        "倍率角标必须为 IgnorePointer，不得拦截点击"
+    );
+
+    // 3. 恢复 UI：恢复首帧（dt=0.05s）哪怕仍在淡入途中（alpha ≈ 0.0625 < 0.5）也立即 interactive == true，200ms 严格回到 0.0
+    state.dialogue.hidden = false;
+    state.dialogue.scene_zoom_indicator_visible = false;
+    let _f_show_50 = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    assert!((ui.dialogue_hide_t - 0.75).abs() < 1e-4);
+    let dy_50 = crate::anim::ease_in_out_cubic(0.75) * 24.0;
+    cmds.clear();
+    assert!(
+        ui.on_pointer_down(1080.0, 656.0 + dy_50, &mut cmds),
+        "恢复 UI 首帧应立刻可交互（IgnorePointer 仅取决于 state.dialogue.hidden）"
+    );
+    assert!(ui.on_pointer_up(1080.0, 656.0 + dy_50, &state, &mut cmds));
+    assert_eq!(cmds.pop(), Some(UiCommand::OpenScreen(ActiveScreen::Save)));
+
+    // 累计 200ms：严格归零，完全不透明且无拖尾
+    let _f_show_150 = ui.build_frame(0.10, (1280, 720), &state, &custom, &mut renderer);
+    let f_show_200 = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        ui.dialogue_hide_t.abs() < 1e-6,
+        "恢复 200ms 后 dialogue_hide_t 必须严格到达 0.0，实际 {}",
+        ui.dialogue_hide_t
+    );
+    let full_alpha = f_show_200.draw_commands.iter().find_map(|c| match c {
+        UiDrawCommand::Quad { rect, color, .. }
+            if (rect[0] - 100.0).abs() < 1.0 && (rect[2] - 1080.0).abs() < 1.0 =>
+        {
+            Some(color[3])
+        }
+        _ => None,
+    });
+    assert!(
+        full_alpha.is_some_and(|a: f32| (a - 1.0).abs() < 1e-4),
+        "恢复 200ms 后对话框应严格到达 100% 不透明，实际={full_alpha:?}"
+    );
+}
+
+#[test]
+fn modal_title_block_dynamic_expand_corner_cut_and_ultra_long_hard_ceiling() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    // 模拟真实烘焙阶段：按 4 字占位符 "确认操作" 与 "::" 前缀（font_weight=700, letter_spacing=1.5）测出静态框宽
+    let mut probe_text = TextEngine::new();
+    let font_family = "PingFang SC";
+    let font_size = 15.0f32;
+    let font_weight = 700u16;
+    let letter_spacing = 1.5f32;
+    let prefix_w = probe_text
+        .measure_styled_text_width(
+            "::",
+            font_family,
+            font_size,
+            font_weight,
+            letter_spacing,
+            [1.0, 1.0],
+            crate::text::TextRenderOptions::plain(),
+        )
+        .ceil();
+    let title4_w = probe_text
+        .measure_styled_text_width(
+            "确认操作",
+            font_family,
+            font_size,
+            font_weight,
+            letter_spacing,
+            [1.0, 1.0],
+            crate::text::TextRenderOptions::plain(),
+        )
+        .ceil();
+    let pad_l = 10.0f32;
+    let pad_r = 12.0f32;
+    let inner_gap = 6.0f32;
+    let badge_x = 360.0f32;
+    let badge_y = 224.0f32;
+    let badge_h = 28.0f32;
+    let baked_badge_w = pad_l + prefix_w + inner_gap + title4_w + pad_r;
+    let cut_size = 4.0f32;
+    let fn_sig_x = 760.0f32;
+
+    let mut header_style = NodeVisualStyle::default();
+    header_style.width_fixed = true;
+
+    let mut badge_style = NodeVisualStyle::default();
+    badge_style.background = [1.0, 1.0, 1.0, 1.0];
+    badge_style.padding = [4.0, pad_r, 4.0, pad_l];
+    badge_style.width_auto = true;
+
+    let mut text_style = NodeVisualStyle::default();
+    text_style.color = [0.0, 0.0, 0.0, 1.0];
+    text_style.font_family = font_family.into();
+    text_style.font_size = font_size;
+    text_style.font_weight = font_weight;
+    text_style.letter_spacing = letter_spacing;
+    text_style.no_wrap = true;
+    text_style.v_center = true;
+    text_style.width_auto = true;
+
+    let mut cut_style = NodeVisualStyle::default();
+    cut_style.background = [0.0, 0.0, 0.0, 1.0];
+    cut_style.out_of_flow = true;
+    cut_style.right_anchored = true;
+
+    let mut fn_sig_style = NodeVisualStyle::default();
+    fn_sig_style.color = [0.7, 0.7, 0.7, 1.0];
+    fn_sig_style.font_family = font_family.into();
+    fn_sig_style.font_size = 13.0;
+    fn_sig_style.no_wrap = true;
+    fn_sig_style.v_center = true;
+    fn_sig_style.right_anchored = true;
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "confirm".into(),
+        source_file: "screens.saki.html".into(),
+        nodes: vec![CompiledNode {
+            id: "modal_header".into(),
+            tag: "div".into(),
+            classes: vec!["modal-header".into()],
+            rect: [360.0, 220.0, 560.0, 36.0],
+            style: header_style,
+            static_text: None,
+            image_src: None,
+            baked_skin: None,
+            binding: NodeBinding::default(),
+            children: vec![
+                CompiledNode {
+                    id: "modal_title_block".into(),
+                    tag: "div".into(),
+                    classes: vec!["modal-title-block".into()],
+                    rect: [badge_x, badge_y, baked_badge_w, badge_h],
+                    style: badge_style,
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![
+                        CompiledNode {
+                            id: "title_prefix".into(),
+                            tag: "span".into(),
+                            classes: vec![],
+                            rect: [badge_x + pad_l, badge_y + 4.0, prefix_w, 20.0],
+                            style: text_style.clone(),
+                            static_text: Some("::".into()),
+                            image_src: None,
+                            baked_skin: None,
+                            binding: NodeBinding::default(),
+                            children: vec![],
+                        },
+                        CompiledNode {
+                            id: "title_val".into(),
+                            tag: "span".into(),
+                            classes: vec![],
+                            rect: [
+                                badge_x + pad_l + prefix_w + inner_gap,
+                                badge_y + 4.0,
+                                title4_w,
+                                20.0,
+                            ],
+                            style: text_style.clone(),
+                            static_text: Some("确认操作".into()),
+                            image_src: None,
+                            baked_skin: None,
+                            binding: NodeBinding {
+                                bind: Some("confirm.title".into()),
+                                ..Default::default()
+                            },
+                            children: vec![],
+                        },
+                        CompiledNode {
+                            id: "modal_title_cut".into(),
+                            tag: "div".into(),
+                            classes: vec!["modal-title-cut".into()],
+                            rect: [badge_x + baked_badge_w - cut_size, badge_y, cut_size, cut_size],
+                            style: cut_style,
+                            static_text: None,
+                            image_src: None,
+                            baked_skin: None,
+                            binding: NodeBinding::default(),
+                            children: vec![],
+                        },
+                    ],
+                },
+                CompiledNode {
+                    id: "modal_fn_sig".into(),
+                    tag: "span".into(),
+                    classes: vec!["modal-fn-sig".into()],
+                    rect: [fn_sig_x, badge_y + 4.0, 160.0, 20.0],
+                    style: fn_sig_style,
+                    static_text: Some("fn confirm() -> bool".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![],
+                },
+            ],
+        }],
+    }]);
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::MainMenu;
+
+    let find_white_badge = |cmds: &[UiDrawCommand]| -> [f32; 4] {
+        cmds.iter()
+            .find_map(|c| match c {
+                UiDrawCommand::Quad { rect, color, .. }
+                    if (rect[0] - badge_x).abs() < 1.0
+                        && (rect[1] - badge_y).abs() < 1.0
+                        && (rect[3] - badge_h).abs() < 1.0
+                        && color[0] > 0.95
+                        && color[1] > 0.95
+                        && color[2] > 0.95 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("white modal-title-block quad must exist")
+    };
+    let find_corner_cut = |cmds: &[UiDrawCommand]| -> [f32; 4] {
+        cmds.iter()
+            .find_map(|c| match c {
+                UiDrawCommand::Quad { rect, color, .. }
+                    if (rect[1] - badge_y).abs() < 0.5
+                        && (rect[2] - cut_size).abs() < 0.5
+                        && (rect[3] - cut_size).abs() < 0.5
+                        && color[0] < 0.05
+                        && color[3] > 0.9 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("4x4 modal-title-cut corner dot must exist")
+    };
+    let max_title_glyph_right = |cmds: &[UiDrawCommand]| -> f32 {
+        cmds.iter()
+            .filter_map(|c| match c {
+                UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            // 仅统计黑色标题标牌内字形（排除右侧灰色 fn confirm() -> bool）
+            .filter(|g| g.color[0] < 0.1 && g.rect[0] < fn_sig_x)
+            .map(|g| g.rect[0] + g.rect[2])
+            .fold(0.0f32, f32::max)
+    };
+
+    // 1. 4 字原占位长度：白底盒保持原烘焙宽，角标贴紧右缘
+    state.confirm = Some(saki_vm::ConfirmModal {
+        title: "确认操作".into(),
+        message: "确认继续？".into(),
+        detail: String::new(),
+        confirm_action: "ok".into(),
+    });
+    let f4 = ui.build_frame(0.30, (1280, 720), &state, &custom, &mut renderer);
+    let badge4 = find_white_badge(&f4.draw_commands);
+    let cut4 = find_corner_cut(&f4.draw_commands);
+    assert!(
+        (badge4[2] - baked_badge_w).abs() <= 4.0,
+        "4 字原长不应异常撑宽: baked={baked_badge_w:.1}, actual={:.1}",
+        badge4[2]
+    );
+    assert!(
+        ((cut4[0] + cut4[2]) - (badge4[0] + badge4[2])).abs() <= 0.5,
+        "4 字时角标应紧贴白底盒右缘"
+    );
+
+    // 2. 核心复现场景：动态绑定 6 字 "切换渲染后端"
+    state.confirm.as_mut().unwrap().title = "切换渲染后端".into();
+    let f6 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let badge6 = find_white_badge(&f6.draw_commands);
+    let cut6 = find_corner_cut(&f6.draw_commands);
+    let glyph6_max_x = max_title_glyph_right(&f6.draw_commands);
+    assert!(
+        badge6[2] > baked_badge_w + 20.0,
+        "6 字标题必须触发白底标牌正向撑宽: baked={baked_badge_w:.1}, actual={:.1}",
+        badge6[2]
+    );
+    assert!(
+        glyph6_max_x <= badge6[0] + badge6[2] - 4.0,
+        "「端」字等全部字形必须严密包在白底盒内: glyph_max_x={glyph6_max_x:.1}, badge_right={:.1}",
+        badge6[0] + badge6[2]
+    );
+    assert!(
+        ((cut6[0] + cut6[2]) - (badge6[0] + badge6[2])).abs() <= 0.5,
+        "右上 4×4 角标必须同步右移贴紧撑宽后的白底盒右缘: cut_right={:.1}, badge_right={:.1}",
+        cut6[0] + cut6[2],
+        badge6[0] + badge6[2]
+    );
+    assert!(
+        badge6[0] + badge6[2] <= fn_sig_x - 12.0 + 0.5,
+        "撑宽后的白底盒绝不能撞上右侧 fn confirm() -> bool: badge_right={:.1}, fn_sig_x={fn_sig_x:.1}",
+        badge6[0] + badge6[2]
+    );
+
+    // 3. 超长 24 字硬上限场景：撞停靠墙前留白 >= 12px，缩字至 >= 0.78× + 省略号截断 + 成对 PushClip/PopClip，零越界
+    state.confirm.as_mut().unwrap().title =
+        "切换渲染后端并且立即重新初始化全部图形渲染管线配置".into();
+    let f24 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let badge24 = find_white_badge(&f24.draw_commands);
+    let cut24 = find_corner_cut(&f24.draw_commands);
+    let badge24_right = badge24[0] + badge24[2];
+    assert!(
+        fn_sig_x - badge24_right >= 11.5,
+        "超长标题白底盒必须停在右侧兄弟安全墙前（留白 >= 12px）: badge_right={badge24_right:.1}, fn_sig_x={fn_sig_x:.1}"
+    );
+    assert!(
+        ((cut24[0] + cut24[2]) - badge24_right).abs() <= 0.5,
+        "夹紧后右上角标仍应严格贴紧白底盒右缘: cut_right={:.1}, badge_right={badge24_right:.1}",
+        cut24[0] + cut24[2]
+    );
+    let push_clips: Vec<[f32; 4]> = f24
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::PushClip(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    let pop_cnt = f24
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::PopClip))
+        .count();
+    assert_eq!(push_clips.len(), pop_cnt, "PushClip / PopClip 必须严格成对平衡");
+    assert!(
+        push_clips
+            .iter()
+            .any(|r| r[0] >= badge_x && (r[0] + r[2]) <= badge24_right + 0.5),
+        "超长标题触发第二层防溢出时必须在白底盒内发射 PushClip，实际={push_clips:?}"
+    );
+    let glyph24_max_x = max_title_glyph_right(&f24.draw_commands);
+    assert!(
+        glyph24_max_x <= badge24_right - pad_r + 2.0,
+        "经 0.78× 缩字与省略号截断后，所有字形右缘不得越出白底盒内容区: glyph_max_x={glyph24_max_x:.1}, limit={:.1}",
+        badge24_right - pad_r
+    );
+}
+
+#[test]
+fn width_fixed_button_ellipsis_card_and_fixed_height_multiline_overflow_guards() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let mut fixed_btn_style = NodeVisualStyle::default();
+    fixed_btn_style.background = [0.2, 0.2, 0.25, 1.0];
+    fixed_btn_style.color = [1.0, 1.0, 1.0, 1.0];
+    fixed_btn_style.font_family = "PingFang SC".into();
+    fixed_btn_style.font_size = 16.0;
+    fixed_btn_style.no_wrap = true;
+    fixed_btn_style.v_center = true;
+    fixed_btn_style.width_fixed = true;
+    fixed_btn_style.padding = [0.0, 10.0, 0.0, 10.0];
+
+    let mut ellipsis_style = fixed_btn_style.clone();
+    ellipsis_style.text_ellipsis = true;
+    ellipsis_style.padding = [0.0, 6.0, 0.0, 6.0];
+
+    let mut fixed_para_style = NodeVisualStyle::default();
+    fixed_para_style.color = [0.9, 0.9, 0.9, 1.0];
+    fixed_para_style.font_family = "PingFang SC".into();
+    fixed_para_style.font_size = 15.0;
+    fixed_para_style.line_height = 20.0;
+    fixed_para_style.width_fixed = true;
+    fixed_para_style.height_fixed = true;
+
+    let mut natural_para_style = fixed_para_style.clone();
+    natural_para_style.height_fixed = false;
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "main_menu".into(),
+        source_file: "screens.saki.html".into(),
+        nodes: vec![
+            CompiledNode {
+                id: "fixed_btn".into(),
+                tag: "button".into(),
+                classes: vec!["hover-invert-sweep".into()],
+                rect: [100.0, 100.0, 120.0, 36.0],
+                style: fixed_btn_style,
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    bind: Some("custom.btn_label".into()),
+                    action: Some("start_game".into()),
+                    widget: Some("button".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            },
+            CompiledNode {
+                id: "card_title_ellipsis".into(),
+                tag: "div".into(),
+                classes: vec![],
+                rect: [100.0, 160.0, 110.0, 28.0],
+                style: ellipsis_style,
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    bind: Some("custom.card_title".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            },
+            CompiledNode {
+                id: "fixed_height_para".into(),
+                tag: "p".into(),
+                classes: vec![],
+                rect: [100.0, 220.0, 180.0, 40.0],
+                style: fixed_para_style,
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    bind: Some("custom.long_para".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            },
+            CompiledNode {
+                id: "natural_para".into(),
+                tag: "p".into(),
+                classes: vec![],
+                rect: [400.0, 220.0, 180.0, 40.0],
+                style: natural_para_style,
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    bind: Some("custom.long_para".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            },
+        ],
+    }]);
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::MainMenu;
+    state.custom.insert(
+        "btn_label".into(),
+        "这是一个非常非常长的定宽按钮文案测试".into(),
+    );
+    state.custom.insert(
+        "card_title".into(),
+        "第一章超长存档卡片标题溢出截断测试".into(),
+    );
+    state.custom.insert(
+        "long_para".into(),
+        "这是一段故意写得很长的多行说明文字用于验证定高文本槽会在两行处截断并裁剪而自然段落不会被误裁。".into(),
+    );
+
+    let frame = ui.build_frame(0.30, (1280, 720), &state, &custom, &mut renderer);
+
+    // 1. 定宽按钮宽度严格保持 120px，不得撑破卡片布局
+    let btn_quad = frame
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad { rect, .. }
+                if (rect[0] - 100.0).abs() < 0.5 && (rect[1] - 100.0).abs() < 0.5 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("fixed button quad must exist");
+    assert!(
+        (btn_quad[2] - 120.0).abs() < 0.5,
+        "width_fixed 按钮不得扩张宽度，实际={:.1}",
+        btn_quad[2]
+    );
+
+    // 2. PushClip / PopClip 严格成对，且覆盖定宽按钮、ellipsis 卡片标题、定高多行段落，绝不误裁自然折行段落 (x=400)
+    let push_clips: Vec<[f32; 4]> = frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::PushClip(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    let pop_cnt = frame
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::PopClip))
+        .count();
+    assert_eq!(push_clips.len(), pop_cnt, "PushClip/PopClip 必须成对平衡");
+    assert!(
+        push_clips
+            .iter()
+            .any(|r| (r[1] - 100.0).abs() < 1.0 && r[0] >= 100.0 && r[0] + r[2] <= 220.5),
+        "定宽按钮超宽文案必须包裹 PushClip，实际={push_clips:?}"
+    );
+    assert!(
+        push_clips
+            .iter()
+            .any(|r| (r[1] - 160.0).abs() < 1.0 && r[0] >= 100.0 && r[0] + r[2] <= 210.5),
+        "text_ellipsis 卡片标题必须包裹 PushClip，实际={push_clips:?}"
+    );
+    assert!(
+        push_clips
+            .iter()
+            .any(|r| (r[0] - 100.0).abs() < 1.0 && (r[1] - 220.0).abs() < 1.0),
+        "height_fixed 多行文本超限时必须截断并包裹 PushClip，实际={push_clips:?}"
+    );
+    assert!(
+        !push_clips.iter().any(|r| (r[0] - 400.0).abs() < 1.0),
+        "未设 height_fixed 与 overflow_hidden 的自然折行段落不得被误裁剪，实际={push_clips:?}"
+    );
+
+    // 3. 验证定高多行段落末行字形底部不超过容器底部，而自然折行段落正常向下展开超过 2 行
+    let fixed_para_max_y = frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|g| g.rect[0] >= 95.0 && g.rect[0] < 320.0 && g.rect[1] >= 215.0)
+        .map(|g| g.rect[1] + g.rect[3])
+        .fold(0.0f32, f32::max);
+    let natural_para_max_y = frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|g| g.rect[0] >= 395.0 && g.rect[1] >= 215.0)
+        .map(|g| g.rect[1] + g.rect[3])
+        .fold(0.0f32, f32::max);
+    assert!(
+        fixed_para_max_y <= 264.0,
+        "height_fixed 2 行段落字形应控制在 2 行内: max_y={fixed_para_max_y:.1}"
+    );
+    assert!(
+        natural_para_max_y > fixed_para_max_y + 15.0,
+        "自然折行段落应完整展开多行不被截断: natural_max_y={natural_para_max_y:.1} vs fixed_max_y={fixed_para_max_y:.1}"
+    );
+
+    // 4. 悬停定宽按钮触发 hover-invert-sweep 时，反色层 PushClip 仍保持在按钮安全框内且 Push/Pop 平衡
+    let mut cmds = Vec::new();
+    ui.on_pointer_move(140.0, 118.0, &mut cmds);
+    let f_hover = ui.build_frame(0.10, (1280, 720), &state, &custom, &mut renderer);
+    let h_push = f_hover
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::PushClip(_)))
+        .count();
+    let h_pop = f_hover
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::PopClip))
+        .count();
+    assert_eq!(h_push, h_pop, "悬停反色层与防溢出裁剪叠加时 PushClip/PopClip 必须平衡");
+}
+
+#[test]
+fn normal_container_overflow_hidden_clips_children_and_exempts_full_canvas() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let mut screen_style = NodeVisualStyle::default();
+    screen_style.overflow_hidden = true;
+
+    let mut box_style = NodeVisualStyle::default();
+    box_style.overflow_hidden = true;
+    box_style.background = [0.1, 0.1, 0.12, 1.0];
+
+    let mut btn_style = NodeVisualStyle::default();
+    btn_style.background = [0.4, 0.5, 0.9, 1.0];
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "main_menu".into(),
+        source_file: "screens.saki.html".into(),
+        nodes: vec![CompiledNode {
+            id: "full_screen_root".into(),
+            tag: "section".into(),
+            classes: vec!["saki-screen".into()],
+            rect: [0.0, 0.0, 1280.0, 720.0],
+            style: screen_style,
+            static_text: None,
+            image_src: None,
+            baked_skin: None,
+            binding: NodeBinding::default(),
+            children: vec![CompiledNode {
+                id: "clip_box".into(),
+                tag: "div".into(),
+                classes: vec![],
+                rect: [100.0, 120.0, 200.0, 80.0],
+                style: box_style,
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding::default(),
+                children: vec![CompiledNode {
+                    id: "overflow_btn".into(),
+                    tag: "button".into(),
+                    classes: vec![],
+                    rect: [260.0, 140.0, 120.0, 32.0],
+                    style: btn_style,
+                    static_text: Some("OK".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        action: Some("start_game".into()),
+                        widget: Some("button".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                }],
+            }],
+        }],
+    }]);
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::MainMenu;
+
+    let frame = ui.build_frame(0.30, (1280, 720), &state, &custom, &mut renderer);
+    let push_clips: Vec<[f32; 4]> = frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::PushClip(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    let pop_cnt = frame
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::PopClip))
+        .count();
+    assert_eq!(push_clips.len(), pop_cnt, "PushClip / PopClip 必须成对平衡");
+    assert!(
+        push_clips
+            .iter()
+            .any(|r| (r[0] - 100.0).abs() < 0.5 && (r[1] - 120.0).abs() < 0.5 && (r[2] - 200.0).abs() < 0.5 && (r[3] - 80.0).abs() < 0.5),
+        "普通 overflow_hidden 容器必须发射与容器边界一致的 PushClip，实际={push_clips:?}"
+    );
+    assert!(
+        !push_clips
+            .iter()
+            .any(|r| (r[2] - 1280.0).abs() < 2.0 && (r[3] - 720.0).abs() < 2.0),
+        "全屏 1280×720 底板容器不得触发 overflow_hidden 裁剪（保护 16:10 满铺底板），实际={push_clips:?}"
+    );
+
+    // 命中区同样受 overflow_hidden 裁剪：容器内部可点，容器外溢出部分不可点
+    let mut cmds = Vec::new();
+    assert!(
+        ui.on_pointer_down(280.0, 156.0, &mut cmds),
+        "容器边界内的按钮区域应可点击"
+    );
+    assert!(
+        !ui.on_pointer_down(340.0, 156.0, &mut cmds),
+        "超出 overflow_hidden 容器右缘的按钮部分不得响应点击"
+    );
+}
+
+#[test]
+fn styled_text_measure_ellipsize_and_tight_horizontal_flow_siblings_push_right() {
+    // 1. 验证 measure_styled_text_width 真实计入 letter_spacing 且 ellipsize_styled_text_to_width 严格 <= max_w
+    let mut te = TextEngine::new();
+    let opts = crate::text::TextRenderOptions::plain();
+    let w_ls0 = te.measure_styled_text_width("切换渲染后端", "PingFang SC", 16.0, 700, 0.0, [1.0, 1.0], opts);
+    let w_ls3 = te.measure_styled_text_width("切换渲染后端", "PingFang SC", 16.0, 700, 3.0, [1.0, 1.0], opts);
+    assert!(
+        w_ls3 > w_ls0 + 10.0,
+        "高字距测宽应显著大于 0 字距: w_ls0={w_ls0:.1}, w_ls3={w_ls3:.1}"
+    );
+    let max_w = 72.0f32;
+    let clipped = crate::geom::ellipsize_styled_text_to_width(
+        &mut te,
+        "切换渲染后端并且重启图形管线",
+        "PingFang SC",
+        16.0,
+        700,
+        2.0,
+        max_w,
+        [1.0, 1.0],
+    );
+    assert!(clipped.ends_with('…'), "截断结果应以省略号结尾: {clipped}");
+    let clipped_w = te.measure_styled_text_width(&clipped, "PingFang SC", 16.0, 700, 2.0, [1.0, 1.0], opts);
+    assert!(
+        clipped_w <= max_w + 0.05,
+        "ellipsize_styled_text_to_width 必须严格保证宽度 <= max_w: clipped_w={clipped_w:.2}, max_w={max_w:.2}"
+    );
+
+    // 2. 验证同排紧密流式兄弟（如标签组）在左侧标签动态撑宽时向右顺推，且不越出父容器右缘
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let mut row_style = NodeVisualStyle::default();
+    row_style.width_fixed = true;
+
+    let mut tag_style = NodeVisualStyle::default();
+    tag_style.background = [0.2, 0.6, 0.9, 1.0];
+    tag_style.color = [1.0, 1.0, 1.0, 1.0];
+    tag_style.font_family = "PingFang SC".into();
+    tag_style.font_size = 14.0;
+    tag_style.no_wrap = true;
+    tag_style.v_center = true;
+    tag_style.padding = [2.0, 8.0, 2.0, 8.0];
+    tag_style.width_auto = true;
+
+    let mut tag2_style = tag_style.clone();
+    tag2_style.background = [0.9, 0.4, 0.2, 1.0];
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "main_menu".into(),
+        source_file: "screens.saki.html".into(),
+        nodes: vec![CompiledNode {
+            id: "spec_tags_row".into(),
+            tag: "div".into(),
+            classes: vec!["s1-spec-tags".into()],
+            rect: [100.0, 300.0, 400.0, 32.0],
+            style: row_style,
+            static_text: None,
+            image_src: None,
+            baked_skin: None,
+            binding: NodeBinding::default(),
+            children: vec![
+                CompiledNode {
+                    id: "tag_1".into(),
+                    tag: "span".into(),
+                    classes: vec![],
+                    rect: [100.0, 304.0, 52.0, 24.0],
+                    style: tag_style,
+                    static_text: Some("短标".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        bind: Some("custom.tag1".into()),
+                        ..Default::default()
+                    },
+                    children: vec![],
+                },
+                CompiledNode {
+                    id: "tag_2".into(),
+                    tag: "span".into(),
+                    classes: vec![],
+                    rect: [160.0, 304.0, 64.0, 24.0],
+                    style: tag2_style,
+                    static_text: Some("右侧标签".into()),
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![],
+                },
+            ],
+        }],
+    }]);
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::MainMenu;
+    state.custom.insert("tag1".into(), "动态撑宽长标签测试".into());
+
+    let frame = ui.build_frame(0.30, (1280, 720), &state, &custom, &mut renderer);
+    let tag1_quad = frame
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[1] - 304.0).abs() < 0.5 && color[2] > 0.8 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("tag1 quad");
+    let tag2_quad = frame
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[1] - 304.0).abs() < 0.5 && color[0] > 0.8 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("tag2 quad");
+    assert!(
+        tag1_quad[2] > 100.0,
+        "tag1 应按动态长文案正向撑宽: width={:.1}",
+        tag1_quad[2]
+    );
+    let expected_shift = tag1_quad[2] - 52.0;
+    assert!(
+        (tag2_quad[0] - (160.0 + expected_shift)).abs() <= 1.0,
+        "同排紧密兄弟 tag2 应顺滑向右推移 delta={expected_shift:.1}: tag2_x={:.1}",
+        tag2_quad[0]
+    );
+    assert!(
+        tag2_quad[0] + tag2_quad[2] <= 500.5,
+        "推移后的 tag2 不得越出父容器右缘 500px: right={:.1}",
+        tag2_quad[0] + tag2_quad[2]
+    );
+}

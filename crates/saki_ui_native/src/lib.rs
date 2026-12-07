@@ -111,6 +111,8 @@ pub struct NativeUiRuntime {
     tab_elapsed: f32,
 
     dialogue_hide_t: f32,
+    zoom_indicator_t: f32,
+    zoom_indicator_last_value: f32,
     last_dialogue_mode: DialogueVisualMode,
     dialogue_mode_elapsed: f32,
     nvl_cached_entries: Vec<NvlEntry>,

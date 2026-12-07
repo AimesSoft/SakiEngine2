@@ -21,7 +21,10 @@ use std::sync::Arc;
 
 use saki_assets::{AssetStore, LoadingPixelConfig, ProjectConfig};
 use saki_renderer::{CrtOverlayParams, TextureKey, UiDrawCommand};
-use saki_vm::{ActiveScreen, GraphicsBackendChoice, SpecialPopupState, UiCommand, UiState};
+use saki_vm::{
+    ActiveScreen, GraphicsBackendChoice, HiddenUiGestureAction, HiddenUiGestureState,
+    SpecialPopupState, UiCommand, UiState,
+};
 
 pub use crate::pixel_ui::draw_helpers::PixelCursorKind;
 use crate::pixel_ui::draw_helpers::{
@@ -762,6 +765,12 @@ pub struct PixelUiRuntime {
     pub(crate) glitch: GlitchTransitionState,
     pub(crate) menu_space: MenuSpaceState,
     pub(crate) overlays: OverlaysState,
+    /// 隐藏 UI 舞台缩放/拖拽手势状态机（与声明式 UI 共用同一逻辑）。
+    pub(crate) hidden_ui_gesture: HiddenUiGestureState,
+    /// 隐藏 UI 舞台缩放倍率角标 160ms 平滑淡入/淡出进度（0.0..=1.0）。
+    pub(crate) zoom_indicator_t: f32,
+    /// 最近一次有效舞台缩放倍率值（供淡出期间保持数值稳定）。
+    pub(crate) zoom_indicator_last_value: f32,
     /// 记录上一帧 `state.in_game`，用于捕获所有从局内返回主菜单的迁移并完整重播加载页与主菜单入场动画。
     pub(crate) was_in_game: bool,
 }
@@ -849,6 +858,9 @@ impl PixelUiRuntime {
             glitch: GlitchTransitionState::default(),
             menu_space,
             overlays,
+            hidden_ui_gesture: HiddenUiGestureState::new(),
+            zoom_indicator_t: 0.0,
+            zoom_indicator_last_value: 1.0,
             was_in_game: false,
         }
     }
@@ -1080,6 +1092,7 @@ impl PixelUiRuntime {
         self.mouse_down = false;
         self.pressed_id = None;
         self.dialogue.dragging_scrollbar = false;
+        self.hidden_ui_gesture.reset();
         let _ = menu_space::handle_menu_space_pointer_up(self);
     }
 
@@ -1428,6 +1441,23 @@ impl PixelUiRuntime {
 
         // 推进左上角系统提示淡入 / 淡出状态机
         overlays::tick_toast(self, state, dt);
+
+        // 推进隐藏 UI 舞台手势时钟与 160ms 倍率角标进出动画
+        self.hidden_ui_gesture.tick(dt);
+        if !state.dialogue.hidden || state.screen != ActiveScreen::Dialogue {
+            self.hidden_ui_gesture.reset();
+        }
+        let zoom_step = (dt / 0.16).clamp(0.0, 1.0);
+        if state.screen == ActiveScreen::Dialogue && state.dialogue.scene_zoom_indicator_visible {
+            if state.dialogue.scene_zoom_indicator_value.is_finite()
+                && state.dialogue.scene_zoom_indicator_value > 0.0
+            {
+                self.zoom_indicator_last_value = state.dialogue.scene_zoom_indicator_value;
+            }
+            self.zoom_indicator_t = (self.zoom_indicator_t + zoom_step).min(1.0);
+        } else {
+            self.zoom_indicator_t = (self.zoom_indicator_t - zoom_step).max(0.0);
+        }
 
         // 悬停插值（120ms 过渡）
         let step = dt / 0.12;
@@ -2000,6 +2030,19 @@ impl PixelUiRuntime {
             }
         }
 
+        // 隐藏 UI 舞台左键拖拽平移
+        if state.in_game
+            && state.screen == ActiveScreen::Dialogue
+            && state.dialogue.hidden
+            && self.hidden_ui_gesture.is_pointer_down()
+        {
+            if let HiddenUiGestureAction::Pan { dx, dy } = self.hidden_ui_gesture.on_pointer_move(pos)
+            {
+                self.push_vm_cmd(UiCommand::HiddenUiDrag { dx, dy });
+            }
+            return;
+        }
+
         // 对话框简易滚动条拖拽
         if self.dialogue.dragging_scrollbar {
             if !self.mouse_down
@@ -2049,7 +2092,12 @@ impl PixelUiRuntime {
                 return;
             }
             if state.in_game && state.screen == ActiveScreen::Dialogue {
-                self.push_vm_cmd(UiCommand::ToggleHideUi);
+                self.hidden_ui_gesture.reset();
+                if state.dialogue.hidden {
+                    self.push_vm_cmd(UiCommand::ExitHiddenUi);
+                } else {
+                    self.push_vm_cmd(UiCommand::ToggleHideUi);
+                }
             }
             return;
         }
@@ -2085,7 +2133,8 @@ impl PixelUiRuntime {
                 .is_none()
         {
             if state.dialogue.hidden {
-                self.push_vm_cmd(UiCommand::ToggleHideUi);
+                self.push_vm_cmd(UiCommand::HiddenUiCancelFling);
+                self.hidden_ui_gesture.on_pointer_down(pos);
             } else {
                 self.push_vm_cmd(UiCommand::Advance);
             }
@@ -2094,6 +2143,17 @@ impl PixelUiRuntime {
 
     pub fn handle_pointer_up(&mut self, pos: [f32; 2], _state: &UiState) {
         self.mouse_pos = pos;
+        if self.hidden_ui_gesture.is_pointer_down() {
+            match self.hidden_ui_gesture.on_pointer_up(pos) {
+                HiddenUiGestureAction::ExitHiddenUi => {
+                    self.push_vm_cmd(UiCommand::ExitHiddenUi);
+                }
+                HiddenUiGestureAction::Fling { vx, vy } => {
+                    self.push_vm_cmd(UiCommand::HiddenUiFling { vx, vy });
+                }
+                HiddenUiGestureAction::Pan { .. } | HiddenUiGestureAction::None => {}
+            }
+        }
         self.cancel_all_drags();
     }
 
@@ -2163,8 +2223,26 @@ impl PixelUiRuntime {
             let _ = menu_space::handle_menu_space_scroll(self, state, delta_y);
             return;
         }
+        // 隐藏 UI 模式下滚轮专属舞台放大/缩小，绝不触发日志/回滚/推进
+        if state.in_game
+            && state.screen == ActiveScreen::Dialogue
+            && state.dialogue.hidden
+            && state.confirm.is_none()
+            && !state.video_playing
+        {
+            self.push_vm_cmd(UiCommand::HiddenUiScroll {
+                x: self.mouse_pos[0],
+                y: self.mouse_pos[1],
+                delta_y,
+            });
+            return;
+        }
         // 游戏内对话界面：先优先滚动超过 3 行的当前对白正文；否则执行滚轮回退/打开日志或推进
-        if state.in_game && state.screen == ActiveScreen::Dialogue && state.dialogue.visible {
+        if state.in_game
+            && state.screen == ActiveScreen::Dialogue
+            && state.dialogue.visible
+            && !state.dialogue.hidden
+        {
             let (lw, lh) = self.logical_size();
             let vp = stage_dialogue::dialogue_text_viewport_rect_for_canvas(state, lw, lh);
             if self.dialogue.max_scroll > 0.5 && point_in_rect(self.mouse_pos, vp) {
@@ -2226,6 +2304,21 @@ impl PixelUiRuntime {
 
         // 游戏内分支选项与对白快捷键
         if state.in_game && state.screen == ActiveScreen::Dialogue {
+            if state.dialogue.hidden && state.confirm.is_none() && !state.video_playing {
+                match key {
+                    "Escape" | "Enter" | "NumpadEnter" | "Space" => {
+                        self.hidden_ui_gesture.reset();
+                        self.push_vm_cmd(UiCommand::ExitHiddenUi);
+                        return;
+                    }
+                    "h" | "H" if !shift => {
+                        self.hidden_ui_gesture.reset();
+                        self.push_vm_cmd(UiCommand::ToggleHideUi);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if !state.choices.is_empty()
                 && state
                     .extended

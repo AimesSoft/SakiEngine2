@@ -3,6 +3,7 @@
 
 pub mod ast;
 pub mod bytecode;
+pub mod config_edit;
 pub mod convert;
 pub mod discovery;
 pub mod expr;
@@ -19,6 +20,11 @@ pub use ast::{
 pub use bytecode::{
     BytecodeError, BytecodeOptions, BytecodeStats, COMPILED_SCRIPTS_ASSET_PATH, SAKIBC_MAGIC,
     SAKIBC_VERSION, decode_script_bundle, encode_script_bundle,
+};
+pub use config_edit::{
+    SKS_ANIM_WARPERS, SKS_POSE_ANCHORS, delete_animation_in_sks_text, delete_pose_in_sks_text,
+    format_sks_animation_block, format_sks_float, format_sks_pose_line, format_sks_signed_delta,
+    upsert_animation_in_sks_text, upsert_pose_in_sks_text, validate_sks_config_id,
 };
 pub use convert::{
     ConvertDiagnostic, ConvertError, ConvertOptions, ConvertOutput, ConvertSeverity, ConvertTarget,

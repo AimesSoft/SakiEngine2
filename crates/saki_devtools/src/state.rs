@@ -4,15 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use chrono::Local;
-use saki_vm::{AnimationCatalogInfo, CanvasCatalogInfo, GameVm, LayeredImageCatalogInfo};
+use saki_vm::{
+    AnimationCatalogInfo, CanvasCatalogInfo, GameVm, LayeredImageCatalogInfo, PoseCatalogInfo,
+};
 
-/// 舞台调试器顶部分页（六大可视化预览板块 + 日志）。
+/// 舞台调试器顶部分页（七大可视化预览板块 + 日志）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevTab {
     /// 当前角色（切换对白说话人 / 旁白）
     Speaker,
     /// 差分（立绘姿势 + 第一层表情 + 第二层叠加差分）
     Expression,
+    /// 站位（`poses.sks` 全部站位预设 + 16:9 迷你舞台预览）
+    Pose,
     /// 背景（可视化缩略图网格 + 本地化地名）
     Background,
     /// 音乐（实时试听 + 曲目卡片网格）
@@ -25,10 +29,20 @@ pub enum DevTab {
     Logs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PoseFilter {
+    #[default]
+    All,
+    Center,
+    Zoom,
+    Auto,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnippetKind {
     Speaker,
     Character,
+    Pose,
     Background,
     Cg,
     Music,
@@ -59,6 +73,8 @@ pub enum StudioEditOp {
     SwitchMusic { music_name: Option<String> },
     /// 切换 Canvas 特效/覆盖层（`None` 表示 `hide canvas`）。
     SwitchCanvas { canvas_id: Option<String> },
+    /// 切换当前 `show <tag>` 或角色对白行站位（原地替换/插入 `at <pose_id>`）。
+    SwitchPose { pose_id: String },
 }
 
 /// 「当前角色」可视化网格卡片条目。
@@ -110,6 +126,17 @@ pub enum DevToolsAction {
     },
     /// 切换 Tab、按 Esc 或点击复位时停止动画预览并还原角色基准姿态。
     RestoreAnimationPreview,
+    /// 站位卡片单击：在当前舞台实时预览指定 `poses.sks` 站位预设。
+    PreviewPose {
+        pose_id: String,
+        char_tag: Option<String>,
+    },
+    /// 切换 Tab、按 Esc、关闭抽屉或点击复位时还原站位预览。
+    RestorePosePreview,
+    /// 在 Studio 工作台打开站位编辑器（`None` 为新建，`Some(id)` 为编辑已有站位）。
+    OpenPoseEditor { pose_id: Option<String> },
+    /// 在 Studio 工作台打开动画编辑器（`None` 为新建，`Some(name)` 为编辑已有动画）。
+    OpenAnimationEditor { anim_name: Option<String> },
     ApplyBackground {
         name: String,
         lighting: String,
@@ -175,6 +202,16 @@ pub struct DevToolsState {
     pub transition: String, // "none" | "dissolve" | "fade"
     pub char_manual_override: bool,
 
+    // 2.5 站位（Pose）目录与预览状态
+    pub poses: Vec<PoseCatalogInfo>,
+    pub selected_pose: Option<String>,
+    pub pose_search: String,
+    pub pose_search_focused: bool,
+    pub pose_filter: PoseFilter,
+    pub pose_preview_active: bool,
+    pub pose_preview_char_tag: Option<String>,
+    pub pose_preview_spawned: bool,
+
     // 3. 背景（Background）目录与状态
     pub backgrounds: Vec<String>,
     pub backgrounds_info: Vec<BackgroundCardInfo>,
@@ -231,7 +268,7 @@ pub struct DevToolsState {
     pub insert_auto_reload: bool,
     pub script_syntax_sks: bool,
     pub last_status: String,
-    pub scroll_offsets: [f32; 7],
+    pub scroll_offsets: [f32; 8],
 
     /// 当前舞台上实际可见的角色（`None` 表示场上当前无立绘，但保留 `characters` 候选目录）。
     pub active_stage_char: Option<String>,
@@ -261,6 +298,14 @@ impl Default for DevToolsState {
             char_position: "default".into(),
             transition: "dissolve".into(),
             char_manual_override: false,
+            poses: Vec::new(),
+            selected_pose: None,
+            pose_search: String::new(),
+            pose_search_focused: false,
+            pose_filter: PoseFilter::All,
+            pose_preview_active: false,
+            pose_preview_char_tag: None,
+            pose_preview_spawned: false,
             backgrounds: Vec::new(),
             backgrounds_info: Vec::new(),
             bg_idx: 0,
@@ -296,7 +341,7 @@ impl Default for DevToolsState {
             insert_auto_reload: true,
             script_syntax_sks: false,
             last_status: String::new(),
-            scroll_offsets: [0.0; 7],
+            scroll_offsets: [0.0; 8],
             active_stage_char: None,
             active_stage_cg: None,
             last_stage_signature: String::new(),
@@ -320,6 +365,7 @@ impl DevToolsState {
         self.snippet_kind = match tab {
             DevTab::Speaker => SnippetKind::Speaker,
             DevTab::Expression => SnippetKind::Character,
+            DevTab::Pose => SnippetKind::Pose,
             DevTab::Background => SnippetKind::Background,
             DevTab::Music => SnippetKind::Music,
             DevTab::Canvas => SnippetKind::Canvas,
@@ -482,6 +528,8 @@ impl DevToolsState {
 
         self.canvases = vm.list_catalog_canvases();
 
+        self.poses = vm.list_catalog_poses();
+
         self.animations = vm.list_catalog_animations();
         if let Some(sel) = self.selected_animation_name.as_deref() {
             if !self
@@ -498,6 +546,35 @@ impl DevToolsState {
         self.labels = vm.list_labels();
         self.last_stage_signature.clear();
         self.sync_stage_from_vm(vm);
+
+        // 若 selected_pose 为空或已不在 poses 目录中，优先选中当前舞台角色站位，否则回退首个站位
+        let selected_valid = self
+            .selected_pose
+            .as_deref()
+            .is_some_and(|sel| self.poses.iter().any(|p| p.id.eq_ignore_ascii_case(sel)));
+        if !selected_valid {
+            let stage_pose = vm
+                .scene
+                .layers
+                .get("master")
+                .and_then(|objs| {
+                    objs.iter()
+                        .rev()
+                        .find(|o| !o.hiding && !o.is_scene_bg && !o.is_cg)
+                        .and_then(|o| o.sks_pose_id.as_deref())
+                })
+                .or_else(|| {
+                    let pos = self.char_position.trim();
+                    (!pos.is_empty() && pos != "default").then_some(pos)
+                })
+                .and_then(|pid| {
+                    self.poses
+                        .iter()
+                        .find(|p| p.id.eq_ignore_ascii_case(pid))
+                        .map(|p| p.id.clone())
+                });
+            self.selected_pose = stage_pose.or_else(|| self.poses.first().map(|p| p.id.clone()));
+        }
     }
 
     /// 根据 VM 当前实时场景（说话人/背景/光照/立绘/站位/CG/BGM/Canvas/变量）同步舞台调试器状态。
@@ -908,6 +985,26 @@ impl DevToolsState {
             self.selected_canvas_id = self.active_stage_canvas.clone();
         }
 
+        if !self.pose_preview_active && !self.poses.is_empty() {
+            let stage_pose = active_char
+                .and_then(|o| o.sks_pose_id.as_deref())
+                .and_then(|pid| {
+                    self.poses
+                        .iter()
+                        .find(|p| p.id.eq_ignore_ascii_case(pid))
+                        .map(|p| p.id.clone())
+                });
+            if let Some(pid) = stage_pose {
+                self.selected_pose = Some(pid);
+            } else if self
+                .selected_pose
+                .as_deref()
+                .is_none_or(|sel| !self.poses.iter().any(|p| p.id.eq_ignore_ascii_case(sel)))
+            {
+                self.selected_pose = self.poses.first().map(|p| p.id.clone());
+            }
+        }
+
         self.refresh_vars_from_vm(vm);
     }
 
@@ -1137,6 +1234,14 @@ impl DevToolsState {
                 char_id: self.selected_speaker_id.clone(),
             }),
             DevTab::Expression => self.build_expression_edit_op(false),
+            DevTab::Pose => self
+                .selected_pose
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|pose_id| StudioEditOp::SwitchPose {
+                    pose_id: pose_id.to_string(),
+                }),
             DevTab::Background => self.active_background_name().map(|bg| {
                 let clean = bg.strip_prefix("bg ").unwrap_or(bg).to_string();
                 StudioEditOp::SwitchBackground { bg_name: clean }
@@ -1155,11 +1260,12 @@ impl DevToolsState {
         match self.tab {
             DevTab::Speaker => 0,
             DevTab::Expression => 1,
-            DevTab::Background => 2,
-            DevTab::Music => 3,
-            DevTab::Canvas => 4,
-            DevTab::Animation => 5,
-            DevTab::Logs => 6,
+            DevTab::Pose => 2,
+            DevTab::Background => 3,
+            DevTab::Music => 4,
+            DevTab::Canvas => 5,
+            DevTab::Animation => 6,
+            DevTab::Logs => 7,
         }
     }
 }
@@ -1411,6 +1517,38 @@ pub fn generate_sks_snippet(state: &DevToolsState) -> String {
                 "// 未选中立绘角色".into()
             }
         }
+        SnippetKind::Pose => match state
+            .selected_pose
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pose_id) => {
+                if let Some(tag) = state
+                    .active_stage_char
+                    .as_deref()
+                    .or_else(|| state.active_character_tag())
+                {
+                    let mut cmd = format!("show {tag}");
+                    if state
+                        .active_character_tag()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+                    {
+                        let attrs = state.active_character_attrs();
+                        if !attrs.is_empty() {
+                            cmd.push(' ');
+                            cmd.push_str(&attrs.join(" "));
+                        }
+                    }
+                    cmd.push_str(" at ");
+                    cmd.push_str(pose_id);
+                    cmd
+                } else {
+                    format!("show char at {pose_id}")
+                }
+            }
+            None => "// 未选中站位".into(),
+        },
         SnippetKind::Background => {
             if let Some(bg) = state.active_background_name() {
                 let clean = bg.strip_prefix("bg ").unwrap_or(bg);
@@ -1509,6 +1647,25 @@ pub fn generate_rpy_snippet(state: &DevToolsState) -> String {
                 "# 未选中立绘角色".into()
             }
         }
+        SnippetKind::Pose => match state
+            .selected_pose
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pose_id) => {
+                if let Some(tag) = state
+                    .active_stage_char
+                    .as_deref()
+                    .or_else(|| state.active_character_tag())
+                {
+                    format!("show {tag} at {pose_id}")
+                } else {
+                    format!("show char at {pose_id}")
+                }
+            }
+            None => "# 未选中站位".into(),
+        },
         SnippetKind::Background => {
             if let Some(bg) = state.active_background_name() {
                 let mut cmd = format!("scene {bg}");
@@ -1643,6 +1800,20 @@ pub fn apply_devtools_action(
                     state.push_log(msg.clone());
                     Some(msg)
                 }
+                StudioEditOp::SwitchPose { pose_id } => {
+                    state.pose_preview_active = false;
+                    state.pose_preview_char_tag = None;
+                    state.pose_preview_spawned = false;
+                    state.selected_pose = Some(pose_id.clone());
+                    let pref = state
+                        .active_stage_char
+                        .as_deref()
+                        .or_else(|| state.active_character_tag());
+                    let _ = vm.dev_preview_pose(pref, pose_id, true);
+                    let msg = format!("应用站位: {pose_id}");
+                    state.push_log(msg.clone());
+                    Some(msg)
+                }
             }
         }
         DevToolsAction::PreviewMusic(track) => {
@@ -1728,6 +1899,48 @@ pub fn apply_devtools_action(
                 None
             }
         }
+        DevToolsAction::PreviewPose { pose_id, char_tag } => {
+            let prev_spawned = state.pose_preview_spawned;
+            let prev_tag = state.pose_preview_char_tag.clone();
+            match vm.dev_preview_pose(char_tag.as_deref(), pose_id, true) {
+                Ok((actual_tag, newly_spawned)) => {
+                    let was_spawned = newly_spawned
+                        || (prev_spawned
+                            && prev_tag
+                                .as_deref()
+                                .is_some_and(|t| t.eq_ignore_ascii_case(&actual_tag)));
+                    state.pose_preview_active = true;
+                    state.pose_preview_char_tag = Some(actual_tag.clone());
+                    state.pose_preview_spawned = was_spawned;
+                    state.selected_pose = Some(pose_id.clone());
+                    let msg = format!("预览站位: {pose_id} ({actual_tag})");
+                    state.push_log(msg.clone());
+                    Some(msg)
+                }
+                Err(err) => {
+                    state.push_log(err.clone());
+                    Some(err)
+                }
+            }
+        }
+        DevToolsAction::RestorePosePreview => {
+            if state.pose_preview_active {
+                state.pose_preview_active = false;
+                let spawned = state.pose_preview_spawned;
+                state.pose_preview_spawned = false;
+                if let Some(tag) = state.pose_preview_char_tag.take() {
+                    vm.dev_restore_pose_preview(&tag, spawned);
+                    let msg = "已复位站位预览".to_string();
+                    state.push_log(msg.clone());
+                    Some(msg)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        DevToolsAction::OpenPoseEditor { .. } | DevToolsAction::OpenAnimationEditor { .. } => None,
         DevToolsAction::ApplyBackground {
             name,
             lighting,
@@ -1809,6 +2022,9 @@ pub fn apply_devtools_action(
             Ok(rep) => {
                 state.music_preview_original = None;
                 state.canvas_preview_original = None;
+                state.pose_preview_active = false;
+                state.pose_preview_char_tag = None;
+                state.pose_preview_spawned = false;
                 state.sync_from_vm(vm);
                 let loc = match (&rep.file, rep.line) {
                     (Some(f), Some(l)) => format!("{f}:{l}"),
@@ -1830,6 +2046,9 @@ pub fn apply_devtools_action(
         DevToolsAction::ReturnToTitle => {
             state.music_preview_original = None;
             state.canvas_preview_original = None;
+            state.pose_preview_active = false;
+            state.pose_preview_char_tag = None;
+            state.pose_preview_spawned = false;
             vm.dev_return_to_title();
             let msg = "已返回标题画面".to_string();
             state.push_log(msg.clone());
@@ -1921,6 +2140,22 @@ mod tests {
         assert_eq!(generate_script_snippet(&st), "hero \"…\"");
         st.selected_speaker_id = None;
         assert_eq!(generate_script_snippet(&st), "\"…\"");
+
+        st.set_tab(DevTab::Pose);
+        st.selected_pose = Some("close_up".into());
+        assert_eq!(
+            generate_script_snippet(&st),
+            "show hero base2 smile blush at close_up"
+        );
+        assert_eq!(
+            st.current_studio_edit_op(),
+            Some(StudioEditOp::SwitchPose {
+                pose_id: "close_up".into(),
+            })
+        );
+        st.characters.clear();
+        st.active_stage_char = None;
+        assert_eq!(generate_script_snippet(&st), "show char at close_up");
     }
 
     #[test]

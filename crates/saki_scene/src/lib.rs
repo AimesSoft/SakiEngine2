@@ -14,11 +14,12 @@ use saki_script::{
 pub use sks_scene::{
     AnimeOverlayState, DuplicateImageAsset, FilterAnimKind, RelayoutTargetBehavior,
     SceneFilterKind, SceneFilterState, ShakeState, SksAssetIndex, SksCharacterLayerSet,
-    format_duplicate_image_errors, merge_sks_expression, natural_token_cmp, parse_sks_transition,
-    parse_sks_transition_with_aliases, relayout_auto_positions,
-    relayout_auto_positions_for_canvas, relayout_auto_positions_for_canvas_with_behavior,
-    resolve_sks_char_target, sks_animation_to_atl, sks_animation_to_atl_with_canvas,
-    sks_pose_to_transform, sks_pose_to_transform_for_canvas,
+    eval_sks_animation_frame_with_canvas, format_duplicate_image_errors, merge_sks_expression,
+    natural_token_cmp, parse_sks_transition, parse_sks_transition_with_aliases,
+    relayout_auto_positions, relayout_auto_positions_for_canvas,
+    relayout_auto_positions_for_canvas_with_behavior, resolve_sks_char_target,
+    sks_animation_to_atl, sks_animation_to_atl_with_canvas, sks_pose_to_transform,
+    sks_pose_to_transform_for_canvas,
 };
 
 pub const VIRTUAL_WIDTH: f32 = 1280.0;
@@ -1910,6 +1911,32 @@ fn default_scene_canvas_size() -> [f32; 2] {
     [VIRTUAL_WIDTH, VIRTUAL_HEIGHT]
 }
 
+/// 隐藏 UI 退出后的舞台镜头平滑复位动画状态（260ms `easeOutCubic`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraResetAnim {
+    pub from_zoom: f32,
+    pub from_pan: [f32; 2],
+    pub elapsed: f32,
+    pub duration: f32,
+}
+
+/// 隐藏 UI 舞台拖拽松手后的惯性滑行状态（逻辑画布 `px/s`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraFlingState {
+    pub velocity: [f32; 2],
+}
+
+/// 镜头非单位变换判定阈值。
+const CAMERA_TRANSFORM_EPS: f32 = 0.001;
+/// 退出隐藏 UI 后镜头平滑复位时长（秒，对齐原引擎 260ms `easeOutCubic`）。
+pub const CAMERA_RESET_ANIM_DURATION: f32 = 0.26;
+/// 拖拽松手触发惯性滑行的最小速度阈值（逻辑 `px/s`）。
+pub const CAMERA_FLING_MIN_START_SPEED: f32 = 50.0;
+/// 惯性滑行停止速度阈值（逻辑 `px/s`）。
+pub const CAMERA_FLING_STOP_SPEED: f32 = 10.0;
+/// 惯性滑行指数阻尼衰减率（每秒）。
+const CAMERA_FLING_DECAY_RATE: f32 = 5.5;
+
 /// 完整可序列化场景状态（进存档与回滚快照）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneState {
@@ -1923,6 +1950,12 @@ pub struct SceneState {
     pub mouse_target: [f32; 2],
     pub camera_zoom: f32,
     pub camera_pan: [f32; 2],
+    /// 退出隐藏 UI 后的 260ms 平滑复位动画（不进存档）。
+    #[serde(skip)]
+    pub camera_reset_anim: Option<CameraResetAnim>,
+    /// 隐藏 UI 舞台拖拽松手后的惯性滑行状态（不进存档）。
+    #[serde(skip)]
+    pub camera_fling: Option<CameraFlingState>,
     pub next_zorder: i32,
     /// 自动场景光照（`dusk` / `night` / `None`，复刻 `auto_lighting.rpy`）
     #[serde(default)]
@@ -1987,6 +2020,8 @@ impl Default for SceneState {
             mouse_target: [0.0, 0.0],
             camera_zoom: 1.0,
             camera_pan: [0.0, 0.0],
+            camera_reset_anim: None,
+            camera_fling: None,
             next_zorder: 1,
             current_scene_lighting: None,
             layer_transforms: BTreeMap::new(),
@@ -2271,6 +2306,7 @@ impl SceneState {
     pub fn settle_for_snapshot(&mut self) {
         self.active_transition = None;
         self.pending_transition_from = None;
+        self.snap_camera_reset();
         let mut empty_ctx = saki_script::MapEvalContext::default();
         for objs in self.layers.values_mut() {
             let before_len = objs.len();
@@ -3617,12 +3653,245 @@ impl SceneState {
         self.mouse_target = [norm_x.clamp(-1.0, 1.0), norm_y.clamp(-1.0, 1.0)];
     }
 
+    /// 严格钳制左上角仿射平移偏移，确保任意缩放倍率下舞台边缘均不出现黑边，
+    /// 且 `zoom <= 1.0` 时平移恒归 `[0.0, 0.0]`。
+    pub fn clamp_camera_pan(
+        pan: [f32; 2],
+        zoom: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> [f32; 2] {
+        if !zoom.is_finite() || zoom <= 1.0001 {
+            return [0.0, 0.0];
+        }
+        let cw = if canvas_w.is_finite() && canvas_w > 0.0 {
+            canvas_w
+        } else {
+            VIRTUAL_WIDTH
+        };
+        let ch = if canvas_h.is_finite() && canvas_h > 0.0 {
+            canvas_h
+        } else {
+            VIRTUAL_HEIGHT
+        };
+        let min_x = (cw * (1.0 - zoom)).min(0.0);
+        let min_y = (ch * (1.0 - zoom)).min(0.0);
+        let px = if pan[0].is_finite() { pan[0] } else { 0.0 };
+        let py = if pan[1].is_finite() { pan[1] } else { 0.0 };
+        [px.clamp(min_x, 0.0), py.clamp(min_y, 0.0)]
+    }
+
+    /// 是否存在非单位镜头变换（含复位动画尚未结束期间）。
+    pub fn has_camera_transform(&self) -> bool {
+        self.camera_reset_anim.is_some()
+            || (self.camera_zoom - 1.0).abs() > CAMERA_TRANSFORM_EPS
+            || self.camera_pan[0].abs() > CAMERA_TRANSFORM_EPS
+            || self.camera_pan[1].abs() > CAMERA_TRANSFORM_EPS
+    }
+
+    /// 当前是否正处于退出隐藏 UI 后的镜头平滑复位动画期间。
+    pub fn is_camera_resetting(&self) -> bool {
+        self.camera_reset_anim.is_some()
+    }
+
+    /// 获取当前帧有效的归一化鼠标视差坐标：
+    /// 镜头存在缩放/平移或正在复位期间强制归零，完全复位至 `1.0×` 后自动恢复。
+    pub fn effective_mouse_parallax_norm(&self) -> [f32; 2] {
+        if !self.mouse_parallax_enabled || self.has_camera_transform() {
+            [0.0, 0.0]
+        } else {
+            self.mouse_norm
+        }
+    }
+
+    /// 立即中断拖拽松手惯性滑行。
+    pub fn cancel_camera_fling(&mut self) {
+        self.camera_fling = None;
+    }
+
+    /// 立即将镜头瞬归 `(1.0, [0.0, 0.0])` 并取消一切复位动画与惯性滑行。
+    pub fn snap_camera_reset(&mut self) {
+        self.camera_zoom = 1.0;
+        self.camera_pan = [0.0, 0.0];
+        self.camera_reset_anim = None;
+        self.camera_fling = None;
+    }
+
+    /// 退出隐藏 UI 时启动 260ms `easeOutCubic` 平滑复位动画（若已为单位变换则直接瞬归并返回 `false`）。
+    pub fn start_camera_reset_anim(&mut self) -> bool {
+        self.camera_fling = None;
+        if (self.camera_zoom - 1.0).abs() > CAMERA_TRANSFORM_EPS
+            || self.camera_pan[0].abs() > CAMERA_TRANSFORM_EPS
+            || self.camera_pan[1].abs() > CAMERA_TRANSFORM_EPS
+        {
+            self.camera_reset_anim = Some(CameraResetAnim {
+                from_zoom: self.camera_zoom,
+                from_pan: self.camera_pan,
+                elapsed: 0.0,
+                duration: CAMERA_RESET_ANIM_DURATION,
+            });
+            true
+        } else {
+            self.snap_camera_reset();
+            false
+        }
+    }
+
+    /// 隐藏 UI 下以鼠标指针虚拟画布坐标 `(local_x, local_y)` 为锚点执行指数缩放：
+    /// - `wheel_delta_y > 0`（滚轮向上）放大，`wheel_delta_y < 0`（滚轮向下）缩小；
+    /// - 对齐 `saki_app` 的 `PixelDelta / 36.0` 语义，折算回逻辑像素 `scroll_px = wheel_delta_y * 36.0`，
+    ///   采用原引擎精确公式 `scale_change = (scroll_px / 200.0).exp()`；
+    /// - 严格保持指针处场景坐标不变并走边界钳制防黑边。
+    pub fn hidden_ui_zoom_at(
+        &mut self,
+        local_x: f32,
+        local_y: f32,
+        wheel_delta_y: f32,
+        max_zoom: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> bool {
+        self.camera_fling = None;
+        if self.camera_reset_anim.is_some()
+            || !wheel_delta_y.is_finite()
+            || wheel_delta_y.abs() < 1e-4
+        {
+            return false;
+        }
+        let max_z = if max_zoom.is_finite() {
+            max_zoom.max(1.0)
+        } else {
+            3.0
+        };
+        let old_s = if self.camera_zoom.is_finite() {
+            self.camera_zoom.clamp(1.0, max_z)
+        } else {
+            1.0
+        };
+        let scroll_px = wheel_delta_y * 36.0;
+        let scale_change = (scroll_px / 200.0).exp();
+        let new_s = (old_s * scale_change).clamp(1.0, max_z);
+
+        let lx = if local_x.is_finite() { local_x } else { 0.0 };
+        let ly = if local_y.is_finite() { local_y } else { 0.0 };
+        let scene_x = (lx - self.camera_pan[0]) / old_s;
+        let scene_y = (ly - self.camera_pan[1]) / old_s;
+        let raw_pan = [lx - scene_x * new_s, ly - scene_y * new_s];
+        self.camera_zoom = new_s;
+        self.camera_pan = Self::clamp_camera_pan(raw_pan, new_s, canvas_w, canvas_h);
+        true
+    }
+
+    /// 隐藏 UI 下按逻辑像素增量 `(dx, dy)` 平移舞台并严格边界钳制。
+    pub fn hidden_ui_pan_by(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> bool {
+        self.camera_fling = None;
+        if self.camera_reset_anim.is_some() {
+            return false;
+        }
+        if !self.camera_zoom.is_finite() || self.camera_zoom <= 1.001 {
+            self.camera_pan = [0.0, 0.0];
+            return false;
+        }
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        let raw = [self.camera_pan[0] + dx, self.camera_pan[1] + dy];
+        self.camera_pan = Self::clamp_camera_pan(raw, self.camera_zoom, canvas_w, canvas_h);
+        true
+    }
+
+    /// 隐藏 UI 拖拽松手后注入惯性速度（逻辑 `px/s`），速率 `>= 50.0` 时启动减速滑行。
+    pub fn hidden_ui_fling(
+        &mut self,
+        vx: f32,
+        vy: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> bool {
+        if self.camera_reset_anim.is_some()
+            || !self.camera_zoom.is_finite()
+            || self.camera_zoom <= 1.001
+            || !vx.is_finite()
+            || !vy.is_finite()
+        {
+            self.camera_fling = None;
+            return false;
+        }
+        self.camera_pan =
+            Self::clamp_camera_pan(self.camera_pan, self.camera_zoom, canvas_w, canvas_h);
+        if vx.hypot(vy) < CAMERA_FLING_MIN_START_SPEED {
+            self.camera_fling = None;
+            return false;
+        }
+        self.camera_fling = Some(CameraFlingState { velocity: [vx, vy] });
+        true
+    }
+
     pub fn tick(&mut self, dt: f32, ctx: &mut dyn EvalContext) {
         let dt = dt.clamp(0.0, 0.1);
-        // 平滑鼠标视差
-        let smooth = (dt * 6.0).min(1.0);
-        self.mouse_norm[0] += (self.mouse_target[0] - self.mouse_norm[0]) * smooth;
-        self.mouse_norm[1] += (self.mouse_target[1] - self.mouse_norm[1]) * smooth;
+        // 1. 推进镜头平滑复位动画（260ms easeOutCubic）与拖拽松手惯性滑行
+        if let Some(mut anim) = self.camera_reset_anim {
+            anim.elapsed += dt;
+            let p = if anim.duration > 0.0 {
+                (anim.elapsed / anim.duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if p >= 1.0 {
+                self.camera_zoom = 1.0;
+                self.camera_pan = [0.0, 0.0];
+                self.camera_reset_anim = None;
+            } else {
+                let eased = 1.0 - (1.0 - p).powi(3);
+                self.camera_zoom = anim.from_zoom + (1.0 - anim.from_zoom) * eased;
+                self.camera_pan = [
+                    anim.from_pan[0] + (0.0 - anim.from_pan[0]) * eased,
+                    anim.from_pan[1] + (0.0 - anim.from_pan[1]) * eased,
+                ];
+                self.camera_reset_anim = Some(anim);
+            }
+        } else if let Some(mut fling) = self.camera_fling {
+            if !self.camera_zoom.is_finite() || self.camera_zoom <= 1.001 {
+                self.camera_pan = [0.0, 0.0];
+                self.camera_fling = None;
+            } else {
+                let [cw, ch] = self.virtual_canvas_size;
+                let target = [
+                    self.camera_pan[0] + fling.velocity[0] * dt,
+                    self.camera_pan[1] + fling.velocity[1] * dt,
+                ];
+                let clamped = Self::clamp_camera_pan(target, self.camera_zoom, cw, ch);
+                self.camera_pan = clamped;
+                if (clamped[0] - target[0]).abs() > 1e-4 {
+                    fling.velocity[0] = 0.0;
+                }
+                if (clamped[1] - target[1]).abs() > 1e-4 {
+                    fling.velocity[1] = 0.0;
+                }
+                let decay = (-CAMERA_FLING_DECAY_RATE * dt).exp();
+                fling.velocity[0] *= decay;
+                fling.velocity[1] *= decay;
+                if fling.velocity[0].hypot(fling.velocity[1]) < CAMERA_FLING_STOP_SPEED {
+                    self.camera_fling = None;
+                } else {
+                    self.camera_fling = Some(fling);
+                }
+            }
+        }
+
+        // 2. 平滑鼠标视差（镜头缩放/平移或复位未结束期间强制暂停归零，复位回到 1.0× 后恢复）
+        if self.has_camera_transform() {
+            self.mouse_norm = [0.0, 0.0];
+        } else {
+            let smooth = (dt * 6.0).min(1.0);
+            self.mouse_norm[0] += (self.mouse_target[0] - self.mouse_norm[0]) * smooth;
+            self.mouse_norm[1] += (self.mouse_target[1] - self.mouse_norm[1]) * smooth;
+        }
 
         let canvas_size = self.virtual_canvas_size;
         for objs in self.layers.values_mut() {
@@ -4549,11 +4818,11 @@ fn pos_coord_differs(a: PosCoord, b: PosCoord, axis: f32) -> bool {
     }
 }
 
-fn transforms_pose_differ(a: &TransformState, b: &TransformState) -> bool {
+pub fn transforms_pose_differ(a: &TransformState, b: &TransformState) -> bool {
     transforms_pose_differ_for_canvas(a, b, [VIRTUAL_WIDTH, VIRTUAL_HEIGHT])
 }
 
-fn transforms_pose_differ_for_canvas(
+pub fn transforms_pose_differ_for_canvas(
     a: &TransformState,
     b: &TransformState,
     canvas_size: [f32; 2],
@@ -6918,5 +7187,192 @@ mod tests {
         assert_eq!(ls_a.auto_position, ls_b.auto_position);
         assert_eq!(ls_a.sks_pose_id, ls_b.sks_pose_id);
         assert!((ls_a.transform.xpos.as_f32_raw() - ls_b.transform.xpos.as_f32_raw()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hidden_ui_zoom_at_exponential_formula_and_pointer_anchor_invariant() {
+        let mut sc = SceneState::default();
+        let (w, h) = (1280.0, 720.0);
+        let anchor = (420.0, 260.0);
+
+        // 向上滚 1 格：约 exp(36/200) ≈ 1.1972×（位于 1.18–1.25× 区间）
+        assert!(sc.hidden_ui_zoom_at(anchor.0, anchor.1, 1.0, 3.0, w, h));
+        let expected_s1 = (36.0f32 / 200.0).exp();
+        assert!((sc.camera_zoom - expected_s1).abs() < 1e-5);
+        assert!((1.18..=1.25).contains(&sc.camera_zoom));
+
+        // 锚点不变量：指针处场景点缩放前后屏幕坐标保持不变
+        let scene_pt_before = (
+            (anchor.0 - sc.camera_pan[0]) / sc.camera_zoom,
+            (anchor.1 - sc.camera_pan[1]) / sc.camera_zoom,
+        );
+        assert!((scene_pt_before.0 - anchor.0).abs() < 1e-3);
+        assert!((scene_pt_before.1 - anchor.1).abs() < 1e-3);
+
+        // 在另一锚点继续放大，再验证该新锚点处场景坐标不变
+        let anchor2 = (820.0, 410.0);
+        let scene_pt2_before = (
+            (anchor2.0 - sc.camera_pan[0]) / sc.camera_zoom,
+            (anchor2.1 - sc.camera_pan[1]) / sc.camera_zoom,
+        );
+        assert!(sc.hidden_ui_zoom_at(anchor2.0, anchor2.1, 2.0, 3.0, w, h));
+        let screen_pt2_after = (
+            scene_pt2_before.0 * sc.camera_zoom + sc.camera_pan[0],
+            scene_pt2_before.1 * sc.camera_zoom + sc.camera_pan[1],
+        );
+        assert!(
+            (screen_pt2_after.0 - anchor2.0).abs() < 1e-3
+                && (screen_pt2_after.1 - anchor2.1).abs() < 1e-3,
+            "指针锚点缩放前后应不动：before={anchor2:?} after={screen_pt2_after:?}"
+        );
+
+        // 向下滚足够多格缩回 1.0×，偏移严格归 [0, 0]
+        assert!(sc.hidden_ui_zoom_at(anchor2.0, anchor2.1, -20.0, 3.0, w, h));
+        assert!((sc.camera_zoom - 1.0).abs() < 1e-6);
+        assert_eq!(sc.camera_pan, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn hidden_ui_camera_pan_clamps_strictly_to_prevent_letterbox_bars() {
+        let mut sc = SceneState::default();
+        let (w, h) = (1280.0, 720.0);
+
+        // s = 1.0 时偏移恒为 [0, 0]
+        assert!(!sc.hidden_ui_pan_by(120.0, -80.0, w, h));
+        assert_eq!(sc.camera_pan, [0.0, 0.0]);
+
+        // 放大至上限 3.0×，拖到四个极端角落严格停在 [W*(1-s), 0] × [H*(1-s), 0]
+        assert!(sc.hidden_ui_zoom_at(640.0, 360.0, 50.0, 3.0, w, h));
+        assert!((sc.camera_zoom - 3.0).abs() < 1e-5);
+
+        let min_x = w * (1.0 - 3.0);
+        let min_y = h * (1.0 - 3.0);
+        assert!(sc.hidden_ui_pan_by(9999.0, 9999.0, w, h));
+        assert_eq!(sc.camera_pan, [0.0, 0.0]);
+
+        assert!(sc.hidden_ui_pan_by(-9999.0, -9999.0, w, h));
+        assert!((sc.camera_pan[0] - min_x).abs() < 1e-3);
+        assert!((sc.camera_pan[1] - min_y).abs() < 1e-3);
+
+        assert!(sc.hidden_ui_pan_by(9999.0, 0.0, w, h));
+        assert_eq!(sc.camera_pan[0], 0.0);
+        assert!((sc.camera_pan[1] - min_y).abs() < 1e-3);
+
+        assert!(sc.hidden_ui_pan_by(-9999.0, 9999.0, w, h));
+        assert!((sc.camera_pan[0] - min_x).abs() < 1e-3);
+        assert_eq!(sc.camera_pan[1], 0.0);
+    }
+
+    #[test]
+    fn hidden_ui_camera_reset_anim_260ms_ease_out_cubic_and_interrupt_snap() {
+        let mut sc = SceneState::default();
+        let mut ctx = MapEvalContext::default();
+        sc.camera_zoom = 2.5;
+        sc.camera_pan = [-600.0, -300.0];
+
+        assert!(sc.start_camera_reset_anim());
+        assert!(sc.is_camera_resetting());
+
+        // 130ms（进度 0.5）：easeOutCubic(0.5) = 1 - 0.5^3 = 0.875
+        sc.tick(0.065, &mut ctx);
+        sc.tick(0.065, &mut ctx);
+        let expected_zoom_half = 2.5 + (1.0 - 2.5) * 0.875;
+        let expected_pan_x_half = -600.0 * (1.0 - 0.875);
+        assert!(
+            (sc.camera_zoom - expected_zoom_half).abs() < 1e-3,
+            "130ms 时 zoom 应按 easeOutCubic(0.5) 插值至 {expected_zoom_half}, 实际 {}",
+            sc.camera_zoom
+        );
+        assert!((sc.camera_pan[0] - expected_pan_x_half).abs() < 1e-2);
+        assert!(sc.is_camera_resetting());
+
+        // 再推进 130ms（总计 260ms）：严格复位完成
+        sc.tick(0.065, &mut ctx);
+        sc.tick(0.065, &mut ctx);
+        assert!(!sc.is_camera_resetting());
+        assert!((sc.camera_zoom - 1.0).abs() < 1e-6);
+        assert_eq!(sc.camera_pan, [0.0, 0.0]);
+
+        // 复位中途再次进入隐藏 UI：立即瞬归 (1.0, 0, 0)
+        sc.camera_zoom = 2.0;
+        sc.camera_pan = [-240.0, -120.0];
+        assert!(sc.start_camera_reset_anim());
+        sc.tick(0.05, &mut ctx);
+        assert!(sc.is_camera_resetting());
+        sc.snap_camera_reset();
+        assert!(!sc.is_camera_resetting());
+        assert_eq!(sc.camera_zoom, 1.0);
+        assert_eq!(sc.camera_pan, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn hidden_ui_camera_fling_decays_and_stops_on_edge_collision() {
+        let mut sc = SceneState::default();
+        let mut ctx = MapEvalContext::default();
+        let (w, h) = (1280.0, 720.0);
+        sc.camera_zoom = 2.0;
+        sc.camera_pan = [-500.0, -200.0];
+
+        // 速率 < 50 px/s 不启动惯性
+        assert!(!sc.hidden_ui_fling(30.0, 20.0, w, h));
+        assert!(sc.camera_fling.is_none());
+
+        // 速率 >= 50 px/s 启动惯性，持续衰减并在 < 10 px/s 自动停止
+        assert!(sc.hidden_ui_fling(-400.0, 0.0, w, h));
+        assert!(sc.camera_fling.is_some());
+        let start_x = sc.camera_pan[0];
+        for _ in 0..100 {
+            sc.tick(0.016, &mut ctx);
+        }
+        assert!(sc.camera_pan[0] < start_x, "惯性应向负 X 方向滑行");
+        assert!(sc.camera_fling.is_none(), "惯性衰减到 < 10 px/s 后应停止");
+
+        // 撞边测试：靠近左边界 pan_x = -5，向正方向猛甩应撞边停在 0.0 且 X 轴速度清零
+        sc.camera_pan = [-5.0, -200.0];
+        assert!(sc.hidden_ui_fling(800.0, -300.0, w, h));
+        sc.tick(0.05, &mut ctx);
+        assert_eq!(sc.camera_pan[0], 0.0);
+        let fling = sc.camera_fling.expect("Y 轴尚未停止");
+        assert_eq!(fling.velocity[0], 0.0, "X 轴撞边后速度必须归零");
+        assert!(fling.velocity[1] < 0.0, "Y 轴应继续沿原方向滑行");
+    }
+
+    #[test]
+    fn hidden_ui_camera_pauses_mouse_parallax_until_reset_completes() {
+        let mut sc = SceneState::default();
+        let mut ctx = MapEvalContext::default();
+        sc.mouse_parallax_enabled = true;
+        sc.set_mouse_position(0.8, -0.6);
+
+        // 正常 1.0× 时鼠标视差正常生效
+        for _ in 0..10 {
+            sc.tick(0.05, &mut ctx);
+        }
+        assert!(sc.effective_mouse_parallax_norm()[0] > 0.5);
+
+        // 缩放期间鼠标视差立即暂停/归零
+        assert!(sc.hidden_ui_zoom_at(640.0, 360.0, 2.0, 3.0, 1280.0, 720.0));
+        assert!(sc.has_camera_transform());
+        assert_eq!(sc.effective_mouse_parallax_norm(), [0.0, 0.0]);
+        sc.tick(0.05, &mut ctx);
+        assert_eq!(sc.mouse_norm, [0.0, 0.0]);
+
+        // 退出隐藏 UI 启动 260ms 复位动画：复位尚未结束期间视差保持归零
+        assert!(sc.start_camera_reset_anim());
+        sc.tick(0.08, &mut ctx);
+        assert!(sc.has_camera_transform());
+        assert_eq!(sc.effective_mouse_parallax_norm(), [0.0, 0.0]);
+
+        // 复位完全回到 1.0× 后自动恢复鼠标视差
+        for _ in 0..5 {
+            sc.tick(0.05, &mut ctx);
+        }
+        assert!(!sc.has_camera_transform());
+        sc.tick(0.08, &mut ctx);
+        assert!(
+            sc.effective_mouse_parallax_norm()[0] > 0.1,
+            "复位完成后应恢复鼠标视差，实际 {:?}",
+            sc.effective_mouse_parallax_norm()
+        );
     }
 }

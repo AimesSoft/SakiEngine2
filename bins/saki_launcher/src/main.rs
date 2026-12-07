@@ -71,6 +71,7 @@ const ALL_EXPORT_TARGETS: &[&str] = &["macos-arm64", "windows-x64", "linux-x64",
 const BASE_VIEWPORT_RECT: [f32; 4] = [192.0, 42.0, 592.0, 333.0];
 const BASE_CENTER_DOCK_RECT: [f32; 4] = [184.0, 396.0, 608.0, 324.0];
 const BASE_RIGHT_EDITOR_RECT: [f32; 4] = [793.0, 68.0, 487.0, 652.0];
+const FULLSCREEN_RIGHT_EDITOR_RECT: [f32; 4] = [0.0, 68.0, 1280.0, 652.0];
 const EDITOR_LIVE_PREVIEW_DEBOUNCE_MS: u64 = 250;
 
 fn summarize_live_preview_error(err: &str) -> String {
@@ -132,6 +133,7 @@ struct LauncherApp {
     game_project_idx: Option<usize>,
     wb_exp_tab: String,   // "scripts" | "labels" | "search"
     wb_right_tab: String, // "editor" | "localization" | "assets" | "vars" | "terminal"
+    wb_editor_fullscreen: bool,
     wb_search_query: String,
     wb_search_hits: Vec<DialogueSearchHit>,
     asset_browser: AssetBrowser,
@@ -274,6 +276,7 @@ impl LauncherApp {
             game_project_idx: None,
             wb_exp_tab: "scripts".into(),
             wb_right_tab: "editor".into(),
+            wb_editor_fullscreen: false,
             wb_search_query: String::new(),
             wb_search_hits: Vec::new(),
             asset_browser: AssetBrowser::new(),
@@ -401,8 +404,38 @@ impl LauncherApp {
         BASE_CENTER_DOCK_RECT
     }
 
+    fn is_editor_fullscreen(&self) -> bool {
+        self.in_workbench && self.wb_right_tab == "editor" && self.wb_editor_fullscreen
+    }
+
+    fn set_editor_fullscreen(&mut self, fullscreen: bool) {
+        if fullscreen {
+            if self.wb_right_tab != "editor" {
+                self.switch_right_tab("editor");
+            }
+            self.wb_editor_fullscreen = true;
+            self.blur_viewport();
+            self.ui_runtime.clear_focus();
+            self.asset_browser.filter_focused = false;
+            self.localization_panel.clear_focus();
+            self.code_editor.focused = true;
+        } else {
+            self.wb_editor_fullscreen = false;
+        }
+        self.sync_workbench_ui_fields();
+    }
+
+    fn toggle_editor_fullscreen(&mut self) {
+        let next = !self.is_editor_fullscreen();
+        self.set_editor_fullscreen(next);
+    }
+
     fn right_editor_rect(&self) -> [f32; 4] {
-        BASE_RIGHT_EDITOR_RECT
+        if self.is_editor_fullscreen() {
+            FULLSCREEN_RIGHT_EDITOR_RECT
+        } else {
+            BASE_RIGHT_EDITOR_RECT
+        }
     }
 
     fn ordered_export_targets(&self) -> Vec<String> {
@@ -653,6 +686,15 @@ impl LauncherApp {
                                 id: "view.editor".into(),
                                 label: "剧本编辑器".into(),
                                 shortcut: Some(AppMenuShortcut::cmd("3")),
+                            },
+                            AppMenuEntry::Item {
+                                id: "view.editor_fullscreen".into(),
+                                label: if self.is_editor_fullscreen() {
+                                    "退出剧本全屏".into()
+                                } else {
+                                    "剧本编辑器全屏".into()
+                                },
+                                shortcut: None,
                             },
                             AppMenuEntry::Item {
                                 id: "view.localization".into(),
@@ -930,15 +972,27 @@ impl LauncherApp {
 
             "view.assets" => self.handle_custom_action("wb_right", Some("assets")),
             "view.devtools" => {
+                self.wb_editor_fullscreen = false;
                 self.dev_state.set_tab(DevTab::Speaker);
+                self.sync_workbench_ui_fields();
             }
             "view.editor" => self.handle_custom_action("wb_right", Some("editor")),
+            "view.editor_fullscreen" => self.toggle_editor_fullscreen(),
             "view.localization" => self.handle_custom_action("wb_right", Some("localization")),
             "view.vars" => self.handle_custom_action("wb_right", Some("vars")),
             "view.logs" => self.handle_custom_action("wb_right", Some("terminal")),
-            "view.exp_scripts" => self.handle_custom_action("wb_exp", Some("scripts")),
-            "view.exp_labels" => self.handle_custom_action("wb_exp", Some("labels")),
-            "view.exp_search" => self.handle_custom_action("wb_exp", Some("search")),
+            "view.exp_scripts" => {
+                self.wb_editor_fullscreen = false;
+                self.handle_custom_action("wb_exp", Some("scripts"));
+            }
+            "view.exp_labels" => {
+                self.wb_editor_fullscreen = false;
+                self.handle_custom_action("wb_exp", Some("labels"));
+            }
+            "view.exp_search" => {
+                self.wb_editor_fullscreen = false;
+                self.handle_custom_action("wb_exp", Some("search"));
+            }
 
             "run.toggle_play" => self.handle_custom_action("wb_toggle_play", None),
             "run.step_advance" => self.handle_custom_action("wb_step_advance", None),
@@ -1023,6 +1077,7 @@ impl LauncherApp {
             g.paused = true;
         }
         self.in_workbench = false;
+        self.wb_editor_fullscreen = false;
         self.code_editor.focused = false;
         self.code_editor.find_focused = false;
         self.asset_browser.filter_focused = false;
@@ -1378,6 +1433,9 @@ impl LauncherApp {
                     .sync_open_editor_buffer(&rel, &self.code_editor.text());
             }
         }
+        if tab != "editor" {
+            self.wb_editor_fullscreen = false;
+        }
         self.wb_right_tab = tab.to_string();
     }
 
@@ -1649,6 +1707,7 @@ impl LauncherApp {
     }
 
     fn sync_workbench_ui_fields(&mut self) {
+        let editor_fs = self.is_editor_fullscreen();
         let c = &mut self.ui_state.custom;
         let paused = self.game.as_ref().map(|g| g.paused).unwrap_or(true);
         let in_game = self.game.as_ref().map(|g| g.vm.ui.in_game).unwrap_or(false);
@@ -1716,17 +1775,25 @@ impl LauncherApp {
         c.insert("wb_project_label".into(), proj_label);
         c.insert("wb_exp_tab".into(), self.wb_exp_tab.clone());
         c.insert("wb_right_tab".into(), self.wb_right_tab.clone());
+        c.insert(
+            "wb_editor_fullscreen".into(),
+            if editor_fs { "1" } else { "0" }.into(),
+        );
 
-        let editor_file = match self.code_editor.current_rel_path() {
+        let (editor_file, editor_file_full) = match self.code_editor.current_rel_path() {
             Some(rel) => {
                 let (ln, col) = self.code_editor.cursor_line_col();
                 let star = if self.code_editor.is_dirty() { " *" } else { "" };
                 let short = script_display_filename(rel);
-                format!("{} Ln {ln}:{col}", truncate_chars(&format!("{short}{star}"), 16))
+                (
+                    format!("{} Ln {ln}:{col}", truncate_chars(&format!("{short}{star}"), 11)),
+                    format!("{rel}{star} · Ln {ln}:{col}"),
+                )
             }
-            None => "未打开脚本".into(),
+            None => ("未打开脚本".into(), "未打开脚本".into()),
         };
         c.insert("wb_editor_file".into(), editor_file);
+        c.insert("wb_editor_file_full".into(), editor_file_full);
 
         // 左侧 Fluent 导航列表数据
         let accent_col = self.resolved_theme().palette().accent;
@@ -3146,6 +3213,7 @@ impl LauncherApp {
                 }
             }
             "wb_save_editor" => self.save_editor_and_hot_reload(),
+            "wb_toggle_editor_fullscreen" => self.toggle_editor_fullscreen(),
             _ => {}
         }
         self.sync_ui_state();
@@ -3229,6 +3297,9 @@ impl LauncherApp {
                         },
                         StudioEditOp::SwitchCanvas { canvas_id } => SksStudioEdit::SwitchCanvas {
                             canvas_id: canvas_id.clone(),
+                        },
+                        StudioEditOp::SwitchPose { pose_id } => SksStudioEdit::SwitchPose {
+                            pose_id: pose_id.clone(),
                         },
                     };
 
@@ -3432,80 +3503,85 @@ impl LauncherApp {
         let mut cmds = frame.draw_commands;
 
         if self.in_workbench {
+            let editor_fs = self.is_editor_fullscreen();
             let vp_rect = self.viewport_rect();
             let center_rect = self.center_dock_rect();
             let right_rect = self.right_editor_rect();
 
             let pal = self.resolved_theme().palette();
 
-            // 1. 中上 16:9 实时游戏视口（纯净边到边）
-            if self.game.is_some() {
-                cmds.push(UiDrawCommand::Quad {
-                    rect: vp_rect,
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    border_color: pal.border_strong,
-                    border_width: 1.0,
-                    radius: 0.0,
-                    texture: Some(TextureKey::Named(VIEWPORT_TEX_NAME.into())),
-                });
-            }
-
-            // 2. 中下专职区：五大可视化舞台调试器（常驻显示，完整 608×324 高度）
-            // 将缩略图纹理统一路由到后台异步降采样缩略图池（max_dim=512），
-            // 避免 4K 立绘/背景首次切页阻塞主线程，同时解码未完成时保留卡片底色槽不闪白块。
-            if let Some(g) = &self.game {
-                let store_arc: Arc<dyn AssetStore> = g.vm.assets.clone();
-                let dev_cmds = render_devtools_panel(
-                    &mut self.dev_ui,
-                    center_rect,
-                    &mut self.dev_state,
-                    &g.vm,
-                    &mut self.ui_runtime.text,
-                    pixel_scale,
-                    true,
-                );
-                let mut requested_any_thumb = false;
-                for mut cmd in dev_cmds {
-                    let keep = match &mut cmd {
-                        UiDrawCommand::Quad {
-                            texture: Some(tex_key),
-                            ..
-                        } => match tex_key {
-                            TextureKey::FilePath(path) => {
-                                requested_any_thumb = true;
-                                if let Some(thumb_key) =
-                                    renderer.request_file_thumbnail_async(path, 512)
-                                {
-                                    *tex_key = thumb_key;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            TextureKey::Asset(rel) => {
-                                requested_any_thumb = true;
-                                if let Some(thumb_key) = renderer.request_asset_thumbnail_async(
-                                    Arc::clone(&store_arc),
-                                    rel,
-                                    512,
-                                ) {
-                                    *tex_key = thumb_key;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            _ => true,
-                        },
-                        _ => true,
-                    };
-                    if keep {
-                        cmds.push(cmd);
-                    }
+            if !editor_fs {
+                // 1. 中上 16:9 实时游戏视口（纯净边到边）
+                if self.game.is_some() {
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: vp_rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        border_color: pal.border_strong,
+                        border_width: 1.0,
+                        radius: 0.0,
+                        texture: Some(TextureKey::Named(VIEWPORT_TEX_NAME.into())),
+                    });
                 }
-                if requested_any_thumb {
-                    renderer.pump_prefetched_textures_budget(4.0);
+
+                // 2. 中下专职区：五大可视化舞台调试器（常驻显示，完整 608×324 高度）
+                // 将缩略图纹理统一路由到后台异步降采样缩略图池（max_dim=512），
+                // 避免 4K 立绘/背景首次切页阻塞主线程，同时解码未完成时保留卡片底色槽不闪白块。
+                if let Some(g) = &self.game {
+                    let store_arc: Arc<dyn AssetStore> = g.vm.assets.clone();
+                    let dev_cmds = render_devtools_panel(
+                        &mut self.dev_ui,
+                        center_rect,
+                        &mut self.dev_state,
+                        &g.vm,
+                        &mut self.ui_runtime.text,
+                        pixel_scale,
+                        true,
+                    );
+                    let mut requested_any_thumb = false;
+                    for mut cmd in dev_cmds {
+                        let keep = match &mut cmd {
+                            UiDrawCommand::Quad {
+                                texture: Some(tex_key),
+                                ..
+                            } => match tex_key {
+                                TextureKey::FilePath(path) => {
+                                    requested_any_thumb = true;
+                                    if let Some(thumb_key) =
+                                        renderer.request_file_thumbnail_async(path, 512)
+                                    {
+                                        *tex_key = thumb_key;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                TextureKey::Asset(rel) => {
+                                    requested_any_thumb = true;
+                                    if let Some(thumb_key) = renderer
+                                        .request_asset_thumbnail_async(
+                                            Arc::clone(&store_arc),
+                                            rel,
+                                            512,
+                                        )
+                                    {
+                                        *tex_key = thumb_key;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => true,
+                            },
+                            _ => true,
+                        };
+                        if keep {
+                            cmds.push(cmd);
+                        }
+                    }
+                    if requested_any_thumb {
+                        renderer.pump_prefetched_textures_budget(4.0);
+                    }
                 }
             }
 
@@ -3643,6 +3719,11 @@ impl AppController for LauncherApp {
     }
 
     fn wants_pointer_cursor(&self) -> bool {
+        if self.is_editor_fullscreen() {
+            return self.custom_menu_ui.is_hovered_interactive()
+                || self.ui_runtime.has_hovered_target()
+                || self.code_editor.is_hovered_interactive();
+        }
         let vp_rect = self.viewport_rect();
         self.custom_menu_ui.is_hovered_interactive()
             || self.ui_runtime.has_hovered_target()
@@ -3877,27 +3958,39 @@ impl AppController for LauncherApp {
         self.ui_runtime
             .on_pointer_move(vx, vy, &mut self.pending_commands);
         if self.in_workbench {
-            let vp_rect = self.viewport_rect();
-            self.dev_ui.on_pointer_move(vx, vy);
-            if self.wb_right_tab == "assets" {
-                self.asset_browser.on_pointer_move(vx, vy);
-            } else if self.wb_right_tab == "localization" {
-                self.localization_panel.on_pointer_move(vx, vy);
-            } else if self.wb_right_tab == "editor" {
+            if self.is_editor_fullscreen() {
                 self.code_editor.on_pointer_move(
                     vx,
                     vy,
                     &mut self.ui_runtime.text,
                     self.last_pixel_scale,
                 );
-            }
-            if point_in_rect(vx, vy, vp_rect) {
-                let (gx, gy) = self.map_to_viewport_coords(vx, vy);
                 if let Some(g) = self.game.as_mut() {
-                    g.on_viewport_pointer_move(gx, gy);
+                    g.on_viewport_pointer_leave();
                 }
-            } else if let Some(g) = self.game.as_mut() {
-                g.on_viewport_pointer_leave();
+            } else {
+                let vp_rect = self.viewport_rect();
+                self.dev_ui.on_pointer_move(vx, vy);
+                if self.wb_right_tab == "assets" {
+                    self.asset_browser.on_pointer_move(vx, vy);
+                } else if self.wb_right_tab == "localization" {
+                    self.localization_panel.on_pointer_move(vx, vy);
+                } else if self.wb_right_tab == "editor" {
+                    self.code_editor.on_pointer_move(
+                        vx,
+                        vy,
+                        &mut self.ui_runtime.text,
+                        self.last_pixel_scale,
+                    );
+                }
+                if point_in_rect(vx, vy, vp_rect) {
+                    let (gx, gy) = self.map_to_viewport_coords(vx, vy);
+                    if let Some(g) = self.game.as_mut() {
+                        g.on_viewport_pointer_move(gx, gy);
+                    }
+                } else if let Some(g) = self.game.as_mut() {
+                    g.on_viewport_pointer_leave();
+                }
             }
         }
     }
@@ -3928,11 +4021,12 @@ impl AppController for LauncherApp {
             }
         }
         if self.in_workbench {
+            let editor_fs = self.is_editor_fullscreen();
             let vp_rect = self.viewport_rect();
             let center_rect = self.center_dock_rect();
             let right_rect = self.right_editor_rect();
 
-            if button == PointerButton::Left && point_in_rect(vx, vy, center_rect) {
+            if !editor_fs && button == PointerButton::Left && point_in_rect(vx, vy, center_rect) {
                 self.blur_viewport();
                 self.ui_runtime.clear_focus();
                 self.code_editor.focused = false;
@@ -3947,7 +4041,8 @@ impl AppController for LauncherApp {
                 }
             }
 
-            if button == PointerButton::Left
+            if !editor_fs
+                && button == PointerButton::Left
                 && self.wb_right_tab == "assets"
                 && point_in_rect(vx, vy, right_rect)
             {
@@ -3967,7 +4062,8 @@ impl AppController for LauncherApp {
                 self.asset_browser.filter_focused = false;
             }
 
-            if button == PointerButton::Left
+            if !editor_fs
+                && button == PointerButton::Left
                 && self.wb_right_tab == "localization"
                 && (point_in_rect(vx, vy, right_rect) || self.localization_panel.is_hovered())
             {
@@ -4046,7 +4142,7 @@ impl AppController for LauncherApp {
                 self.code_editor.find_focused = false;
             }
 
-            if point_in_rect(vx, vy, vp_rect) {
+            if !editor_fs && point_in_rect(vx, vy, vp_rect) {
                 self.viewport_focused = true;
                 self.ui_runtime.clear_focus();
                 self.code_editor.focused = false;
@@ -4096,21 +4192,23 @@ impl AppController for LauncherApp {
         if self.in_workbench {
             self.code_editor.on_pointer_up();
             self.localization_panel.on_pointer_up();
-            let vp_rect = self.viewport_rect();
-            let in_vp = point_in_rect(vx, vy, vp_rect);
-            if self.game.is_some() {
-                // 无论鼠标松开坐标是否在预览视口内，都通知运行中的预览实例结束拖拽，防止滑块卡死
-                let (gx, gy) = if in_vp {
-                    self.map_to_viewport_coords(vx, vy)
-                } else {
-                    (-1.0, -1.0)
-                };
-                if let Some(g) = self.game.as_mut() {
-                    g.on_viewport_pointer_up(gx, gy, button);
+            if !self.is_editor_fullscreen() {
+                let vp_rect = self.viewport_rect();
+                let in_vp = point_in_rect(vx, vy, vp_rect);
+                if self.game.is_some() {
+                    // 无论鼠标松开坐标是否在预览视口内，都通知运行中的预览实例结束拖拽，防止滑块卡死
+                    let (gx, gy) = if in_vp {
+                        self.map_to_viewport_coords(vx, vy)
+                    } else {
+                        (-1.0, -1.0)
+                    };
+                    if let Some(g) = self.game.as_mut() {
+                        g.on_viewport_pointer_up(gx, gy, button);
+                    }
                 }
-            }
-            if in_vp {
-                return;
+                if in_vp {
+                    return;
+                }
             }
         }
         if button == PointerButton::Left {
@@ -4145,6 +4243,9 @@ impl AppController for LauncherApp {
             }
             if self.wb_right_tab == "editor" && point_in_rect(mx, my, right_rect) {
                 let _ = self.code_editor.on_scroll(delta_y);
+                return;
+            }
+            if self.is_editor_fullscreen() {
                 return;
             }
             if point_in_rect(mx, my, center_rect) {
@@ -4245,6 +4346,16 @@ impl AppController for LauncherApp {
                 self.clear_viewport_hold_skip();
                 return;
             }
+        }
+
+        // F11 在工作台剧本板块中一键切换全屏 / 还原
+        if self.in_workbench
+            && matches!(key, AppKey::F11)
+            && (self.wb_right_tab == "editor" || self.is_editor_fullscreen())
+        {
+            self.toggle_editor_fullscreen();
+            self.clear_viewport_hold_skip();
+            return;
         }
 
         // 工作台聚焦在右侧全高代码编辑器时优先处理
@@ -6734,6 +6845,203 @@ mod tests {
 
         app.dispatch_menu_action("edit.redo");
         assert_eq!(app.code_editor.text(), after_edit);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn workbench_script_editor_fullscreen_toggle_and_gpu_shots() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        if find_manifest_path_in_dir(&ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "saki_wb_editor_fs_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let proj = tmp_root.join("fs_demo");
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("GameScript/configs")).unwrap();
+        fs::create_dir_all(proj.join("Assets")).unwrap();
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"fs_demo","display_name":"剧本全屏演示","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("saki.config.json"),
+            r#"{"version":1,"ui_profile":"pixel_pip","canvas_size":[1280,720],"splash":{"enabled":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/configs/characters.sks"),
+            "//chara//\nhiro : \"主角\"\nheroine : \"雪\"\n",
+        )
+        .unwrap();
+        let long_sks = concat!(
+            "//label//\n",
+            "label start\n",
+            "scene black\n",
+            "heroine \"这是一段很长的视觉小说台词，用于验证右侧剧本板块切换到全屏模式后，代码编辑器能够像 VS Code 一样铺满整个窗口宽度。\"\n",
+            "hiro \"点击右上角的「全屏」按钮即可专注修改剧本，再次点击相同位置的「还原」按钮即可回到分屏工作台。\"\n",
+            "heroine \"同时支持快捷键 F11 以及顶部「视图」菜单一键切换，长行代码不再需要频繁横向滚动。\"\n",
+            "\"旁白：全屏模式下顶部状态条会完整显示当前脚本相对路径、未保存星标与光标行列号。\"\n",
+        );
+        fs::write(proj.join("GameScript/labels/start.sks"), long_sks).unwrap();
+
+        let tmp_saves = tmp_root.join("saves");
+        fs::create_dir_all(&tmp_saves).unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(
+            ws,
+            ui_runtime,
+            None,
+            true,
+            Some(proj.to_string_lossy().into_owned()),
+            false,
+            Some(tmp_saves),
+        );
+        // 锁定到 Classic Light 以便稳定截图与断言
+        app.launcher_prefs.theme_preset = LauncherThemePreset::Classic;
+        app.launcher_prefs.appearance_mode = AppearanceMode::Light;
+        app.apply_launcher_theme();
+
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init renderer");
+        app.on_ready("Metal", &mut renderer);
+        app.ui_runtime.warmup_all_sync((1280, 720), &mut renderer);
+
+        assert!(app.in_workbench);
+        assert_eq!(app.wb_right_tab, "editor");
+        assert!(!app.is_editor_fullscreen());
+        assert_eq!(app.right_editor_rect(), BASE_RIGHT_EDITOR_RECT);
+
+        let dump_dir = env::var("SAKI_DUMP_SHOTS_DIR").ok().map(PathBuf::from);
+        if let Some(ref d) = dump_dir {
+            let _ = fs::create_dir_all(d);
+        }
+        let drain_ui_cmds = |app: &mut LauncherApp| {
+            let cmds = std::mem::take(&mut app.pending_commands);
+            for cmd in cmds {
+                if let UiCommand::Custom { action, arg } = cmd {
+                    app.handle_custom_action(&action, arg.as_deref());
+                }
+            }
+        };
+
+        // 1. 常规分屏态渲染 + 截图
+        let cmds_normal = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let png_normal = renderer
+            .render_offscreen_png(1280, 720, None, None, &cmds_normal)
+            .expect("render normal workbench");
+        if let Some(ref d) = dump_dir {
+            fs::write(d.join("01_normal_light.png"), &png_normal).unwrap();
+        }
+
+        // 2. 真实点击右侧标题栏右上角「全屏」按钮 (1250, 53)
+        app.on_pointer_move(1250.0, 53.0);
+        app.on_pointer_down(1250.0, 53.0, PointerButton::Left);
+        app.on_pointer_up(1250.0, 53.0, PointerButton::Left);
+        drain_ui_cmds(&mut app);
+
+        assert!(
+            app.is_editor_fullscreen(),
+            "点击右侧剧本栏「全屏」按钮后应进入全屏模式"
+        );
+        assert_eq!(app.right_editor_rect(), FULLSCREEN_RIGHT_EDITOR_RECT);
+        assert_eq!(
+            app.ui_state
+                .custom
+                .get("wb_editor_fullscreen")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            app.ui_state
+                .custom
+                .get("wb_editor_file_full")
+                .is_some_and(|s| s.contains("start.sks")),
+            "全屏顶栏应显示完整脚本路径"
+        );
+
+        // 3. 全屏态渲染（浅色）+ 截图
+        let cmds_fs_light = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let png_fs_light = renderer
+            .render_offscreen_png(1280, 720, None, None, &cmds_fs_light)
+            .expect("render fullscreen light");
+        assert_ne!(
+            png_normal, png_fs_light,
+            "进入剧本全屏后渲染画面必须明显变化"
+        );
+        if let Some(ref d) = dump_dir {
+            fs::write(d.join("02_fullscreen_light.png"), &png_fs_light).unwrap();
+        }
+
+        // 4. 事件隔离：点击原舞台/中下调试坞区域 (400, 220) 与 (360, 500) 必须由全屏代码编辑器独占接收，不穿透到底层视口/调试器
+        app.on_pointer_down(400.0, 220.0, PointerButton::Left);
+        app.on_pointer_up(400.0, 220.0, PointerButton::Left);
+        assert!(app.code_editor.focused, "点击全屏编辑区（原舞台区）应聚焦代码编辑器");
+        assert!(!app.viewport_focused, "全屏模式下点击原舞台区不得穿透聚焦游戏视口");
+
+        app.on_pointer_down(360.0, 500.0, PointerButton::Left);
+        app.on_pointer_up(360.0, 500.0, PointerButton::Left);
+        assert!(app.code_editor.focused, "点击全屏编辑区（原调试坞区）应保持代码编辑器聚焦");
+        assert!(
+            app.pending_dev_actions.is_empty(),
+            "全屏模式下点击原调试坞区不得触发底层舞台调试器动作"
+        );
+
+        // 5. 深色主题下全屏截图
+        app.launcher_prefs.appearance_mode = AppearanceMode::Dark;
+        app.apply_launcher_theme();
+        let cmds_fs_dark = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let png_fs_dark = renderer
+            .render_offscreen_png(1280, 720, None, None, &cmds_fs_dark)
+            .expect("render fullscreen dark");
+        if let Some(ref d) = dump_dir {
+            fs::write(d.join("03_fullscreen_dark.png"), &png_fs_dark).unwrap();
+        }
+        app.launcher_prefs.appearance_mode = AppearanceMode::Light;
+        app.apply_launcher_theme();
+        let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+
+        // 6. 原地再次点击相同坐标 (1250, 53)「还原」按钮，应无偏移恢复常规分屏布局
+        app.on_pointer_move(1250.0, 53.0);
+        app.on_pointer_down(1250.0, 53.0, PointerButton::Left);
+        app.on_pointer_up(1250.0, 53.0, PointerButton::Left);
+        drain_ui_cmds(&mut app);
+
+        assert!(
+            !app.is_editor_fullscreen(),
+            "再次点击相同坐标的「还原」按钮后应退出全屏"
+        );
+        assert_eq!(app.right_editor_rect(), BASE_RIGHT_EDITOR_RECT);
+
+        let cmds_restored = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let png_restored = renderer
+            .render_offscreen_png(1280, 720, None, None, &cmds_restored)
+            .expect("render restored workbench");
+        if let Some(ref d) = dump_dir {
+            fs::write(d.join("04_restored_light.png"), &png_restored).unwrap();
+        }
+
+        // 7. 快捷键 F11 在编辑器聚焦时一键切换全屏 / 还原，切换其他 Tab 自动退出全屏
+        app.code_editor.focused = true;
+        app.on_key(AppKey::F11, true, AppModifiers::default());
+        assert!(app.is_editor_fullscreen(), "F11 应进入剧本全屏");
+        app.dispatch_menu_action("view.vars");
+        assert!(
+            !app.is_editor_fullscreen(),
+            "切换到其他右侧 Tab 时应自动退出剧本全屏"
+        );
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

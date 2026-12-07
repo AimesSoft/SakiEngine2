@@ -1524,7 +1524,7 @@ struct CrtOverlayUniform {
     dyn_uv_xform: vec4<f32>,
     // stat_uv_xform: (scale_x, scale_y, off_x, off_y) 适配静态扫描线贴图的 BoxFit.cover
     stat_uv_xform: vec4<f32>,
-    // params1: (is_srgb_rt, stat_use_nearest, 0, 0)
+    // params1: (is_srgb_rt, reserved, 0, 0)
     params1: vec4<f32>,
     // dyn_color_params: (full_range, is_bt601, is_bt1886, 0.0)
     dyn_color_params: vec4<f32>,
@@ -1544,6 +1544,8 @@ var t_crt_static: texture_2d<f32>;
 var s_crt_linear: sampler;
 @group(0) @binding(6)
 var s_crt_nearest: sampler;
+@group(0) @binding(7)
+var s_crt_static: sampler;
 
 @fragment
 fn fs_crt_overlay(in: FullscreenOut) -> @location(0) vec4<f32> {
@@ -1576,9 +1578,7 @@ fn fs_crt_overlay(in: FullscreenOut) -> @location(0) vec4<f32> {
     let dyn_uv_a = textureSample(t_crt_dyn_uv, s_crt_linear, uv_alpha);
 
     let stat_uv = clamp(content_uv * u_crt.stat_uv_xform.xy + u_crt.stat_uv_xform.zw, vec2<f32>(0.0), vec2<f32>(1.0));
-    let stat_pm_lin = textureSample(t_crt_static, s_crt_linear, stat_uv);
-    let stat_pm_near = textureSample(t_crt_static, s_crt_nearest, stat_uv);
-    let stat_pm = select(stat_pm_lin, stat_pm_near, u_crt.params1.y > 0.5);
+    let stat_pm = textureSample(t_crt_static, s_crt_static, stat_uv);
 
     // 顶栏保护区域不叠加 CRT 扫描线
     if (base_uv.y < top_inset_uv) {

@@ -55,16 +55,19 @@ impl NativeUiRuntime {
     }
 
     /// `.sks` 工程原版级累积式 NVL / NVLM / NVLN 渲染（绘于对话屏节点与 QuickMenu 下方）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_sks_nvl_overlay(
         &mut self,
         mode: &str,
         state: &UiState,
+        opacity: f32,
         pixel_scale: [f32; 2],
         full_rect: [f32; 4],
         renderer: &mut SakiRenderer,
         cmds: &mut Vec<UiDrawCommand>,
     ) {
-        if !state.dialogue.visible || state.dialogue.hidden {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if !state.dialogue.visible || opacity <= 0.005 {
             return;
         }
         let entries = &state.dialogue.nvl_entries;
@@ -80,7 +83,7 @@ impl NativeUiRuntime {
             cmds.push(UiDrawCommand::Quad {
                 rect: full_rect,
                 uv: [0.0, 0.0, 1.0, 1.0],
-                color: [0.0, 0.0, 0.0, 0.70],
+                color: [0.0, 0.0, 0.0, 0.70 * opacity],
                 border_color: [0.0; 4],
                 border_width: 0.0,
                 radius: 0.0,
@@ -103,7 +106,7 @@ impl NativeUiRuntime {
             cmds.push(UiDrawCommand::Quad {
                 rect: [fx, fy - top_bar_h * (1.0 - bar_ease), fw, top_bar_h],
                 uv: [0.0, 0.0, 1.0, 1.0],
-                color: [0.0, 0.0, 0.0, 1.0],
+                color: [0.0, 0.0, 0.0, opacity],
                 border_color: [0.0; 4],
                 border_width: 0.0,
                 radius: 0.0,
@@ -112,7 +115,7 @@ impl NativeUiRuntime {
             cmds.push(UiDrawCommand::Quad {
                 rect: [fx, full_bottom - bot_bar_h * bar_ease, fw, bot_bar_h],
                 uv: [0.0, 0.0, 1.0, 1.0],
-                color: [0.0, 0.0, 0.0, 1.0],
+                color: [0.0, 0.0, 0.0, opacity],
                 border_color: [0.0; 4],
                 border_width: 0.0,
                 radius: 0.0,
@@ -215,8 +218,8 @@ impl NativeUiRuntime {
                     line_height,
                     0.0,
                     "left",
-                    [1.0, 1.0, 1.0, 1.0],
-                    Some([0.0, 0.0, 0.0, 0.55]),
+                    [1.0, 1.0, 1.0, opacity],
+                    Some([0.0, 0.0, 0.0, 0.55 * opacity]),
                     char_blur,
                     false,
                     false,
@@ -240,7 +243,7 @@ impl NativeUiRuntime {
                         anchor_x,
                         center_y,
                         font_size * 0.7,
-                        [1.0, 1.0, 1.0, 1.0],
+                        [1.0, 1.0, 1.0, opacity],
                         state.dialogue.use_default_arrow,
                         true,
                         pixel_scale,
@@ -389,11 +392,16 @@ impl NativeUiRuntime {
     pub(crate) fn render_nvlm_cinema_overlay(
         &mut self,
         state: &UiState,
+        opacity: f32,
         pixel_scale: [f32; 2],
         full_rect: [f32; 4],
         cmds: &mut Vec<UiDrawCommand>,
     ) {
-        if state.dialogue.nvl_mode.as_deref() != Some("nvlm") || !state.dialogue.visible {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if state.dialogue.nvl_mode.as_deref() != Some("nvlm")
+            || !state.dialogue.visible
+            || opacity <= 0.005
+        {
             return;
         }
         let [fx, fy, fw, fh] = full_rect;
@@ -404,7 +412,7 @@ impl NativeUiRuntime {
         cmds.push(UiDrawCommand::Quad {
             rect: [fx, fy, fw, top_bar_h],
             uv: [0.0, 0.0, 1.0, 1.0],
-            color: [0.0, 0.0, 0.0, 0.96],
+            color: [0.0, 0.0, 0.0, 0.96 * opacity],
             border_color: [0.0; 4],
             border_width: 0.0,
             radius: 0.0,
@@ -413,7 +421,7 @@ impl NativeUiRuntime {
         cmds.push(UiDrawCommand::Quad {
             rect: [fx, bot_inner_y, fw, bot_bar_h],
             uv: [0.0, 0.0, 1.0, 1.0],
-            color: [0.0, 0.0, 0.0, 0.96],
+            color: [0.0, 0.0, 0.0, 0.96 * opacity],
             border_color: [0.0; 4],
             border_width: 0.0,
             radius: 0.0,
@@ -454,8 +462,8 @@ impl NativeUiRuntime {
             34.0,
             0.8,
             "center",
-            [0.97, 0.97, 0.99, 1.0],
-            Some([0.0, 0.0, 0.0, 0.72]),
+            [0.97, 0.97, 0.99, opacity],
+            Some([0.0, 0.0, 0.0, 0.72 * opacity]),
             char_blur,
             true,
             false,
@@ -469,9 +477,14 @@ impl NativeUiRuntime {
     pub(crate) fn render_nvl_float_overlay(
         &mut self,
         state: &UiState,
+        opacity: f32,
         pixel_scale: [f32; 2],
         cmds: &mut Vec<UiDrawCommand>,
     ) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.005 {
+            return;
+        }
         let Some(mode) = state.dialogue.nvl_mode.as_deref() else {
             return;
         };
@@ -492,7 +505,7 @@ impl NativeUiRuntime {
         };
         let t = (self.nvl_float_elapsed / 0.38).clamp(0.0, 1.0);
         let ease = ease_out_expo_soft(t);
-        let alpha = if state.dialogue.skip_mode { 1.0 } else { ease };
+        let alpha = (if state.dialogue.skip_mode { 1.0 } else { ease }) * opacity;
         let dy = if state.dialogue.skip_mode {
             0.0
         } else {
@@ -541,9 +554,14 @@ impl NativeUiRuntime {
     pub(crate) fn render_web_text_overlay(
         &mut self,
         state: &UiState,
+        opacity: f32,
         pixel_scale: [f32; 2],
         cmds: &mut Vec<UiDrawCommand>,
     ) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.005 {
+            return;
+        }
         let Some(text) = state.dialogue.web_text.as_deref().filter(|s| !s.is_empty()) else {
             return;
         };
@@ -580,13 +598,13 @@ impl NativeUiRuntime {
                 Some([0.0, 0.0, 0.0, 0.35]),
             ),
         };
-        let alpha = if p < rise_end {
+        let alpha = (if p < rise_end {
             ease_out_cubic(p / rise_end.max(0.01)) * peak
         } else if p <= hold_end {
             peak
         } else {
             (1.0 - (p - hold_end) / (1.0 - hold_end).max(0.01)).clamp(0.0, 1.0) * peak
-        };
+        }) * opacity;
         if alpha <= 0.005 {
             return;
         }
@@ -606,6 +624,134 @@ impl NativeUiRuntime {
             None,
             true,
             false,
+            pixel_scale,
+        );
+        if !glyphs.is_empty() {
+            cmds.push(UiDrawCommand::GlyphRun { glyphs });
+        }
+    }
+
+    /// 隐藏 UI 舞台缩放时在左上角绘制倍率指示胶囊（1:1 对齐原引擎样式，纯视觉不拦截点击）。
+    pub(crate) fn render_scene_zoom_indicator(
+        &mut self,
+        state: &UiState,
+        pixel_scale: [f32; 2],
+        cmds: &mut Vec<UiDrawCommand>,
+    ) {
+        let t = self.zoom_indicator_t.clamp(0.0, 1.0);
+        if t <= 0.005 {
+            return;
+        }
+        let eased = ease_out_cubic(t);
+        let alpha = eased;
+        // 160ms 平滑淡入/淡出 + 轻弹性缩放（0.88 -> 1.00）
+        let scale = 0.88 + 0.12 * eased + (eased * std::f32::consts::PI).sin() * 0.025 * (1.0 - eased);
+
+        let base_w = 104.0f32;
+        let base_h = 34.0f32;
+        // 1280×720 下对应原引擎 1920×1080 左上角 (100, 20) 的等比视觉位置
+        let base_x = 68.0f32;
+        let base_y = 18.0f32;
+        let w = base_w * scale;
+        let h = base_h * scale;
+        let x = base_x + (base_w - w) * 0.5;
+        let y = base_y + (base_h - h) * 0.5;
+        let radius = 8.0 * scale;
+
+        let dark_t = if state.is_sks_project {
+            self.theme_blend_t.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let lerp_c = |a: [f32; 4], b: [f32; 4], f: f32| -> [f32; 4] {
+            [
+                a[0] + (b[0] - a[0]) * f,
+                a[1] + (b[1] - a[1]) * f,
+                a[2] + (b[2] - a[2]) * f,
+                a[3] + (b[3] - a[3]) * f,
+            ]
+        };
+        let bg_rgb = lerp_c([0.97, 0.96, 0.94, 0.90], [0.10, 0.11, 0.15, 0.90], dark_t);
+        let border_rgb = lerp_c([0.28, 0.36, 0.56, 0.30], [0.76, 0.83, 0.96, 0.30], dark_t);
+        let fg_rgb = lerp_c([0.14, 0.18, 0.28, 0.96], [0.94, 0.95, 0.98, 0.96], dark_t);
+
+        // 柔和阴影
+        cmds.push(UiDrawCommand::Quad {
+            rect: [x, y + 3.0 * scale, w, h],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0.0, 0.0, 0.0, 0.18 * alpha],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius,
+            texture: None,
+        });
+        // 圆角半透明胶囊底框 + 1px 主题主色细边框（alpha 0.30）
+        cmds.push(UiDrawCommand::Quad {
+            rect: [x, y, w, h],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [bg_rgb[0], bg_rgb[1], bg_rgb[2], bg_rgb[3] * alpha],
+            border_color: [
+                border_rgb[0],
+                border_rgb[1],
+                border_rgb[2],
+                border_rgb[3] * alpha,
+            ],
+            border_width: 1.0,
+            radius,
+            texture: None,
+        });
+
+        // 左侧放大镜矢量图标（圆环 + 45° 手柄）
+        let icon_color = [fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.88 * alpha];
+        let lens_d = 11.5 * scale;
+        let lens_x = x + 13.0 * scale;
+        let lens_y = y + (h - lens_d) * 0.5 - 1.0 * scale;
+        cmds.push(UiDrawCommand::Quad {
+            rect: [lens_x, lens_y, lens_d, lens_d],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0.0; 4],
+            border_color: icon_color,
+            border_width: (1.7 * scale).max(1.2),
+            radius: lens_d * 0.5,
+            texture: None,
+        });
+        let handle_len = 5.4 * scale;
+        let handle_thick = (1.8 * scale).max(1.2);
+        let hx = lens_x + lens_d * 0.86;
+        let hy = lens_y + lens_d * 0.86;
+        cmds.push(UiDrawCommand::RotatedQuad {
+            rect: [hx, hy, handle_len, handle_thick],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: icon_color,
+            rotation_rad: std::f32::consts::FRAC_PI_4,
+            texture: None,
+        });
+
+        // 右侧倍率数字（如 `1.50×`、`3.00×`）
+        let zoom_val = if self.zoom_indicator_last_value.is_finite()
+            && self.zoom_indicator_last_value > 0.0
+        {
+            self.zoom_indicator_last_value
+        } else {
+            1.0
+        };
+        let label = format!("{zoom_val:.2}×");
+        let text_rect = [x + 28.0 * scale, y, w - 34.0 * scale, h];
+        let glyphs = self.text.layout_text(
+            &label,
+            text_rect,
+            [0.0, 2.0, 0.0, 2.0],
+            "SourceHanSansCN-Bold, PingFang SC",
+            (14.5 * scale).max(10.0),
+            600,
+            (18.0 * scale).max(12.0),
+            0.3,
+            "center",
+            [fg_rgb[0], fg_rgb[1], fg_rgb[2], fg_rgb[3] * alpha],
+            None,
+            None,
+            true,
+            true,
             pixel_scale,
         );
         if !glyphs.is_empty() {

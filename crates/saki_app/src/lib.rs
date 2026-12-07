@@ -1509,6 +1509,7 @@ struct WinitRunner<C: AppController> {
     next_frame_deadline: Option<Instant>,
     force_redraw_now: bool,
     promoted_backend: bool,
+    backend_overridden_by_cli: bool,
     tried_backend: GraphicsBackendChoice,
     target_aspect_ratio: Option<String>,
     pending_aspect_ratio_resize: bool,
@@ -1537,6 +1538,8 @@ struct WinitRunner<C: AppController> {
     aspect_enforce_streak: u8,
     pending_keep_aspect_enforce: bool,
     active_manual_resize: Option<ManualResizeState>,
+    #[cfg(target_os = "macos")]
+    last_macos_content_aspect: Option<Option<f32>>,
     #[cfg(target_os = "windows")]
     win32_hook_state: Option<Arc<Win32WindowHookState>>,
     #[cfg(target_os = "windows")]
@@ -1602,7 +1605,7 @@ impl<C: AppController> WinitRunner<C> {
         self.current_content_top_inset_px()
     }
 
-    fn sync_win32_hook_state(&self) {
+    fn sync_win32_hook_state(&mut self) {
         #[cfg(target_os = "windows")]
         if let Some(hook) = &self.win32_hook_state {
             let fullscreen = self.is_effectively_fullscreen();
@@ -1615,6 +1618,34 @@ impl<C: AppController> WinitRunner<C> {
                     (800.0 * sf).round().max(1.0) as u32,
                     (450.0 * sf).round().max(1.0) as u32,
                 );
+            }
+        }
+        self.sync_macos_window_aspect_ratio();
+    }
+
+    fn sync_macos_window_aspect_ratio(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let target = if self.is_effectively_fullscreen()
+                || self.current_content_top_inset_px() > 0.5
+            {
+                None
+            } else {
+                sanitize_aspect(self.keep_aspect)
+            };
+            let unchanged = match (self.last_macos_content_aspect, target) {
+                (Some(None), None) => true,
+                (Some(Some(prev)), Some(next)) => (prev - next).abs() <= 1e-4,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            let Some(window) = self.gpu.as_ref().map(|gpu| Arc::clone(&gpu.window)) else {
+                return;
+            };
+            if apply_macos_window_content_aspect_ratio(&window, target) {
+                self.last_macos_content_aspect = Some(target);
             }
         }
     }
@@ -1683,7 +1714,7 @@ impl<C: AppController> WinitRunner<C> {
         if triggered && !self.is_effectively_fullscreen() {
             self.sync_keep_aspect_from_controller();
             if self.uses_custom_maximize() {
-                self.enter_aspect_locked_maximize(true);
+                self.toggle_aspect_locked_maximize();
             }
         }
     }
@@ -1747,8 +1778,9 @@ impl<C: AppController> WinitRunner<C> {
             && cur_pos.is_some_and(|p| {
                 p.x.abs_diff(target_pos.x) <= tol && p.y.abs_diff(target_pos.y) <= tol
             });
-        // 绝不调用 OS 原生 set_maximized(true)；若外部（Aero Snap / Win+Up / macOS Zoom）触发了原生最大化，先撤销再放置等比居中矩形
-        if os_maximized && (!cfg!(target_os = "macos") || !already_aligned) {
+        // 绝不调用 OS 原生 set_maximized(true)；若外部（Windows Aero Snap / Win+Up）触发了原生最大化，先撤销再放置等比居中矩形；
+        // macOS 原生 set_maximized(false) 会反向触发 [NSWindow zoom:] 造成缩回再放大的闪烁，直接调整目标矩形即可。
+        if os_maximized && !cfg!(target_os = "macos") {
             window.set_maximized(false);
         }
         let was_maximized = self.window_maximized;
@@ -2084,17 +2116,19 @@ impl<C: AppController> WinitRunner<C> {
         let scale_factor = window.scale_factor().max(1.0);
         let sf = scale_factor as f32;
         let min_phys = ((800.0 * sf).round() as u32, (450.0 * sf).round() as u32);
+        let frame_overhead = window_frame_overhead(&window);
         let visible_work_area = borderless_visible_work_area(&window);
 
         let mut cur_inset =
             self.resolve_content_top_inset_px(base_size.0, base_size.1, scale_factor);
         let mut best_rect = None;
         for _ in 0..4 {
-            let Some(rect) = compute_aspect_ratio_preset_rect(
+            let Some(rect) = compute_aspect_ratio_preset_rect_with_frame(
                 base_pos,
                 base_size,
                 target_aspect,
                 cur_inset,
+                frame_overhead,
                 min_phys,
                 visible_work_area,
             ) else {
@@ -2419,6 +2453,14 @@ impl<C: AppController> WinitRunner<C> {
                         } else {
                             self.apply_target_aspect_ratio_resize();
                         }
+                    } else if ratio.trim().eq_ignore_ascii_case("free")
+                        || ratio.trim().eq_ignore_ascii_case("auto")
+                    {
+                        self.target_aspect_ratio = None;
+                        self.aspect_override = None;
+                        self.pending_aspect_ratio_resize = false;
+                        self.sync_keep_aspect_from_controller();
+                        self.sync_win32_hook_state();
                     }
                 }
                 AppAction::SetKeepAspect(aspect) => {
@@ -2535,8 +2577,9 @@ impl<C: AppController> WinitRunner<C> {
                 } => {
                     let _ = BackendPreference::stage_switch(&settings_path, choice);
                     // 拉起新进程接管并无缝退出当前进程（类似 RDR2 切换 DX11/Vulkan）
+                    // 过滤剥离旧的 `--backend <val>` / `--backend=<val>` 参数，避免 UI 内切换后端后仍被原命令行锁死。
                     if let Ok(exe) = std::env::current_exe() {
-                        let args: Vec<String> = std::env::args().skip(1).collect();
+                        let args = strip_backend_cli_args(std::env::args().skip(1));
                         let _ = std::process::Command::new(exe).args(args).spawn();
                     }
                     event_loop.exit();
@@ -2613,12 +2656,11 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
             }
         }
 
-        let preferred = if let Some(path) = self.controller.backend_settings_path() {
-            let (_, chosen) = BackendPreference::load_for_startup(&path);
-            chosen
-        } else {
-            self.controller.preferred_backend()
-        };
+        let cli_preferred = self.controller.preferred_backend();
+        let settings_path = self.controller.backend_settings_path();
+        let (preferred, overridden_by_cli) =
+            resolve_startup_backend(cli_preferred, settings_path.as_deref());
+        self.backend_overridden_by_cli = overridden_by_cli;
         self.tried_backend = preferred;
 
         let (instance, surface, adapter, device, queue, backend_name) =
@@ -3120,9 +3162,11 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
 
                             if !self.promoted_backend {
                                 self.promoted_backend = true;
-                                if let Some(path) = self.controller.backend_settings_path() {
-                                    let mut pref = BackendPreference::default();
-                                    pref.promote_after_first_frame(self.tried_backend, &path);
+                                if !self.backend_overridden_by_cli {
+                                    if let Some(path) = self.controller.backend_settings_path() {
+                                        let mut pref = BackendPreference::default();
+                                        pref.promote_after_first_frame(self.tried_backend, &path);
+                                    }
                                 }
                             }
                         }
@@ -3664,12 +3708,13 @@ where
 }
 
 /// 切换画面比例预设时，优先保持当前游戏内容区高度（扣除顶栏高度 `top_inset_px`）并按 `target_aspect`
-/// 调整宽度；若超出当前显示器可见工作区，则按内容区比例等比缩小并在可见区居中。
-fn compute_aspect_ratio_preset_rect(
+/// 调整宽度；同时扣除系统装饰框开销 `frame_overhead`，若外框超出当前显示器可见工作区，则按内容区比例等比缩小并居中。
+fn compute_aspect_ratio_preset_rect_with_frame(
     cur_pos: (i32, i32),
     cur_size: (u32, u32),
     target_aspect: f32,
     top_inset_px: f32,
+    frame_overhead: (u32, u32),
     min_phys: (u32, u32),
     visible_work_area: Option<((i32, i32), (u32, u32))>,
 ) -> Option<((i32, i32), (u32, u32))> {
@@ -3695,8 +3740,18 @@ fn compute_aspect_ratio_preset_rect(
     }
 
     if let Some(((wx, wy), (ww, wh))) = visible_work_area {
-        let max_w = ww.max(1) as f32;
-        let max_h = wh.max(1) as f32;
+        let fw = if frame_overhead.0 < ww / 2 {
+            frame_overhead.0
+        } else {
+            0
+        };
+        let fh = if frame_overhead.1 < wh / 2 {
+            frame_overhead.1
+        } else {
+            0
+        };
+        let max_w = ww.saturating_sub(fw).max(1) as f32;
+        let max_h = wh.saturating_sub(fh).max(1) as f32;
         let overflowed = tw > max_w + 0.5 || th > max_h + 0.5;
         if overflowed {
             let safe_inset = sanitize_top_inset(inset, max_h);
@@ -3711,17 +3766,21 @@ fn compute_aspect_ratio_preset_rect(
             }
             let out_w = tw.round().max(1.0) as u32;
             let out_h = th.round().max(1.0) as u32;
-            let out_x = wx + ((ww.saturating_sub(out_w)) / 2) as i32;
-            let out_y = wy + ((wh.saturating_sub(out_h)) / 2) as i32;
+            let outer_w = out_w.saturating_add(fw);
+            let outer_h = out_h.saturating_add(fh);
+            let out_x = wx + ((ww.saturating_sub(outer_w)) / 2) as i32;
+            let out_y = wy + ((wh.saturating_sub(outer_h)) / 2) as i32;
             return Some(((out_x, out_y), (out_w, out_h)));
         }
 
         let out_w = tw.round().max(1.0) as u32;
         let out_h = th.round().max(1.0) as u32;
+        let outer_w = out_w.saturating_add(fw);
+        let outer_h = out_h.saturating_add(fh);
         let centered_x = cur_pos.0 + (cur_size.0 as i32 - out_w as i32) / 2;
         let centered_y = cur_pos.1 + (cur_size.1 as i32 - out_h as i32) / 2;
-        let out_x = centered_x.clamp(wx, wx + ww.saturating_sub(out_w) as i32);
-        let out_y = centered_y.clamp(wy, wy + wh.saturating_sub(out_h) as i32);
+        let out_x = centered_x.clamp(wx, wx + ww.saturating_sub(outer_w) as i32);
+        let out_y = centered_y.clamp(wy, wy + wh.saturating_sub(outer_h) as i32);
         return Some(((out_x, out_y), (out_w, out_h)));
     }
 
@@ -3730,6 +3789,26 @@ fn compute_aspect_ratio_preset_rect(
     let out_x = cur_pos.0 + (cur_size.0 as i32 - out_w as i32) / 2;
     let out_y = cur_pos.1 + (cur_size.1 as i32 - out_h as i32) / 2;
     Some(((out_x, out_y), (out_w, out_h)))
+}
+
+#[cfg(test)]
+fn compute_aspect_ratio_preset_rect(
+    cur_pos: (i32, i32),
+    cur_size: (u32, u32),
+    target_aspect: f32,
+    top_inset_px: f32,
+    min_phys: (u32, u32),
+    visible_work_area: Option<((i32, i32), (u32, u32))>,
+) -> Option<((i32, i32), (u32, u32))> {
+    compute_aspect_ratio_preset_rect_with_frame(
+        cur_pos,
+        cur_size,
+        target_aspect,
+        top_inset_px,
+        (0, 0),
+        min_phys,
+        visible_work_area,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4052,7 +4131,7 @@ pub fn prepare_native_cursor_bitmap(
 
 fn parse_aspect_ratio_value(ratio: &str) -> Option<f32> {
     let trimmed = ratio.trim();
-    if let Some((w_str, h_str)) = trimmed.split_once(':') {
+    if let Some((w_str, h_str)) = trimmed.split_once(':').or_else(|| trimmed.split_once('_')) {
         let w: f32 = w_str.trim().parse().ok()?;
         let h: f32 = h_str.trim().parse().ok()?;
         if w > 0.0 && h > 0.0 {
@@ -4060,6 +4139,45 @@ fn parse_aspect_ratio_value(ratio: &str) -> Option<f32> {
         }
     }
     None
+}
+
+/// 解析启动期图形后端：命令行显式传入非 `Auto` 的 `--backend <name>` 时优先采用 CLI 覆盖（且不覆写持久化配置）；
+/// 仅当 CLI 未指定（`Auto`）时才按 `BackendPreference::load_for_startup` 读取持久化与待切换后端。
+fn resolve_startup_backend(
+    cli_preferred: GraphicsBackendChoice,
+    settings_path: Option<&Path>,
+) -> (GraphicsBackendChoice, bool) {
+    if cli_preferred != GraphicsBackendChoice::Auto {
+        return (cli_preferred, true);
+    }
+    if let Some(path) = settings_path {
+        let (_, chosen) = BackendPreference::load_for_startup(path);
+        return (chosen, false);
+    }
+    (cli_preferred, false)
+}
+
+/// 重启切换后端时剥离旧命令行里的 `--backend <val>` / `--backend=<val>`，避免新进程继续被原 CLI 参数锁死。
+fn strip_backend_cli_args<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut out = Vec::new();
+    let mut iter = args.into_iter().map(Into::into).peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--backend" {
+            if iter.peek().is_some_and(|next| !next.starts_with("--")) {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        if arg.starts_with("--backend=") {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
 }
 
 pub fn run_app<C: AppController>(controller: C) -> Result<()> {
@@ -4083,6 +4201,7 @@ pub fn run_app<C: AppController>(controller: C) -> Result<()> {
         next_frame_deadline: None,
         force_redraw_now: false,
         promoted_backend: false,
+        backend_overridden_by_cli: false,
         tried_backend: GraphicsBackendChoice::Auto,
         target_aspect_ratio: None,
         pending_aspect_ratio_resize: false,
@@ -4111,6 +4230,8 @@ pub fn run_app<C: AppController>(controller: C) -> Result<()> {
         aspect_enforce_streak: 0,
         pending_keep_aspect_enforce: false,
         active_manual_resize: None,
+        #[cfg(target_os = "macos")]
+        last_macos_content_aspect: None,
         #[cfg(target_os = "windows")]
         win32_hook_state: None,
         #[cfg(target_os = "windows")]
@@ -4453,6 +4574,32 @@ fn borderless_visible_work_area(window: &Window) -> Option<((i32, i32), (u32, u3
     };
     let work_h = size.height.saturating_sub(top_margin).max(1);
     Some(((pos.x, pos.y + top_margin as i32), (size.width.max(1), work_h)))
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_window_content_aspect_ratio(window: &Window, aspect: Option<f32>) -> bool {
+    use objc2_app_kit::NSView;
+    use objc2_foundation::NSSize;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return false;
+    };
+    let ns_view: &NSView = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+    let Some(ns_window) = ns_view.window() else {
+        return false;
+    };
+    if let Some(ratio) = sanitize_aspect(aspect) {
+        ns_window.setContentAspectRatio(NSSize::new(ratio as f64, 1.0));
+    } else {
+        // AppKit 中 setResizeIncrements:(1, 1) 是官方推荐的解除 contentAspectRatio 约束的方式，
+        // 避免 setContentAspectRatio:(0, 0) 在部分 macOS 版本上无效或触发断言。
+        ns_window.setResizeIncrements(NSSize::new(1.0, 1.0));
+    }
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -5997,5 +6144,97 @@ mod tests {
         let small_png = make_png(128, 128);
         let untouched = downscale_macos_icon_png(&small_png);
         assert!(matches!(untouched, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn resolve_startup_backend_respects_cli_override_without_mutating_persisted_pref() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_app_backend_cli_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("graphics_backend.json");
+        let saved = BackendPreference {
+            active_backend: GraphicsBackendChoice::Dx12,
+            pending_backend: Some(GraphicsBackendChoice::Vulkan),
+        };
+        saved.save(&path).expect("save pref");
+
+        // CLI 显式指定非 Auto 时，直接覆盖且不消费/不改写磁盘上的 graphics_backend.json
+        let (chosen, overridden) =
+            resolve_startup_backend(GraphicsBackendChoice::Opengl, Some(&path));
+        assert_eq!(chosen, GraphicsBackendChoice::Opengl);
+        assert!(overridden);
+
+        let after_cli: BackendPreference =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read pref")).expect("parse");
+        assert_eq!(after_cli.active_backend, GraphicsBackendChoice::Dx12);
+        assert_eq!(after_cli.pending_backend, Some(GraphicsBackendChoice::Vulkan));
+
+        // CLI 未指定（Auto）时，按持久化与 pending_backend 正常加载并清除 pending_backend
+        let (chosen_auto, overridden_auto) =
+            resolve_startup_backend(GraphicsBackendChoice::Auto, Some(&path));
+        assert_eq!(chosen_auto, GraphicsBackendChoice::Vulkan);
+        assert!(!overridden_auto);
+
+        let after_auto: BackendPreference =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read pref")).expect("parse");
+        assert_eq!(after_auto.active_backend, GraphicsBackendChoice::Dx12);
+        assert_eq!(after_auto.pending_backend, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_backend_cli_args_removes_separate_and_equals_forms() {
+        assert_eq!(
+            strip_backend_cli_args(["--project", "demo", "--backend", "opengl", "--skip-splash"]),
+            vec!["--project", "demo", "--skip-splash"]
+        );
+        assert_eq!(
+            strip_backend_cli_args(["--backend=vulkan", "--screen", "settings"]),
+            vec!["--screen", "settings"]
+        );
+        assert_eq!(
+            strip_backend_cli_args([
+                "--backend",
+                "dx12",
+                "--backend=opengl",
+                "--backend",
+                "--auto-start",
+                "--backend",
+            ]),
+            vec!["--auto-start"]
+        );
+    }
+
+    #[test]
+    fn parse_aspect_ratio_value_supports_colon_and_underscore() {
+        assert!((parse_aspect_ratio_value("16:9").unwrap() - (16.0 / 9.0)).abs() < 1e-5);
+        assert!((parse_aspect_ratio_value("16_10").unwrap() - 1.6).abs() < 1e-5);
+        assert!((parse_aspect_ratio_value("5:4").unwrap() - 1.25).abs() < 1e-5);
+        assert!((parse_aspect_ratio_value("5_4").unwrap() - 1.25).abs() < 1e-5);
+        assert!(parse_aspect_ratio_value("free").is_none());
+        assert!(parse_aspect_ratio_value("auto").is_none());
+    }
+
+    #[test]
+    fn aspect_ratio_preset_rect_deducts_system_frame_overhead() {
+        // 模拟带 56px 原生标题栏的窗口：工作区 1920×1040，内容区当前 1700×1000（高于可用内容区 984），
+        // 切换 5:4 后外框高度（out_h + 56）不得超出工作区高度 1040，且外框居中。
+        let ((x, y), (w, h)) = compute_aspect_ratio_preset_rect_with_frame(
+            (100, 40),
+            (1700, 1000),
+            1.25,
+            0.0,
+            (0, 56),
+            (800, 450),
+            Some(((0, 40), (1920, 1040))),
+        )
+        .expect("preset rect with frame");
+        assert!(h + 56 <= 1040, "outer height {} must fit in 1040", h + 56);
+        assert!(((w as f32 / h as f32) - 1.25).abs() < 0.01);
+        assert_eq!(y, 40);
+        assert_eq!(x, ((1920 - w) / 2) as i32);
     }
 }

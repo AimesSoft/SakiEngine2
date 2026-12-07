@@ -2,7 +2,9 @@ use saki_renderer::{SakiRenderer, UiDrawCommand};
 use saki_ui_compiler::CompiledNode;
 use saki_vm::UiState;
 
-use crate::geom::{lerp_color, rect_intersect};
+use crate::geom::{
+    ellipsize_multiline_to_height, ellipsize_styled_text_to_width, lerp_color, rect_intersect,
+};
 use crate::text;
 use crate::theme::{has_any_class, has_class, lerp_sks_dark_color};
 use crate::types::{CustomListItem, RenderCtx};
@@ -24,40 +26,29 @@ pub(super) struct TextNodeRenderArgs<'a> {
 }
 
 impl NativeUiRuntime {
-    pub(super) fn render_node_text(
-        &mut self,
-        args: &TextNodeRenderArgs<'_>,
+    /// 无副作用解析节点在当前状态下的文本内容，供父容器预测动态文本宽度与正文渲染共同复用。
+    pub(super) fn resolve_node_text(
+        &self,
+        node: &CompiledNode,
         state: &UiState,
-        renderer: &mut SakiRenderer,
-        cmds: &mut Vec<UiDrawCommand>,
-    ) {
-        let node = args.node;
-        let rect = args.rect;
-        let eff_scale = args.eff_scale;
-        let alpha = args.alpha;
-        let eff_hover_t = args.eff_hover_t;
-        let is_selected = args.is_selected;
-        let ctx = args.ctx;
-
-        // 动态/静态文本绘制（<img> 不把 item.thumb 路径当文本画出来）
-        let is_tw_preview_bind = node.binding.bind.as_deref() == Some("custom.typewriter_preview");
-        let is_dialogue_text_bind = node.binding.bind.as_deref() == Some("dialogue.text");
-        if is_tw_preview_bind {
-            self.tw_preview_active = true;
+        item_ctx: Option<&CustomListItem>,
+    ) -> Option<String> {
+        if node.tag == "img" {
+            return None;
         }
-        let resolved_text: Option<String> = if node.tag == "img" {
-            None
-        } else if is_tw_preview_bind {
+        if node.binding.bind.as_deref() == Some("custom.typewriter_preview") {
             let s = self.current_tw_preview_text(state);
-            if s.is_empty() { None } else { Some(s) }
-        } else if matches!(
+            return if s.is_empty() { None } else { Some(s) };
+        }
+        if matches!(
             node.binding.bind.as_deref(),
             Some("controls_key_echo" | "custom.controls_key_echo" | "settings.controls_key_echo")
         ) {
-            Some(self.controls_key_echo.clone())
-        } else if let Some(bind_path) = &node.binding.bind {
+            return Some(self.controls_key_echo.clone());
+        }
+        if let Some(bind_path) = &node.binding.bind {
             if let Some(item_key) = bind_path.strip_prefix("item.") {
-                args.item_ctx.and_then(|it| it.fields.get(item_key).cloned())
+                item_ctx.and_then(|it| it.fields.get(item_key).cloned())
             } else if matches!(
                 bind_path.as_str(),
                 "dialogue.text" | "dialogue.rich_text" | "dialogue.speaker"
@@ -137,7 +128,45 @@ impl NativeUiRuntime {
             }
         } else {
             node.static_text.clone()
-        };
+        }
+    }
+
+    /// 解析节点最终生效的字体家族（供排版渲染与父盒预测宽共用）。
+    pub(super) fn resolve_node_font_family<'a>(node: &'a CompiledNode, state: &UiState) -> &'a str {
+        if state.settings.dialogue_font == "chill_jinshu"
+            && matches!(
+                node.binding.bind.as_deref(),
+                Some("dialogue.text" | "custom.typewriter_preview")
+            )
+        {
+            "ChillJinshuSongPro_Soft"
+        } else {
+            node.style.font_family.as_str()
+        }
+    }
+
+    pub(super) fn render_node_text(
+        &mut self,
+        args: &TextNodeRenderArgs<'_>,
+        state: &UiState,
+        renderer: &mut SakiRenderer,
+        cmds: &mut Vec<UiDrawCommand>,
+    ) {
+        let node = args.node;
+        let rect = args.rect;
+        let eff_scale = args.eff_scale;
+        let alpha = args.alpha;
+        let eff_hover_t = args.eff_hover_t;
+        let is_selected = args.is_selected;
+        let ctx = args.ctx;
+
+        // 动态/静态文本绘制（<img> 不把 item.thumb 路径当文本画出来）
+        let is_tw_preview_bind = node.binding.bind.as_deref() == Some("custom.typewriter_preview");
+        let is_dialogue_text_bind = node.binding.bind.as_deref() == Some("dialogue.text");
+        if is_tw_preview_bind {
+            self.tw_preview_active = true;
+        }
+        let resolved_text = self.resolve_node_text(node, state, args.item_ctx);
 
         let Some(txt) = resolved_text else {
             // 实时打字演示第 0 字空帧时仍绘制行首 9×19px 纯白方块光标（820ms steps(2) 持续闪烁）
@@ -335,15 +364,7 @@ impl NativeUiRuntime {
         } else {
             node.style.font_weight
         };
-        let font_family = if state.settings.dialogue_font == "chill_jinshu"
-            && matches!(
-                node.binding.bind.as_deref(),
-                Some("dialogue.text" | "custom.typewriter_preview")
-            ) {
-            "ChillJinshuSongPro_Soft"
-        } else {
-            node.style.font_family.as_str()
-        };
+        let font_family = Self::resolve_node_font_family(node, state);
         let text_rect = if node.binding.bind.is_some() && rect[2] > 2.0 && rect[3] <= 2.0 {
             [
                 rect[0],
@@ -354,25 +375,162 @@ impl NativeUiRuntime {
         } else {
             rect
         };
+
+        // 第二层：硬边界防溢出兜底（单行缩字/省略号 + 裁剪；定高/overflow_hidden 多行末行省略号 + 裁剪）
+        let eff_no_wrap = no_wrap || node.style.text_ellipsis;
+        let text_inner_w = (text_rect[2] - text_pad[1] - text_pad[3]).max(0.0);
+        let text_inner_h = (text_rect[3] - text_pad[0] - text_pad[2]).max(0.0);
+        let is_single_line = eff_no_wrap || (vcenter && text_inner_h < eff_line_h * 1.65);
+
+        let mut eff_txt = txt;
+        let mut eff_font_size = scaled_font_size;
+        let mut eff_ls = node.style.letter_spacing * eff_scale[0];
+        let mut text_overflow_clip: Option<[f32; 4]> = None;
+
+        if is_single_line && text_inner_w > 2.0 && text_rect[3] > 2.0 {
+            let is_dynamic_text = node.binding.bind.is_some();
+            let overflow_tol = if is_dynamic_text { 0.5 } else { 2.0 };
+            let has_rich = text::has_rich_size_tag(&eff_txt);
+            let measure_opts = if has_rich {
+                text::TextRenderOptions::rich()
+            } else {
+                text::TextRenderOptions::plain()
+            };
+            let measured_w = self.text.measure_styled_text_width(
+                &eff_txt,
+                font_family,
+                eff_font_size,
+                eff_font_weight,
+                eff_ls,
+                ctx.pixel_scale,
+                measure_opts,
+            );
+            if measured_w > text_inner_w + overflow_tol {
+                let text_box_rect = [
+                    text_rect[0] + text_pad[3],
+                    text_rect[1],
+                    text_inner_w.max(1.0),
+                    text_rect[3],
+                ];
+                text_overflow_clip = Some(text_box_rect);
+                if node.style.text_ellipsis {
+                    if !has_rich {
+                        eff_txt = ellipsize_styled_text_to_width(
+                            &mut self.text,
+                            &eff_txt,
+                            font_family,
+                            eff_font_size,
+                            eff_font_weight,
+                            eff_ls,
+                            text_inner_w,
+                            ctx.pixel_scale,
+                        );
+                    }
+                } else {
+                    const MIN_SHRINK_RATIO: f32 = 0.78;
+                    let ratio1 = (text_inner_w / measured_w).clamp(MIN_SHRINK_RATIO, 1.0);
+                    let mut cand_fs = (scaled_font_size * ratio1).max(6.0);
+                    let mut cand_ls = eff_ls * ratio1;
+                    let mut cand_w = self.text.measure_styled_text_width(
+                        &eff_txt,
+                        font_family,
+                        cand_fs,
+                        eff_font_weight,
+                        cand_ls,
+                        ctx.pixel_scale,
+                        measure_opts,
+                    );
+                    if cand_w > text_inner_w + 0.25 && ratio1 > MIN_SHRINK_RATIO {
+                        let ratio2 = (ratio1 * (text_inner_w / cand_w) * 0.995)
+                            .clamp(MIN_SHRINK_RATIO, ratio1);
+                        cand_fs = (scaled_font_size * ratio2).max(6.0);
+                        cand_ls = eff_ls * ratio2;
+                        cand_w = self.text.measure_styled_text_width(
+                            &eff_txt,
+                            font_family,
+                            cand_fs,
+                            eff_font_weight,
+                            cand_ls,
+                            ctx.pixel_scale,
+                            measure_opts,
+                        );
+                    }
+                    eff_font_size = cand_fs;
+                    eff_ls = cand_ls;
+                    if cand_w > text_inner_w + 0.25 && !has_rich {
+                        eff_txt = ellipsize_styled_text_to_width(
+                            &mut self.text,
+                            &eff_txt,
+                            font_family,
+                            eff_font_size,
+                            eff_font_weight,
+                            eff_ls,
+                            text_inner_w,
+                            ctx.pixel_scale,
+                        );
+                    }
+                }
+            }
+        } else if !is_single_line
+            && (node.style.overflow_hidden || node.style.height_fixed)
+            && !is_tw_preview_bind
+            && text_inner_w > 4.0
+            && text_inner_h > 2.0
+        {
+            let wrapped_h = self.text.measure_wrapped_height(
+                &eff_txt,
+                text_inner_w,
+                font_family,
+                eff_font_size,
+                eff_font_weight,
+                scaled_line_height,
+                eff_ls,
+                ctx.pixel_scale,
+            );
+            if wrapped_h > text_inner_h + 2.0 {
+                text_overflow_clip = Some(text_rect);
+                if !text::has_rich_size_tag(&eff_txt) {
+                    eff_txt = ellipsize_multiline_to_height(
+                        &mut self.text,
+                        &eff_txt,
+                        text_inner_w,
+                        text_inner_h,
+                        font_family,
+                        eff_font_size,
+                        eff_font_weight,
+                        scaled_line_height,
+                        eff_ls,
+                        ctx.pixel_scale,
+                    );
+                }
+            }
+        }
+
         let (glyphs, caret_pos) = self.text.layout_text_with_caret(
-            &txt,
+            &eff_txt,
             text_rect,
             text_pad,
             font_family,
-            scaled_font_size,
+            eff_font_size,
             eff_font_weight,
             scaled_line_height,
-            node.style.letter_spacing * eff_scale[0],
+            eff_ls,
             text_align,
             col,
             glow,
             char_blur,
             vcenter,
-            no_wrap,
+            eff_no_wrap,
             ctx.pixel_scale,
         );
         if !glyphs.is_empty() {
-            cmds.push(UiDrawCommand::GlyphRun { glyphs });
+            if let Some(ov_clip) = text_overflow_clip {
+                cmds.push(UiDrawCommand::PushClip(ov_clip));
+                cmds.push(UiDrawCommand::GlyphRun { glyphs });
+                cmds.push(UiDrawCommand::PopClip);
+            } else {
+                cmds.push(UiDrawCommand::GlyphRun { glyphs });
+            }
         }
         // 悬停扫白反相 & 顶部 S1 滑动白块实时像素级文字反色：在白块裁剪框内用纯黑重绘文字
         let active_invert_clip = args.hover_invert_clip.or_else(|| {
@@ -380,36 +538,45 @@ impl NativeUiRuntime {
                 .filter(|slab| rect_intersect(*slab, text_rect).is_some())
         });
         if let Some(sweep_clip) = active_invert_clip {
-            let inv_glyphs = self.text.layout_text(
-                &txt,
-                text_rect,
-                text_pad,
-                font_family,
-                scaled_font_size,
-                eff_font_weight.max(600),
-                scaled_line_height,
-                node.style.letter_spacing * eff_scale[0],
-                text_align,
-                [0.0, 0.0, 0.0, alpha],
-                None,
-                char_blur,
-                vcenter,
-                no_wrap,
-                ctx.pixel_scale,
-            );
-            if !inv_glyphs.is_empty() {
-                cmds.push(UiDrawCommand::PushClip(sweep_clip));
-                cmds.push(UiDrawCommand::GlyphRun { glyphs: inv_glyphs });
-                cmds.push(UiDrawCommand::PopClip);
+            let eff_sweep_clip = match text_overflow_clip {
+                Some(ov_clip) => rect_intersect(sweep_clip, ov_clip),
+                None => Some(sweep_clip),
+            };
+            if let Some(clip_r) = eff_sweep_clip {
+                let inv_glyphs = self.text.layout_text(
+                    &eff_txt,
+                    text_rect,
+                    text_pad,
+                    font_family,
+                    eff_font_size,
+                    eff_font_weight.max(600),
+                    scaled_line_height,
+                    eff_ls,
+                    text_align,
+                    [0.0, 0.0, 0.0, alpha],
+                    None,
+                    char_blur,
+                    vcenter,
+                    eff_no_wrap,
+                    ctx.pixel_scale,
+                );
+                if !inv_glyphs.is_empty() {
+                    cmds.push(UiDrawCommand::PushClip(clip_r));
+                    cmds.push(UiDrawCommand::GlyphRun { glyphs: inv_glyphs });
+                    cmds.push(UiDrawCommand::PopClip);
+                }
             }
         }
         // 静音态数字删除线（.audio-mute-strike）：在数字节点中心横穿 2px 纯白删除线
         if has_class(node, "audio-mute-strike") && state.settings.all_muted {
-            let measured_w = self.text.measure_text_width(
-                &txt,
+            let measured_w = self.text.measure_styled_text_width(
+                &eff_txt,
                 font_family,
-                scaled_font_size,
+                eff_font_size,
+                eff_font_weight,
+                eff_ls,
                 ctx.pixel_scale,
+                text::TextRenderOptions::plain(),
             );
             let strike_w = measured_w.clamp(16.0, rect[2]).ceil() + 4.0;
             let strike_x = match text_align {

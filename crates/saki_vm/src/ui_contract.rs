@@ -315,6 +315,19 @@ pub struct DialogueState {
     /// 次级主角表情标签（用于打字机行中自动切换表情）。
     #[serde(default)]
     pub protagonist_secondary_expression: Option<String>,
+    /// 隐藏 UI 舞台缩放倍率角标是否可见（不进存档）。
+    #[serde(skip)]
+    pub scene_zoom_indicator_visible: bool,
+    /// 隐藏 UI 舞台缩放倍率角标显示值（不进存档）。
+    #[serde(skip, default = "default_zoom_one")]
+    pub scene_zoom_indicator_value: f32,
+    /// 隐藏 UI 舞台缩放倍率角标自动隐藏倒计时（秒，不进存档）。
+    #[serde(skip)]
+    pub scene_zoom_indicator_timer: f32,
+}
+
+fn default_zoom_one() -> f32 {
+    1.0
 }
 
 fn default_playback_mode() -> String {
@@ -353,6 +366,9 @@ impl Default for DialogueState {
             playback_mode: default_playback_mode(),
             protagonist_expression: None,
             protagonist_secondary_expression: None,
+            scene_zoom_indicator_visible: false,
+            scene_zoom_indicator_value: 1.0,
+            scene_zoom_indicator_timer: 0.0,
         }
     }
 }
@@ -663,6 +679,12 @@ pub struct UiState {
     /// 项目级对话说话人样式配置（由 `ProjectConfig.dialogue_speaker_styles` 注入）
     #[serde(skip)]
     pub speaker_styles: BTreeMap<String, saki_assets::DialogueSpeakerStyleConfig>,
+    /// 当前脚本布尔变量快照（由 `GameVm` 同步，供条件对话样式规则求值）
+    #[serde(skip)]
+    pub script_bool_vars: BTreeMap<String, bool>,
+    /// 当前所在脚本 `label`（由 `GameVm` 同步，供条件对话样式规则求值）
+    #[serde(skip)]
+    pub current_label: Option<String>,
     /// 通用扩展运行时 UI 真值状态（启用像素界面或扩展配置的项目为 `Some`，标准项目为 `None`）
     #[serde(default)]
     pub extended: Option<ExtendedUiState>,
@@ -723,6 +745,8 @@ impl Default for UiState {
             custom_bools: BTreeMap::new(),
             is_sks_project: false,
             speaker_styles: BTreeMap::new(),
+            script_bool_vars: BTreeMap::new(),
+            current_label: None,
             extended: None,
             ui_transition: None,
         }
@@ -795,6 +819,9 @@ impl UiState {
             playback_mode: default_playback_mode(),
             protagonist_expression: None,
             protagonist_secondary_expression: None,
+            scene_zoom_indicator_visible: false,
+            scene_zoom_indicator_value: 1.0,
+            scene_zoom_indicator_timer: 0.0,
         };
         s.history = vec![
             HistoryEntry {
@@ -1302,10 +1329,12 @@ impl UiState {
                     String::new()
                 }
             }
-            "dialogue.binary_id" => compute_dialogue_binary_id_with_styles(
+            "dialogue.binary_id" => compute_dialogue_binary_id_with_context(
                 &self.dialogue.speaker_id,
                 &self.dialogue.speaker,
                 &self.speaker_styles,
+                &self.script_bool_vars,
+                self.current_label.as_deref(),
             ),
             "dialogue.text" => {
                 if self.dialogue.visible {
@@ -1847,6 +1876,11 @@ pub enum UiCommand {
     SetHoldSkip(bool),
     JumpToNextChoice,
     ToggleHideUi,
+    ExitHiddenUi,
+    HiddenUiScroll { x: f32, y: f32, delta_y: f32 },
+    HiddenUiDrag { dx: f32, dy: f32 },
+    HiddenUiFling { vx: f32, vy: f32 },
+    HiddenUiCancelFling,
     QuickSave,
     QuickLoad,
     OpenScreen(ActiveScreen),
@@ -2432,6 +2466,62 @@ pub enum UiEvent {
     StopCinematicVideo,
 }
 
+fn matches_label_prefix(label: &str, prefixes: &[String]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| !prefix.is_empty() && label.starts_with(prefix.as_str()))
+}
+
+fn resolve_speaker_style_fields<'a>(
+    speaker_id: &str,
+    speaker_name: &str,
+    styles: &'a BTreeMap<String, saki_assets::DialogueSpeakerStyleConfig>,
+    bool_vars: &BTreeMap<String, bool>,
+    current_label: Option<&str>,
+) -> (Option<&'a str>, Option<bool>) {
+    let alias = speaker_id.trim().to_ascii_lowercase();
+    let name = speaker_name.trim();
+    let Some(cfg) = styles.get(&alias).or_else(|| styles.get(name)) else {
+        return (None, None);
+    };
+
+    let base_binary_tag = cfg.binary_tag.as_deref().filter(|s| !s.is_empty());
+    let base_arrow = cfg.use_default_arrow;
+
+    for rule in &cfg.rules {
+        let vars_ok = rule.when_vars.iter().all(|(k, expected)| {
+            bool_vars.get(k).copied().unwrap_or(false) == *expected
+        });
+        if !vars_ok {
+            continue;
+        }
+        if !rule.when_label_prefixes.is_empty() {
+            let Some(label) = current_label else {
+                continue;
+            };
+            if !matches_label_prefix(label, &rule.when_label_prefixes) {
+                continue;
+            }
+        }
+        if !rule.exclude_label_prefixes.is_empty() {
+            if let Some(label) = current_label {
+                if matches_label_prefix(label, &rule.exclude_label_prefixes) {
+                    continue;
+                }
+            }
+        }
+        let binary_tag = rule
+            .binary_tag
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(base_binary_tag);
+        let use_default_arrow = rule.use_default_arrow.or(base_arrow);
+        return (binary_tag, use_default_arrow);
+    }
+
+    (base_binary_tag, base_arrow)
+}
+
 /// 将角色身份编码为 ASCII 二进制符号串（`1 -> '-'`, `0 -> '\\'`）：
 /// - 无说话人 / 旁白（`""` / `nr` / `n` / `narrator` / `unknown`）-> `"system"`
 /// - 其他角色默认 -> `"ai"`（可在 `saki.config.json` 的 `dialogue_speaker_styles` 中自定义 `binary_tag`）
@@ -2445,13 +2535,27 @@ pub fn compute_dialogue_binary_id_with_styles(
     speaker_name: &str,
     styles: &BTreeMap<String, saki_assets::DialogueSpeakerStyleConfig>,
 ) -> String {
+    compute_dialogue_binary_id_with_context(
+        speaker_id,
+        speaker_name,
+        styles,
+        &BTreeMap::new(),
+        None,
+    )
+}
+
+/// 按项目配置的 `dialogue_speaker_styles` 与运行时脚本上下文（布尔变量与当前 label）将角色身份编码为 ASCII 二进制符号串。
+pub fn compute_dialogue_binary_id_with_context(
+    speaker_id: &str,
+    speaker_name: &str,
+    styles: &BTreeMap<String, saki_assets::DialogueSpeakerStyleConfig>,
+    bool_vars: &BTreeMap<String, bool>,
+    current_label: Option<&str>,
+) -> String {
     let alias = speaker_id.trim().to_ascii_lowercase();
     let name = speaker_name.trim();
-    let configured = styles
-        .get(&alias)
-        .or_else(|| styles.get(name))
-        .and_then(|s| s.binary_tag.as_deref())
-        .filter(|s| !s.is_empty());
+    let (configured, _) =
+        resolve_speaker_style_fields(speaker_id, speaker_name, styles, bool_vars, current_label);
     let tag = if let Some(custom) = configured {
         custom
     } else if (alias.is_empty() && name.is_empty())
@@ -2488,15 +2592,177 @@ pub fn compute_use_default_arrow_with_styles(
     speaker_name: &str,
     styles: &BTreeMap<String, saki_assets::DialogueSpeakerStyleConfig>,
 ) -> bool {
+    compute_use_default_arrow_with_context(
+        speaker_id,
+        speaker_name,
+        styles,
+        &BTreeMap::new(),
+        None,
+    )
+}
+
+/// 按项目配置的 `dialogue_speaker_styles` 与运行时脚本上下文（布尔变量与当前 label）计算对话等待箭头样式。
+pub fn compute_use_default_arrow_with_context(
+    speaker_id: &str,
+    speaker_name: &str,
+    styles: &BTreeMap<String, saki_assets::DialogueSpeakerStyleConfig>,
+    bool_vars: &BTreeMap<String, bool>,
+    current_label: Option<&str>,
+) -> bool {
     let alias = speaker_id.trim().to_ascii_lowercase();
     let name = speaker_name.trim();
-    if let Some(custom) = styles
-        .get(&alias)
-        .or_else(|| styles.get(name))
-        .and_then(|s| s.use_default_arrow)
-    {
+    let (_, configured) =
+        resolve_speaker_style_fields(speaker_id, speaker_name, styles, bool_vars, current_label);
+    if let Some(custom) = configured {
         return custom;
     }
     (alias.is_empty() && name.is_empty())
         || matches!(alias.as_str(), "nr" | "n" | "narrator" | "unknown")
+}
+
+/// 隐藏 UI 状态下区分单击恢复与拖拽平移的逻辑像素阈值。
+pub const HIDDEN_UI_DRAG_THRESHOLD_PX: f32 = 2.0;
+
+/// 隐藏 UI 舞台手势状态机产出的动作。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HiddenUiGestureAction {
+    None,
+    Pan { dx: f32, dy: f32 },
+    Fling { vx: f32, vy: f32 },
+    ExitHiddenUi,
+}
+
+/// 跨三端（`saki_runtime` / `saki_launcher` / `saki_web_runtime` / `pixel_ui`）共享的隐藏 UI 指针手势状态机：
+/// - 左键按下不立即恢复 UI，记录起点并清空速度样本；
+/// - 移动超过 `2.0` 逻辑像素后进入拖拽态并持续输出 `Pan { dx, dy }`；
+/// - 左键松开时若未触发拖拽（位移 `<= 2.0 px`）输出 `ExitHiddenUi`，否则按近期移动速度输出 `Fling { vx, vy }` 并保持隐藏态。
+#[derive(Debug, Clone, Default)]
+pub struct HiddenUiGestureState {
+    pointer_down: bool,
+    down_pos: [f32; 2],
+    last_pos: [f32; 2],
+    dragging: bool,
+    clock_secs: f64,
+    velocity_samples: Vec<(f64, [f32; 2])>,
+}
+
+impl HiddenUiGestureState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 推进内部单调时钟（供惯性速度估算使用，不依赖 `Instant` 以兼容 WASM 与确定性测试）。
+    pub fn tick(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.clock_secs += dt as f64;
+        }
+    }
+
+    pub fn is_pointer_down(&self) -> bool {
+        self.pointer_down
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// 中断并重置当前手势追踪（例如退出隐藏态、窗口失焦或按下右键/键盘）。
+    pub fn reset(&mut self) {
+        self.pointer_down = false;
+        self.dragging = false;
+        self.velocity_samples.clear();
+    }
+
+    pub fn on_pointer_down(&mut self, pos: [f32; 2]) {
+        self.pointer_down = true;
+        self.down_pos = pos;
+        self.last_pos = pos;
+        self.dragging = false;
+        self.velocity_samples.clear();
+        self.velocity_samples.push((self.clock_secs, pos));
+    }
+
+    pub fn on_pointer_move(&mut self, pos: [f32; 2]) -> HiddenUiGestureAction {
+        if !self.pointer_down {
+            return HiddenUiGestureAction::None;
+        }
+        let dx = pos[0] - self.last_pos[0];
+        let dy = pos[1] - self.last_pos[1];
+        if !self.dragging
+            && (pos[0] - self.down_pos[0]).hypot(pos[1] - self.down_pos[1])
+                > HIDDEN_UI_DRAG_THRESHOLD_PX
+        {
+            self.dragging = true;
+        }
+        self.last_pos = pos;
+        if self.dragging {
+            self.push_sample(pos);
+            HiddenUiGestureAction::Pan { dx, dy }
+        } else {
+            HiddenUiGestureAction::None
+        }
+    }
+
+    pub fn on_pointer_up(&mut self, pos: [f32; 2]) -> HiddenUiGestureAction {
+        if !self.pointer_down {
+            return HiddenUiGestureAction::None;
+        }
+        if !self.dragging
+            && (pos[0] - self.down_pos[0]).hypot(pos[1] - self.down_pos[1])
+                > HIDDEN_UI_DRAG_THRESHOLD_PX
+        {
+            self.dragging = true;
+        }
+        let was_dragging = self.dragging;
+        if was_dragging {
+            let [vx, vy] = self.estimate_release_velocity(pos);
+            self.reset();
+            HiddenUiGestureAction::Fling { vx, vy }
+        } else {
+            self.reset();
+            HiddenUiGestureAction::ExitHiddenUi
+        }
+    }
+
+    fn push_sample(&mut self, pos: [f32; 2]) {
+        let now = self.clock_secs;
+        self.velocity_samples.push((now, pos));
+        // 仅保留最近 140ms 内的位移样本（至少保留末尾 2 个）
+        let cutoff = now - 0.14;
+        while self.velocity_samples.len() > 2 && self.velocity_samples[0].0 < cutoff {
+            self.velocity_samples.remove(0);
+        }
+        if self.velocity_samples.len() > 16 {
+            let drain = self.velocity_samples.len() - 16;
+            self.velocity_samples.drain(0..drain);
+        }
+    }
+
+    fn estimate_release_velocity(&self, end_pos: [f32; 2]) -> [f32; 2] {
+        let Some(&(last_t, last_p)) = self.velocity_samples.last() else {
+            return [0.0, 0.0];
+        };
+        // 若松手前已静止停顿超过 80ms，不再注入惯性
+        if self.clock_secs - last_t > 0.08 {
+            return [0.0, 0.0];
+        }
+        let window_start = self.clock_secs - 0.10;
+        let anchor = self
+            .velocity_samples
+            .iter()
+            .find(|(t, _)| *t >= window_start)
+            .copied()
+            .unwrap_or((last_t, last_p));
+        let dt = (self.clock_secs - anchor.0).max(last_t - anchor.0) as f32;
+        if dt < 0.004 {
+            return [0.0, 0.0];
+        }
+        let vx = (end_pos[0] - anchor.1[0]) / dt;
+        let vy = (end_pos[1] - anchor.1[1]) / dt;
+        if vx.is_finite() && vy.is_finite() {
+            [vx, vy]
+        } else {
+            [0.0, 0.0]
+        }
+    }
 }

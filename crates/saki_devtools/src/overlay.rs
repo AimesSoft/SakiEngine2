@@ -9,12 +9,13 @@ use std::io::Cursor;
 use std::time::Instant;
 
 use saki_renderer::{TextureKey, UiDrawCommand};
-use saki_script::SksAnimationDecl;
+use saki_script::{SksAnimationDecl, ast::SksPoseDecl};
 use saki_ui_native::text::TextEngine;
-use saki_vm::{AnimationCatalogInfo, CanvasCatalogInfo, GameVm};
+use saki_vm::{AnimationCatalogInfo, CanvasCatalogInfo, GameVm, PoseCatalogInfo};
 
 use crate::state::{
-    DevTab, DevToolsAction, DevToolsState, SnippetKind, StudioEditOp, generate_script_snippet,
+    DevTab, DevToolsAction, DevToolsState, PoseFilter, SnippetKind, StudioEditOp,
+    generate_script_snippet,
 };
 
 /// 同一卡片双击判定阈值（毫秒）。
@@ -226,6 +227,7 @@ enum DoubleClickTarget {
     ExprLayer1(String),
     ExprLayer2(String),
     ClearLayer2,
+    Pose(String),
     Background(usize),
     Music(Option<usize>),
     Canvas(Option<String>),
@@ -243,6 +245,12 @@ enum HitAction {
     PickExprLayer1(String, usize, String),
     PickExprLayer2(String),
     ClearExprLayer2,
+    PickPose(String),
+    ResetPosePreview,
+    SetPoseFilter(PoseFilter),
+    FocusPoseSearch,
+    ClearPoseSearch,
+    OpenPoseEditor(Option<String>),
     PickBackground(usize),
     PickMusic(Option<usize>),
     PickCanvas(Option<String>),
@@ -252,6 +260,7 @@ enum HitAction {
     SetAnimFilter(String),
     FocusAnimSearch,
     ClearAnimSearch,
+    OpenAnimationEditor(Option<String>),
     ClearLogs,
     CopySnippet,
     InsertCurrentLine,
@@ -269,6 +278,8 @@ struct HitRegion {
 #[derive(Debug, Default)]
 pub struct DevToolsPanelUi {
     pub theme: DevToolsTheme,
+    /// 是否展示「+ 新建 / 编辑 / ✎」站位与动画配置编辑入口（默认 `false`；Studio 工作台设为 `true`）。
+    pub allow_config_editing: bool,
     panel_rect: [f32; 4],
     body_rect: [f32; 4],
     body_max_scroll: f32,
@@ -292,6 +303,10 @@ impl DevToolsPanelUi {
 
     pub fn set_theme(&mut self, theme: DevToolsTheme) {
         self.theme = theme;
+    }
+
+    pub fn set_allow_config_editing(&mut self, allow: bool) {
+        self.allow_config_editing = allow;
     }
 
     pub fn invalidate_texture_cache(&mut self) {
@@ -323,17 +338,23 @@ impl DevToolsPanelUi {
         true
     }
 
-    /// 按下 Esc 取消正在进行的音乐试听、Canvas 实时预览或动画演示并还原原始状态。
+    /// 按下 Esc 取消正在进行的音乐试听、Canvas 实时预览、站位预览或动画演示并还原原始状态。
     pub fn on_escape(&mut self, state: &mut DevToolsState) -> Vec<DevToolsAction> {
         let mut actions = Vec::new();
         if state.anim_search_focused {
             state.anim_search_focused = false;
+        }
+        if state.pose_search_focused {
+            state.pose_search_focused = false;
         }
         if state.music_preview_original.is_some() {
             actions.push(DevToolsAction::RestoreMusicPreview);
         }
         if state.canvas_preview_original.is_some() {
             actions.push(DevToolsAction::RestoreCanvasPreview);
+        }
+        if state.pose_preview_active {
+            actions.push(DevToolsAction::RestorePosePreview);
         }
         if state.anim_preview_target.is_some() {
             actions.push(DevToolsAction::RestoreAnimationPreview);
@@ -366,21 +387,29 @@ impl DevToolsPanelUi {
         self.pointer = [x, y];
         if !point_in_rect(x, y, self.panel_rect) {
             state.anim_search_focused = false;
+            state.pose_search_focused = false;
             return (false, Vec::new());
         }
         let mut actions = Vec::new();
         let Some(idx) = self.hit_index(x, y) else {
             state.anim_search_focused = false;
+            state.pose_search_focused = false;
             return (true, actions);
         };
         let hit = self.hits[idx].action.clone();
         if !matches!(hit, HitAction::FocusAnimSearch | HitAction::ClearAnimSearch) {
             state.anim_search_focused = false;
         }
+        if !matches!(hit, HitAction::FocusPoseSearch | HitAction::ClearPoseSearch) {
+            state.pose_search_focused = false;
+        }
         match hit {
             HitAction::SwitchTab(next_tab) => {
                 let prev_tab = state.tab;
                 if prev_tab != next_tab {
+                    if prev_tab == DevTab::Pose && state.pose_preview_active {
+                        actions.push(DevToolsAction::RestorePosePreview);
+                    }
                     if prev_tab == DevTab::Music && state.music_preview_original.is_some() {
                         actions.push(DevToolsAction::RestoreMusicPreview);
                     }
@@ -396,6 +425,9 @@ impl DevToolsPanelUi {
                 }
             }
             HitAction::CloseDrawer => {
+                if state.pose_preview_active {
+                    actions.push(DevToolsAction::RestorePosePreview);
+                }
                 if state.music_preview_original.is_some() {
                     actions.push(DevToolsAction::RestoreMusicPreview);
                 }
@@ -543,6 +575,37 @@ impl DevToolsPanelUi {
                     });
                 }
             }
+            HitAction::PickPose(pose_id) => {
+                state.selected_pose = Some(pose_id.clone());
+                state.snippet_kind = SnippetKind::Pose;
+                if self.check_double_click(DoubleClickTarget::Pose(pose_id.clone())) {
+                    state.pose_preview_active = false;
+                    state.pose_preview_char_tag = None;
+                    state.pose_preview_spawned = false;
+                    actions.push(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchPose {
+                        pose_id,
+                    }));
+                } else {
+                    actions.push(build_preview_pose_action(state, pose_id));
+                }
+            }
+            HitAction::ResetPosePreview => {
+                actions.push(DevToolsAction::RestorePosePreview);
+            }
+            HitAction::SetPoseFilter(filter) => {
+                state.pose_filter = filter;
+                state.scroll_offsets[state.tab_index()] = 0.0;
+            }
+            HitAction::FocusPoseSearch => {
+                state.pose_search_focused = true;
+            }
+            HitAction::ClearPoseSearch => {
+                state.pose_search.clear();
+                state.scroll_offsets[state.tab_index()] = 0.0;
+            }
+            HitAction::OpenPoseEditor(pose_id) => {
+                actions.push(DevToolsAction::OpenPoseEditor { pose_id });
+            }
             HitAction::PickBackground(bidx) => {
                 if bidx < state.backgrounds.len() {
                     state.bg_idx = bidx;
@@ -653,6 +716,9 @@ impl DevToolsPanelUi {
                 state.anim_search.clear();
                 state.scroll_offsets[state.tab_index()] = 0.0;
             }
+            HitAction::OpenAnimationEditor(anim_name) => {
+                actions.push(DevToolsAction::OpenAnimationEditor { anim_name });
+            }
             HitAction::ClearLogs => {
                 state.logs.clear();
             }
@@ -662,6 +728,11 @@ impl DevToolsPanelUi {
             HitAction::InsertCurrentLine => {
                 if state.script_syntax_sks {
                     if let Some(op) = state.current_studio_edit_op() {
+                        if matches!(op, StudioEditOp::SwitchPose { .. }) {
+                            state.pose_preview_active = false;
+                            state.pose_preview_char_tag = None;
+                            state.pose_preview_spawned = false;
+                        }
                         if matches!(op, StudioEditOp::SwitchMusic { .. }) {
                             state.music_preview_original = None;
                         }
@@ -699,12 +770,25 @@ impl DevToolsPanelUi {
                 return true;
             }
         }
+        if state.tab == DevTab::Pose && state.pose_search_focused {
+            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !clean.is_empty() {
+                state.pose_search.push_str(&clean);
+                state.scroll_offsets[state.tab_index()] = 0.0;
+                return true;
+            }
+        }
         false
     }
 
     pub fn on_backspace(&self, state: &mut DevToolsState) -> bool {
         if state.tab == DevTab::Animation && state.anim_search_focused {
             state.anim_search.pop();
+            state.scroll_offsets[state.tab_index()] = 0.0;
+            return true;
+        }
+        if state.tab == DevTab::Pose && state.pose_search_focused {
+            state.pose_search.pop();
             state.scroll_offsets[state.tab_index()] = 0.0;
             return true;
         }
@@ -719,6 +803,15 @@ impl DevToolsPanelUi {
                 state.selected_animation_name = Some(name.clone());
                 state.snippet_kind = SnippetKind::Animation;
                 return Some(build_preview_animation_action(state, name));
+            }
+        }
+        if state.tab == DevTab::Pose && state.pose_search_focused {
+            state.pose_search_focused = false;
+            if let Some(first) = filtered_poses(state).first() {
+                let pose_id = first.id.clone();
+                state.selected_pose = Some(pose_id.clone());
+                state.snippet_kind = SnippetKind::Pose;
+                return Some(build_preview_pose_action(state, pose_id));
             }
         }
         None
@@ -1063,6 +1156,7 @@ impl DevToolsPanelUi {
         let tabs = [
             (DevTab::Speaker, "当前角色"),
             (DevTab::Expression, "差分"),
+            (DevTab::Pose, "站位"),
             (DevTab::Background, "背景"),
             (DevTab::Music, "音乐"),
             (DevTab::Canvas, "Canvas"),
@@ -1081,16 +1175,24 @@ impl DevToolsPanelUi {
                 0.0,
                 0.0,
             );
-            let reload_w = 58.0;
+            let reload_w = 54.0;
+            let tab_gap = 2.0;
             let avail_tab_w = (pw - pad * 2.0 - reload_w - 8.0).max(200.0);
+            let base_widths: [f32; 8] = tabs.map(|(t, _)| match t {
+                DevTab::Speaker => 58.0,
+                DevTab::Canvas => 52.0,
+                _ => 42.0,
+            });
+            let total_gaps = tab_gap * (tabs.len() - 1) as f32;
+            let sum_base: f32 = base_widths.iter().sum();
+            let scale = if sum_base + total_gaps > avail_tab_w {
+                ((avail_tab_w - total_gaps).max(80.0)) / sum_base
+            } else {
+                1.0
+            };
             let mut tx = px + pad;
-            for (t, label) in tabs.iter() {
-                let base_w: f32 = match *t {
-                    DevTab::Speaker => 62.0,
-                    DevTab::Canvas => 56.0,
-                    _ => 46.0,
-                };
-                let tw = base_w.min(avail_tab_w / tabs.len() as f32 + 12.0);
+            for ((t, label), base_w) in tabs.iter().zip(base_widths.iter()) {
+                let tw = (*base_w * scale).floor().max(24.0);
                 let tr = [tx, y, tw, tab_h];
                 let active = state.tab == *t;
                 let hovered = point_in_rect(self.pointer[0], self.pointer[1], tr);
@@ -1100,7 +1202,7 @@ impl DevToolsPanelUi {
                 if active {
                     push_quad(
                         &mut cmds,
-                        [tx + 5.0, y + tab_h - 2.0, (tw - 10.0).max(8.0), 2.0],
+                        [tx + 4.0, y + tab_h - 2.0, (tw - 8.0).max(8.0), 2.0],
                         pal.accent_border,
                         [0.0; 4],
                         0.0,
@@ -1124,7 +1226,7 @@ impl DevToolsPanelUi {
                     clip: None,
                     action: HitAction::SwitchTab(*t),
                 });
-                tx += tw + 2.0;
+                tx += tw + tab_gap;
             }
             self.draw_button(
                 &mut cmds,
@@ -1199,9 +1301,15 @@ impl DevToolsPanelUi {
                 0.0,
                 0.0,
             );
-            let tab_w = inner_w / tabs.len() as f32;
-            for (i, (t, label)) in tabs.iter().enumerate() {
-                let tx = px + pad + i as f32 * tab_w;
+            let weights: [f32; 8] = tabs.map(|(t, _)| match t {
+                DevTab::Speaker => 1.32,
+                DevTab::Canvas => 1.16,
+                _ => 0.92,
+            });
+            let total_w: f32 = weights.iter().sum();
+            let mut tx = px + pad;
+            for ((t, label), weight) in tabs.iter().zip(weights.iter()) {
+                let tab_w = inner_w * (*weight / total_w);
                 let tr = [tx, y, tab_w, tab_h];
                 let active = state.tab == *t;
                 let hovered = point_in_rect(self.pointer[0], self.pointer[1], tr);
@@ -1211,7 +1319,7 @@ impl DevToolsPanelUi {
                 if active {
                     push_quad(
                         &mut cmds,
-                        [tx + 4.0, y + tab_h - 2.0, (tab_w - 8.0).max(6.0), 2.0],
+                        [tx + 3.0, y + tab_h - 2.0, (tab_w - 6.0).max(6.0), 2.0],
                         pal.accent_border,
                         [0.0; 4],
                         0.0,
@@ -1223,7 +1331,7 @@ impl DevToolsPanelUi {
                     text,
                     label,
                     tr,
-                    10.5,
+                    10.0,
                     if active { 600 } else { 400 },
                     "center",
                     if active { pal.accent_text } else { pal.muted },
@@ -1235,13 +1343,22 @@ impl DevToolsPanelUi {
                     clip: None,
                     action: HitAction::SwitchTab(*t),
                 });
+                tx += tab_w;
             }
             y += tab_h + 4.0;
         }
 
-        // 差分 Tab 顶部固定紧凑角色+姿势切换栏（自动换行，完整展示全部 pose）
+        // 差分 / 站位 / 动画 Tab 顶部固定工具栏
         if state.tab == DevTab::Expression {
             y = self.render_expression_toolbar(
+                &mut cmds,
+                [px + pad, y, inner_w, 26.0],
+                state,
+                text,
+                pixel_scale,
+            );
+        } else if state.tab == DevTab::Pose {
+            y = self.render_pose_toolbar(
                 &mut cmds,
                 [px + pad, y, inner_w, 26.0],
                 state,
@@ -1286,6 +1403,15 @@ impl DevToolsPanelUi {
                 pixel_scale,
             ),
             DevTab::Expression => self.render_expression_tab(
+                &mut cmds,
+                body_rect,
+                content_start_y,
+                state,
+                vm,
+                text,
+                pixel_scale,
+            ),
+            DevTab::Pose => self.render_pose_tab(
                 &mut cmds,
                 body_rect,
                 content_start_y,
@@ -2080,6 +2206,446 @@ impl DevToolsPanelUi {
         y
     }
 
+    // ==================== ②.5 站位（Pose）顶部工具栏 + 16:9 迷你舞台网格 ====================
+
+    fn render_pose_toolbar(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        rect: [f32; 4],
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let [rx, ry, rw, rh] = rect;
+        let btn_h = 20.0;
+        let by = ry + (rh - btn_h) * 0.5 - 1.0;
+
+        let new_w = 48.0;
+        let edit_w = 38.0;
+        let reset_w = 38.0;
+        let right_total = if self.allow_config_editing {
+            new_w + 4.0 + edit_w + 4.0 + reset_w
+        } else {
+            reset_w
+        };
+        let filters = [
+            (PoseFilter::All, "全部", 34.0),
+            (PoseFilter::Center, "居中", 34.0),
+            (PoseFilter::Zoom, "放大", 34.0),
+            (PoseFilter::Auto, "自动", 34.0),
+        ];
+        let filters_w: f32 = filters.iter().map(|(_, _, w)| *w).sum::<f32>()
+            + 3.0 * (filters.len() - 1) as f32;
+        let single_row = rw >= 86.0 + 6.0 + filters_w + 6.0 + right_total;
+        let total_h = if single_row { rh } else { rh + 24.0 };
+
+        push_quad(
+            cmds,
+            [rx, ry + total_h - 1.0, rw, 1.0],
+            pal.border,
+            [0.0; 4],
+            0.0,
+            0.0,
+        );
+
+        // 右侧按钮组（+ 新建 / 编辑 / 复位）
+        let mut rbx = rx + rw - right_total;
+        if self.allow_config_editing {
+            self.draw_button(
+                cmds,
+                text,
+                [rbx, by, new_w, btn_h],
+                None,
+                "+ 新建",
+                10.0,
+                false,
+                false,
+                HitAction::OpenPoseEditor(None),
+                pixel_scale,
+            );
+            rbx += new_w + 4.0;
+            if let Some(sel_id) = state.selected_pose.clone() {
+                self.draw_button(
+                    cmds,
+                    text,
+                    [rbx, by, edit_w, btn_h],
+                    None,
+                    "编辑",
+                    10.0,
+                    false,
+                    false,
+                    HitAction::OpenPoseEditor(Some(sel_id)),
+                    pixel_scale,
+                );
+            } else {
+                self.draw_disabled_button(cmds, text, [rbx, by, edit_w, btn_h], "编辑", 10.0, pixel_scale);
+            }
+            rbx += edit_w + 4.0;
+        }
+        self.draw_button(
+            cmds,
+            text,
+            [rbx, by, reset_w, btn_h],
+            None,
+            "复位",
+            10.0,
+            state.pose_preview_active,
+            false,
+            HitAction::ResetPosePreview,
+            pixel_scale,
+        );
+
+        let left_limit = rx + rw - right_total - 6.0;
+        let search_w = if single_row {
+            (rw * 0.24)
+                .clamp(86.0, 140.0)
+                .min((left_limit - rx - filters_w - 6.0).max(76.0))
+        } else {
+            (left_limit - rx).max(80.0)
+        };
+        let search_r = [rx, by, search_w, btn_h];
+        let search_border = if state.pose_search_focused {
+            pal.accent_border
+        } else {
+            pal.border
+        };
+        push_quad(cmds, search_r, pal.code_bg, search_border, 1.0, pal.corner_radius);
+        let has_query = !state.pose_search.is_empty();
+        let clear_btn_w = if has_query { 16.0 } else { 0.0 };
+        let disp_query = if has_query {
+            truncate_chars(&state.pose_search, 16)
+        } else if state.pose_search_focused {
+            "|".into()
+        } else {
+            "搜索站位…".into()
+        };
+        push_text(
+            cmds,
+            text,
+            &disp_query,
+            [rx + 6.0, by, (search_w - 10.0 - clear_btn_w).max(16.0), btn_h],
+            10.0,
+            400,
+            "left",
+            if has_query { pal.text_bright } else { pal.muted },
+            true,
+            pixel_scale,
+        );
+        self.hits.push(HitRegion {
+            rect: [rx, by, (search_w - clear_btn_w).max(16.0), btn_h],
+            clip: None,
+            action: HitAction::FocusPoseSearch,
+        });
+        if has_query {
+            self.draw_button(
+                cmds,
+                text,
+                [rx + search_w - clear_btn_w - 1.0, by + 1.0, clear_btn_w, btn_h - 2.0],
+                None,
+                "×",
+                10.0,
+                false,
+                false,
+                HitAction::ClearPoseSearch,
+                pixel_scale,
+            );
+        }
+
+        // 筛选胶囊：全部 / 居中 / 放大 / 自动
+        let (mut fx, fy) = if single_row {
+            (rx + search_w + 6.0, by)
+        } else {
+            (rx, by + 24.0)
+        };
+        let filter_limit = if single_row { left_limit } else { rx + rw };
+        for (fid, flabel, fw) in filters {
+            if fx + fw > filter_limit + 1.0 {
+                break;
+            }
+            let active = state.pose_filter == fid;
+            self.draw_button(
+                cmds,
+                text,
+                [fx, fy, fw, btn_h],
+                None,
+                flabel,
+                10.0,
+                active,
+                false,
+                HitAction::SetPoseFilter(fid),
+                pixel_scale,
+            );
+            fx += fw + 3.0;
+        }
+
+        ry + total_h + 4.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pose_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        start_y: f32,
+        state: &DevToolsState,
+        vm: &GameVm,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        if state.poses.is_empty() {
+            push_text(
+                cmds,
+                text,
+                "暂无站位预设",
+                [clip[0], start_y + 16.0, clip[2], 24.0],
+                11.2,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return start_y + 52.0;
+        }
+
+        let items = filtered_poses(state);
+        if items.is_empty() {
+            push_text(
+                cmds,
+                text,
+                "无匹配站位",
+                [clip[0], start_y + 16.0, clip[2], 24.0],
+                11.0,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return start_y + 52.0;
+        }
+
+        let demo_layers = resolve_animation_demo_layers(state, vm);
+
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 136.0).floor().clamp(2.0, 5.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let thumb_h = (cw * 9.0 / 16.0).round().clamp(54.0, 82.0);
+        let label_h = 30.0;
+        let card_h = thumb_h + label_h;
+
+        for (i, pose) in items.iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = clip[0] + col as f32 * (cw + gap);
+            let cy = start_y + 2.0 + row as f32 * (card_h + gap);
+            if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, cw, card_h];
+            let thumb_r = [cx + 1.0, cy + 1.0, cw - 2.0, thumb_h - 1.0];
+            let selected = state
+                .selected_pose
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&pose.id));
+            let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+            let bg = if selected {
+                pal.accent
+            } else if hov {
+                pal.card_hov
+            } else {
+                pal.card
+            };
+            let border = if selected {
+                pal.accent_border
+            } else {
+                pal.border
+            };
+            push_quad(
+                cmds,
+                card_r,
+                bg,
+                border,
+                if selected { 1.5 } else { 1.0 },
+                pal.corner_radius,
+            );
+
+            self.draw_pose_stage_thumb(
+                cmds,
+                thumb_r,
+                &pose.decl,
+                &demo_layers,
+                vm,
+                selected || hov,
+            );
+
+            // 预览激活指示点
+            if selected && state.pose_preview_active {
+                push_quad(
+                    cmds,
+                    [cx + 6.0, cy + 6.0, 5.0, 5.0],
+                    pal.active_dot,
+                    [0.0; 4],
+                    0.0,
+                    2.5,
+                );
+            }
+
+            // 站位 ID + 简洁数值摘要
+            push_text(
+                cmds,
+                text,
+                &truncate_chars(&pose.id, 16),
+                [cx + 4.0, cy + thumb_h + 1.0, cw - 8.0, 15.0],
+                10.2,
+                if selected { 600 } else { 500 },
+                "center",
+                if selected { pal.accent_text } else { pal.text },
+                true,
+                pixel_scale,
+            );
+            push_text(
+                cmds,
+                text,
+                &truncate_chars(&compact_pose_summary(&pose.decl), 20),
+                [cx + 4.0, cy + thumb_h + 15.0, cw - 8.0, 14.0],
+                8.8,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+
+            // 先注册卡片主体命中，再绘制并注册右上角 ✎ 快捷编辑按钮（倒序命中优先生效）
+            self.hits.push(HitRegion {
+                rect: card_r,
+                clip: Some(clip),
+                action: HitAction::PickPose(pose.id.clone()),
+            });
+
+            if self.allow_config_editing && (selected || hov) {
+                let edit_r = [cx + cw - 20.0, cy + 3.0, 17.0, 16.0];
+                self.draw_button(
+                    cmds,
+                    text,
+                    edit_r,
+                    Some(clip),
+                    "✎",
+                    9.5,
+                    false,
+                    false,
+                    HitAction::OpenPoseEditor(Some(pose.id.clone())),
+                    pixel_scale,
+                );
+            }
+        }
+
+        let rows = (items.len() + cols - 1) / cols;
+        start_y + 2.0 + rows as f32 * (card_h + gap) + 4.0
+    }
+
+    /// 绘制 16:9 迷你舞台预览：淡十字参考线 + 当前角色立绘按 `SksPoseDecl` 真实 `scale / xcenter / ycenter / anchor` 缩放定位并裁切。
+    fn draw_pose_stage_thumb(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        thumb_r: [f32; 4],
+        decl: &SksPoseDecl,
+        layers: &[String],
+        vm: &GameVm,
+        show_anchor_dot: bool,
+    ) {
+        let pal = palette(self.theme);
+        push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+        let stage_r = fit_contain_rect(thumb_r, 16.0, 9.0);
+        let [sx, sy, sw, sh] = stage_r;
+        let frame_border = [pal.border[0], pal.border[1], pal.border[2], pal.border[3] * 0.45];
+        push_quad(cmds, stage_r, pal.thumb_bg, frame_border, 0.6, 0.0);
+
+        // 极淡十字中线参考线
+        let guide_col = [pal.border[0], pal.border[1], pal.border[2], 0.30];
+        push_quad(
+            cmds,
+            [sx, sy + sh * 0.5, sw, 1.0],
+            guide_col,
+            [0.0; 4],
+            0.0,
+            0.0,
+        );
+        push_quad(
+            cmds,
+            [sx + sw * 0.5, sy, 1.0, sh],
+            guide_col,
+            [0.0; 4],
+            0.0,
+            0.0,
+        );
+
+        let (ax, ay) = pose_anchor_frac(&decl.anchor);
+        let px = sx + sw * (decl.xcenter as f32);
+        let py = sy + sh * (decl.ycenter as f32);
+
+        cmds.push(UiDrawCommand::PushClip(stage_r));
+        if let Some(first) = layers.first() {
+            let (img_w, img_h) = self
+                .resolve_thumb_dims(vm, first)
+                .map(|(w, h)| (w as f32, h as f32))
+                .unwrap_or((1080.0, 1920.0));
+            let (dw, dh) = if decl.scale > 0.0 {
+                let h = sh * (decl.scale as f32);
+                let w = h * (img_w / img_h.max(1.0));
+                (w, h)
+            } else {
+                let fit = (sw / img_w.max(1.0)).min(sh / img_h.max(1.0));
+                (img_w * fit, img_h * fit)
+            };
+            let draw_r = [px - dw * ax, py - dh * ay, dw, dh];
+            for lp in layers {
+                let key = self.resolve_thumb_key(vm, lp);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: draw_r,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: Some(key),
+                });
+            }
+        } else {
+            // 无立绘时以按比例缩放的简化剪影框表达站位大小与落点
+            let dh = if decl.scale > 0.0 {
+                sh * (decl.scale as f32)
+            } else {
+                sh * 0.86
+            };
+            let dw = dh * 0.44;
+            let draw_r = [px - dw * ax, py - dh * ay, dw, dh];
+            let sil_col = [pal.muted[0], pal.muted[1], pal.muted[2], 0.28];
+            let sil_border = [pal.muted[0], pal.muted[1], pal.muted[2], 0.55];
+            push_quad(cmds, draw_r, sil_col, sil_border, 1.0, 2.0);
+        }
+
+        if show_anchor_dot {
+            push_quad(
+                cmds,
+                [px - 2.0, py - 2.0, 4.0, 4.0],
+                pal.accent_border,
+                [0.0; 4],
+                0.0,
+                2.0,
+            );
+        }
+        cmds.push(UiDrawCommand::PopClip);
+    }
+
     // ==================== ③ 背景（Background）可视化缩略图网格 ====================
 
     #[allow(clippy::too_many_arguments)]
@@ -2670,29 +3236,80 @@ impl DevToolsPanelUi {
     ) -> f32 {
         let pal = palette(self.theme);
         let [rx, ry, rw, rh] = rect;
+        let btn_h = 20.0;
+        let by = ry + (rh - btn_h) * 0.5 - 1.0;
+
+        let new_w = 48.0;
+        let edit_w = 38.0;
+        let replay_w = 48.0;
+        let reset_w = 38.0;
+        let right_total = if self.allow_config_editing {
+            new_w + 4.0 + edit_w + 4.0 + replay_w + 4.0 + reset_w
+        } else {
+            replay_w + 4.0 + reset_w
+        };
+        let filters = [
+            ("all", "全部", 34.0),
+            ("move", "位移", 34.0),
+            ("scale", "缩放", 34.0),
+            ("alpha", "透明", 34.0),
+            ("other", "其他", 34.0),
+        ];
+        let filters_w: f32 = filters.iter().map(|(_, _, w)| *w).sum::<f32>()
+            + 3.0 * (filters.len() - 1) as f32;
+        let single_row = rw >= 82.0 + 6.0 + filters_w + 6.0 + right_total;
+        let total_h = if single_row { rh } else { rh + 24.0 };
+
         push_quad(
             cmds,
-            [rx, ry + rh - 1.0, rw, 1.0],
+            [rx, ry + total_h - 1.0, rw, 1.0],
             pal.border,
             [0.0; 4],
             0.0,
             0.0,
         );
 
-        let btn_h = 20.0;
-        let by = ry + (rh - btn_h) * 0.5 - 1.0;
-
-        // 右侧动作按钮：重播 + 复位
-        let reset_w = 42.0;
-        let replay_w = 48.0;
-        let right_total = replay_w + 4.0 + reset_w;
         let right_x = rx + rw - right_total;
-
+        let mut rbx = right_x;
         let has_selected = state.selected_animation_name.is_some() && !state.animations.is_empty();
+
+        if self.allow_config_editing {
+            self.draw_button(
+                cmds,
+                text,
+                [rbx, by, new_w, btn_h],
+                None,
+                "+ 新建",
+                10.0,
+                false,
+                false,
+                HitAction::OpenAnimationEditor(None),
+                pixel_scale,
+            );
+            rbx += new_w + 4.0;
+            if let Some(sel_name) = state.selected_animation_name.clone() {
+                self.draw_button(
+                    cmds,
+                    text,
+                    [rbx, by, edit_w, btn_h],
+                    None,
+                    "编辑",
+                    10.0,
+                    false,
+                    false,
+                    HitAction::OpenAnimationEditor(Some(sel_name)),
+                    pixel_scale,
+                );
+            } else {
+                self.draw_disabled_button(cmds, text, [rbx, by, edit_w, btn_h], "编辑", 10.0, pixel_scale);
+            }
+            rbx += edit_w + 4.0;
+        }
+
         self.draw_button(
             cmds,
             text,
-            [right_x, by, replay_w, btn_h],
+            [rbx, by, replay_w, btn_h],
             None,
             "▶ 重播",
             10.0,
@@ -2701,10 +3318,11 @@ impl DevToolsPanelUi {
             HitAction::ReplayAnimation,
             pixel_scale,
         );
+        rbx += replay_w + 4.0;
         self.draw_button(
             cmds,
             text,
-            [right_x + replay_w + 4.0, by, reset_w, btn_h],
+            [rbx, by, reset_w, btn_h],
             None,
             "复位",
             10.0,
@@ -2714,12 +3332,15 @@ impl DevToolsPanelUi {
             pixel_scale,
         );
 
-        let mut x = rx;
         let left_limit = right_x - 6.0;
-
-        // 左侧紧凑搜索框
-        let search_w = (rw * 0.28).clamp(84.0, 146.0).min((left_limit - x).max(60.0));
-        let search_r = [x, by, search_w, btn_h];
+        let search_w = if single_row {
+            (rw * 0.24)
+                .clamp(82.0, 140.0)
+                .min((left_limit - rx - filters_w - 6.0).max(74.0))
+        } else {
+            (left_limit - rx).max(74.0)
+        };
+        let search_r = [rx, by, search_w, btn_h];
         let search_border = if state.anim_search_focused {
             pal.accent_border
         } else {
@@ -2739,7 +3360,7 @@ impl DevToolsPanelUi {
             cmds,
             text,
             &disp_query,
-            [x + 6.0, by, (search_w - 10.0 - clear_btn_w).max(16.0), btn_h],
+            [rx + 6.0, by, (search_w - 10.0 - clear_btn_w).max(16.0), btn_h],
             10.0,
             400,
             "left",
@@ -2748,7 +3369,7 @@ impl DevToolsPanelUi {
             pixel_scale,
         );
         self.hits.push(HitRegion {
-            rect: [x, by, (search_w - clear_btn_w).max(16.0), btn_h],
+            rect: [rx, by, (search_w - clear_btn_w).max(16.0), btn_h],
             clip: None,
             action: HitAction::FocusAnimSearch,
         });
@@ -2756,7 +3377,7 @@ impl DevToolsPanelUi {
             self.draw_button(
                 cmds,
                 text,
-                [x + search_w - clear_btn_w - 1.0, by + 1.0, clear_btn_w, btn_h - 2.0],
+                [rx + search_w - clear_btn_w - 1.0, by + 1.0, clear_btn_w, btn_h - 2.0],
                 None,
                 "×",
                 10.0,
@@ -2766,25 +3387,23 @@ impl DevToolsPanelUi {
                 pixel_scale,
             );
         }
-        x += search_w + 6.0;
 
         // 分类筛选胶囊：全部 / 位移 / 缩放 / 透明 / 其他
-        let filters = [
-            ("all", "全部", 34.0),
-            ("move", "位移", 34.0),
-            ("scale", "缩放", 34.0),
-            ("alpha", "透明", 34.0),
-            ("other", "其他", 34.0),
-        ];
+        let (mut fx, fy) = if single_row {
+            (rx + search_w + 6.0, by)
+        } else {
+            (rx, by + 24.0)
+        };
+        let filter_limit = if single_row { left_limit } else { rx + rw };
         for (fid, flabel, fw) in filters {
-            if x + fw > left_limit {
+            if fx + fw > filter_limit + 1.0 {
                 break;
             }
             let active = state.anim_filter.eq_ignore_ascii_case(fid);
             self.draw_button(
                 cmds,
                 text,
-                [x, by, fw, btn_h],
+                [fx, fy, fw, btn_h],
                 None,
                 flabel,
                 10.0,
@@ -2793,10 +3412,10 @@ impl DevToolsPanelUi {
                 HitAction::SetAnimFilter(fid.into()),
                 pixel_scale,
             );
-            x += fw + 3.0;
+            fx += fw + 3.0;
         }
 
-        ry + rh + 4.0
+        ry + total_h + 4.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2938,10 +3557,16 @@ impl DevToolsPanelUi {
                 );
             }
 
-            // 右上角时长小徽标
+            // 右上角时长小徽标（编辑按钮显示时自动左移避免遮挡）
+            let show_edit_btn = self.allow_config_editing && (selected || hov);
             let dur_label = format!("{:.2}s", anim.total_duration);
             let badge_w = 34.0;
-            let badge_r = [cx + cw - badge_w - 4.0, cy + 4.0, badge_w, 14.0];
+            let badge_x = if show_edit_btn {
+                cx + cw - badge_w - 23.0
+            } else {
+                cx + cw - badge_w - 4.0
+            };
+            let badge_r = [badge_x, cy + 4.0, badge_w, 14.0];
             push_quad(cmds, badge_r, pal.code_bg, pal.border, 0.8, pal.corner_radius);
             push_text(
                 cmds,
@@ -2999,6 +3624,22 @@ impl DevToolsPanelUi {
                 clip: Some(clip),
                 action: HitAction::PickAnimation(anim.name.clone()),
             });
+
+            if show_edit_btn {
+                let edit_r = [cx + cw - 20.0, cy + 3.0, 17.0, 16.0];
+                self.draw_button(
+                    cmds,
+                    text,
+                    edit_r,
+                    Some(clip),
+                    "✎",
+                    9.5,
+                    false,
+                    false,
+                    HitAction::OpenAnimationEditor(Some(anim.name.clone())),
+                    pixel_scale,
+                );
+            }
         }
 
         if hovered_anim_now != self.last_hovered_anim {
@@ -3375,6 +4016,34 @@ impl DevToolsPanelUi {
         );
         self.hits.push(HitRegion { rect, clip, action });
     }
+
+    fn draw_disabled_button(
+        &self,
+        cmds: &mut Vec<UiDrawCommand>,
+        text: &mut TextEngine,
+        rect: [f32; 4],
+        label: &str,
+        font_size: f32,
+        pixel_scale: [f32; 2],
+    ) {
+        let pal = palette(self.theme);
+        let bg = [pal.btn[0], pal.btn[1], pal.btn[2], pal.btn[3] * 0.55];
+        let border = [pal.border[0], pal.border[1], pal.border[2], pal.border[3] * 0.6];
+        let fg = [pal.muted[0], pal.muted[1], pal.muted[2], pal.muted[3] * 0.65];
+        push_quad(cmds, rect, bg, border, 1.0, pal.corner_radius);
+        push_text(
+            cmds,
+            text,
+            label,
+            [rect[0] + 4.0, rect[1], (rect[2] - 8.0).max(4.0), rect[3]],
+            font_size,
+            400,
+            "center",
+            fg,
+            true,
+            pixel_scale,
+        );
+    }
 }
 
 /// 便捷自由函数：渲染游戏内 `F12` 调试抽屉浮窗。
@@ -3700,6 +4369,77 @@ fn filtered_animations<'a>(state: &'a DevToolsState) -> Vec<&'a AnimationCatalog
             }
         })
         .collect()
+}
+
+/// 构造触发当前舞台立绘（或选中/默认立绘）实时预览站位的 `DevToolsAction`。
+fn build_preview_pose_action(state: &DevToolsState, pose_id: String) -> DevToolsAction {
+    let char_tag = state
+        .active_stage_char
+        .clone()
+        .or_else(|| state.active_character_tag().map(str::to_string));
+    DevToolsAction::PreviewPose { pose_id, char_tag }
+}
+
+/// 按当前搜索关键字与分类筛选条件过滤站位预设列表。
+fn filtered_poses<'a>(state: &'a DevToolsState) -> Vec<&'a PoseCatalogInfo> {
+    let query = state.pose_search.trim().to_ascii_lowercase();
+    state
+        .poses
+        .iter()
+        .filter(|pose| {
+            let matches_filter = match state.pose_filter {
+                PoseFilter::All => true,
+                PoseFilter::Center => (pose.decl.xcenter - 0.5).abs() <= 0.08,
+                PoseFilter::Zoom => pose.decl.scale > 1.05,
+                PoseFilter::Auto => {
+                    pose.decl.anchor.eq_ignore_ascii_case("auto") || pose.decl.scale <= 0.0
+                }
+            };
+            if !matches_filter {
+                return false;
+            }
+            if query.is_empty() {
+                true
+            } else {
+                pose.id.to_ascii_lowercase().contains(&query)
+                    || pose.summary.to_ascii_lowercase().contains(&query)
+            }
+        })
+        .collect()
+}
+
+fn pose_anchor_frac(anchor: &str) -> (f32, f32) {
+    match anchor.trim().to_ascii_lowercase().as_str() {
+        "center" | "auto" => (0.5, 0.5),
+        "topcenter" => (0.5, 0.0),
+        "topleft" => (0.0, 0.0),
+        "topright" => (1.0, 0.0),
+        "centerleft" => (0.0, 0.5),
+        "centerright" => (1.0, 0.5),
+        "bottomleft" => (0.0, 1.0),
+        "bottomright" => (1.0, 1.0),
+        _ => (0.5, 1.0),
+    }
+}
+
+fn compact_pose_summary(decl: &SksPoseDecl) -> String {
+    let scale_label = if decl.scale <= 0.0 {
+        "自适应".to_string()
+    } else if (decl.scale * 10.0 - (decl.scale * 10.0).round()).abs() < 1e-4 {
+        format!("{:.1}x", decl.scale)
+    } else {
+        format!("{:.2}x", decl.scale)
+    };
+    let anchor_label = if decl.anchor.trim().is_empty() {
+        "bottomCenter"
+    } else {
+        decl.anchor.trim()
+    };
+    if (decl.xcenter - 0.5).abs() > 0.01 {
+        format!("{scale_label} · x{:.2} · {anchor_label}", decl.xcenter)
+    } else {
+        format!("{scale_label} · {anchor_label}")
+    }
 }
 
 /// 构造触发当前舞台立绘（或选中/默认立绘）实时演示动画的 `DevToolsAction`。
@@ -4457,6 +5197,294 @@ mod tests {
             true,
         );
         assert!(vm.dev_preview_animation("jump", None, &[], None, None).is_some() || true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pose_tab_preview_filter_edit_buttons_and_tab_bar_layout() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_pose_tab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "center: scale=0 xcenter=0.5 ycenter=1.0 anchor=bottomCenter\n\
+             pose: scale=1.3 xcenter=0.5 ycenter=0.7 anchor=center\n\
+             left_auto: scale=1.0 xcenter=0.25 ycenter=0.8 anchor=auto\n\
+             close_up: scale=1.8 xcenter=0.5 ycenter=0.65 anchor=center\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/animation.sks"),
+            "//animation//\njump\nease 0.15 ycenter-0.05\nease 0.15 ycenter+0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "nr : \"旁白\" : narrator\n\
+             aru : \"阿尔\" : aru at pose\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\"此时舞台尚未出场任何立绘\"\n",
+        )
+        .unwrap();
+        let tiny_png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255,
+            255, 255, 127, 0, 9, 251, 3, 253, 167, 74, 146, 213, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ];
+        std::fs::write(dir.join("Assets/images/characters/aru-pose1.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/characters/aru-happy.png"), tiny_png).unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"PoseTabTest","display_name":"PoseTabTest","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(dir.join("saves")).unwrap()),
+        )
+        .unwrap();
+        vm.start_new_game();
+
+        let mut state = DevToolsState::default();
+        state.sync_from_vm(&vm);
+        assert_eq!(state.poses.len(), 4);
+        assert!(state.selected_pose.is_some());
+
+        let mut ui = DevToolsPanelUi::new();
+        let mut text = TextEngine::new();
+        state.set_tab(DevTab::Pose);
+
+        // 1. 校验宽模式（608px）和窄抽屉模式（400px）下 8 个 Tab 顺序严格递增、无重叠、不撞热重载按钮
+        let ordered = [
+            DevTab::Speaker,
+            DevTab::Expression,
+            DevTab::Pose,
+            DevTab::Background,
+            DevTab::Music,
+            DevTab::Canvas,
+            DevTab::Animation,
+            DevTab::Logs,
+        ];
+        for (pw, floating) in [(608.0_f32, false), (400.0_f32, true)] {
+            let _ = ui.render_panel(
+                [0.0, 0.0, pw, 324.0],
+                &mut state,
+                &vm,
+                &mut text,
+                [1.0, 1.0],
+                floating,
+                !floating,
+            );
+            let rects: Vec<[f32; 4]> = ordered
+                .iter()
+                .map(|t| {
+                    ui.hits
+                        .iter()
+                        .find(|h| matches!(h.action, HitAction::SwitchTab(tt) if tt == *t))
+                        .expect("tab hit")
+                        .rect
+                })
+                .collect();
+            for pair in rects.windows(2) {
+                assert!(
+                    pair[0][0] + pair[0][2] <= pair[1][0] + 0.5,
+                    "Tab 区域不应重叠 (pw={pw}): {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            if !floating {
+                let reload_rect = ui
+                    .hits
+                    .iter()
+                    .find(|h| matches!(h.action, HitAction::HotReload))
+                    .expect("reload hit")
+                    .rect;
+                let last_tab = rects.last().unwrap();
+                assert!(
+                    last_tab[0] + last_tab[2] <= reload_rect[0] + 0.5,
+                    "最后一个 Tab 不应与热重载按钮重叠"
+                );
+            }
+        }
+
+        // 2. 默认 allow_config_editing = false：不展示新建/编辑入口
+        assert!(!ui.allow_config_editing);
+        assert!(
+            !ui.hits
+                .iter()
+                .any(|h| matches!(h.action, HitAction::OpenPoseEditor(_)))
+        );
+
+        // 3. 开启 allow_config_editing = true：展示 + 新建 / 编辑 / 卡片右上角 ✎
+        ui.set_allow_config_editing(true);
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let new_btn = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::OpenPoseEditor(None)))
+            .expect("+ 新建按钮")
+            .rect;
+        let (_, new_acts) = ui.on_pointer_down(
+            new_btn[0] + new_btn[2] * 0.5,
+            new_btn[1] + new_btn[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            new_acts.first(),
+            Some(DevToolsAction::OpenPoseEditor { pose_id: None })
+        ));
+
+        // 4. 点击 close_up 站位卡片触发 PreviewPose，并在 VM 实时上场预览
+        let card_rect = ui
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::PickPose(id) if id == "close_up"))
+            .expect("close_up card hit")
+            .rect;
+        let (_, preview_acts) = ui.on_pointer_down(
+            card_rect[0] + card_rect[2] * 0.5,
+            card_rect[1] + card_rect[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            preview_acts.first(),
+            Some(DevToolsAction::PreviewPose { pose_id, .. }) if pose_id == "close_up"
+        ));
+        for a in &preview_acts {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert!(state.pose_preview_active);
+        assert_eq!(state.pose_preview_char_tag.as_deref(), Some("aru"));
+        assert!(state.pose_preview_spawned);
+
+        // 重新渲染后选中卡片右上角应出现 ✎，且点击优先触发 OpenPoseEditor(Some("close_up"))
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let card_edit_rect = ui
+            .hits
+            .iter()
+            .rev()
+            .find(|h| matches!(&h.action, HitAction::OpenPoseEditor(Some(id)) if id == "close_up"))
+            .expect("card edit hit")
+            .rect;
+        let (_, edit_acts) = ui.on_pointer_down(
+            card_edit_rect[0] + card_edit_rect[2] * 0.5,
+            card_edit_rect[1] + card_edit_rect[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            edit_acts.first(),
+            Some(DevToolsAction::OpenPoseEditor { pose_id: Some(id) }) if id == "close_up"
+        ));
+
+        // 5. 搜索与筛选
+        state.pose_search_focused = true;
+        assert!(ui.on_text_commit("left", &mut state));
+        assert_eq!(filtered_poses(&state).len(), 1);
+        assert_eq!(filtered_poses(&state)[0].id, "left_auto");
+        assert!(ui.on_backspace(&mut state));
+        state.pose_search.clear();
+        state.pose_filter = PoseFilter::Zoom;
+        let zoom_ids: Vec<&str> = filtered_poses(&state).iter().map(|p| p.id.as_str()).collect();
+        assert!(zoom_ids.contains(&"close_up") && zoom_ids.contains(&"pose"));
+        assert!(!zoom_ids.contains(&"center"));
+        state.pose_filter = PoseFilter::Auto;
+        let auto_ids: Vec<&str> = filtered_poses(&state).iter().map(|p| p.id.as_str()).collect();
+        assert!(auto_ids.contains(&"left_auto") && auto_ids.contains(&"center"));
+        state.pose_filter = PoseFilter::All;
+
+        // 6. 切离 Pose Tab 自动发出 RestorePosePreview 并清理临时立绘
+        let anim_tab = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::SwitchTab(DevTab::Animation)))
+            .expect("anim tab")
+            .rect;
+        let (_, leave_acts) = ui.on_pointer_down(
+            anim_tab[0] + anim_tab[2] * 0.5,
+            anim_tab[1] + anim_tab[3] * 0.5,
+            &mut state,
+        );
+        assert!(
+            leave_acts
+                .iter()
+                .any(|a| matches!(a, DevToolsAction::RestorePosePreview))
+        );
+        for a in &leave_acts {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert!(!state.pose_preview_active);
+        assert!(state.pose_preview_char_tag.is_none());
+
+        // 7. Animation Tab 在 allow_config_editing = true 时具备 + 新建与编辑按钮
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let anim_new = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::OpenAnimationEditor(None)))
+            .expect("anim + 新建")
+            .rect;
+        let (_, anim_new_acts) = ui.on_pointer_down(
+            anim_new[0] + anim_new[2] * 0.5,
+            anim_new[1] + anim_new[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            anim_new_acts.first(),
+            Some(DevToolsAction::OpenAnimationEditor { anim_name: None })
+        ));
+        let anim_edit = ui
+            .hits
+            .iter()
+            .rev()
+            .find(|h| matches!(&h.action, HitAction::OpenAnimationEditor(Some(n)) if n == "jump"))
+            .expect("anim edit")
+            .rect;
+        let (_, anim_edit_acts) = ui.on_pointer_down(
+            anim_edit[0] + anim_edit[2] * 0.5,
+            anim_edit[1] + anim_edit[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            anim_edit_acts.first(),
+            Some(DevToolsAction::OpenAnimationEditor { anim_name: Some(n) }) if n == "jump"
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

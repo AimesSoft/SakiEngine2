@@ -298,6 +298,8 @@ pub enum SksStudioEdit {
     SwitchMusic { music_name: Option<String> },
     /// 切换 Canvas 特效/覆盖层（`None` 表示 `hide canvas`）。
     SwitchCanvas { canvas_id: Option<String> },
+    /// 切换当前 `show <tag>` 或角色对白行的站位（原地替换/插入 `at <pose_id>`；非角色/show 行返回 `false` 退化走常规文本插入）。
+    SwitchPose { pose_id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1161,6 +1163,24 @@ impl RpyCodeEditor {
                         })
                     }
                 }
+            }
+            SksStudioEdit::SwitchPose { pose_id } => {
+                let pid = pose_id.trim();
+                if pid.is_empty() {
+                    return false;
+                }
+                let line = &raw_lines[cur_line_idx];
+                let Some(new_text) = rewrite_sks_line_pose(line, pid) else {
+                    return false;
+                };
+                if new_text == *line {
+                    return false;
+                }
+                Some(PlannedEdit::ReplaceLine {
+                    line_idx: cur_line_idx,
+                    new_text,
+                    anchor_after: cur_line_idx,
+                })
             }
         };
 
@@ -2109,6 +2129,8 @@ impl RpyCodeEditor {
         }
         let max_sx = self.max_scroll_x();
         self.scroll_x = self.scroll_x.clamp(0.0, max_sx);
+        let max_sy = self.max_scroll_y();
+        self.scroll_y = self.scroll_y.clamp(0.0, max_sy);
         let has_hscroll = max_sx > 1.0;
         let body_h = if has_hscroll {
             (content_rh - HSCROLL_HEIGHT).max(LINE_HEIGHT)
@@ -4551,6 +4573,97 @@ fn build_sks_new_show_line(
     format!("{indent}{}", parts.join(" "))
 }
 
+fn is_sks_pose_stop_kw(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "an" | "with" | "repeat" | "timer" | "fx"
+    )
+}
+
+fn is_sks_non_speaker_keyword(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "show"
+            | "hide"
+            | "scene"
+            | "movie"
+            | "play"
+            | "stop"
+            | "label"
+            | "jump"
+            | "call"
+            | "return"
+            | "menu"
+            | "endmenu"
+            | "if"
+            | "elif"
+            | "else"
+            | "set"
+            | "api"
+            | "canvas"
+            | "cg"
+            | "fx"
+    )
+}
+
+fn splice_sks_at_pose(tokens: &[&str], pose_id: &str) -> Vec<String> {
+    let mut out: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
+    if let Some(at_idx) = out.iter().position(|t| t.eq_ignore_ascii_case("at")) {
+        if at_idx + 1 < out.len() && !is_sks_pose_stop_kw(&out[at_idx + 1]) {
+            out[at_idx + 1] = pose_id.to_string();
+        } else {
+            out.insert(at_idx + 1, pose_id.to_string());
+        }
+    } else {
+        let insert_idx = out
+            .iter()
+            .position(|t| is_sks_pose_stop_kw(t))
+            .unwrap_or(out.len());
+        out.insert(insert_idx, pose_id.to_string());
+        out.insert(insert_idx, "at".to_string());
+    }
+    out
+}
+
+/// 原地改写 SKS `show <tag> ...` 或 `<tag> ... "..."` 对白行的 `at <pose_id>`；
+/// 非角色/show 行返回 `None`。
+fn rewrite_sks_line_pose(line: &str, pose_id: &str) -> Option<String> {
+    let pid = pose_id.trim();
+    if pid.is_empty() {
+        return None;
+    }
+    let indent = leading_whitespace_str(line);
+    let (code, comment) = split_sks_inline_comment(line);
+
+    if sks_show_target_char(line).is_some() {
+        let tokens: Vec<&str> = code.trim_start().split_whitespace().collect();
+        if tokens.len() < 2 {
+            return None;
+        }
+        let mut rebuilt = Vec::with_capacity(tokens.len() + 2);
+        rebuilt.push(tokens[0].to_string());
+        rebuilt.push(tokens[1].to_string());
+        rebuilt.extend(splice_sks_at_pose(&tokens[2..], pid));
+        return Some(format!("{indent}{}{comment}", rebuilt.join(" ")));
+    }
+
+    if let Some((first_q, _)) = find_primary_quote_span(code) {
+        let before = code[..first_q].trim();
+        let tokens: Vec<&str> = before.split_whitespace().collect();
+        let speaker = *tokens.first()?;
+        if is_sks_non_speaker_keyword(speaker) {
+            return None;
+        }
+        let quoted_and_after = &line[first_q..];
+        let mut rebuilt = Vec::with_capacity(tokens.len() + 2);
+        rebuilt.push(speaker.to_string());
+        rebuilt.extend(splice_sks_at_pose(&tokens[1..], pid));
+        return Some(format!("{indent}{} {quoted_and_after}", rebuilt.join(" ")));
+    }
+
+    None
+}
+
 fn is_video_asset_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".mp4")
@@ -5759,6 +5872,95 @@ mod tests {
         }));
         assert_eq!(ed.line_text_no_newline(3), "canvas ending_fx");
         assert_eq!(ed.cursor_line_col().0, 6);
+    }
+
+    #[test]
+    fn sks_studio_edit_switch_pose_rewrites_show_and_dialogue_lines() {
+        let mut ed = RpyCodeEditor::new();
+        let src = concat!(
+            "label start\n",
+            "    show aru pose1 happy at pose an jump // note\n",
+            "    show aru pose1 calm with diss\n",
+            "    show aru pose2\n",
+            "lh pose1 calm at left \"/zhs 早上好。/ /en Good morning./\" fuzu\n",
+            "lh pose1 smile an bounce \"太好了！\"\n",
+            "lh \"你好\"\n",
+            "\"纯旁白行\"\n",
+            "scene room_day\n",
+        );
+        ed.load_from_str(None, Some("GameScript/labels/pose_test.sks".into()), src);
+
+        // 1. show 行已有 at：原地替换并保留缩进、an 动画与行内注释
+        ed.goto_line(2);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "close_up".into(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(1),
+            "    show aru pose1 happy at close_up an jump // note"
+        );
+
+        // 2. show 行无 at、有 with：在 with 前插入 at
+        ed.goto_line(3);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "right".into(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(2),
+            "    show aru pose1 calm at right with diss"
+        );
+
+        // 3. show 行无 at 无修饰词：末尾追加 at
+        ed.goto_line(4);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "pose".into(),
+        }));
+        assert_eq!(ed.line_text_no_newline(3), "    show aru pose2 at pose");
+
+        // 4. 角色对白行已有 at：原地替换并保留多语言文本与尾缀
+        ed.goto_line(5);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "center_zoom".into(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(4),
+            "lh pose1 calm at center_zoom \"/zhs 早上好。/ /en Good morning./\" fuzu"
+        );
+
+        // 5. 角色对白行无 at、有 an：在 an 前插入 at
+        ed.goto_line(6);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "pose_near".into(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(5),
+            "lh pose1 smile at pose_near an bounce \"太好了！\""
+        );
+
+        // 6. 纯角色对白行无属性：在对白引号前插入 at
+        ed.goto_line(7);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "pose".into(),
+        }));
+        assert_eq!(ed.line_text_no_newline(6), "lh at pose \"你好\"");
+
+        // 7. 纯旁白行 / scene 行 / label 行：返回 false 供外层退化走常规文本插入
+        ed.goto_line(8);
+        assert!(!ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "pose".into(),
+        }));
+        assert_eq!(ed.line_text_no_newline(7), "\"纯旁白行\"");
+
+        ed.goto_line(9);
+        assert!(!ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "pose".into(),
+        }));
+        assert_eq!(ed.line_text_no_newline(8), "scene room_day");
+
+        ed.goto_line(1);
+        assert!(!ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "pose".into(),
+        }));
     }
 
     #[test]

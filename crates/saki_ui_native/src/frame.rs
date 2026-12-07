@@ -218,6 +218,8 @@ fn root_render_ctx(
         full_rect,
         in_quick_menu: false,
         thumb_max_dim: None,
+        avail_h_bounds: None,
+        in_expanded_auto_box: false,
     }
 }
 
@@ -683,16 +685,25 @@ impl NativeUiRuntime {
             self.nvl_float_elapsed = (self.nvl_float_elapsed + dt).min(10.0);
         }
 
-        // 对白隐藏/恢复平滑进出（对齐 .dialogue-panel 340ms 下滑隐去 / 420ms 上浮显现）
-        let hide_target = if active_id == "dialogue" && state.dialogue.hidden {
-            1.0
+        // 对白隐藏/恢复精确线性进度推进（1:1 对齐原引擎 200ms easeInOut）
+        let hide_step = (dt / 0.20).clamp(0.0, 1.0);
+        if active_id == "dialogue" && state.dialogue.hidden {
+            self.dialogue_hide_t = (self.dialogue_hide_t + hide_step).min(1.0);
         } else {
-            0.0
-        };
-        let hide_speed = if hide_target > 0.5 { dt / 0.30 } else { dt / 0.36 };
-        self.dialogue_hide_t += (hide_target - self.dialogue_hide_t) * hide_speed.clamp(0.0, 1.0);
-        if (self.dialogue_hide_t - hide_target).abs() < 0.004 {
-            self.dialogue_hide_t = hide_target;
+            self.dialogue_hide_t = (self.dialogue_hide_t - hide_step).max(0.0);
+        }
+
+        // 隐藏 UI 舞台缩放倍率角标 160ms 平滑淡入/淡出进度推进
+        let zoom_step = (dt / 0.16).clamp(0.0, 1.0);
+        if active_id == "dialogue" && state.dialogue.scene_zoom_indicator_visible {
+            if state.dialogue.scene_zoom_indicator_value.is_finite()
+                && state.dialogue.scene_zoom_indicator_value > 0.0
+            {
+                self.zoom_indicator_last_value = state.dialogue.scene_zoom_indicator_value;
+            }
+            self.zoom_indicator_t = (self.zoom_indicator_t + zoom_step).min(1.0);
+        } else {
+            self.zoom_indicator_t = (self.zoom_indicator_t - zoom_step).max(0.0);
         }
 
         // NVL / NVL2 / NVL6 / ADV 切换淡入淡出状态机（nvl-panel-enter 560ms / exit 500ms）
@@ -1077,6 +1088,7 @@ impl NativeUiRuntime {
                             self.render_sks_nvl_overlay(
                                 nvl_mode,
                                 state,
+                                1.0,
                                 pixel_scale,
                                 full_rect,
                                 renderer,
@@ -1162,12 +1174,20 @@ impl NativeUiRuntime {
             self.render_script_canvas(state, pixel_scale, full_rect, cmds);
         }
 
+        let dialogue_hide_eased = if active_id == "dialogue" {
+            ease_in_out_cubic(self.dialogue_hide_t.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        let dialogue_alpha = (1.0 - dialogue_hide_eased).clamp(0.0, 1.0);
+        let dialogue_dy = dialogue_hide_eased * 24.0;
+
         // 2.8 `.sks` 工程原版级累积式 NVL / NVLM / NVLN 渲染（位于对话屏节点 / QuickMenu 下方，绝不遮挡左上角快捷栏）
         let sks_nvl_mode = if state.is_sks_project
             && active_id == "dialogue"
             && state.in_game
             && state.dialogue.visible
-            && !state.dialogue.hidden
+            && dialogue_alpha > 0.005
             && !state.dialogue.nvl_entries.is_empty()
             && !is_magnetic_wait
         {
@@ -1180,7 +1200,15 @@ impl NativeUiRuntime {
             None
         };
         if let Some(nvl_mode) = sks_nvl_mode {
-            self.render_sks_nvl_overlay(nvl_mode, state, pixel_scale, full_rect, renderer, cmds);
+            self.render_sks_nvl_overlay(
+                nvl_mode,
+                state,
+                dialogue_alpha,
+                pixel_scale,
+                full_rect,
+                renderer,
+                cmds,
+            );
         }
 
         // 3. 渲染当前活跃主屏
@@ -1197,29 +1225,24 @@ impl NativeUiRuntime {
                     }
                 }
 
-                let dialogue_alpha = if active_id == "dialogue" {
-                    (1.0 - ease_out_cubic(self.dialogue_hide_t)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let dialogue_dy = if active_id == "dialogue" {
-                    ease_out_cubic(self.dialogue_hide_t) * 36.0
-                } else {
-                    0.0
-                };
                 let shake_off = if active_id == "dialogue" && self.dialogue_shake_elapsed < 0.36 {
                     sample_dialogue_shake(self.dialogue_shake_elapsed / 0.36)
                 } else {
                     [0.0, 0.0]
                 };
 
-                if dialogue_alpha > 0.008 {
+                if dialogue_alpha > 0.005 {
                     let scr_dark_t = dark_sks_t_for(state, theme_blend_t, &scr.id);
+                    let interactive = if active_id == "dialogue" {
+                        !state.dialogue.hidden && !trans.splash_blocking
+                    } else {
+                        !trans.splash_blocking
+                    };
                     let ctx = root_render_ctx(
                         [shake_off[0], dialogue_dy + shake_off[1]],
                         dialogue_alpha,
                         self.screen_elapsed,
-                        dialogue_alpha > 0.5 && !trans.splash_blocking,
+                        interactive,
                         scr_dark_t,
                         has_child_particle_slot,
                         is_windowed_scaffold(state, &scr.id),
@@ -1289,12 +1312,18 @@ impl NativeUiRuntime {
         }
 
         // 3.2 剧情特殊浮现层：nvl3/nvl4/nvl5 随机位置单句、非 SKS nvlm 影院黑边字幕 & web text (whisper/near/shout) & 影片跳过提示
-        if active_id == "dialogue" && state.in_game && !state.dialogue.hidden && !is_magnetic_wait {
+        if active_id == "dialogue" && state.in_game && dialogue_alpha > 0.005 && !is_magnetic_wait {
             if !state.is_sks_project {
-                self.render_nvlm_cinema_overlay(state, pixel_scale, full_rect, cmds);
+                self.render_nvlm_cinema_overlay(
+                    state,
+                    dialogue_alpha,
+                    pixel_scale,
+                    full_rect,
+                    cmds,
+                );
             }
-            self.render_nvl_float_overlay(state, pixel_scale, cmds);
-            self.render_web_text_overlay(state, pixel_scale, cmds);
+            self.render_nvl_float_overlay(state, dialogue_alpha, pixel_scale, cmds);
+            self.render_web_text_overlay(state, dialogue_alpha, pixel_scale, cmds);
         }
         if active_id == "video_cutscene" {
             if let Some(hint) = state.video_skip_hint.as_deref().filter(|s| !s.is_empty()) {
@@ -1528,6 +1557,11 @@ impl NativeUiRuntime {
                 color: [0.85, 0.90, 1.0, 0.08 * self.hover_light_alpha],
                 power: 2.0,
             });
+        }
+
+        // 5.5 隐藏 UI 舞台缩放倍率左上角角标（纯视觉不拦截点击）
+        if state.screen == ActiveScreen::Dialogue && self.zoom_indicator_t > 0.005 {
+            self.render_scene_zoom_indicator(state, pixel_scale, cmds);
         }
 
         // 6. Toast 通知（独立 toast_elapsed 200ms 淡入下滑 + leaving_toast 160ms 淡出上收，绝不误用 screen_elapsed）

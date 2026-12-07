@@ -1179,21 +1179,11 @@ pub fn sks_animation_to_atl(
     )
 }
 
-/// 按指定虚拟画布/舞台尺寸将 `animation.sks` 相对偏移关键帧转换为标准 `AtlStmt` 序列。
-///
-/// 属性语义（对齐 `GameScript/configs/animation.sks` 与原版 `AnimationConfigParser`）：
-/// - `xcenter` / `x`、`ycenter` / `y`：归一化坐标增量，叠加到 `base` 位置；
-/// - `scale`：叠加到 `viewport_height_scale`（或 `zoom`）；
-/// - `alpha`：叠加到 `base.alpha` 并钳制到 `0.0..=1.0`；
-/// - `rotation` / `rotate`：弧度制旋转增量（如 `3.141593` = π 表示上下翻转），叠加到 `base.rotate`；
-/// - `reveal`：自底向上裁切揭示目标进度（`0.0..=1.0`，如 `reveal+0` -> `linear 1.2 reveal+1`）；
-/// - `maskReveal`：剪影去蒙版揭示目标进度（`0.0..=1.0`，如 `ease 0.65 maskReveal+1`）。
-pub fn sks_animation_to_atl_with_canvas(
+fn map_sks_animation_props(
     base: &TransformState,
-    anim: &SksAnimationDecl,
-    repeat_count: Option<i32>,
+    props: &[(String, f64)],
     canvas_size: [f32; 2],
-) -> Vec<AtlStmt> {
+) -> Vec<(&'static str, f64)> {
     let canvas_w = if canvas_size[0] > 0.0 {
         canvas_size[0]
     } else {
@@ -1217,38 +1207,55 @@ pub fn sks_animation_to_atl_with_canvas(
     let base_alpha = base.alpha as f64;
     let base_rot = base.rotate as f64;
 
-    let map_props = |props: &[(String, f64)]| -> Vec<(String, Expr)> {
-        let mut out = Vec::new();
-        for (k, delta) in props {
-            match k.to_ascii_lowercase().as_str() {
-                "xcenter" | "x" => out.push(("xpos".into(), Expr::Float(base_x + delta))),
-                "ycenter" | "y" => out.push(("ypos".into(), Expr::Float(base_y + delta))),
-                "scale" => {
-                    if let Some(bs) = base_scale {
-                        let target = if bs > 0.0 {
-                            (bs + delta).max(0.05)
-                        } else {
-                            (1.0 + delta).max(0.05)
-                        };
-                        out.push(("viewport_height_scale".into(), Expr::Float(target)));
+    let mut out = Vec::with_capacity(props.len());
+    for (k, delta) in props {
+        match k.to_ascii_lowercase().as_str() {
+            "xcenter" | "x" => out.push(("xpos", base_x + delta)),
+            "ycenter" | "y" => out.push(("ypos", base_y + delta)),
+            "scale" => {
+                if let Some(bs) = base_scale {
+                    let target = if bs > 0.0 {
+                        (bs + delta).max(0.05)
                     } else {
-                        out.push(("zoom".into(), Expr::Float((base_zoom + delta).max(0.05))));
-                    }
+                        (1.0 + delta).max(0.05)
+                    };
+                    out.push(("viewport_height_scale", target));
+                } else {
+                    out.push(("zoom", (base_zoom + delta).max(0.05)));
                 }
-                "alpha" => {
-                    out.push(("alpha".into(), Expr::Float((base_alpha + delta).clamp(0.0, 1.0))))
-                }
-                "rotation" | "rotate" => out.push(("rotate".into(), Expr::Float(base_rot + delta))),
-                "reveal" | "reveal_bottom" | "revealbottom" => {
-                    out.push(("reveal_bottom".into(), Expr::Float(delta.clamp(0.0, 1.0))))
-                }
-                "maskreveal" | "mask_reveal" => {
-                    out.push(("mask_reveal".into(), Expr::Float(delta.clamp(0.0, 1.0))))
-                }
-                _ => {}
             }
+            "alpha" => out.push(("alpha", (base_alpha + delta).clamp(0.0, 1.0))),
+            "rotation" | "rotate" => out.push(("rotate", base_rot + delta)),
+            "reveal" | "reveal_bottom" | "revealbottom" => {
+                out.push(("reveal_bottom", delta.clamp(0.0, 1.0)))
+            }
+            "maskreveal" | "mask_reveal" => out.push(("mask_reveal", delta.clamp(0.0, 1.0))),
+            _ => {}
         }
-        out
+    }
+    out
+}
+
+/// 按指定虚拟画布/舞台尺寸将 `animation.sks` 相对偏移关键帧转换为标准 `AtlStmt` 序列。
+///
+/// 属性语义（对齐 `GameScript/configs/animation.sks` 与原版 `AnimationConfigParser`）：
+/// - `xcenter` / `x`、`ycenter` / `y`：归一化坐标增量，叠加到 `base` 位置；
+/// - `scale`：叠加到 `viewport_height_scale`（或 `zoom`）；
+/// - `alpha`：叠加到 `base.alpha` 并钳制到 `0.0..=1.0`；
+/// - `rotation` / `rotate`：弧度制旋转增量（如 `3.141593` = π 表示上下翻转），叠加到 `base.rotate`；
+/// - `reveal`：自底向上裁切揭示目标进度（`0.0..=1.0`，如 `reveal+0` -> `linear 1.2 reveal+1`）；
+/// - `maskReveal`：剪影去蒙版揭示目标进度（`0.0..=1.0`，如 `ease 0.65 maskReveal+1`）。
+pub fn sks_animation_to_atl_with_canvas(
+    base: &TransformState,
+    anim: &SksAnimationDecl,
+    repeat_count: Option<i32>,
+    canvas_size: [f32; 2],
+) -> Vec<AtlStmt> {
+    let map_props = |props: &[(String, f64)]| -> Vec<(String, Expr)> {
+        map_sks_animation_props(base, props, canvas_size)
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Expr::Float(v)))
+            .collect()
     };
 
     let mut stmts = Vec::new();
@@ -1278,6 +1285,35 @@ pub fn sks_animation_to_atl_with_canvas(
         }
     }
     stmts
+}
+
+/// 静态求值 `animation.sks` 在指定关键帧结束时的 `TransformState`：
+/// - `frame_index == None`：仅应用初始预设（`preset_properties`）；
+/// - `frame_index == Some(i)`：依次应用 `preset_properties` 与第 `0..=i` 帧（跳过 `hold` 帧，若 `i` 越界则应用至末帧）。
+pub fn eval_sks_animation_frame_with_canvas(
+    base: &TransformState,
+    anim: &SksAnimationDecl,
+    frame_index: Option<usize>,
+    canvas_size: [f32; 2],
+) -> TransformState {
+    let mut tf = base.clone();
+    let apply_slice = |state: &mut TransformState, props: &[(String, f64)]| {
+        for (k, v) in map_sks_animation_props(base, props, canvas_size) {
+            state.apply_property(k, &saki_script::Value::Float(v));
+        }
+    };
+    if !anim.preset_properties.is_empty() {
+        apply_slice(&mut tf, &anim.preset_properties);
+    }
+    if let Some(target_idx) = frame_index {
+        for kf in anim.keyframes.iter().take(target_idx.saturating_add(1)) {
+            if kf.kind.eq_ignore_ascii_case("hold") {
+                continue;
+            }
+            apply_slice(&mut tf, &kf.properties);
+        }
+    }
+    tf
 }
 
 /// 解析 SKS `with <transition>` 转场关键字。

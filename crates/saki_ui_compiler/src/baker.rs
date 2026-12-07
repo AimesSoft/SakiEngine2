@@ -1058,8 +1058,141 @@ fn run_cdp_bake_session(
                     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
                 }}
                 const screenId = {screen_id_json};
+                // 预扫 document.styleSheets（按 CSS 特异度、级联顺序与 !important 解析声明属性），
+                // 用于精确区分 width: auto/fit-content 与显式定宽、定高、脱离文档流及锚点方向。
+                const TRACKED_PROPS = [
+                    'width', 'height', 'max-height', 'left', 'right', 'top', 'bottom',
+                    'margin-left', 'margin-right', 'flex-basis'
+                ];
+                function splitSelectors(selText) {{
+                    const out = [];
+                    let cur = '', depthParen = 0, depthBrack = 0;
+                    for (let i = 0; i < selText.length; i++) {{
+                        const ch = selText[i];
+                        if (ch === '(') depthParen++;
+                        else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+                        else if (ch === '[') depthBrack++;
+                        else if (ch === ']') depthBrack = Math.max(0, depthBrack - 1);
+                        if (ch === ',' && depthParen === 0 && depthBrack === 0) {{
+                            const s = cur.trim();
+                            if (s) out.push(s);
+                            cur = '';
+                        }} else {{
+                            cur += ch;
+                        }}
+                    }}
+                    const last = cur.trim();
+                    if (last) out.push(last);
+                    return out;
+                }}
+                function calcSpecificity(sel) {{
+                    const cleaned = sel
+                        .replace(/:where\([^)]*\)/g, '')
+                        .replace(/\[[^\]]*\]/g, '.attr')
+                        .replace(/:not\(([^)]*)\)/g, ' $1 ')
+                        .replace(/:is\(([^)]*)\)/g, ' $1 ');
+                    const a = (cleaned.match(/#[a-zA-Z_-][\w-]*/g) || []).length;
+                    const b = (cleaned.match(/\.[a-zA-Z_-][\w-]*/g) || []).length
+                        + (cleaned.match(/:[a-zA-Z-]+/g) || []).length;
+                    const c = (cleaned.replace(/#[a-zA-Z_-][\w-]*/g, ' ')
+                        .replace(/\.[a-zA-Z_-][\w-]*/g, ' ')
+                        .replace(/:[a-zA-Z-]+(\([^)]*\))?/g, ' ')
+                        .match(/\b[a-zA-Z][a-zA-Z0-9-]*\b/g) || []).length;
+                    return [a, b, c];
+                }}
+                const authoredRules = [];
+                let ruleOrder = 0;
+                function collectRules(ruleList) {{
+                    if (!ruleList) return;
+                    for (let i = 0; i < ruleList.length; i++) {{
+                        const rule = ruleList[i];
+                        if (rule.type === 1 && rule.selectorText && rule.style) {{
+                            const decls = [];
+                            for (const prop of TRACKED_PROPS) {{
+                                const val = rule.style.getPropertyValue(prop);
+                                if (val && val.trim()) {{
+                                    decls.push([
+                                        prop,
+                                        val.trim().toLowerCase(),
+                                        rule.style.getPropertyPriority(prop) === 'important' ? 1 : 0
+                                    ]);
+                                }}
+                            }}
+                            if (decls.length > 0) {{
+                                const sels = splitSelectors(rule.selectorText);
+                                for (const s of sels) {{
+                                    if (s.includes('::') || /:(hover|active|focus|focus-visible|focus-within)\b/.test(s) || s.includes('__bake_hover')) {{
+                                        continue;
+                                    }}
+                                    authoredRules.push({{
+                                        sel: s,
+                                        spec: calcSpecificity(s),
+                                        order: ++ruleOrder,
+                                        decls
+                                    }});
+                                }}
+                            }}
+                        }} else if (rule.cssRules) {{
+                            if (rule.type === 4 && rule.media && rule.media.mediaText) {{
+                                try {{
+                                    if (!window.matchMedia(rule.media.mediaText).matches) continue;
+                                }} catch (_) {{}}
+                            }}
+                            collectRules(rule.cssRules);
+                        }}
+                    }}
+                }}
+                for (let si = 0; si < document.styleSheets.length; si++) {{
+                    try {{
+                        collectRules(document.styleSheets[si].cssRules);
+                    }} catch (_) {{}}
+                }}
+                function rankHigher(a, b) {{
+                    for (let i = 0; i < 6; i++) {{
+                        if (a[i] !== b[i]) return a[i] > b[i];
+                    }}
+                    return false;
+                }}
+                function getAuthoredProps(el) {{
+                    const bestVal = Object.create(null);
+                    const bestRank = Object.create(null);
+                    for (let i = 0; i < authoredRules.length; i++) {{
+                        const r = authoredRules[i];
+                        let matched = false;
+                        try {{ matched = el.matches(r.sel); }} catch (_) {{}}
+                        if (!matched) continue;
+                        for (let j = 0; j < r.decls.length; j++) {{
+                            const [prop, val, imp] = r.decls[j];
+                            const rank = [imp, 0, r.spec[0], r.spec[1], r.spec[2], r.order];
+                            if (!bestRank[prop] || rankHigher(rank, bestRank[prop])) {{
+                                bestRank[prop] = rank;
+                                bestVal[prop] = val;
+                            }}
+                        }}
+                    }}
+                    if (el.style) {{
+                        for (const prop of TRACKED_PROPS) {{
+                            const val = el.style.getPropertyValue(prop);
+                            if (val && val.trim()) {{
+                                const imp = el.style.getPropertyPriority(prop) === 'important' ? 1 : 0;
+                                const rank = [imp, 1, 0, 0, 0, 1e9];
+                                if (!bestRank[prop] || rankHigher(rank, bestRank[prop])) {{
+                                    bestRank[prop] = rank;
+                                    bestVal[prop] = val.trim().toLowerCase();
+                                }}
+                            }}
+                        }}
+                    }}
+                    return bestVal;
+                }}
+                function isAutoSizeKeyword(v) {{
+                    return !v || v === 'auto' || v === 'initial' || v === 'unset' || v === 'inherit' || v === 'revert';
+                }}
+                function isContentSizeKeyword(v) {{
+                    return v === 'fit-content' || v === 'max-content' || v === 'min-content';
+                }}
                 let counter = 0;
-                function walk(el) {{
+                function walk(el, parentCs, parentEl) {{
                     const rect = el.getBoundingClientRect();
                     const cs = getComputedStyle(el);
                     if (cs.display === 'none') return null;
@@ -1074,7 +1207,7 @@ fn run_cdp_bake_session(
                     }}
                     const children = [];
                     for (const ch of el.children) {{
-                        const c = walk(ch);
+                        const c = walk(ch, cs, el);
                         if (c) children.push(c);
                     }}
                     const bgImg = cs.backgroundImage && cs.backgroundImage.startsWith('url(')
@@ -1097,6 +1230,101 @@ fn run_cdp_bake_session(
                         || (cs.display.includes('grid') && cs.placeItems.includes('center'))
                         || (innerH > 0 && Math.abs(lh - innerH) <= 3.0)
                         || (el.children.length === 0 && ['span', 'a', 'label', 'strong', 'small'].includes(tagLow) && innerH <= lh * 1.6);
+                    // 7 项通用防溢出排版元数据提取
+                    const ap = getAuthoredProps(el);
+                    const outOfFlow = cs.position === 'absolute' || cs.position === 'fixed';
+                    const textEllipsis = cs.textOverflow === 'ellipsis';
+                    const parentDisp = parentCs ? (parentCs.display || '') : '';
+                    const parentFlexDir = parentCs ? (parentCs.flexDirection || 'row') : 'row';
+                    const parentIsRowFlex = parentDisp.includes('flex') && !parentFlexDir.startsWith('column');
+                    const parentIsColFlex = parentDisp.includes('flex') && parentFlexDir.startsWith('column');
+                    const parentIsGrid = parentDisp.includes('grid');
+                    const authW = ap['width'] || '';
+                    const authH = ap['height'] || '';
+                    const authMaxH = ap['max-height'] || '';
+                    const authL = ap['left'] || '';
+                    const authR = ap['right'] || '';
+                    const authT = ap['top'] || '';
+                    const authB = ap['bottom'] || '';
+                    const authML = ap['margin-left'] || '';
+                    const authMR = ap['margin-right'] || '';
+                    const authFlexBasis = ap['flex-basis'] || '';
+                    const hasAuthL = authL !== '' && authL !== 'auto';
+                    const hasAuthR = authR !== '' && authR !== 'auto';
+                    const hasAuthT = authT !== '' && authT !== 'auto';
+                    const hasAuthB = authB !== '' && authB !== 'auto';
+                    let widthAuto = false;
+                    let widthFixed = false;
+                    if (isContentSizeKeyword(authW)) {{
+                        widthAuto = true;
+                    }} else if (!isAutoSizeKeyword(authW)) {{
+                        widthFixed = true;
+                    }} else if (outOfFlow) {{
+                        if (hasAuthL && hasAuthR) widthFixed = true;
+                        else widthAuto = true;
+                    }} else if (cs.display.startsWith('inline')) {{
+                        widthAuto = true;
+                    }} else if (parentIsRowFlex) {{
+                        const fg = parseFloat(cs.flexGrow) || 0;
+                        const hasFixedBasis = authFlexBasis !== '' && authFlexBasis !== 'auto' && authFlexBasis !== 'content';
+                        if (fg > 0 || hasFixedBasis) widthFixed = true;
+                        else widthAuto = true;
+                    }} else if (parentIsColFlex) {{
+                        const effAlign = (cs.alignSelf && cs.alignSelf !== 'auto') ? cs.alignSelf : (parentCs ? parentCs.alignItems : 'stretch');
+                        if (effAlign === 'stretch' || effAlign === 'normal') widthFixed = true;
+                        else widthAuto = true;
+                    }} else if (parentIsGrid) {{
+                        const effJust = (cs.justifySelf && cs.justifySelf !== 'auto') ? cs.justifySelf : (parentCs ? parentCs.justifyItems : 'stretch');
+                        if (effJust === 'stretch' || effJust === 'normal' || effJust === 'auto') widthFixed = true;
+                        else widthAuto = true;
+                    }} else if (cs.cssFloat && cs.cssFloat !== 'none') {{
+                        widthAuto = true;
+                    }} else {{
+                        widthFixed = true;
+                    }}
+                    const lineClamp = parseInt(cs.webkitLineClamp || cs.lineClamp || '0', 10) || 0;
+                    const heightFixed = (!isAutoSizeKeyword(authH) && !isContentSizeKeyword(authH))
+                        || (outOfFlow && hasAuthT && hasAuthB)
+                        || (authMaxH !== '' && authMaxH !== 'none')
+                        || lineClamp > 0;
+                    let siblingFlowCount = 0;
+                    let isLastFlowChild = false;
+                    if (parentEl && !outOfFlow) {{
+                        let lastFlow = null;
+                        for (const sib of parentEl.children) {{
+                            const scs = getComputedStyle(sib);
+                            if (scs.display === 'none' || scs.position === 'absolute' || scs.position === 'fixed') continue;
+                            siblingFlowCount++;
+                            lastFlow = sib;
+                        }}
+                        isLastFlowChild = lastFlow === el;
+                    }}
+                    const rightAnchored = outOfFlow
+                        ? (hasAuthR && !hasAuthL)
+                        : (
+                            cs.textAlign === 'right' || cs.textAlign === 'end'
+                            || (authML === 'auto' && authMR !== 'auto')
+                            || (parentIsRowFlex && (
+                                parentCs.justifyContent === 'flex-end'
+                                || parentCs.justifyContent === 'end'
+                                || (parentCs.justifyContent === 'space-between' && siblingFlowCount >= 2 && isLastFlowChild)
+                            ))
+                            || (parentIsColFlex && (
+                                cs.alignSelf === 'flex-end' || cs.alignSelf === 'end'
+                                || ((cs.alignSelf === 'auto' || !cs.alignSelf) && (parentCs.alignItems === 'flex-end' || parentCs.alignItems === 'end'))
+                            ))
+                        );
+                    const hasCenterTransform = cs.transform && cs.transform !== 'none' && authL === '50%';
+                    const centerAnchored = !rightAnchored && (
+                        (authML === 'auto' && authMR === 'auto')
+                        || (outOfFlow && hasCenterTransform)
+                        || (parentIsRowFlex && parentCs.justifyContent === 'center' && siblingFlowCount === 1)
+                        || (parentIsColFlex && (
+                            cs.alignSelf === 'center'
+                            || ((cs.alignSelf === 'auto' || !cs.alignSelf) && parentCs.alignItems === 'center')
+                        ))
+                        || (!parentIsRowFlex && !outOfFlow && cs.textAlign === 'center')
+                    );
                     return {{
                         id: nid,
                         tag: tagLow,
@@ -1165,11 +1393,18 @@ fn run_cdp_bake_session(
                             background_image: bgImg,
                             no_wrap: cs.whiteSpace === 'nowrap' || cs.whiteSpace === 'pre',
                             v_center: vCenter,
+                            text_ellipsis: textEllipsis,
+                            width_auto: widthAuto,
+                            width_fixed: widthFixed,
+                            height_fixed: heightFixed,
+                            out_of_flow: outOfFlow,
+                            right_anchored: rightAnchored,
+                            center_anchored: centerAnchored,
                         }},
                         children
                     }};
                 }}
-                const r = walk(root);
+                const r = walk(root, null, null);
                 for (const [bEl, orig] of patchedEmptyBinds) {{
                     bEl.textContent = orig;
                     bEl.removeAttribute('data-__bake-empty-bind');
@@ -1519,6 +1754,34 @@ fn parse_cdp_node(
             .map(strip_localhost_prefix),
         no_wrap: sv.get("no_wrap").and_then(|x| x.as_bool()).unwrap_or(false),
         v_center: sv.get("v_center").and_then(|x| x.as_bool()).unwrap_or(false),
+        text_ellipsis: sv
+            .get("text_ellipsis")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        width_auto: sv
+            .get("width_auto")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        width_fixed: sv
+            .get("width_fixed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        height_fixed: sv
+            .get("height_fixed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        out_of_flow: sv
+            .get("out_of_flow")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        right_anchored: sv
+            .get("right_anchored")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        center_anchored: sv
+            .get("center_anchored")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
         ..Default::default()
     };
 
@@ -2449,5 +2712,35 @@ mod tests {
             "children": []
         });
         assert!(parse_cdp_node(&data_uri, &overrides).unwrap().baked_skin.is_some());
+    }
+
+    #[test]
+    fn parse_cdp_node_reads_layout_overflow_semantic_flags() {
+        let overrides = HashMap::new();
+        let raw = serde_json::json!({
+            "id": "badge_title",
+            "tag": "div",
+            "classes": ["modal-title-block"],
+            "rect": [360.0, 224.0, 118.0, 28.0],
+            "style": {
+                "text_ellipsis": true,
+                "width_auto": true,
+                "width_fixed": false,
+                "height_fixed": true,
+                "out_of_flow": true,
+                "right_anchored": true,
+                "center_anchored": true
+            },
+            "binding": {},
+            "children": []
+        });
+        let node = parse_cdp_node(&raw, &overrides).expect("parse badge_title");
+        assert!(node.style.text_ellipsis);
+        assert!(node.style.width_auto);
+        assert!(!node.style.width_fixed);
+        assert!(node.style.height_fixed);
+        assert!(node.style.out_of_flow);
+        assert!(node.style.right_anchored);
+        assert!(node.style.center_anchored);
     }
 }

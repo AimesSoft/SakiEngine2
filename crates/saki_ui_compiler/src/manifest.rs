@@ -202,6 +202,20 @@ pub struct NodeVisualStyle {
     pub no_wrap: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub v_center: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub text_ellipsis: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub width_auto: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub width_fixed: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub height_fixed: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub out_of_flow: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub right_anchored: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub center_anchored: bool,
 }
 
 const DEFAULT_COLOR: [f32; 4] = [0.95, 0.95, 0.97, 1.0];
@@ -260,6 +274,13 @@ impl Default for NodeVisualStyle {
             accent_bar_left: None,
             no_wrap: false,
             v_center: false,
+            text_ellipsis: false,
+            width_auto: false,
+            width_fixed: false,
+            height_fixed: false,
+            out_of_flow: false,
+            right_anchored: false,
+            center_anchored: false,
         }
     }
 }
@@ -399,6 +420,13 @@ const STYLE_BIT_ACCENT_BAR_LEFT: u64 = 1 << 42;
 const STYLE_BIT_NO_WRAP: u64 = 1 << 43;
 const STYLE_BIT_V_CENTER: u64 = 1 << 44;
 const STYLE_BIT_OVERFLOW_HIDDEN: u64 = 1 << 45;
+const STYLE_BIT_TEXT_ELLIPSIS: u64 = 1 << 46;
+const STYLE_BIT_WIDTH_AUTO: u64 = 1 << 47;
+const STYLE_BIT_WIDTH_FIXED: u64 = 1 << 48;
+const STYLE_BIT_HEIGHT_FIXED: u64 = 1 << 49;
+const STYLE_BIT_OUT_OF_FLOW: u64 = 1 << 50;
+const STYLE_BIT_RIGHT_ANCHORED: u64 = 1 << 51;
+const STYLE_BIT_CENTER_ANCHORED: u64 = 1 << 52;
 
 const NODE_FLAG_CLASSES: u8 = 1 << 0;
 const NODE_FLAG_STATIC_TEXT: u8 = 1 << 1;
@@ -566,6 +594,27 @@ fn style_diff_mask(s: &NodeVisualStyle) -> u64 {
     }
     if s.v_center {
         mask |= STYLE_BIT_V_CENTER;
+    }
+    if s.text_ellipsis {
+        mask |= STYLE_BIT_TEXT_ELLIPSIS;
+    }
+    if s.width_auto {
+        mask |= STYLE_BIT_WIDTH_AUTO;
+    }
+    if s.width_fixed {
+        mask |= STYLE_BIT_WIDTH_FIXED;
+    }
+    if s.height_fixed {
+        mask |= STYLE_BIT_HEIGHT_FIXED;
+    }
+    if s.out_of_flow {
+        mask |= STYLE_BIT_OUT_OF_FLOW;
+    }
+    if s.right_anchored {
+        mask |= STYLE_BIT_RIGHT_ANCHORED;
+    }
+    if s.center_anchored {
+        mask |= STYLE_BIT_CENTER_ANCHORED;
     }
     mask
 }
@@ -843,7 +892,9 @@ fn encode_style_entry(s: &NodeVisualStyle, strings: &mut StringInterner) -> Vec<
     if let Some(c) = s.accent_bar_left {
         write_f32_arr(&mut out, c);
     }
-    // STYLE_BIT_NO_WRAP / STYLE_BIT_V_CENTER 仅占掩码位，零额外负载字节
+    // STYLE_BIT_NO_WRAP / STYLE_BIT_V_CENTER / STYLE_BIT_TEXT_ELLIPSIS / STYLE_BIT_WIDTH_AUTO /
+    // STYLE_BIT_WIDTH_FIXED / STYLE_BIT_HEIGHT_FIXED / STYLE_BIT_OUT_OF_FLOW /
+    // STYLE_BIT_RIGHT_ANCHORED / STYLE_BIT_CENTER_ANCHORED 仅占掩码位，零额外负载字节
     out
 }
 
@@ -988,6 +1039,27 @@ fn decode_style_entry(r: &mut BinReader<'_>, string_pool: &[String]) -> Result<N
     }
     if (mask & STYLE_BIT_V_CENTER) != 0 {
         s.v_center = true;
+    }
+    if (mask & STYLE_BIT_TEXT_ELLIPSIS) != 0 {
+        s.text_ellipsis = true;
+    }
+    if (mask & STYLE_BIT_WIDTH_AUTO) != 0 {
+        s.width_auto = true;
+    }
+    if (mask & STYLE_BIT_WIDTH_FIXED) != 0 {
+        s.width_fixed = true;
+    }
+    if (mask & STYLE_BIT_HEIGHT_FIXED) != 0 {
+        s.height_fixed = true;
+    }
+    if (mask & STYLE_BIT_OUT_OF_FLOW) != 0 {
+        s.out_of_flow = true;
+    }
+    if (mask & STYLE_BIT_RIGHT_ANCHORED) != 0 {
+        s.right_anchored = true;
+    }
+    if (mask & STYLE_BIT_CENTER_ANCHORED) != 0 {
+        s.center_anchored = true;
     }
     Ok(s)
 }
@@ -1637,6 +1709,13 @@ mod tests {
         assert_opt_f32_arr_bits(a.accent_bar_left, b.accent_bar_left, &format!("{ctx}.accent_bar_left"));
         assert_eq!(a.no_wrap, b.no_wrap, "{ctx}.no_wrap");
         assert_eq!(a.v_center, b.v_center, "{ctx}.v_center");
+        assert_eq!(a.text_ellipsis, b.text_ellipsis, "{ctx}.text_ellipsis");
+        assert_eq!(a.width_auto, b.width_auto, "{ctx}.width_auto");
+        assert_eq!(a.width_fixed, b.width_fixed, "{ctx}.width_fixed");
+        assert_eq!(a.height_fixed, b.height_fixed, "{ctx}.height_fixed");
+        assert_eq!(a.out_of_flow, b.out_of_flow, "{ctx}.out_of_flow");
+        assert_eq!(a.right_anchored, b.right_anchored, "{ctx}.right_anchored");
+        assert_eq!(a.center_anchored, b.center_anchored, "{ctx}.center_anchored");
     }
 
     fn assert_binding_eq(a: &NodeBinding, b: &NodeBinding, ctx: &str) {
@@ -1754,6 +1833,13 @@ mod tests {
             accent_bar_left: Some([0.3, 0.7, 0.9, 1.0]),
             no_wrap: true,
             v_center: true,
+            text_ellipsis: true,
+            width_auto: true,
+            width_fixed: true,
+            height_fixed: true,
+            out_of_flow: true,
+            right_anchored: true,
+            center_anchored: true,
         }
     }
 
@@ -1984,5 +2070,72 @@ mod tests {
             compact_bytes.len(),
             json_bytes.len()
         );
+    }
+
+    #[test]
+    fn overflow_layout_flag_bits_46_to_52_roundtrip_and_legacy_compat() {
+        // 1. 单独验证 bits 46..=52 每一位独立编解码无损、不串位且不产生额外非掩码载荷
+        let cases: [(&str, fn(&mut NodeVisualStyle), u64); 7] = [
+            ("text_ellipsis", |s| s.text_ellipsis = true, STYLE_BIT_TEXT_ELLIPSIS),
+            ("width_auto", |s| s.width_auto = true, STYLE_BIT_WIDTH_AUTO),
+            ("width_fixed", |s| s.width_fixed = true, STYLE_BIT_WIDTH_FIXED),
+            ("height_fixed", |s| s.height_fixed = true, STYLE_BIT_HEIGHT_FIXED),
+            ("out_of_flow", |s| s.out_of_flow = true, STYLE_BIT_OUT_OF_FLOW),
+            ("right_anchored", |s| s.right_anchored = true, STYLE_BIT_RIGHT_ANCHORED),
+            ("center_anchored", |s| s.center_anchored = true, STYLE_BIT_CENTER_ANCHORED),
+        ];
+
+        for (label, setter, expected_bit) in cases {
+            let mut st = NodeVisualStyle::default();
+            setter(&mut st);
+            assert_eq!(style_diff_mask(&st), expected_bit, "{label} mask bit mismatch");
+            let mut strings = StringInterner::default();
+            let encoded = encode_style_entry(&st, &mut strings);
+            // 仅 varint mask（bits 46..=52 -> 7~8 bytes varint），零额外负载字节
+            let mut r = BinReader::new(&encoded);
+            let decoded = decode_style_entry(&mut r, &strings.strings).expect("decode style");
+            assert_eq!(r.pos, encoded.len(), "{label} 应仅包含掩码 varint，零额外载荷字节");
+            assert_style_bit_eq(&st, &decoded, label);
+        }
+
+        // 2. 兼容旧版未含 bits 46..=52 的 SAKIUI01 与旧版 JSON（所有 7 位均回退 false -> LegacyUnknown）
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "canvas": [1280, 720],
+            "source_hash": "legacy_hash",
+            "baked_with_chrome": true,
+            "fonts": [],
+            "screens": [{
+                "id": "confirm",
+                "source_file": "screens.saki.html",
+                "nodes": [{
+                    "id": "old_badge",
+                    "tag": "div",
+                    "rect": [100.0, 100.0, 120.0, 28.0],
+                    "style": {
+                        "background": [1.0, 1.0, 1.0, 1.0],
+                        "no_wrap": true,
+                        "overflow_hidden": true
+                    }
+                }]
+            }]
+        });
+        let legacy_bytes = serde_json::to_vec(&legacy_json).unwrap();
+        let decoded_legacy = decode_manifest_bytes(&legacy_bytes).expect("decode legacy JSON");
+        let st = &decoded_legacy.screens[0].nodes[0].style;
+        assert!(st.no_wrap);
+        assert!(st.overflow_hidden);
+        assert!(!st.text_ellipsis);
+        assert!(!st.width_auto);
+        assert!(!st.width_fixed);
+        assert!(!st.height_fixed);
+        assert!(!st.out_of_flow);
+        assert!(!st.right_anchored);
+        assert!(!st.center_anchored);
+
+        // 旧样式重编码为 SAKIUI01 后再解码也保持 100% 兼容
+        let compact = encode_manifest_compact(&decoded_legacy).unwrap();
+        let roundtrip = decode_manifest_bytes(&compact).unwrap();
+        assert_manifest_bit_eq(&decoded_legacy, &roundtrip);
     }
 }

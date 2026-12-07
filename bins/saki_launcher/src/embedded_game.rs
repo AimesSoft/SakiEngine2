@@ -25,7 +25,10 @@ use saki_ui_native::pixel_ui::{
 };
 use saki_ui_native::{CustomUiData, NativeUiRuntime};
 use saki_video::{VideoOpenOptions, VideoPlayer, VideoStatus, create_default_video_player};
-use saki_vm::{ActiveScreen, GameVm, UiCommand, UiEvent, UiSoundKind};
+use saki_vm::{
+    ActiveScreen, GameVm, HiddenUiGestureAction, HiddenUiGestureState, UiCommand, UiEvent,
+    UiSoundKind,
+};
 
 pub const VIEWPORT_TEX_NAME: &str = "editor_game_view";
 
@@ -340,6 +343,7 @@ pub struct EmbeddedGameSession {
     pub pending_commands: Vec<UiCommand>,
     pub last_prefetched_pc: Option<(bool, usize)>,
     pub pointer_game: [f32; 2],
+    pub hidden_ui_gesture: HiddenUiGestureState,
     pub last_splash_click: Option<Instant>,
     pub ctrl_held: bool,
     pub super_held: bool,
@@ -589,6 +593,7 @@ impl EmbeddedGameSession {
             pending_commands: Vec::new(),
             last_prefetched_pc: None,
             pointer_game: [init_w * 0.5, init_h * 0.5],
+            hidden_ui_gesture: HiddenUiGestureState::new(),
             last_splash_click: None,
             ctrl_held: false,
             super_held: false,
@@ -784,6 +789,10 @@ impl EmbeddedGameSession {
 
     /// 推进一帧嵌入式游戏并通过独立字形图集槽位 `1` 离屏渲染到 `TextureKey::Named("editor_game_view")`。
     pub fn tick_and_render_into_viewport(&mut self, dt: f32, renderer: &mut SakiRenderer) {
+        self.hidden_ui_gesture.tick(if self.paused { 0.0 } else { dt });
+        if !self.vm.ui.dialogue.hidden || self.vm.ui.screen != ActiveScreen::Dialogue {
+            self.hidden_ui_gesture.reset();
+        }
         if let EmbeddedUi::Native(ui) = &mut self.ui {
             ui.check_hot_reload(renderer);
         }
@@ -1069,6 +1078,17 @@ impl EmbeddedGameSession {
         self.vm.scene.set_mouse_position(nx, ny);
         match &mut self.ui {
             EmbeddedUi::Native(ui) => {
+                if self.vm.ui.screen == ActiveScreen::Dialogue
+                    && self.vm.ui.dialogue.hidden
+                    && self.hidden_ui_gesture.is_pointer_down()
+                {
+                    if let HiddenUiGestureAction::Pan { dx, dy } =
+                        self.hidden_ui_gesture.on_pointer_move([gx, gy])
+                    {
+                        self.vm.handle_hidden_ui_drag(dx, dy);
+                    }
+                    return;
+                }
                 ui.on_pointer_move(gx, gy, &mut self.pending_commands);
                 self.flush_ui_sounds();
             }
@@ -1128,6 +1148,7 @@ impl EmbeddedGameSession {
         self.ctrl_held = false;
         self.super_held = false;
         self.hold_skip_sent = false;
+        self.hidden_ui_gesture.reset();
         match &mut self.ui {
             EmbeddedUi::Native(ui) => {
                 ui.cancel_drag();
@@ -1158,6 +1179,15 @@ impl EmbeddedGameSession {
         match &mut self.ui {
             EmbeddedUi::Native(ui) => match button {
                 PointerButton::Left => {
+                    if self.vm.ui.screen == ActiveScreen::Dialogue
+                        && self.vm.ui.dialogue.hidden
+                        && self.vm.ui.confirm.is_none()
+                        && !self.vm.ui.video_playing
+                    {
+                        self.vm.cancel_hidden_ui_fling();
+                        self.hidden_ui_gesture.on_pointer_down([gx, gy]);
+                        return;
+                    }
                     let consumed = ui.on_pointer_down(gx, gy, &mut self.pending_commands);
                     self.flush_ui_sounds();
                     if !consumed && self.vm.ui.screen == ActiveScreen::Dialogue {
@@ -1174,7 +1204,12 @@ impl EmbeddedGameSession {
                         self.vm.play_ui_sound(UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::ConfirmCancel);
                     } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                        self.pending_commands.push(UiCommand::ToggleHideUi);
+                        self.hidden_ui_gesture.reset();
+                        if self.vm.ui.dialogue.hidden {
+                            self.pending_commands.push(UiCommand::ExitHiddenUi);
+                        } else {
+                            self.pending_commands.push(UiCommand::ToggleHideUi);
+                        }
                     } else if self.vm.ui.screen != ActiveScreen::MainMenu {
                         self.vm.play_ui_sound(UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::CloseOverlay);
@@ -1221,6 +1256,18 @@ impl EmbeddedGameSession {
         if button == PointerButton::Left {
             match &mut self.ui {
                 EmbeddedUi::Native(ui) => {
+                    if self.hidden_ui_gesture.is_pointer_down() {
+                        match self.hidden_ui_gesture.on_pointer_up([gx, gy]) {
+                            HiddenUiGestureAction::ExitHiddenUi => {
+                                self.pending_commands.push(UiCommand::ExitHiddenUi);
+                            }
+                            HiddenUiGestureAction::Fling { vx, vy } => {
+                                self.vm.handle_hidden_ui_fling(vx, vy);
+                            }
+                            HiddenUiGestureAction::Pan { .. } | HiddenUiGestureAction::None => {}
+                        }
+                        return;
+                    }
                     ui.on_pointer_up(gx, gy, &self.vm.ui, &mut self.pending_commands);
                     self.flush_ui_sounds();
                 }
@@ -1242,6 +1289,18 @@ impl EmbeddedGameSession {
         }
         match &mut self.ui {
             EmbeddedUi::Native(ui) => {
+                if self.vm.ui.screen == ActiveScreen::Dialogue
+                    && self.vm.ui.confirm.is_none()
+                    && !self.vm.ui.video_playing
+                    && self.vm.ui.dialogue.hidden
+                {
+                    self.vm.handle_hidden_ui_scroll(
+                        self.pointer_game[0],
+                        self.pointer_game[1],
+                        delta_y,
+                    );
+                    return;
+                }
                 if self.vm.ui.screen == ActiveScreen::Dialogue
                     && self.vm.ui.confirm.is_none()
                     && !self.vm.ui.video_playing
@@ -1341,7 +1400,12 @@ impl EmbeddedGameSession {
                             self.pending_commands.push(UiCommand::GalleryMusicTogglePause);
                         }
                     } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                        self.pending_commands.push(UiCommand::Advance);
+                        if self.vm.ui.dialogue.hidden {
+                            self.hidden_ui_gesture.reset();
+                            self.pending_commands.push(UiCommand::ExitHiddenUi);
+                        } else {
+                            self.pending_commands.push(UiCommand::Advance);
+                        }
                     }
                 }
                 AppKey::Left if !has_cmd_mod => {
@@ -1435,8 +1499,13 @@ impl EmbeddedGameSession {
                         self.vm.play_ui_sound(UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::ConfirmCancel);
                     } else if self.vm.ui.screen == ActiveScreen::Dialogue {
-                        self.pending_commands
-                            .push(UiCommand::OpenScreen(ActiveScreen::Settings));
+                        if self.vm.ui.dialogue.hidden {
+                            self.hidden_ui_gesture.reset();
+                            self.pending_commands.push(UiCommand::ExitHiddenUi);
+                        } else {
+                            self.pending_commands
+                                .push(UiCommand::OpenScreen(ActiveScreen::Settings));
+                        }
                     } else if self.vm.ui.screen != ActiveScreen::MainMenu {
                         self.vm.play_ui_sound(UiSoundKind::Cancel);
                         self.pending_commands.push(UiCommand::CloseOverlay);
@@ -1469,6 +1538,7 @@ impl EmbeddedGameSession {
                 }
                 AppKey::Char(ref c) if !has_cmd_mod && c.eq_ignore_ascii_case("h") => {
                     if self.vm.ui.screen == ActiveScreen::Dialogue {
+                        self.hidden_ui_gesture.reset();
                         self.pending_commands.push(UiCommand::ToggleHideUi);
                     } else if self.vm.ui.screen == ActiveScreen::Gallery
                         && self.vm.ui.gallery.viewer_kind.is_some()

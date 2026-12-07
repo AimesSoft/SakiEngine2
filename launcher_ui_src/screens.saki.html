@@ -376,7 +376,7 @@
     </header>
 
     <!-- 左侧资源树 (局部 0,36 · 184x652；全局 x=0..184, y=68..720) -->
-    <aside class="sk-wb-explorer">
+    <aside class="sk-wb-explorer" data-saki-visible="custom.wb_editor_fullscreen != '1'">
       <div class="sk-wb-exp-tabs">
         <button class="sk-wb-utab" data-saki-action="custom:wb_exp:scripts" data-saki-selected="custom.wb_exp_tab == 'scripts'" data-saki-widget="button">脚本</button>
         <button class="sk-wb-utab" data-saki-action="custom:wb_exp:labels" data-saki-selected="custom.wb_exp_tab == 'labels'" data-saki-widget="button">标签</button>
@@ -399,7 +399,7 @@
     </aside>
 
     <!-- 中上 16:9 实时舞台 (局部 184,36 · 608x358；槽位 BASE_VIEWPORT_RECT [192,72,592,333]) -->
-    <div class="sk-wb-stage">
+    <div class="sk-wb-stage" data-saki-visible="custom.wb_editor_fullscreen != '1'">
       <div class="sk-wb-vp-slot"></div>
       <div class="sk-wb-stage-bar">
         <span class="sk-wb-vp-status" data-saki-bind="custom.wb_vp_status">实时预览</span>
@@ -408,10 +408,10 @@
     </div>
 
     <!-- 中下调试坞 (局部 184,394 · 608x294；全局 [184,426,608,294] = BASE_CENTER_DOCK_RECT) -->
-    <div class="sk-wb-center-dock"></div>
+    <div class="sk-wb-center-dock" data-saki-visible="custom.wb_editor_fullscreen != '1'"></div>
 
     <!-- 右侧编辑器 / 检查面板 (局部 792,36 · 488x652；内容区 [793,98,487,622] = BASE_RIGHT_EDITOR_RECT) -->
-    <aside class="sk-wb-right-pane">
+    <aside class="sk-wb-right-pane" data-saki-visible="custom.wb_editor_fullscreen != '1'">
       <div class="sk-wb-right-bar">
         <div class="sk-wb-dock-tabs">
           <button class="sk-wb-utab" data-saki-action="custom:wb_right:editor" data-saki-selected="custom.wb_right_tab == 'editor'" data-saki-widget="button">剧本</button>
@@ -423,6 +423,7 @@
         <div class="sk-wb-dock-right" data-saki-visible="custom.wb_right_tab == 'editor'">
           <span class="sk-wb-editor-file" data-saki-bind="custom.wb_editor_file">未打开脚本</span>
           <button class="sk-wb-tool sk-wb-tool-xs sk-wb-tool-cyan" data-saki-action="custom:wb_save_editor" data-saki-widget="button">保存</button>
+          <button class="sk-wb-tool sk-wb-tool-xs sk-wb-tool-fs" data-saki-action="custom:wb_toggle_editor_fullscreen" data-saki-widget="button">全屏</button>
         </div>
         <div class="sk-wb-dock-right" data-saki-visible="custom.wb_right_tab == 'terminal'">
           <button class="sk-wb-tool sk-wb-tool-xs" data-saki-action="custom:clear_logs" data-saki-widget="button">清空</button>
@@ -444,6 +445,18 @@
         </div>
       </div>
     </aside>
+
+    <!-- 全屏剧本编辑器顶栏 (局部 0,38 · 1280x30；下方代码编辑器铺满 FULLSCREEN_RIGHT_EDITOR_RECT [0,68,1280,652]) -->
+    <div class="sk-wb-editor-fs-bar" data-saki-visible="custom.wb_editor_fullscreen == '1'">
+      <div class="sk-wb-fs-left">
+        <span class="sk-wb-fs-tab">剧本</span>
+        <span class="sk-wb-editor-file-full" data-saki-bind="custom.wb_editor_file_full">未打开脚本</span>
+      </div>
+      <div class="sk-wb-dock-right">
+        <button class="sk-wb-tool sk-wb-tool-xs sk-wb-tool-cyan" data-saki-action="custom:wb_save_editor" data-saki-widget="button">保存</button>
+        <button class="sk-wb-tool sk-wb-tool-xs sk-wb-tool-fs active" data-saki-action="custom:wb_toggle_editor_fullscreen" data-saki-widget="button">还原</button>
+      </div>
+    </div>
   </div>
 </section>
 

@@ -4,7 +4,7 @@ use saki_renderer::{SakiRenderer, TextureKey, UiDrawCommand};
 use saki_ui_compiler::CompiledNode;
 use saki_vm::UiState;
 
-use crate::anim::ease_out_cubic;
+use crate::anim::ease_in_out_cubic;
 use crate::geom::{compute_cover_uv, is_full_canvas_rect, lerp_color, push_line_segment};
 use crate::theme::{
     has_any_class, has_class, is_backdrop_node, is_ov_cfm_back_svg, is_sks_dark_icon_node,
@@ -120,7 +120,7 @@ impl NativeUiRuntime {
                 };
 
                 // 满密度 285 枚暗灰柔和微方格（4px / 6px / 8px），隐藏 UI 时施加横向雾散漂移
-                let hide_ease = ease_out_cubic(self.dialogue_hide_t.clamp(0.0, 1.0));
+                let hide_ease = ease_in_out_cubic(self.dialogue_hide_t.clamp(0.0, 1.0));
                 for _ in 0..285 {
                     let x = (next_r() * 1268.0 + 6.0).floor();
                     let sy = seam_y_at(x);
