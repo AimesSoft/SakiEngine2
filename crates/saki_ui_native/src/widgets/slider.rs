@@ -27,20 +27,34 @@ impl NativeUiRuntime {
             .unwrap_or(0.5)
             .clamp(0.0, 1.0);
         if has_class(node, "slider-matrix") {
-            // 20 格硬切黑白方块矩阵滑块（每第 5 格加高标尺节奏 + 前沿填充格内嵌 4×4 黑色镂空内角点）
+            // 20 格硬切黑白方块矩阵滑块（354px 精确 20×12px + 19×6px；常规高 24px、每第 5 格 28px；
+            // 前沿/变更活跃格触发 220ms 底部锁定 scaleY(1.0 -> 1.26 -> 1.0) 弹跳动画 + 内嵌 4×4 黑点同步上跳）
             const CELLS: usize = 20;
             let is_drag = self
                 .dragging_slider
                 .as_ref()
                 .is_some_and(|(du, _, _, _)| du == args.uid);
             let glow_t = if is_drag { 1.0 } else { own_hover_t };
-            let gap = ((rect[2] * 0.017).round()).clamp(2.0, 6.0);
-            let cell_w = ((rect[2] - gap * (CELLS as f32 - 1.0)) / (CELLS as f32)).max(3.0);
+            let (cell_w, gap) = if (rect[2] - 354.0).abs() <= 6.0 {
+                (12.0f32, 6.0f32)
+            } else {
+                let g = ((rect[2] * 0.017).round()).clamp(2.0, 6.0);
+                let cw = ((rect[2] - g * (CELLS as f32 - 1.0)) / (CELLS as f32)).max(3.0);
+                (cw.round().max(3.0), g)
+            };
             let total_w = cell_w * (CELLS as f32) + gap * (CELLS as f32 - 1.0);
             let start_x = rect[0] + ((rect[2] - total_w) * 0.5).max(0.0);
-            let bottom_y = rect[1] + rect[3] - 2.0;
-            let base_h = (rect[3] - 6.0).clamp(12.0, 24.0);
-            let major_h = (base_h + 4.0).min(rect[3].max(16.0));
+            let bottom_y = (rect[1] + rect[3] - 2.0).round();
+            let base_h = if rect[3] >= 28.0 {
+                24.0f32
+            } else {
+                (rect[3] - 4.0).clamp(12.0, 24.0)
+            };
+            let major_h = if rect[3] >= 28.0 {
+                28.0f32
+            } else {
+                (base_h + 4.0).min(rect[3].max(16.0))
+            };
             let filled_count = if ratio > 0.001 {
                 ((ratio * CELLS as f32).round() as usize).clamp(1, CELLS)
             } else {
@@ -48,11 +62,47 @@ impl NativeUiRuntime {
             };
             let frontier = filled_count.checked_sub(1);
 
+            // 更新 220ms 弹跳状态（首帧仅初始化不弹跳，变化时点亮全部翻转格与新前沿格）
+            let ripple = self
+                .matrix_slider_ripples
+                .entry(args.uid.to_string())
+                .or_default();
+            match ripple.last_filled {
+                None => {
+                    ripple.last_filled = Some(filled_count);
+                }
+                Some(prev) if prev != filled_count => {
+                    let lo = prev.min(filled_count);
+                    let hi = prev.max(filled_count).min(CELLS);
+                    for idx in lo..hi {
+                        ripple.cell_anim[idx] = 0.0001;
+                    }
+                    if let Some(f_idx) = frontier {
+                        ripple.cell_anim[f_idx] = 0.0001;
+                    }
+                    ripple.last_filled = Some(filled_count);
+                }
+                _ => {}
+            }
+            let cell_anim = ripple.cell_anim;
+
             for i in 0..CELLS {
                 let is_major = (i + 1) % 5 == 0;
-                let h = if is_major { major_h } else { base_h };
+                let base_cell_h = if is_major { major_h } else { base_h };
+                let anim_t = cell_anim[i];
+                let scale_y = if anim_t > 0.0 && anim_t < 0.22 {
+                    let p = (anim_t / 0.22).clamp(0.0, 1.0);
+                    if p < 0.42 {
+                        1.0 + 0.26 * ease_out_cubic(p / 0.42)
+                    } else {
+                        1.26 - 0.26 * ease_out_cubic((p - 0.42) / 0.58)
+                    }
+                } else {
+                    1.0
+                };
+                let draw_h = (base_cell_h * scale_y).round();
                 let cx = (start_x + (i as f32) * (cell_w + gap)).round();
-                let cy = (bottom_y - h).round();
+                let cy = (bottom_y - draw_h).round();
                 let filled = i < filled_count;
                 let (fill_col, bd_col) = if filled {
                     ([1.0, 1.0, 1.0, alpha], [1.0, 1.0, 1.0, alpha])
@@ -63,7 +113,7 @@ impl NativeUiRuntime {
                     )
                 };
                 cmds.push(UiDrawCommand::Quad {
-                    rect: [cx, cy, cell_w.round().max(3.0), h],
+                    rect: [cx, cy, cell_w, draw_h],
                     uv: [0.0, 0.0, 1.0, 1.0],
                     color: fill_col,
                     border_color: bd_col,

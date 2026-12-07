@@ -4,10 +4,11 @@ use saki_renderer::{SakiRenderer, TextureKey, UiDrawCommand};
 use saki_ui_compiler::CompiledNode;
 use saki_vm::UiState;
 
-use crate::anim::ease_out_expo;
-use crate::geom::{compute_cover_uv, is_full_canvas_rect, lerp_color};
+use crate::anim::ease_out_cubic;
+use crate::geom::{compute_cover_uv, is_full_canvas_rect, lerp_color, push_line_segment};
 use crate::theme::{
-    has_class, is_backdrop_node, is_ov_cfm_back_svg, is_sks_dark_icon_node, lerp_sks_dark_color,
+    has_any_class, has_class, is_backdrop_node, is_ov_cfm_back_svg, is_sks_dark_icon_node,
+    lerp_sks_dark_color,
 };
 use crate::types::{CustomListItem, RenderCtx};
 use crate::NativeUiRuntime;
@@ -17,6 +18,7 @@ pub(super) struct ChromeRenderArgs<'a> {
     pub(super) rect: [f32; 4],
     pub(super) alpha: f32,
     pub(super) own_hover_t: f32,
+    pub(super) own_hover_sweep_t: f32,
     pub(super) eff_hover_t: f32,
     pub(super) own_selected: bool,
     pub(super) is_selected: bool,
@@ -44,6 +46,7 @@ impl NativeUiRuntime {
         let rect = args.rect;
         let alpha = args.alpha;
         let own_hover_t = args.own_hover_t;
+        let own_hover_sweep_t = args.own_hover_sweep_t;
         let eff_hover_t = args.eff_hover_t;
         let own_selected = args.own_selected;
         let is_selected = args.is_selected;
@@ -116,8 +119,9 @@ impl NativeUiRuntime {
                     ((z ^ (z >> 14)) as f32) / 4_294_967_296.0
                 };
 
-                // 160 枚暗灰柔和微方格（4px / 6px / 8px）
-                for _ in 0..160 {
+                // 满密度 285 枚暗灰柔和微方格（4px / 6px / 8px），隐藏 UI 时施加横向雾散漂移
+                let hide_ease = ease_out_cubic(self.dialogue_hide_t.clamp(0.0, 1.0));
+                for _ in 0..285 {
                     let x = (next_r() * 1268.0 + 6.0).floor();
                     let sy = seam_y_at(x);
                     let off = (next_r() - 0.5) * 86.0 + (next_r() - 0.5) * 24.0;
@@ -151,10 +155,18 @@ impl NativeUiRuntime {
                     if x > 122.0 && x < 268.0 && (py_base - vy) < 58.0 {
                         continue;
                     }
-                    let px = (x + (t * speed + phase).sin() * drift_x).round();
+                    let hide_dx = if hide_ease > 0.001 {
+                        let dir = if x < 640.0 { -1.0 } else { 1.0 };
+                        dir * (42.0 + (phase * 19.0) % 68.0) * hide_ease
+                    } else {
+                        0.0
+                    };
+                    let hide_dy = -16.0 * hide_ease;
+                    let px = (x + (t * speed + phase).sin() * drift_x + hide_dx).round();
                     let py = (py_base
                         + (t * speed * 0.72 + phase).cos() * 1.3
-                        + (t * 0.35 + phase).sin() * 0.7)
+                        + (t * 0.35 + phase).sin() * 0.7
+                        + hide_dy)
                         .round();
                     let breath = 0.84 + 0.16 * (t * breath_speed + phase).sin();
                     let pa = (base_a * breath * veil_strength).clamp(0.0, 0.85);
@@ -171,8 +183,8 @@ impl NativeUiRuntime {
                     }
                 }
 
-                // 36 枚极稀疏纯白实心/空心微粒
-                for _ in 0..36 {
+                // 满密度 56 枚纯白实心/空心微粒，隐藏 UI 时横向雾散漂移
+                for _ in 0..56 {
                     let x = (next_r() * 1256.0 + 12.0).floor();
                     let sy = seam_y_at(x);
                     let off = (next_r() - 0.62) * 58.0;
@@ -195,8 +207,15 @@ impl NativeUiRuntime {
                     if x > 118.0 && x < 292.0 && (py_base - vy) < 68.0 {
                         continue;
                     }
-                    let px = (x + (t * speed + phase).sin() * drift_x).round();
-                    let py = (py_base + (t * speed * 0.72 + phase).cos() * 1.4).round();
+                    let hide_dx = if hide_ease > 0.001 {
+                        let dir = if x < 640.0 { -1.0 } else { 1.0 };
+                        dir * (52.0 + (phase * 23.0) % 74.0) * hide_ease
+                    } else {
+                        0.0
+                    };
+                    let hide_dy = -20.0 * hide_ease;
+                    let px = (x + (t * speed + phase).sin() * drift_x + hide_dx).round();
+                    let py = (py_base + (t * speed * 0.72 + phase).cos() * 1.4 + hide_dy).round();
                     let breath = 0.82 + 0.18 * (t * breath_speed + phase).sin();
                     let pa = (base_a * breath * veil_strength).clamp(0.0, 0.85);
                     if pa > 0.008 {
@@ -224,12 +243,13 @@ impl NativeUiRuntime {
                     }
                 }
 
-                // 3 段极短水平像素扫描断痕 + 端点 4×4 亮白微方点
+                // 3 段水平像素扫描断痕（两端渐隐为 0、中间亮的分段渐变）+ 端点 4×4 亮白微方点
                 let scanlines: &[(f32, f32, f32, f32, bool, f32)] = &[
                     (34.0, vy + 46.0, 86.0, 0.30, true, 0.4),
                     (758.0, vy + 50.0, 126.0, 0.28, false, 2.1),
                     (1094.0, vy + 34.0, 98.0, 0.32, false, 4.3),
                 ];
+                const SEG_WEIGHTS: [f32; 7] = [0.12, 0.42, 0.78, 1.0, 0.78, 0.42, 0.12];
                 for &(sl_x, sl_y, sl_len, sl_a, tick_left, phase) in scanlines {
                     let breath = 0.78 + 0.22 * (t * 0.55 + phase).sin();
                     let a = (sl_a * breath * veil_strength).clamp(0.0, 0.85);
@@ -238,15 +258,21 @@ impl NativeUiRuntime {
                     }
                     let sx = (sl_x + (t * 0.25 + phase).sin() * 3.0).round();
                     let sy = sl_y.round();
-                    cmds.push(UiDrawCommand::Quad {
-                        rect: [sx, sy, sl_len, 1.0],
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        color: [1.0, 1.0, 1.0, a * 0.82],
-                        border_color: [0.0; 4],
-                        border_width: 0.0,
-                        radius: 0.0,
-                        texture: None,
-                    });
+                    let seg_w = sl_len / (SEG_WEIGHTS.len() as f32);
+                    for (si, &w) in SEG_WEIGHTS.iter().enumerate() {
+                        let x0 = (sx + si as f32 * seg_w).round();
+                        let x1 = (sx + (si + 1) as f32 * seg_w).round();
+                        let sw = (x1 - x0).max(1.0);
+                        cmds.push(UiDrawCommand::Quad {
+                            rect: [x0, sy, sw, 1.0],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0, 1.0, 1.0, a * 0.85 * w],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            radius: 0.0,
+                            texture: None,
+                        });
+                    }
                     let tick_x = if tick_left { sx + 12.0 } else { sx + sl_len - 16.0 };
                     cmds.push(UiDrawCommand::Quad {
                         rect: [tick_x, sy - 1.0, 4.0, 4.0],
@@ -423,6 +449,13 @@ impl NativeUiRuntime {
         } else {
             node.style.background
         };
+        let is_hover_brighten = has_class(node, "hover-brighten");
+        let is_hover_invert_fast = has_class(node, "hover-invert-fast");
+        let is_hover_confirm_cta = has_class(node, "hover-confirm-cta");
+        let is_hist_row_fx = has_class(node, "hist-row-fx");
+        let is_disabled_node = has_any_class(node, &["is-disabled", "disabled", "is-empty-load"]);
+        let is_dashed_border = has_class(node, "dashed-border");
+
         if is_selected {
             if let Some(abg) = node.style.active_background {
                 bg = abg;
@@ -439,20 +472,44 @@ impl NativeUiRuntime {
                 bg = [1.0, 1.0, 1.0, 0.09];
             }
         }
-        if own_hover_t > 0.01 && !(is_selected && node.style.active_background.is_some()) {
-            if let Some(hbg) = node.style.hover_background {
-                bg = lerp_color(bg, hbg, own_hover_t);
-            } else if node.binding.action.is_some() && bg[3] > 0.02 {
-                bg = lerp_color(
-                    bg,
-                    [
-                        (bg[0] + 0.06).min(1.0),
-                        (bg[1] + 0.06).min(1.0),
-                        (bg[2] + 0.06).min(1.0),
-                        (bg[3] + 0.08).min(0.95),
-                    ],
-                    own_hover_t,
-                );
+        if is_hover_confirm_cta {
+            bg = [1.0, 1.0, 1.0, 1.0];
+        } else if ctx.keycap_inverted {
+            let is_kbd_badge =
+                node.tag == "kbd" || has_any_class(node, &["keycap-kbd", "s1-kbd", "s1-keycap-key"]);
+            if is_kbd_badge {
+                bg = [0.0, 0.0, 0.0, 1.0];
+            } else if has_any_class(node, &["keycap-test", "s1-keycap-block"]) {
+                bg = [1.0, 1.0, 1.0, 1.0];
+            }
+        } else if own_hover_t > 0.005 && !is_disabled_node {
+            if is_hover_brighten {
+                // 仅微变亮（绝不白底填充！）
+                let target_bg = node
+                    .style
+                    .hover_background
+                    .filter(|c| !(c[0] > 0.9 && c[1] > 0.9 && c[2] > 0.9 && c[3] > 0.5))
+                    .unwrap_or([1.0, 1.0, 1.0, 0.08]);
+                bg = lerp_color(bg, target_bg, own_hover_t);
+            } else if is_hist_row_fx {
+                bg = lerp_color(bg, [1.0, 1.0, 1.0, 0.06], own_hover_t);
+            } else if is_hover_invert_fast && !is_selected {
+                bg = lerp_color(bg, [1.0, 1.0, 1.0, 1.0], own_hover_t);
+            } else if !(is_selected && node.style.active_background.is_some()) {
+                if let Some(hbg) = node.style.hover_background {
+                    bg = lerp_color(bg, hbg, own_hover_t);
+                } else if node.binding.action.is_some() && bg[3] > 0.02 {
+                    bg = lerp_color(
+                        bg,
+                        [
+                            (bg[0] + 0.06).min(1.0),
+                            (bg[1] + 0.06).min(1.0),
+                            (bg[2] + 0.06).min(1.0),
+                            (bg[3] + 0.08).min(0.95),
+                        ],
+                        own_hover_t,
+                    );
+                }
             }
         }
         if ctx.dark_sks {
@@ -483,7 +540,14 @@ impl NativeUiRuntime {
                 ctx.dark_sks_t,
             );
         }
-        if is_dlg_box {
+        // 遮罩浓度实时联动（.live-veil-preview / .live-glass-veil / .s1-bg-glass）
+        if has_class(node, "live-veil-preview") {
+            let ratio = state.settings.dialog_opacity.clamp(0.0, 1.0);
+            bg = [0.0, 0.0, 0.0, ((0.22 + ratio * 0.68) * alpha).clamp(0.0, 1.0)];
+        } else if has_any_class(node, &["live-glass-veil", "s1-bg-glass"]) {
+            let ratio = state.settings.dialog_opacity.clamp(0.0, 1.0);
+            bg = [0.0, 0.0, 0.0, ((0.54 + ratio * 0.22) * alpha).clamp(0.0, 1.0)];
+        } else if is_dlg_box {
             bg[3] = (state.settings.dialog_opacity.clamp(0.3, 1.0) * alpha).clamp(0.0, 1.0);
         } else {
             bg[3] *= alpha;
@@ -495,8 +559,21 @@ impl NativeUiRuntime {
                 border = ab;
             }
         }
-        if own_hover_t > 0.01 && !(is_selected && node.style.active_border_color.is_some()) {
-            if let Some(hb) = node.style.hover_border_color {
+        if ctx.keycap_inverted && has_any_class(node, &["keycap-test", "s1-keycap-block"]) {
+            border = [1.0, 1.0, 1.0, 1.0];
+        } else if own_hover_t > 0.005
+            && !is_disabled_node
+            && !(is_selected && node.style.active_border_color.is_some())
+        {
+            if is_hover_brighten {
+                let target_bd = node
+                    .style
+                    .hover_border_color
+                    .unwrap_or([1.0, 1.0, 1.0, 0.72]);
+                border = lerp_color(border, target_bd, own_hover_t);
+            } else if is_hover_invert_fast {
+                border = lerp_color(border, [1.0, 1.0, 1.0, 1.0], own_hover_t);
+            } else if let Some(hb) = node.style.hover_border_color {
                 border = lerp_color(border, hb, own_hover_t);
             }
         }
@@ -593,6 +670,7 @@ impl NativeUiRuntime {
         let emit_masked_backdrop = node.binding.backdrop_blur
             || (ctx.windowed_overlay && !args.in_windowed_panel && has_class(node, "ov-backdrop"))
             || has_class(node, "cfm-backdrop");
+        let quad_border_width = if is_dashed_border { 0.0 } else { eff_border_width };
         if emit_masked_backdrop {
             let backdrop_tint = if has_class(node, "cfm-backdrop") {
                 [0.0, 0.0, 0.0, (0.46 * alpha).clamp(0.0, 1.0)]
@@ -604,7 +682,7 @@ impl NativeUiRuntime {
                 mask_tex: None,
                 tint: backdrop_tint,
                 border_color: border,
-                border_width: eff_border_width,
+                border_width: quad_border_width,
                 radius: node.style.border_radius,
                 feather_top: 0.0,
                 opacity: alpha.clamp(0.0, 1.0),
@@ -642,17 +720,119 @@ impl NativeUiRuntime {
                 });
             }
         } else if !skip_rect_toggle_chrome
-            && (bg[3] > 0.005 || (eff_border_width > 0.1 && border[3] > 0.005))
+            && (bg[3] > 0.005 || (quad_border_width > 0.1 && border[3] > 0.005))
         {
             cmds.push(UiDrawCommand::Quad {
                 rect: bg_draw_rect,
                 uv: [0.0, 0.0, 1.0, 1.0],
                 color: bg,
                 border_color: border,
-                border_width: eff_border_width,
+                border_width: quad_border_width,
                 radius: node.style.border_radius,
                 texture: None,
             });
+        }
+
+        // `.hatch-diag`：-45deg 周期 11px、线宽 1px 裁剪斜纹暗纹（常态 0.028，hover 0.05）
+        if has_class(node, "hatch-diag") && rect[2] > 2.0 && rect[3] > 2.0 {
+            let hatch_hover = if is_disabled_node { 0.0 } else { eff_hover_t };
+            let hatch_a = ((0.028 + 0.022 * hatch_hover) * alpha).clamp(0.0, 1.0);
+            if hatch_a > 0.003 {
+                cmds.push(UiDrawCommand::PushClip(rect));
+                let step = 11.0 * std::f32::consts::SQRT_2;
+                let max_span = rect[2] + rect[3];
+                let mut d = 0.0f32;
+                while d <= max_span {
+                    let p0 = [rect[0] + d, rect[1]];
+                    let p1 = [rect[0], rect[1] + d];
+                    push_line_segment(cmds, p0, p1, 1.0, [1.0, 1.0, 1.0, hatch_a]);
+                    d += step;
+                }
+                cmds.push(UiDrawCommand::PopClip);
+            }
+        }
+
+        // `.dashed-border`：1px 虚线矩形边框（非禁用态 hover 时转实白线）
+        if is_dashed_border && rect[2] > 4.0 && rect[3] > 4.0 {
+            let hover_solid = if is_disabled_node { 0.0 } else { own_hover_t };
+            if hover_solid > 0.85 {
+                cmds.push(UiDrawCommand::Quad {
+                    rect,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [0.0; 4],
+                    border_color: [1.0, 1.0, 1.0, (0.82 * hover_solid * alpha).clamp(0.0, 1.0)],
+                    border_width: 1.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+            } else {
+                let dash_col = if border[3] > 0.01 {
+                    border
+                } else {
+                    [1.0, 1.0, 1.0, 0.28 * alpha]
+                };
+                let dash = 6.0f32;
+                let stride = 11.0f32;
+                let mut x = rect[0];
+                let x_end = rect[0] + rect[2];
+                while x < x_end {
+                    let seg_w = dash.min(x_end - x);
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [x.round(), rect[1].round(), seg_w, 1.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: dash_col,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [x.round(), (rect[1] + rect[3] - 1.0).round(), seg_w, 1.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: dash_col,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    x += stride;
+                }
+                let mut y = rect[1];
+                let y_end = rect[1] + rect[3];
+                while y < y_end {
+                    let seg_h = dash.min(y_end - y);
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [rect[0].round(), y.round(), 1.0, seg_h],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: dash_col,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [(rect[0] + rect[2] - 1.0).round(), y.round(), 1.0, seg_h],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: dash_col,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    y += stride;
+                }
+                if hover_solid > 0.02 {
+                    cmds.push(UiDrawCommand::Quad {
+                        rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [0.0; 4],
+                        border_color: [1.0, 1.0, 1.0, (0.82 * hover_solid * alpha).clamp(0.0, 1.0)],
+                        border_width: 1.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                }
+            }
         }
 
         // 单边边框渲染（上 / 右 / 下 / 左独立边线，兼容历史记录分隔线、侧边栏竖线与激活态下划线）
@@ -801,11 +981,23 @@ impl NativeUiRuntime {
             }
         }
 
-        // 悬停高速纯白反相切片横扫（`.hover-invert-sweep`）：
-        // 利用 140ms 平滑 hover_t 以 ease_out_expo 从左向右发射 PushClip 绘纯白底，并在 hover_t > 0.35 时绘制左上/右下 3×3 错位微方点
-        if has_class(node, "hover-invert-sweep") && own_hover_t > 0.005 {
+        // 1. `.hover-invert-fast`：100ms 线性整块反相 + 右上内角 4×4 黑点（top: 3px; right: 3px）
+        if is_hover_invert_fast && !is_selected && !is_disabled_node && own_hover_t > 0.005 {
+            cmds.push(UiDrawCommand::Quad {
+                rect: [rect[0] + rect[2] - 7.0, rect[1] + 3.0, 4.0, 4.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [0.0, 0.0, 0.0, (own_hover_t * alpha).clamp(0.0, 1.0)],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            });
+        }
+
+        // 2. `.hover-invert-sweep-menu`（主菜单 6 项）：150ms 方向感知扫白 + 仅内部右上 4×4 黑点（绝不画外点）
+        if has_class(node, "hover-invert-sweep-menu") && !is_disabled_node && own_hover_sweep_t > 0.005 {
             if !is_selected {
-                let sweep_w = (rect[2] * ease_out_expo(own_hover_t)).clamp(0.0, rect[2]);
+                let sweep_w = (rect[2] * own_hover_sweep_t).clamp(0.0, rect[2]);
                 if sweep_w > 0.5 {
                     cmds.push(UiDrawCommand::PushClip([rect[0], rect[1], sweep_w, rect[3]]));
                     cmds.push(UiDrawCommand::Quad {
@@ -820,8 +1012,42 @@ impl NativeUiRuntime {
                     cmds.push(UiDrawCommand::PopClip);
                 }
             }
-            if own_hover_t > 0.35 {
-                let dot_a = (((own_hover_t - 0.35) / 0.65).clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0);
+            if own_hover_sweep_t > 0.35 {
+                let dot_a =
+                    (((own_hover_sweep_t - 0.35) / 0.65).clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [rect[0] + rect[2] - 8.0, rect[1] + 4.0, 4.0, 4.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [0.0, 0.0, 0.0, dot_a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+            }
+        }
+
+        // 3. `.hover-invert-sweep`（对话框底部快捷栏等）：140ms 方向感知扫白（退场线性零拖尾）+ 外部左上/右下 3×3 白点
+        if has_class(node, "hover-invert-sweep") && !is_disabled_node && own_hover_sweep_t > 0.005 {
+            if !is_selected {
+                let sweep_w = (rect[2] * own_hover_sweep_t).clamp(0.0, rect[2]);
+                if sweep_w > 0.5 {
+                    cmds.push(UiDrawCommand::PushClip([rect[0], rect[1], sweep_w, rect[3]]));
+                    cmds.push(UiDrawCommand::Quad {
+                        rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, alpha],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    cmds.push(UiDrawCommand::PopClip);
+                }
+            }
+            if own_hover_sweep_t > 0.35 {
+                let dot_a =
+                    (((own_hover_sweep_t - 0.35) / 0.65).clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0);
                 cmds.push(UiDrawCommand::Quad {
                     rect: [rect[0] - 3.0, rect[1] - 3.0, 3.0, 3.0],
                     uv: [0.0, 0.0, 1.0, 1.0],
@@ -841,6 +1067,95 @@ impl NativeUiRuntime {
                     texture: None,
                 });
             }
+        }
+
+        // 4. `.hover-confirm-cta`：常驻白底黑字 + 右上 4×4 内黑点；hover 绘 1px 纯白外环 + 180ms 滑出右侧 Ok(())
+        if is_hover_confirm_cta {
+            cmds.push(UiDrawCommand::Quad {
+                rect: [rect[0] + rect[2] - 8.0, rect[1] + 4.0, 4.0, 4.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [0.0, 0.0, 0.0, alpha],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            });
+            if own_hover_sweep_t > 0.005 {
+                let ring_a = (own_hover_sweep_t * 0.88 * alpha).clamp(0.0, 1.0);
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [rect[0] - 3.0, rect[1] - 3.0, rect[2] + 6.0, rect[3] + 6.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [0.0; 4],
+                    border_color: [1.0, 1.0, 1.0, ring_a],
+                    border_width: 1.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                let has_explicit_ok = node
+                    .children
+                    .iter()
+                    .any(|c| has_class(c, "confirm-ok-tag"));
+                if !has_explicit_ok {
+                    let ok_a = (own_hover_sweep_t * alpha).clamp(0.0, 1.0);
+                    let slide_dx = (1.0 - own_hover_sweep_t) * -10.0;
+                    let ok_rect = [
+                        rect[0] + rect[2] + 8.0 + slide_dx,
+                        rect[1],
+                        56.0,
+                        rect[3],
+                    ];
+                    let glyphs = self.text.layout_text(
+                        "Ok(())",
+                        ok_rect,
+                        [0.0; 4],
+                        "JetBrains Mono, Consolas, Menlo, monospace",
+                        11.5,
+                        600,
+                        16.0,
+                        0.4,
+                        "left",
+                        [1.0, 1.0, 1.0, ok_a],
+                        None,
+                        None,
+                        true,
+                        true,
+                        ctx.pixel_scale,
+                    );
+                    if !glyphs.is_empty() {
+                        cmds.push(UiDrawCommand::GlyphRun { glyphs });
+                    }
+                }
+            }
+        }
+
+        // 5. `.hover-br-dot`：hover 右下外延 6×6 纯白方点
+        if has_class(node, "hover-br-dot") && !is_disabled_node && own_hover_t > 0.01 {
+            cmds.push(UiDrawCommand::Quad {
+                rect: [rect[0] + rect[2], rect[1] + rect[3], 6.0, 6.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, 1.0, 1.0, (own_hover_t * alpha).clamp(0.0, 1.0)],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            });
+        }
+
+        // 6. `.hist-row-fx`：左沿 2px 竖条从 top+14..bottom-14 在 160ms 内展开至满高纯白
+        if is_hist_row_fx && rect[3] > 6.0 {
+            let inset = (14.0 * (1.0 - own_hover_t)).min((rect[3] - 4.0) * 0.5).max(0.0);
+            let bar_y = (rect[1] + inset).round();
+            let bar_h = (rect[3] - inset * 2.0).max(4.0).round();
+            let bar_a = ((0.22 + 0.78 * own_hover_t) * alpha).clamp(0.0, 1.0);
+            cmds.push(UiDrawCommand::Quad {
+                rect: [rect[0].round(), bar_y, 2.0, bar_h],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, 1.0, 1.0, bar_a],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            });
         }
 
         // 悬停/选中底部展开细线（对齐 `.quick-action:hover::after`：`scaleX(0.42 -> 1.0)`）

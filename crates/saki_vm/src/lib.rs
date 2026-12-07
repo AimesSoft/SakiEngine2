@@ -18578,4 +18578,333 @@ return
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wave1a_card_flowchart_settings_history_save_and_confirm_contract() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_vm_wave1a_contract_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name": "Wave1ATest", "display_name": "测试作品", "engine": "saki_engine2", "start_label": "start"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("saki.config.json"),
+            r#"{
+                "version": 1,
+                "save_slots_per_page": 6,
+                "preview_samples": ["第一句测试预览。", "第二句测试预览。"],
+                "flowchart": {
+                    "chapters": [
+                        {
+                            "id": "prologue",
+                            "label": "序章",
+                            "always_visible": true,
+                            "order": 0,
+                            "layout": "cards_row",
+                            "macro_tag": "prologue"
+                        },
+                        {
+                            "id": "part_01",
+                            "label": "第一篇",
+                            "always_visible": true,
+                            "order": 1,
+                            "layout": "cards_grid",
+                            "macro_tag": "part_01"
+                        },
+                        {
+                            "id": "part_02",
+                            "label": "保密终篇",
+                            "order": 2,
+                            "layout": "cards_grid",
+                            "macro_tag": "part_02",
+                            "locked": true,
+                            "unlock_on_labels": ["p2_entry"],
+                            "locked_label": "？？",
+                            "show_when_locked": true
+                        }
+                    ],
+                    "nodes": [
+                        {
+                            "id": "p1",
+                            "chapter": "prologue",
+                            "kind": "chapter",
+                            "label": "终端唤醒",
+                            "target_label": "start",
+                            "always_unlocked": true,
+                            "code": "00-1",
+                            "kicker": "PROLOGUE :: 01",
+                            "recap": "系统自检通过，终端启动。",
+                            "node_tag": "NODE_00_1",
+                            "preview_kind": "terminal",
+                            "preview_lines": ["[0.00] boot", "[0.10] mount", "[0.20] ready"]
+                        },
+                        {
+                            "id": "p2",
+                            "chapter": "prologue",
+                            "kind": "branch",
+                            "label": "保密节点标题",
+                            "target_label": "scene_p2",
+                            "unlock_on_labels": ["scene_p2"],
+                            "show_locked_placeholder": true,
+                            "code": "00-2",
+                            "kicker": "PROLOGUE :: 02",
+                            "recap": "绝不可泄露的未解锁简介",
+                            "node_tag": "NODE_00_2",
+                            "preview_kind": "image",
+                            "preview_image": "bg_secret",
+                            "preview_badge": "99:99:99"
+                        },
+                        {
+                            "id": "c1",
+                            "chapter": "part_01",
+                            "kind": "chapter",
+                            "label": "第一篇入口",
+                            "target_label": "p1_entry",
+                            "always_unlocked": true,
+                            "code": "01",
+                            "kicker": "CHAPTER 01",
+                            "recap": "进入第一篇主线。",
+                            "node_tag": "NODE_01_1",
+                            "preview_kind": "badge",
+                            "preview_badge": "00:00:00"
+                        },
+                        {
+                            "id": "c2",
+                            "chapter": "part_02",
+                            "kind": "chapter",
+                            "label": "终篇开端",
+                            "target_label": "p2_entry",
+                            "unlock_on_labels": ["p2_entry"],
+                            "code": "02",
+                            "recap": "进入保密终篇。"
+                        }
+                    ],
+                    "edges": [
+                        { "from": "p1", "to": "p2" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\"旁白第一句\"\nhero \"角色对白第二句\"\njump scene_p2\n\nlabel scene_p2\n\"到达第二节点\"\njump p2_entry\n\nlabel p1_entry\n\"第一篇开场\"\nreturn\n\nlabel p2_entry\n\"终篇开场\"\nreturn\n",
+        )
+        .unwrap();
+
+        let saves = dir.join("saves");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(LocalSaveStorage::new(saves).unwrap()),
+        )
+        .expect("load wave1a project");
+
+        // 1. preview_samples 与卡片式流程图初始状态
+        assert_eq!(vm.ui.preview_samples, vec!["第一句测试预览。", "第二句测试预览。"]);
+        assert_eq!(vm.ui.flowchart.chapters.len(), 3);
+        assert_eq!(vm.ui.flowchart.chapters[0].index_padded, "01");
+        assert_eq!(vm.ui.flowchart.chapters[0].layout, "cards_row");
+        assert!(vm.ui.flowchart.chapters[0].selected);
+        assert_eq!(vm.ui.flowchart.chapters[2].id, "part_02");
+        assert!(vm.ui.flowchart.chapters[2].locked);
+        assert_eq!(vm.ui.flowchart.chapters[2].label, "？？");
+        assert!(vm.ui.flowchart.chapters[2].macro_tag.is_empty());
+        assert_eq!(
+            vm.ui.resolve_string("flowchart.active_macro_text"),
+            "#[cfg(arc = \"prologue\")]"
+        );
+        assert_eq!(vm.ui.resolve_string("flowchart.progress_unlocked_padded"), "02");
+        assert_eq!(vm.ui.resolve_string("flowchart.progress_total_padded"), "04");
+
+        // 锁定节点严格零剧透
+        let p2 = vm.ui.flowchart.nodes.iter().find(|n| n.id == "p2").unwrap();
+        assert!(!p2.unlocked);
+        assert_eq!(p2.code, "00-2");
+        assert_eq!(p2.display_name, crate::ui_contract::LOCKED_FLOWCHART_PLACEHOLDER);
+        assert!(p2.recap.is_empty());
+        assert!(p2.preview_image.is_none());
+        assert!(p2.preview_lines.is_empty());
+        assert!(p2.preview_badge.is_none());
+        assert!(p2.kicker.is_empty());
+
+        // 点击锁定章节 -> Toast 且不切章
+        vm.dispatch(parse_ui_action("flowchart_chapter:part_02").unwrap(), None);
+        assert_eq!(vm.ui.flowchart.chapter, "prologue");
+        assert_eq!(
+            vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+            Some("尚未解锁该篇章")
+        );
+
+        // 点击锁定节点 -> Toast 且保持原选中 p1
+        vm.dispatch(parse_ui_action("flowchart_select:p2").unwrap(), None);
+        assert_eq!(vm.ui.flowchart.selected_node_id.as_deref(), Some("p1"));
+        assert_eq!(
+            vm.ui.toast.as_ref().map(|t| t.message.as_str()),
+            Some("尚未抵达该节点")
+        );
+
+        // 切至已解锁章节 part_01 -> 自动选中 c1，更新宏与详情
+        vm.dispatch(parse_ui_action("flowchart_chapter:part_01").unwrap(), None);
+        assert_eq!(vm.ui.flowchart.chapter, "part_01");
+        assert_eq!(vm.ui.flowchart.selected_node_id.as_deref(), Some("c1"));
+        assert_eq!(
+            vm.ui.resolve_string("flowchart.active_macro_text"),
+            "#[cfg(arc = \"part_01\")]"
+        );
+        assert_eq!(vm.ui.resolve_string("flowchart.selected_code"), "01");
+        assert_eq!(vm.ui.resolve_string("flowchart.selected_title"), "第一篇入口");
+        assert_eq!(vm.ui.resolve_string("flowchart.selected_recap"), "进入第一篇主线。");
+        assert!(vm.ui.resolve_bool("flowchart.selected_can_jump"));
+
+        // FlowchartJumpSelected 弹出动态标题确认框
+        vm.dispatch(parse_ui_action("flowchart_jump_selected").unwrap(), None);
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "节点跳转");
+        assert!(vm.ui.resolve_string("confirm.message").contains('？'));
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        vm.dispatch(UiCommand::ConfirmCancel, None);
+
+        // 2. 主菜单 preview_clock_shift 演出自动清除
+        assert_eq!(vm.ui.screen, ActiveScreen::MainMenu);
+        vm.dispatch(parse_ui_action("preview_clock_shift").unwrap(), None);
+        assert_eq!(
+            vm.ui.script_canvas.as_ref().map(|c| c.id.as_str()),
+            Some("builtin.clock_shift")
+        );
+        for _ in 0..40 {
+            vm.tick(0.1);
+        }
+        assert!(vm.ui.script_canvas.is_none(), "clock_shift 演示结束后应自动清除");
+
+        // 3. 设置页纯数字绑定 + replay_preview + settings_set:aspect_ratio
+        vm.ui.settings.text_cps = 50.0;
+        vm.ui.settings.auto_forward_time = 1.5;
+        vm.ui.settings.dialog_opacity = 0.65;
+        vm.ui.settings.master_volume = 0.8;
+        vm.ui.settings.music_volume = 0.7;
+        vm.ui.settings.sound_volume = 0.6;
+        vm.ui.settings.voice_volume = 0.9;
+        vm.ui.settings.punctuation_pause = true;
+        vm.ui.settings.all_muted = false;
+        vm.ui.settings.fullscreen = false;
+        vm.ui.settings.active_backend_name = "DirectX 12".into();
+        vm.ui.settings.graphics_backend = GraphicsBackendChoice::Auto;
+        assert_eq!(vm.ui.resolve_string("settings.text_cps_num"), "50");
+        assert_eq!(vm.ui.resolve_string("settings.auto_forward_num"), "1.5");
+        assert_eq!(vm.ui.resolve_string("settings.dialog_opacity_num"), "65");
+        assert_eq!(vm.ui.resolve_string("settings.master_volume_num"), "80");
+        assert_eq!(vm.ui.resolve_string("settings.music_volume_num"), "70");
+        assert_eq!(vm.ui.resolve_string("settings.sound_volume_num"), "60");
+        assert_eq!(vm.ui.resolve_string("settings.voice_volume_num"), "90");
+        assert_eq!(vm.ui.resolve_string("settings.punct_pause_label"), "ON");
+        assert_eq!(
+            vm.ui.resolve_string("settings.preview_telemetry"),
+            "LIVE PREVIEW · 50 CPS · PAUSE: ON"
+        );
+        assert_eq!(vm.ui.resolve_string("settings.audio_bus_status"), "ACTIVE");
+        assert!(vm.ui.resolve_bool("settings.not_all_muted"));
+        assert_eq!(vm.ui.resolve_string("settings.display_mode_short"), "WIN");
+        assert_eq!(vm.ui.resolve_string("settings.display_mode_tag"), "WINDOWED");
+        assert_eq!(
+            vm.ui.resolve_string("settings.backend_active_label"),
+            "ACTIVE :: AUTO (DX12)"
+        );
+        assert_eq!(vm.ui.resolve_string("settings.parallax_tag"), "PARALLAX: ON");
+        assert_eq!(vm.ui.resolve_string("settings.fps_hud_tag"), "FPS HUD: OFF");
+
+        vm.ui.settings.text_cps = 200.0;
+        assert_eq!(vm.ui.resolve_string("settings.text_cps_num"), "MAX");
+        vm.ui.settings.graphics_backend = GraphicsBackendChoice::Dx12;
+        assert_eq!(vm.ui.resolve_string("settings.backend_active_label"), "ACTIVE :: DX12");
+        vm.dispatch(parse_ui_action("settings_set:aspect_ratio:16:10").unwrap(), None);
+        assert_eq!(vm.ui.resolve_string("settings.aspect_ratio"), "16:10");
+        assert_eq!(vm.ui.resolve_string("settings.resolution_by_aspect"), "1280 × 800");
+        vm.dispatch(parse_ui_action("settings_set:aspect_ratio:5:4").unwrap(), None);
+        assert_eq!(vm.ui.resolve_string("settings.resolution_by_aspect"), "1280 × 1024");
+        vm.dispatch(parse_ui_action("replay_preview").unwrap(), None);
+        assert_eq!(vm.ui.preview_replay_seq, 1);
+
+        // 4. 推进剧情触发 p2_entry 自动解锁锁定章 part_02，同时检验回顾筛选
+        vm.dispatch(UiCommand::StartGame, None);
+        vm.dispatch(UiCommand::Advance, None); // reveal "旁白第一句"
+        vm.dispatch(UiCommand::Advance, None); // next -> hero "角色对白第二句"
+        vm.dispatch(UiCommand::Advance, None); // reveal hero line
+        vm.dispatch(UiCommand::Advance, None); // jump scene_p2
+        vm.dispatch(UiCommand::Advance, None); // reveal scene_p2
+        vm.dispatch(UiCommand::Advance, None); // jump p2_entry
+        let part2 = vm
+            .ui
+            .flowchart
+            .chapters
+            .iter()
+            .find(|c| c.id == "part_02")
+            .unwrap();
+        assert!(!part2.locked, "到达 p2_entry 后锁定章 part_02 应自动解锁");
+        assert_eq!(part2.label, "保密终篇");
+
+        // 回顾页双筛选
+        assert_eq!(vm.ui.resolve_string("history.filter"), "all");
+        assert!(vm.ui.resolve_bool("history.is_all"));
+        assert!(!vm.ui.resolve_bool("history.is_dialogue"));
+        assert_eq!(
+            vm.ui.resolve_string("history.macro_text"),
+            "#[cfg(filter = \"all\")]"
+        );
+        let total_hist = vm.ui.history.len();
+        assert!(total_hist >= 2);
+        vm.dispatch(parse_ui_action("history_filter:dialogue").unwrap(), None);
+        assert!(vm.ui.resolve_bool("history.is_dialogue"));
+        assert_eq!(
+            vm.ui.resolve_string("history.macro_text"),
+            "#[cfg(filter = \"dialogue\")]"
+        );
+        assert_eq!(vm.ui.filtered_history_count(), 1);
+        assert_eq!(vm.ui.resolve_string("history.filtered_count_padded"), "01");
+        assert_eq!(vm.ui.resolve_string("history.entries_label"), "01 ENTRIES");
+
+        // 5. 存读档格式化与确认弹窗全覆盖
+        assert_eq!(vm.ui.resolve_string("save.page_padded"), "01");
+        assert_eq!(vm.ui.resolve_string("save.total_pages_padded"), "05");
+        assert_eq!(vm.ui.resolve_string("save.page_counter"), "01 / 05");
+
+        vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Save), None);
+        vm.dispatch(UiCommand::ClickSaveSlot("1-1".into()), None); // 空槽直接保存
+        assert!(vm.ui.confirm.is_none());
+        vm.dispatch(UiCommand::ClickSaveSlot("1-1".into()), None); // 已有槽弹覆盖确认
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "覆盖存档");
+        assert!(vm.ui.resolve_string("confirm.message").contains('？'));
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        vm.dispatch(UiCommand::ConfirmCancel, None);
+
+        vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Load), None);
+        vm.dispatch(UiCommand::ClickSaveSlot("1-1".into()), None); // 读档弹确认
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "读取存档");
+        assert!(vm.ui.resolve_string("confirm.message").contains('？'));
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        vm.dispatch(UiCommand::ConfirmCancel, None);
+
+        vm.dispatch(UiCommand::RequestDeleteSlot("1-1".into()), None);
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "删除存档");
+        vm.dispatch(UiCommand::ConfirmCancel, None);
+
+        vm.dispatch(UiCommand::RequestResetSettings, None);
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "恢复默认");
+        assert_eq!(vm.ui.resolve_string("custom.confirm_title"), "恢复默认设置");
+        vm.dispatch(UiCommand::ConfirmCancel, None);
+
+        vm.dispatch(UiCommand::RequestReturnToTitle, None);
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "返回标题");
+        vm.dispatch(UiCommand::ConfirmCancel, None);
+
+        vm.dispatch(UiCommand::RequestQuit, None);
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "退出程序");
+        assert!(vm.ui.resolve_string("confirm.message").contains("测试作品"));
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

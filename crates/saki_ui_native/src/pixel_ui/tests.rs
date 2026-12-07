@@ -909,6 +909,7 @@ fn slider_quantize_dedup_guards_and_independent_sfx() {
     state.confirm = Some(ConfirmModal {
         message: "测试弹窗".into(),
         confirm_action: "return_to_title".into(),
+        ..Default::default()
     });
     rt.pending_vm_commands.clear();
     rt.handle_pointer_move([track[0] + track[2] * 0.90, mid_y], &state);

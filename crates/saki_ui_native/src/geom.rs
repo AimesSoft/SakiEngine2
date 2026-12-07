@@ -256,6 +256,31 @@ pub(crate) fn draw_scrollbar_thumb(
         ((node_h / total_scroll_span.max(node_h).max(1.0)) * rect[3]).clamp(24.0, rect[3]);
     let scroll_frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
     let thumb_y = rect[1] + scroll_frac * (rect[3] - thumb_h);
+
+    // 直角风格滚动条（border_radius <= 0.5）：3px 宽、radius=0.0 纯直角轨道（0.06）+ 滑块（0.44）
+    if node.style.border_radius <= 0.5 {
+        let bar_x = (rect[0] + rect[2] - 4.0).round();
+        cmds.push(UiDrawCommand::Quad {
+            rect: [bar_x, rect[1], 3.0, rect[3]],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 0.06 * alpha],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            texture: None,
+        });
+        cmds.push(UiDrawCommand::Quad {
+            rect: [bar_x, thumb_y.round(), 3.0, thumb_h.round()],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 0.44 * alpha],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            texture: None,
+        });
+        return;
+    }
+
     let raw_thumb_col = if node.style.border_color[3] > 0.1 {
         [
             node.style.border_color[0],

@@ -40,7 +40,8 @@ use saki_vm::{NvlEntry, UiSoundKind};
 use crate::particles::ParticleSystem;
 use crate::text::TextEngine;
 use crate::types::{
-    DialogueVisualMode, GalleryLayerTransition, HitTarget, LeavingNvl, LeavingScreen, OpenDropdown,
+    ClickFlash, DialogueVisualMode, GalleryLayerTransition, HitTarget, HoverAnim, LeavingNvl,
+    LeavingScreen, MagneticBarRail, MatrixSliderRipple, OpenDropdown, TabGliderState,
     TypewriterFadeTracker,
 };
 
@@ -76,6 +77,9 @@ pub struct NativeUiRuntime {
     ime_preedit: String,
     scroll_offsets: HashMap<String, f32>,
     hover_blend: HashMap<String, f32>,
+    hover_anim: HashMap<String, HoverAnim>,
+    press_anim: HashMap<String, f32>,
+    click_flashes: Vec<ClickFlash>,
     toggle_anim: HashMap<String, (f32, f32, bool)>,
     deferred_tooltips: Vec<UiDrawCommand>,
     hit_targets: Vec<HitTarget>,
@@ -91,7 +95,14 @@ pub struct NativeUiRuntime {
     leaving_screen: Option<LeavingScreen>,
     curtain_timer: Option<(f32, f32)>, // (elapsed, total_duration)
     matrix_wipe_timer: Option<(f32, f32)>, // (elapsed, total_duration) for 20x12 matrix_wipe
-    magnetic_bar_rails: HashMap<String, [f32; 3]>, // bar_uid -> [cur_x, cur_w, cur_alpha]
+    magnetic_bar_rails: HashMap<String, MagneticBarRail>,
+    tab_gliders: HashMap<String, TabGliderState>,
+    last_screen_glider_x: HashMap<String, f32>,
+    last_tab_cache_key: String,
+    prev_tab_cmds: Vec<UiDrawCommand>,
+    leaving_tab_cmds: Option<(Vec<UiDrawCommand>, f32, f32)>,
+    matrix_slider_ripples: HashMap<String, MatrixSliderRipple>,
+    auto_hide_fade_alpha: HashMap<String, f32>,
 
     last_settings_tab: String,
     last_help_tab: String,
@@ -129,6 +140,11 @@ pub struct NativeUiRuntime {
     confirm_elapsed: f32,
     leaving_confirm: Option<(f32, f32)>,
 
+    // Toast 独立计时与进出场动画状态
+    toast_elapsed: f32,
+    last_toast_text: Option<String>,
+    leaving_toast: Option<(String, f32)>,
+
     // QuickMenu 自动隐藏收缩状态（0.0 = 展开，1.0 = 收缩）
     qm_hide_timer: f32,
     qm_slide_t: f32,
@@ -145,8 +161,25 @@ pub struct NativeUiRuntime {
     tw_preview_hold_timer: f32,
     tw_preview_last_cps: f32,
     tw_preview_last_lang: String,
+    tw_preview_last_punct_pause: bool,
+    tw_preview_last_auto_time: f32,
+    tw_preview_last_replay_seq: u64,
+    tw_preview_active: bool,
     dialogue_tw_fade: TypewriterFadeTracker,
     tw_preview_fade: TypewriterFadeTracker,
+
+    // 音频电平矩阵活跃保活、卡片流程图呼吸点保活、画幅线框平滑缩放与操作页键帽交互回显
+    audio_meter_active: bool,
+    flowchart_cards_breathing_active: bool,
+    aspect_wireframe_cur: [f32; 2],
+    aspect_wireframe_start: [f32; 2],
+    aspect_wireframe_target: [f32; 2],
+    aspect_wireframe_elapsed: f32,
+    aspect_wireframe_init: bool,
+    aspect_wireframe_last_seq: u64,
+    controls_key_echo: String,
+    keycap_flash: HashMap<String, f32>,
+    keycap_targets: HashMap<String, (String, String)>,
 
     // 实时 FPS 指数平滑统计
     ema_fps: f32,

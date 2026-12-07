@@ -48,6 +48,84 @@ pub(crate) fn ease_out_expo_soft(t: f32) -> f32 {
     1.0 - (1.0 - c).powf(3.6)
 }
 
+/// 精确求解 1D CSS `cubic-bezier(x1, y1, x2, y2)` 缓动曲线（二分求逆 `x(u) = t` 后求 `y(u)`）。
+pub(crate) fn cubic_bezier_ease(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let sample = |a: f32, b: f32, u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * a + 3.0 * inv * u * u * b + u * u * u
+    };
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut u = t;
+    for _ in 0..14 {
+        u = 0.5 * (lo + hi);
+        let x = sample(x1, x2, u);
+        if (x - t).abs() < 1e-5 {
+            break;
+        }
+        if x < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    sample(y1, y2, u).clamp(0.0, 1.0)
+}
+
+/// S1 标志硬朗减速曲线：`cubic-bezier(0.19, 1.0, 0.22, 1.0)`。
+pub(crate) fn ease_s1_expo(t: f32) -> f32 {
+    cubic_bezier_ease(0.19, 1.0, 0.22, 1.0, t)
+}
+
+/// 评估 `logo-reveal` 揭幕动画：返回 `(clip_reveal_frac, sweep_bar_range_01)`。
+/// - `clip_reveal_frac`：延迟 100ms、时长 380ms 从左向右展开比例 `0..=1`；
+/// - `sweep_bar_range_01`：460ms 纯白扫光块左右边界 `(trail, lead)`。
+pub(crate) fn eval_logo_reveal(anim: Option<&str>, elapsed: f32) -> Option<(f32, Option<(f32, f32)>)> {
+    let anim = anim?;
+    if !anim.split_whitespace().any(|tok| tok == "logo-reveal") {
+        return None;
+    }
+    let reveal_t = ((elapsed - 0.10) / 0.38).clamp(0.0, 1.0);
+    let reveal_frac = ease_s1_expo(reveal_t);
+    let sweep_t = ((elapsed - 0.04) / 0.46).clamp(0.0, 1.0);
+    let sweep_bar = if sweep_t > 0.001 && sweep_t < 0.999 {
+        let lead = ease_s1_expo((sweep_t / 0.55).clamp(0.0, 1.0));
+        let trail = ease_s1_expo(((sweep_t - 0.32) / 0.68).clamp(0.0, 1.0));
+        if lead > trail + 0.004 {
+            Some((trail, lead))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some((reveal_frac, sweep_bar))
+}
+
+/// 评估 `wipe-stagger` 块级揭幕展开比例（340ms `cubic-bezier(0.19,1,0.22,1)`，`stagger * 45ms`）。
+pub(crate) fn eval_wipe_stagger_frac(
+    anim: Option<&str>,
+    has_wipe_class: bool,
+    elapsed: f32,
+    stagger_index: usize,
+) -> Option<f32> {
+    let is_wipe = has_wipe_class
+        || anim.is_some_and(|a| a.split_whitespace().any(|tok| tok == "wipe-stagger"));
+    if !is_wipe {
+        return None;
+    }
+    let delay = (stagger_index.min(10) as f32) * 0.045;
+    let t = ((elapsed - delay) / 0.34).clamp(0.0, 1.0);
+    Some(ease_s1_expo(t))
+}
+
 /// 内置编排进场与呼吸动效预设。
 /// 返回 `(dx, dy, scale, alpha)`。
 pub(crate) fn eval_builtin_anim(
@@ -167,6 +245,21 @@ pub(crate) fn eval_builtin_anim(
                 let e = ease_out_expo_soft(t);
                 dy += (1.0 - e) * 22.0;
                 scale *= 0.982 + 0.018 * e;
+                alpha *= e;
+            }
+            // 向心锁角弹窗进场：240ms cubic-bezier(0.19,1,0.22,1)，scale 0.95 -> 1.0，无大幅 dy 上滑
+            "modal-lock" => {
+                let t = (elapsed / 0.24).clamp(0.0, 1.0);
+                let e = ease_s1_expo(t);
+                scale *= 0.95 + 0.05 * e;
+                alpha *= e;
+            }
+            // 分块错峰水平揭幕：340ms cubic-bezier(0.19,1,0.22,1)，delay = idx * 45ms，translateX(+22px -> 0)
+            "wipe-stagger" => {
+                let delay = (stagger_index.min(10) as f32) * 0.045;
+                let t = ((elapsed - delay) / 0.34).clamp(0.0, 1.0);
+                let e = ease_s1_expo(t);
+                dx += (1.0 - e) * 22.0;
                 alpha *= e;
             }
             // 原版 settings-item-enter / save-slot-enter / history-entry-enter：错峰 45ms/项，520ms

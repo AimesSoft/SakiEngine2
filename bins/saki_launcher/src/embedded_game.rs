@@ -1101,12 +1101,27 @@ impl EmbeddedGameSession {
     }
 
     pub fn on_viewport_modifiers_changed(&mut self, modifiers: AppModifiers) {
+        let ctrl_newly_pressed = modifiers.ctrl && !self.ctrl_held;
         self.ctrl_held = modifiers.ctrl;
         self.super_held = modifiers.super_key;
         if let EmbeddedUi::Pixel(p) = &mut self.ui {
             p.shift_held = modifiers.shift;
         }
         self.sync_hold_skip();
+        if ctrl_newly_pressed
+            && !self.vm.ui.is_splash_blocking()
+            && self.vm.ui.confirm.is_none()
+            && self.vm.ui.screen == ActiveScreen::Settings
+            && self.vm.ui.settings.settings_tab == "controls"
+        {
+            let triggered = match &mut self.ui {
+                EmbeddedUi::Native(ui) => ui.on_key_press("ControlLeft", &self.vm.ui),
+                EmbeddedUi::Pixel(_) => false,
+            };
+            if triggered {
+                self.flush_ui_sounds();
+            }
+        }
     }
 
     pub fn on_viewport_focus_lost(&mut self) {
@@ -1256,8 +1271,23 @@ impl EmbeddedGameSession {
     pub fn on_viewport_key_event(&mut self, key: AppKey, pressed: bool, modifiers: AppModifiers) {
         match key {
             AppKey::Control => {
+                let newly_pressed = pressed && !self.ctrl_held;
                 self.ctrl_held = pressed;
                 self.sync_hold_skip();
+                if newly_pressed
+                    && !self.vm.ui.is_splash_blocking()
+                    && self.vm.ui.confirm.is_none()
+                    && self.vm.ui.screen == ActiveScreen::Settings
+                    && self.vm.ui.settings.settings_tab == "controls"
+                {
+                    let triggered = match &mut self.ui {
+                        EmbeddedUi::Native(ui) => ui.on_key_press("ControlLeft", &self.vm.ui),
+                        EmbeddedUi::Pixel(_) => false,
+                    };
+                    if triggered {
+                        self.flush_ui_sounds();
+                    }
+                }
                 return;
             }
             AppKey::Super => {
@@ -1273,6 +1303,29 @@ impl EmbeddedGameSession {
         }
 
         let has_cmd_mod = modifiers.ctrl || modifiers.super_key || modifiers.alt;
+        if !has_cmd_mod
+            && self.vm.ui.confirm.is_none()
+            && self.vm.ui.screen == ActiveScreen::Settings
+            && self.vm.ui.settings.settings_tab == "controls"
+        {
+            let controls_key = match &key {
+                AppKey::Space => Some("Space"),
+                AppKey::Char(c) if c.eq_ignore_ascii_case("h") => Some("KeyH"),
+                AppKey::Char(c) if c.eq_ignore_ascii_case("l") => Some("KeyL"),
+                AppKey::Char(c) if c.eq_ignore_ascii_case("a") => Some("KeyA"),
+                _ => None,
+            };
+            if let Some(key_name) = controls_key {
+                let triggered = match &mut self.ui {
+                    EmbeddedUi::Native(ui) => ui.on_key_press(key_name, &self.vm.ui),
+                    EmbeddedUi::Pixel(_) => false,
+                };
+                if triggered {
+                    self.flush_ui_sounds();
+                    return;
+                }
+            }
+        }
         match &mut self.ui {
             EmbeddedUi::Native(ui) => match key {
                 AppKey::Space | AppKey::Enter if !has_cmd_mod => {

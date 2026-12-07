@@ -2,7 +2,7 @@ use saki_renderer::{SakiRenderer, UiDrawCommand};
 use saki_ui_compiler::CompiledNode;
 use saki_vm::UiState;
 
-use crate::geom::lerp_color;
+use crate::geom::{lerp_color, rect_intersect};
 use crate::text;
 use crate::theme::{has_any_class, has_class, lerp_sks_dark_color};
 use crate::types::{CustomListItem, RenderCtx};
@@ -42,11 +42,19 @@ impl NativeUiRuntime {
         // 动态/静态文本绘制（<img> 不把 item.thumb 路径当文本画出来）
         let is_tw_preview_bind = node.binding.bind.as_deref() == Some("custom.typewriter_preview");
         let is_dialogue_text_bind = node.binding.bind.as_deref() == Some("dialogue.text");
+        if is_tw_preview_bind {
+            self.tw_preview_active = true;
+        }
         let resolved_text: Option<String> = if node.tag == "img" {
             None
         } else if is_tw_preview_bind {
             let s = self.current_tw_preview_text(state);
             if s.is_empty() { None } else { Some(s) }
+        } else if matches!(
+            node.binding.bind.as_deref(),
+            Some("controls_key_echo" | "custom.controls_key_echo" | "settings.controls_key_echo")
+        ) {
+            Some(self.controls_key_echo.clone())
         } else if let Some(bind_path) = &node.binding.bind {
             if let Some(item_key) = bind_path.strip_prefix("item.") {
                 args.item_ctx.and_then(|it| it.fields.get(item_key).cloned())
@@ -132,6 +140,24 @@ impl NativeUiRuntime {
         };
 
         let Some(txt) = resolved_text else {
+            // 实时打字演示第 0 字空帧时仍绘制行首 9×19px 纯白方块光标（820ms steps(2) 持续闪烁）
+            if is_tw_preview_bind && has_class(node, "block-cursor") {
+                self.inline_block_cursor_active = true;
+                let blink_on = ((self.clock / 0.41).floor() as i32 % 2) == 0;
+                if blink_on {
+                    let cur_x = (rect[0] + node.style.padding[3] * eff_scale[0]).round();
+                    let cur_y = (rect[1] + node.style.padding[0] * eff_scale[1] + 2.0).round();
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [cur_x, cur_y, 9.0, 19.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, alpha],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                }
+            }
             return;
         };
         if txt.is_empty() {
@@ -139,32 +165,53 @@ impl NativeUiRuntime {
         }
 
         let mut col = node.style.color;
-        if is_selected {
-            if let Some(ac) = node.style.active_color.or(ctx.inherited_active_color) {
-                col = ac;
-            } else if has_any_class(node, &["gal-track-num", "gal-track-title"]) {
-                col = if state.is_sks_project {
-                    [0.541, 0.392, 0.325, 1.0]
-                } else {
-                    [0.494, 0.604, 1.0, 1.0]
-                };
-            } else if has_class(node, "gal-track-play") {
-                col = [1.0, 1.0, 1.0, 1.0];
-            }
-        }
-        if eff_hover_t > 0.01
-            && !(is_selected
-                && (node.style.active_color.is_some() || ctx.inherited_active_color.is_some()))
-        {
-            if let Some(hc) = node.style.hover_color.or(ctx.inherited_hover_color) {
-                col = lerp_color(col, hc, eff_hover_t);
-            }
-        }
-        if ctx.dark_sks {
-            if args.is_speaker_badge && col[0] > 0.92 && col[1] > 0.92 && col[2] > 0.92 {
-                col = lerp_color(col, [0.0, 0.0, 0.0, col[3]], ctx.dark_sks_t);
+        let is_kbd_badge =
+            node.tag == "kbd" || has_any_class(node, &["keycap-kbd", "s1-kbd", "s1-keycap-key"]);
+        if ctx.keycap_inverted {
+            col = if is_kbd_badge {
+                [1.0, 1.0, 1.0, 1.0]
             } else {
-                col = lerp_sks_dark_color(col, true, ctx.dark_sks_t);
+                [0.0, 0.0, 0.0, 1.0]
+            };
+        } else {
+            if is_selected {
+                if let Some(ac) = node.style.active_color.or(ctx.inherited_active_color) {
+                    col = ac;
+                } else if has_any_class(node, &["gal-track-num", "gal-track-title"]) {
+                    col = if state.is_sks_project {
+                        [0.541, 0.392, 0.325, 1.0]
+                    } else {
+                        [0.494, 0.604, 1.0, 1.0]
+                    };
+                } else if has_class(node, "gal-track-play") {
+                    col = [1.0, 1.0, 1.0, 1.0];
+                }
+            }
+            if eff_hover_t > 0.01
+                && !(is_selected
+                    && (node.style.active_color.is_some() || ctx.inherited_active_color.is_some()))
+            {
+                if let Some(hc) = node.style.hover_color.or(ctx.inherited_hover_color) {
+                    col = lerp_color(col, hc, eff_hover_t);
+                } else if has_class(node, "hover-brighten") {
+                    col = lerp_color(col, [1.0, 1.0, 1.0, 1.0], eff_hover_t);
+                }
+            }
+            if ctx.dark_sks {
+                if args.is_speaker_badge && col[0] > 0.92 && col[1] > 0.92 && col[2] > 0.92 {
+                    col = lerp_color(col, [0.0, 0.0, 0.0, col[3]], ctx.dark_sks_t);
+                } else {
+                    col = lerp_sks_dark_color(col, true, ctx.dark_sks_t);
+                }
+            }
+            // 在 .tab-glider-rail 内，白块反色层由 PushClip 实时刀切重绘纯黑；
+            // 若选中的 Tab 原本配置了纯黑 active_color，基底文字保持亮白避免滑块尚未覆盖时黑字隐身。
+            if ctx.tab_glider_invert_clip.is_some()
+                && col[0] < 0.25
+                && col[1] < 0.25
+                && col[2] < 0.25
+            {
+                col = [1.0, 1.0, 1.0, 0.72];
             }
         }
         col[3] *= alpha;
@@ -225,7 +272,7 @@ impl NativeUiRuntime {
             scaled_font_size * scaled_line_height.max(1.2)
         };
         let inner_h = (rect[3] - scaled_padding[0] - scaled_padding[2]).max(0.0);
-        let is_rev_text = has_class(node, "rev-text");
+        let is_rev_text = has_any_class(node, &["rev-text", "hist-text"]);
         let is_rev_head_part = has_any_class(node, &["rev-idx", "rev-speaker"]);
         let vcenter = if is_tw_preview_bind || is_rev_text {
             false
@@ -317,8 +364,12 @@ impl NativeUiRuntime {
         if !glyphs.is_empty() {
             cmds.push(UiDrawCommand::GlyphRun { glyphs });
         }
-        // `.hover-invert-sweep` 悬停反相切割文字层：在横扫裁剪框内用纯黑重绘文字实现实时 XOR 反相
-        if let Some(sweep_clip) = args.hover_invert_clip {
+        // 悬停扫白反相 & 顶部 S1 滑动白块实时像素级文字反色：在白块裁剪框内用纯黑重绘文字
+        let active_invert_clip = args.hover_invert_clip.or_else(|| {
+            ctx.tab_glider_invert_clip
+                .filter(|slab| rect_intersect(*slab, rect).is_some())
+        });
+        if let Some(sweep_clip) = active_invert_clip {
             let inv_glyphs = self.text.layout_text(
                 &txt,
                 rect,
@@ -342,28 +393,72 @@ impl NativeUiRuntime {
                 cmds.push(UiDrawCommand::PopClip);
             }
         }
+        // 静音态数字删除线（.audio-mute-strike）：在数字节点中心横穿 2px 纯白删除线
+        if has_class(node, "audio-mute-strike") && state.settings.all_muted {
+            let measured_w = self.text.measure_text_width(
+                &txt,
+                font_family,
+                scaled_font_size,
+                ctx.pixel_scale,
+            );
+            let strike_w = measured_w.clamp(16.0, rect[2]).ceil() + 4.0;
+            let strike_x = match text_align {
+                "right" => (rect[0] + rect[2] - text_pad[1] - strike_w).max(rect[0]),
+                "center" => rect[0] + (rect[2] - strike_w) * 0.5,
+                _ => rect[0] + text_pad[3],
+            };
+            let strike_y = (rect[1] + rect[3] * 0.5 - 1.0).round();
+            cmds.push(UiDrawCommand::Quad {
+                rect: [strike_x.round(), strike_y, strike_w, 2.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, 1.0, 1.0, (0.86 * ctx.alpha_mul).clamp(0.0, 1.0)],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            });
+        }
         if let Some([cx, cy, ch]) = caret_pos {
             if is_tw_preview_bind {
-                let typing = self.is_tw_preview_typing(state);
-                let blink_on = ((self.clock * 2.2) as i32 % 2) == 0;
-                if typing && blink_on {
-                    let cur_h = (scaled_font_size * 1.15).min(ch).max(10.0);
-                    let cur_y = cy + (ch - cur_h) * 0.5;
-                    let mut cur_col = lerp_color(
-                        [0.541, 0.392, 0.325, 0.92 * alpha],
-                        [0.561, 0.663, 0.706, 0.92 * alpha],
-                        ctx.dark_sks_t,
-                    );
-                    cur_col[3] *= alpha;
-                    cmds.push(UiDrawCommand::Quad {
-                        rect: [(cx + 1.5).min(rect[0] + rect[2] - 4.0), cur_y, 1.5, cur_h],
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        color: cur_col,
-                        border_color: [0.0; 4],
-                        border_width: 0.0,
-                        radius: 0.0,
-                        texture: None,
-                    });
+                if has_class(node, "block-cursor") {
+                    // 实时打字演示行尾 9×19px 纯白方块光标（820ms steps(2) 闪烁，打字与停留期均持续闪烁）
+                    self.inline_block_cursor_active = true;
+                    let blink_on = ((self.clock / 0.41).floor() as i32 % 2) == 0;
+                    if blink_on {
+                        let cur_x = (cx + 4.0).min(rect[0] + rect[2] - 10.0).round();
+                        let cur_y = (cy + (ch - 19.0) * 0.5).round();
+                        cmds.push(UiDrawCommand::Quad {
+                            rect: [cur_x, cur_y, 9.0, 19.0],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0, 1.0, 1.0, alpha],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            radius: 0.0,
+                            texture: None,
+                        });
+                    }
+                } else {
+                    let typing = self.is_tw_preview_typing(state);
+                    let blink_on = ((self.clock * 2.2) as i32 % 2) == 0;
+                    if typing && blink_on {
+                        let cur_h = (scaled_font_size * 1.15).min(ch).max(10.0);
+                        let cur_y = cy + (ch - cur_h) * 0.5;
+                        let mut cur_col = lerp_color(
+                            [0.541, 0.392, 0.325, 0.92 * alpha],
+                            [0.561, 0.663, 0.706, 0.92 * alpha],
+                            ctx.dark_sks_t,
+                        );
+                        cur_col[3] *= alpha;
+                        cmds.push(UiDrawCommand::Quad {
+                            rect: [(cx + 1.5).min(rect[0] + rect[2] - 4.0), cur_y, 1.5, cur_h],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: cur_col,
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            radius: 0.0,
+                            texture: None,
+                        });
+                    }
                 }
             } else if is_dialogue_text_bind
                 && state.dialogue.typewriter_done
@@ -373,19 +468,19 @@ impl NativeUiRuntime {
                 let suppress_default_arrow =
                     use_inline_block_cursor || has_class(node, "no-default-next-arrow");
                 if use_inline_block_cursor {
-                    // 纯矢量行尾呼吸闪烁方块光标（不依赖任何可能缺字的 Unicode 符号，跨平台零豆腐块）
+                    // 严格对齐设计稿：6×6px 纯白正方点（gap_x=9px，末行基线偏上 2px，2.2s 平滑呼吸 0.26..0.94）
                     self.inline_block_cursor_active = true;
-                    let cur_w = (scaled_font_size * 0.30).clamp(5.0, 12.0).round();
-                    let cur_h = (scaled_font_size * 0.62).clamp(10.0, 22.0).round();
-                    let gap_x = (scaled_font_size * 0.22).clamp(3.0, 8.0);
+                    let cur_w = 6.0f32;
+                    let cur_h = 6.0f32;
+                    let gap_x = 9.0f32;
                     let cur_x = (cx + gap_x).min(rect[0] + rect[2] - cur_w - 2.0).round();
-                    let cur_y = (cy + (ch - cur_h) * 0.5).round();
-                    let wave = 0.5 + 0.5 * (self.clock * std::f32::consts::TAU).cos();
-                    let blink_a = ((0.14 + 0.86 * wave * wave) * alpha).clamp(0.0, 1.0);
+                    let cur_y = (cy + ch - cur_h - 4.0).max(cy).round();
+                    let wave = 0.5 + 0.5 * (self.clock * std::f32::consts::TAU / 2.2).cos();
+                    let blink_a = ((0.26 + 0.68 * wave) * alpha).clamp(0.0, 1.0);
                     cmds.push(UiDrawCommand::Quad {
                         rect: [cur_x, cur_y, cur_w, cur_h],
                         uv: [0.0, 0.0, 1.0, 1.0],
-                        color: [col[0], col[1], col[2], blink_a],
+                        color: [1.0, 1.0, 1.0, blink_a],
                         border_color: [0.0; 4],
                         border_width: 0.0,
                         radius: 0.0,

@@ -49,8 +49,6 @@ pub(crate) struct FlowNode {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FlowChapterMeta {
-    pub id: String,
-    pub label: String,
     pub always_visible: bool,
     pub layout: String,
     pub macro_tag: String,
@@ -1334,8 +1332,6 @@ pub(crate) fn build_declarative_flowchart(
         graph.chapter_meta.insert(
             ch_id.clone(),
             FlowChapterMeta {
-                id: ch_id.clone(),
-                label: ch_label.clone(),
                 always_visible: ch.always_visible,
                 layout,
                 macro_tag,

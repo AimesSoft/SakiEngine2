@@ -823,3 +823,126 @@ pub(crate) fn screen_has_particle_slot(scr: &CompiledScreen, is_sks_project: boo
     }
     walk(&scr.nodes, true, is_sks_project)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saki_vm::{FlowchartChapterOption, HistoryEntry, SaveSlotInfo};
+
+    #[test]
+    fn wave1a_bindings_flowchart_chapters_history_filter_and_save_slots() {
+        let mut state = UiState::default();
+        state.screen = ActiveScreen::Load;
+        state.is_sks_project = true;
+        state.flowchart.chapters = vec![
+            FlowchartChapterOption {
+                id: "prologue".into(),
+                label: "序章".into(),
+                layout: "cards_row".into(),
+                macro_tag: "prologue".into(),
+                locked: false,
+                index_padded: "01".into(),
+                selected: true,
+            },
+            FlowchartChapterOption {
+                id: "part_02".into(),
+                label: "？？".into(),
+                layout: "cards_grid".into(),
+                macro_tag: String::new(),
+                locked: true,
+                index_padded: "02".into(),
+                selected: false,
+            },
+        ];
+        state.history = vec![
+            HistoryEntry {
+                index: 0,
+                speaker: String::new(),
+                text: "纯旁白记录".into(),
+                voice: None,
+                can_jump: true,
+                time_label: "刚刚".into(),
+            },
+            HistoryEntry {
+                index: 1,
+                speaker: "角色甲".into(),
+                text: "一句对白".into(),
+                voice: None,
+                can_jump: true,
+                time_label: "刚刚".into(),
+            },
+        ];
+        state.save_slots = vec![
+            SaveSlotInfo {
+                slot_id: "1-1".into(),
+                page: 1,
+                index_in_page: 1,
+                exists: true,
+                save_name: "第一章".into(),
+                excerpt: "摘要".into(),
+                timestamp: "2026-12-07 00:00".into(),
+                thumbnail_path: None,
+                thumbnail_png: None,
+                is_legacy: false,
+                is_locked: true,
+            },
+            SaveSlotInfo {
+                slot_id: "1-2".into(),
+                page: 1,
+                index_in_page: 2,
+                exists: false,
+                save_name: String::new(),
+                excerpt: String::new(),
+                timestamp: String::new(),
+                thumbnail_path: None,
+                thumbnail_png: None,
+                is_legacy: false,
+                is_locked: false,
+            },
+        ];
+
+        let custom = CustomUiData::default();
+
+        // flowchart_chapters
+        let chs = build_list_items("flowchart_chapters", &state, &custom);
+        assert_eq!(chs.len(), 2);
+        assert_eq!(chs[0].fields.get("index_padded").map(String::as_str), Some("01"));
+        assert_eq!(chs[0].fields.get("not_locked").map(String::as_str), Some("true"));
+        assert_eq!(
+            chs[0].fields.get("action").map(String::as_str),
+            Some("flowchart_chapter:prologue")
+        );
+        assert_eq!(chs[1].fields.get("locked").map(String::as_str), Some("true"));
+        assert_eq!(chs[1].fields.get("not_locked").map(String::as_str), Some(""));
+
+        // history filter: all vs dialogue
+        let all_h = build_list_items("history", &state, &custom);
+        assert_eq!(all_h.len(), 2);
+        assert_eq!(all_h[0].fields.get("display_index_padded").map(String::as_str), Some("001"));
+        assert_eq!(all_h[0].fields.get("is_monologue").map(String::as_str), Some("true"));
+        assert_eq!(all_h[1].fields.get("raw_text").map(String::as_str), Some("一句对白"));
+        assert_eq!(all_h[1].fields.get("text").map(String::as_str), Some("「一句对白」"));
+
+        state.history_filter = "dialogue".into();
+        let dlg_h = build_list_items("history", &state, &custom);
+        assert_eq!(dlg_h.len(), 1);
+        assert_eq!(dlg_h[0].id, "1");
+        assert_eq!(dlg_h[0].fields.get("display_index_padded").map(String::as_str), Some("002"));
+        assert_eq!(dlg_h[0].fields.get("has_speaker").map(String::as_str), Some("true"));
+        assert_eq!(dlg_h[0].fields.get("is_monologue").map(String::as_str), Some(""));
+
+        // save_slots formatting
+        let slots = build_list_items("save_slots", &state, &custom);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].fields.get("slot_num_padded").map(String::as_str), Some("01"));
+        assert_eq!(slots[0].fields.get("some_tag").map(String::as_str), Some("Some(01)"));
+        assert_eq!(slots[0].fields.get("lock_label").map(String::as_str), Some("已锁"));
+        assert_eq!(slots[0].fields.get("is_locked").map(String::as_str), Some("true"));
+        assert_eq!(slots[0].fields.get("is_empty_in_load").map(String::as_str), Some(""));
+
+        assert_eq!(slots[1].fields.get("slot_num_padded").map(String::as_str), Some("02"));
+        assert_eq!(slots[1].fields.get("empty_meta").map(String::as_str), Some("SLOT 02 :: EMPTY"));
+        assert_eq!(slots[1].fields.get("lock_label").map(String::as_str), Some("锁定"));
+        assert_eq!(slots[1].fields.get("is_empty_in_load").map(String::as_str), Some("true"));
+    }
+}

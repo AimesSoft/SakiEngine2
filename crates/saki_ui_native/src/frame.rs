@@ -2,20 +2,140 @@ use std::sync::Arc;
 
 use saki_renderer::{SakiRenderer, TextureKey, UiDrawCommand};
 use saki_ui_compiler::{CompiledScreen, UiManifest};
-use saki_vm::{ActiveScreen, UiState};
+use saki_vm::{ActiveScreen, ToastNotice, UiState};
 
 use crate::anim::{ease_in_out_cubic, ease_out_cubic, sample_dialogue_shake};
 use crate::bindings::{
     canonical_screen_id, screen_has_opaque_ov_panel, screen_has_particle_slot,
     screen_tab_cache_key,
 };
-use crate::geom::lerp_color;
 use crate::screens;
 use crate::types::{
-    CustomUiData, DialogueVisualMode, LeavingNvl, LeavingScreen, RenderCtx, UiFrameOutput,
-    THEME_ICON_SECS, THEME_TRANSITION_SECS,
+    CustomUiData, DialogueVisualMode, HoverAnim, LeavingNvl, LeavingScreen, RenderCtx,
+    UiFrameOutput, THEME_ICON_SECS, THEME_TRANSITION_SECS,
 };
 use crate::NativeUiRuntime;
+
+fn hover_durations_for_classes(classes: &[String]) -> (f32, f32) {
+    if classes.iter().any(|c| c == "hover-invert-fast") {
+        (0.10, 0.10)
+    } else if classes.iter().any(|c| c == "hover-brighten") {
+        (0.11, 0.10)
+    } else if classes.iter().any(|c| c == "hover-invert-sweep-menu") {
+        (0.15, 0.11)
+    } else if classes.iter().any(|c| c == "hover-confirm-cta") {
+        (0.18, 0.11)
+    } else if classes.iter().any(|c| c == "hist-row-fx" || c == "fc-card") {
+        (0.16, 0.12)
+    } else {
+        (0.14, 0.11)
+    }
+}
+
+fn tab_transition_key(active_id: &str, state: &UiState) -> String {
+    if matches!(active_id, "save" | "load") {
+        format!("save_load:{active_id}")
+    } else {
+        screen_tab_cache_key(active_id, Some(state))
+    }
+}
+
+fn emit_leaving_tab_commands(
+    src: &[UiDrawCommand],
+    dx: f32,
+    alpha_mul: f32,
+    clip_left: f32,
+    out: &mut Vec<UiDrawCommand>,
+) {
+    if alpha_mul <= 0.008 || src.is_empty() {
+        return;
+    }
+    let content_clip = [clip_left, 138.0, (1280.0 - clip_left).max(1.0), 582.0];
+    out.push(UiDrawCommand::PushClip(content_clip));
+    for cmd in src {
+        let mut cloned = cmd.clone();
+        match &mut cloned {
+            UiDrawCommand::Quad {
+                rect,
+                color,
+                border_color,
+                ..
+            } => {
+                rect[0] += dx;
+                color[3] *= alpha_mul;
+                border_color[3] *= alpha_mul;
+            }
+            UiDrawCommand::RotatedQuad { rect, color, .. } => {
+                rect[0] += dx;
+                color[3] *= alpha_mul;
+            }
+            UiDrawCommand::Slice9 { rect, color, .. } => {
+                rect[0] += dx;
+                color[3] *= alpha_mul;
+            }
+            UiDrawCommand::IconGlow { rect, color, .. } => {
+                rect[0] += dx;
+                color[3] *= alpha_mul;
+            }
+            UiDrawCommand::StateBlend { rect, alpha, .. } => {
+                rect[0] += dx;
+                *alpha *= alpha_mul;
+            }
+            UiDrawCommand::MaskedBackdrop {
+                rect,
+                tint,
+                border_color,
+                opacity,
+                ..
+            } => {
+                rect[0] += dx;
+                tint[3] *= alpha_mul;
+                border_color[3] *= alpha_mul;
+                *opacity *= alpha_mul;
+            }
+            UiDrawCommand::GlyphRun { glyphs } => {
+                for g in glyphs.iter_mut() {
+                    g.rect[0] += dx;
+                    g.color[3] *= alpha_mul;
+                }
+            }
+            UiDrawCommand::RadialGlow { rect, color, .. } => {
+                rect[0] += dx;
+                color[3] *= alpha_mul;
+            }
+            UiDrawCommand::Vignette { rect, color } => {
+                rect[0] += dx;
+                color[3] *= alpha_mul;
+            }
+            UiDrawCommand::VerticalGradient {
+                rect,
+                top_color,
+                bottom_color,
+            } => {
+                rect[0] += dx;
+                top_color[3] *= alpha_mul;
+                bottom_color[3] *= alpha_mul;
+            }
+            UiDrawCommand::StyledQuad {
+                rect,
+                color,
+                border_color,
+                ..
+            } => {
+                rect[0] += dx;
+                color[3] *= alpha_mul;
+                border_color[3] *= alpha_mul;
+            }
+            UiDrawCommand::PushClip(r) => {
+                r[0] += dx;
+            }
+            UiDrawCommand::PopClip => {}
+            _ => continue,
+        }
+        out.push(cloned);
+    }
+    out.push(UiDrawCommand::PopClip);
+}
 
 struct FrameTransitionState {
     active_id: String,
@@ -86,6 +206,8 @@ fn root_render_ctx(
         inherited_hover_color: None,
         inherited_hover_text_glow: None,
         inherited_hover_invert_clip: None,
+        tab_glider_invert_clip: None,
+        keycap_inverted: false,
         inherited_selected: false,
         inherited_active_color: None,
         inherited_active_text_glow: None,
@@ -126,20 +248,48 @@ impl NativeUiRuntime {
             || self.leaving_nvl.is_some()
             || self.leaving_choice.is_some()
             || self.leaving_confirm.is_some()
+            || self.leaving_tab_cmds.is_some()
+            || self.leaving_toast.is_some()
+            || (self.last_toast_text.is_some() && self.toast_elapsed < 0.22)
+            || !self.click_flashes.is_empty()
+            || !self.keycap_flash.is_empty()
             || self.theme_anim_elapsed < THEME_TRANSITION_SECS
             || self.theme_icon_elapsed < THEME_ICON_SECS
             || self.dialogue_shake_elapsed < 0.40
             || self.nvl_float_elapsed < 0.60
             || self.speaker_wipe_t < 0.999
+            || self.aspect_wireframe_elapsed < 0.26
             || self.has_active_typewriter_fade()
             || self.inline_block_cursor_active
+            || self.audio_meter_active
+            || self.flowchart_cards_breathing_active
+            || self.tw_preview_active
             || state.script_canvas.is_some()
             || state.is_splash_blocking()
-            || self.hover_blend.values().any(|&v| v > 0.005 && v < 0.995)
+            || self.hover_anim.values().any(|a| a.is_active())
+            || self.press_anim.values().any(|&v| v > 0.001 && v < 0.999)
+            || self.magnetic_bar_rails.values().any(|r| r.is_animating())
+            || self.tab_gliders.values().any(|g| g.is_animating())
+            || self.matrix_slider_ripples.values().any(|r| r.is_animating())
+            || self
+                .auto_hide_fade_alpha
+                .values()
+                .any(|&a| a > 0.345 && a < 0.995)
             || self
                 .toggle_anim
                 .values()
                 .any(|&(cur, _, _)| cur > 0.005 && cur < 0.995)
+    }
+
+    pub(crate) fn hover_linear_t(&self, uid: &str) -> f32 {
+        self.hover_anim.get(uid).map(|a| a.t).unwrap_or(0.0)
+    }
+
+    pub(crate) fn hover_sweep_t(&self, uid: &str) -> f32 {
+        self.hover_anim
+            .get(uid)
+            .map(|a| a.sweep_curve())
+            .unwrap_or(0.0)
     }
 
     /// 每帧更新进/出转场、分页错峰动效、悬停插值、鼠标追随柔光与粒子，生成全部 `UiDrawCommand`。
@@ -208,6 +358,9 @@ impl NativeUiRuntime {
         self.particles_emitted_this_frame = false;
         self.gallery_viewer_rendered_this_frame = false;
         self.inline_block_cursor_active = false;
+        self.audio_meter_active = false;
+        self.flowchart_cards_breathing_active = false;
+        self.tw_preview_active = false;
         if state.screen != ActiveScreen::Gallery {
             self.gal_char_trans.reset();
             self.gal_stage_bg_trans.reset();
@@ -397,10 +550,16 @@ impl NativeUiRuntime {
         state: &UiState,
     ) -> FrameTransitionState {
         // 1. 界面切换：触发离场退出动效 + 主菜单/剧情间黑幕转场（对齐 .screen-transition 220ms）
+        //    注意：同 canonical screen 切换（如 save <-> load）视为同屏 Tab 切换，不触发整屏黑幕/矩阵擦除。
         let active_id = state.screen.as_str().to_string();
-        if active_id != self.last_screen {
+        let same_canon_screen = !self.last_screen.is_empty()
+            && canonical_screen_id(&self.last_screen) == canonical_screen_id(&active_id);
+        let cur_tab_key = tab_transition_key(&active_id, state);
+        if active_id != self.last_screen && !same_canon_screen {
             self.open_dropdown = None;
             self.hovered_uid = None;
+            self.prev_tab_cmds.clear();
+            self.leaving_tab_cmds = None;
             if !self.last_screen.is_empty() {
                 let use_matrix_wipe = state
                     .ui_transition
@@ -433,12 +592,16 @@ impl NativeUiRuntime {
             }
             let is_first_screen = self.last_screen.is_empty();
             self.last_screen = active_id.clone();
+            self.last_tab_cache_key = cur_tab_key.clone();
             self.screen_elapsed = if is_first_screen { dt.max(0.0) } else { 0.0 };
             self.tab_elapsed = if is_first_screen { dt.max(0.0) } else { 0.0 };
             if active_id == "history" {
                 self.history_pending_scroll_bottom = true;
             }
         } else {
+            if active_id != self.last_screen {
+                self.last_screen = active_id.clone();
+            }
             self.screen_elapsed += dt;
         }
 
@@ -462,19 +625,35 @@ impl NativeUiRuntime {
             }
         }
 
-        // 设置/帮助/鉴赏分页切换时重播错峰进场动效
-        if state.settings.settings_tab != self.last_settings_tab
+        // 设置/帮助/鉴赏/存读档/回顾筛选/流程图篇章分页切换时重播错峰揭幕并驱动 180ms 离场退出
+        let legacy_tab_changed = state.settings.settings_tab != self.last_settings_tab
             || state.settings.help_tab != self.last_help_tab
-            || state.gallery.tab != self.last_gallery_tab
-        {
+            || state.gallery.tab != self.last_gallery_tab;
+        let cache_tab_changed =
+            !self.last_tab_cache_key.is_empty() && cur_tab_key != self.last_tab_cache_key;
+        if legacy_tab_changed || cache_tab_changed {
             self.open_dropdown = None;
             self.hovered_uid = None;
             self.last_settings_tab = state.settings.settings_tab.clone();
             self.last_help_tab = state.settings.help_tab.clone();
             self.last_gallery_tab = state.gallery.tab.clone();
+            self.last_tab_cache_key = cur_tab_key;
             self.tab_elapsed = 0.0;
+            if !self.prev_tab_cmds.is_empty() {
+                let cached = std::mem::take(&mut self.prev_tab_cmds);
+                self.leaving_tab_cmds = Some((cached, 0.0, 0.18));
+            }
         } else {
+            if self.last_tab_cache_key.is_empty() {
+                self.last_tab_cache_key = cur_tab_key;
+            }
             self.tab_elapsed += dt;
+        }
+        if let Some((_, el, dur)) = self.leaving_tab_cmds.as_mut() {
+            *el += dt;
+            if *el >= *dur {
+                self.leaving_tab_cmds = None;
+            }
         }
 
         // 对话框独立震颤计时（dialogue_shake，360ms 8 关键帧）
@@ -625,7 +804,28 @@ impl NativeUiRuntime {
             }
         }
 
-        // QuickMenu 自动隐藏收缩状态机（左缘热区 x<72, y<480；离开 0.5s 后 200ms 平滑收起）
+        // Toast 独立计时与进出场状态机（200ms 淡入下滑，160ms 淡出上收）
+        if let Some(toast) = state.toast.as_ref() {
+            if self.last_toast_text.as_deref() != Some(toast.message.as_str()) {
+                self.last_toast_text = Some(toast.message.clone());
+                self.toast_elapsed = 0.0;
+                self.leaving_toast = None;
+            } else {
+                self.toast_elapsed += dt;
+            }
+        } else {
+            if let Some(prev_msg) = self.last_toast_text.take() {
+                self.leaving_toast = Some((prev_msg, 0.0));
+            }
+            if let Some((_, el)) = self.leaving_toast.as_mut() {
+                *el += dt;
+                if *el >= 0.16 {
+                    self.leaving_toast = None;
+                }
+            }
+        }
+
+        // QuickMenu 自动隐藏收缩状态机（仅作用于传统左缘 .qm-bar；带 .auto-hide-fade 的底栏走自身热区淡隐）
         if active_id == "dialogue" && state.settings.auto_hide_quick_menu {
             let in_hotzone = self.mouse_pos[0] < 72.0 && self.mouse_pos[1] < 480.0;
             if in_hotzone {
@@ -674,22 +874,109 @@ impl NativeUiRuntime {
         self.hover_light_alpha +=
             (light_target_a - self.hover_light_alpha) * (dt / 0.18).clamp(0.0, 1.0);
 
-        // 160ms 悬停平滑插值权重（对齐原版 140-180ms ease）
-        let rate = (dt / 0.14).clamp(0.0, 1.0);
+        // 方向感知线性悬停状态机（彻底根治 ~750ms 指数衰减退场拖尾）：
+        // 入场按节点类别线性推进 dt / enter_dur，退场线性回收 dt / exit_dur（100-120ms 干净归零），
+        // 且若鼠标移入容器行（.hist-row-fx / .hover-card-lift）内部子按钮，保持父行悬停态不闪烁丢失。
+        let dt_pos = dt.max(0.0);
         let hovered_now = self.hovered_uid.clone();
-        for (uid, val) in self.hover_blend.iter_mut() {
-            let target = if hovered_now.as_deref() == Some(uid.as_str()) {
-                1.0
+        let mut active_hovered: Vec<(String, f32, f32)> = Vec::new();
+        if let Some(h) = hovered_now.as_deref() {
+            let (ed, xd) = self
+                .hit_targets
+                .iter()
+                .rev()
+                .find(|t| t.node_uid == h)
+                .map(|t| hover_durations_for_classes(&t.classes))
+                .unwrap_or((0.14, 0.11));
+            active_hovered.push((h.to_string(), ed, xd));
+            for t in &self.hit_targets {
+                if t.node_uid != h
+                    && h.len() > t.node_uid.len() + 1
+                    && h.starts_with(&t.node_uid)
+                    && h.as_bytes().get(t.node_uid.len()) == Some(&b'/')
+                    && t.classes
+                        .iter()
+                        .any(|c| c == "hist-row-fx" || c == "hover-card-lift")
+                {
+                    let (ped, pxd) = hover_durations_for_classes(&t.classes);
+                    if !active_hovered.iter().any(|(u, _, _)| u == &t.node_uid) {
+                        active_hovered.push((t.node_uid.clone(), ped, pxd));
+                    }
+                }
+            }
+        }
+        for (uid, anim) in self.hover_anim.iter_mut() {
+            if let Some(&(_, ed, xd)) = active_hovered.iter().find(|(u, _, _)| u == uid) {
+                anim.entering = true;
+                anim.enter_dur = ed;
+                anim.exit_dur = xd;
+                anim.t = (anim.t + dt_pos / anim.enter_dur.max(0.01)).min(1.0);
             } else {
-                0.0
-            };
-            *val += (target - *val) * rate;
+                anim.entering = false;
+                anim.t = (anim.t - dt_pos / anim.exit_dur.max(0.01)).max(0.0);
+            }
         }
-        if let Some(h) = &hovered_now {
-            self.hover_blend.entry(h.clone()).or_insert(rate);
+        for (h_uid, ed, xd) in &active_hovered {
+            self.hover_anim.entry(h_uid.clone()).or_insert(HoverAnim {
+                t: (dt_pos / ed.max(0.01)).min(1.0),
+                entering: true,
+                enter_dur: *ed,
+                exit_dur: *xd,
+            });
         }
-        self.hover_blend
-            .retain(|k, v| *v > 0.003 || hovered_now.as_deref() == Some(k.as_str()));
+        self.hover_anim.retain(|k, anim| {
+            anim.t > 0.001 || active_hovered.iter().any(|(u, _, _)| u == k)
+        });
+        // 同步线性进度到兼容字段 hover_blend（供 flowchart / dropdown 直接读取）
+        self.hover_blend.clear();
+        for (uid, anim) in &self.hover_anim {
+            self.hover_blend.insert(uid.clone(), anim.t);
+        }
+
+        // 45ms 按压下沉缩放进度
+        let pressed_now = if self.mouse_down {
+            self.pressed_uid.clone()
+        } else {
+            None
+        };
+        for (uid, val) in self.press_anim.iter_mut() {
+            if pressed_now.as_deref() == Some(uid.as_str()) {
+                *val = (*val + dt_pos / 0.045).min(1.0);
+            } else {
+                *val = (*val - dt_pos / 0.045).max(0.0);
+            }
+        }
+        if let Some(p_uid) = &pressed_now {
+            self.press_anim
+                .entry(p_uid.clone())
+                .or_insert((dt_pos / 0.045).min(1.0));
+        }
+        self.press_anim
+            .retain(|k, v| *v > 0.001 || pressed_now.as_deref() == Some(k.as_str()));
+
+        // 推进 260ms 点击扩散 1px 白框闪环
+        for fl in &mut self.click_flashes {
+            fl.elapsed += dt_pos;
+        }
+        self.click_flashes.retain(|fl| fl.elapsed < fl.duration);
+
+        // 推进 .slider-matrix 220ms 活跃格弹跳动画
+        for ripple in self.matrix_slider_ripples.values_mut() {
+            for cell_t in &mut ripple.cell_anim {
+                if *cell_t > 0.0 {
+                    *cell_t += dt_pos;
+                    if *cell_t >= 0.22 {
+                        *cell_t = 0.0;
+                    }
+                }
+            }
+        }
+
+        // 推进操作页键帽 190ms 反相按压回显
+        for elapsed in self.keycap_flash.values_mut() {
+            *elapsed += dt_pos;
+        }
+        self.keycap_flash.retain(|_, elapsed| *elapsed < 0.19);
 
         // 推进开关 280ms 平滑滑动动画计时器
         for (_, elapsed, _) in self.toggle_anim.values_mut() {
@@ -699,6 +986,7 @@ impl NativeUiRuntime {
         }
 
         self.hit_targets.clear();
+        self.keycap_targets.clear();
         self.scroll_regions.clear();
         self.deferred_tooltips.clear();
         self.gallery_stage_rect = None;
@@ -927,12 +1215,51 @@ impl NativeUiRuntime {
                         pixel_scale,
                         full_rect,
                     );
+                    let screen_cmds_start = cmds.len();
                     for root in &scr.nodes {
                         self.render_node(
                             root, &scr.id, ctx, state, custom, None, false, renderer, cmds,
                         );
                     }
+                    // 仅在多分页/筛选类界面记录本帧内容区命令快照，供同屏切 Tab 时播放 180ms 离场退出动画
+                    if matches!(
+                        active_id,
+                        "settings" | "save" | "load" | "history" | "flowchart"
+                    ) {
+                        self.prev_tab_cmds = cmds[screen_cmds_start..].to_vec();
+                    }
+                    if let Some((ref lv_cmds, lv_el, lv_dur)) = self.leaving_tab_cmds {
+                        let p = (lv_el / lv_dur.max(0.01)).clamp(0.0, 1.0);
+                        let ease = ease_out_cubic(p);
+                        let dx = -20.0 * ease;
+                        let exit_a = (1.0 - p).clamp(0.0, 1.0);
+                        let clip_left = 1280.0 * 0.18 * ease;
+                        emit_leaving_tab_commands(lv_cmds, dx, exit_a, clip_left, cmds);
+                    }
                 }
+            }
+        }
+
+        // 3.05 绘制 260ms 点击扩散 1px 纯白闪框
+        for fl in &self.click_flashes {
+            let p = ease_out_cubic((fl.elapsed / fl.duration.max(0.01)).clamp(0.0, 1.0));
+            let expand = 10.0 * p;
+            let fa = ((1.0 - p) * 0.88).clamp(0.0, 1.0);
+            if fa > 0.01 {
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [
+                        fl.rect[0] - expand,
+                        fl.rect[1] - expand,
+                        fl.rect[2] + expand * 2.0,
+                        fl.rect[3] + expand * 2.0,
+                    ],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [0.0; 4],
+                    border_color: [1.0, 1.0, 1.0, fa],
+                    border_width: 1.0,
+                    radius: 0.0,
+                    texture: None,
+                });
             }
         }
 
@@ -1192,14 +1519,32 @@ impl NativeUiRuntime {
             });
         }
 
-        // 6. Toast 通知
-        if state.toast.is_some() {
+        // 6. Toast 通知（独立 toast_elapsed 200ms 淡入下滑 + leaving_toast 160ms 淡出上收，绝不误用 screen_elapsed）
+        let toast_render: Option<(String, f32, f32, f32, bool)> = if let Some(toast) = &state.toast {
+            let p = ease_out_cubic((self.toast_elapsed / 0.20).clamp(0.0, 1.0));
+            let dy = -8.0 * (1.0 - p);
+            Some((toast.message.clone(), dy, p, self.toast_elapsed, false))
+        } else if let Some((ref msg, el)) = self.leaving_toast {
+            let p = ease_out_cubic((el / 0.16).clamp(0.0, 1.0));
+            let dy = -8.0 * p;
+            let a = (1.0 - p).clamp(0.0, 1.0);
+            if a > 0.01 {
+                Some((msg.clone(), dy, a, 10.0, true))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((toast_msg, toast_dy, toast_alpha, toast_anim_elapsed, is_leaving)) =
+            toast_render
+        {
             if let Some(scr) = screens.iter().find(|s| s.id == "toast") {
                 let t_dark_t = dark_sks_t_for(state, theme_blend_t, &scr.id);
                 let ctx = root_render_ctx(
-                    [0.0, 0.0],
-                    1.0,
-                    self.screen_elapsed,
+                    [0.0, toast_dy],
+                    toast_alpha,
+                    toast_anim_elapsed,
                     false,
                     t_dark_t,
                     false,
@@ -1207,61 +1552,82 @@ impl NativeUiRuntime {
                     pixel_scale,
                     full_rect,
                 );
-                for root in &scr.nodes {
-                    self.render_node(
-                        root, &scr.id, ctx, state, custom, None, false, renderer, cmds,
-                    );
-                }
-            } else if let Some(toast) = &state.toast {
-                let rect = [430.0, 28.0, 420.0, 40.0];
-                let (bg_c, bd_c, bar_c, txt_c, glow_c) = if state.is_sks_project {
-                    let t = self.theme_blend_t;
-                    (
-                        lerp_color([0.97, 0.95, 0.92, 0.95], [0.094, 0.102, 0.106, 0.95], t),
-                        lerp_color([0.541, 0.392, 0.325, 0.45], [0.349, 0.467, 0.518, 0.55], t),
-                        lerp_color([0.541, 0.392, 0.325, 0.85], [0.561, 0.663, 0.706, 0.90], t),
-                        lerp_color([0.32, 0.24, 0.20, 0.96], [0.890, 0.906, 0.910, 0.96], t),
-                        None,
-                    )
+                let uid_prefix = if is_leaving { "leave/toast" } else { &scr.id };
+                if is_leaving {
+                    let mut leaving_state = state.clone();
+                    leaving_state.toast = Some(ToastNotice {
+                        message: toast_msg,
+                        remaining_secs: 0.0,
+                    });
+                    for root in &scr.nodes {
+                        self.render_node(
+                            root,
+                            uid_prefix,
+                            ctx,
+                            &leaving_state,
+                            custom,
+                            None,
+                            false,
+                            renderer,
+                            cmds,
+                        );
+                    }
                 } else {
-                    (
-                        [0.02, 0.03, 0.06, 0.84],
-                        [0.50, 0.60, 1.0, 0.42],
-                        [0.49, 0.60, 1.0, 0.82],
-                        [0.96, 0.97, 1.0, 0.94],
-                        Some([0.49, 0.60, 1.0, 0.25]),
-                    )
-                };
+                    for root in &scr.nodes {
+                        self.render_node(
+                            root,
+                            uid_prefix,
+                            ctx,
+                            state,
+                            custom,
+                            None,
+                            false,
+                            renderer,
+                            cmds,
+                        );
+                    }
+                }
+            } else {
+                // 对齐 .stage-notice：极简顶部居中黑框（top: 18px, border 0.56, 5×5 实白左点, 12px mono）
+                let font = "JetBrains Mono, Sarasa UI SC, PingFang SC, monospace";
+                let measured_w = self
+                    .text
+                    .measure_text_width(&toast_msg, font, 12.0, pixel_scale);
+                let box_w = (measured_w + 50.0).clamp(160.0, 760.0).round();
+                let box_h = 30.0f32;
+                let box_x = ((1280.0 - box_w) * 0.5).round();
+                let box_y = (18.0 + toast_dy).round();
+                let rect = [box_x, box_y, box_w, box_h];
                 cmds.push(UiDrawCommand::Quad {
                     rect,
                     uv: [0.0, 0.0, 1.0, 1.0],
-                    color: bg_c,
-                    border_color: bd_c,
+                    color: [8.0 / 255.0, 8.0 / 255.0, 8.0 / 255.0, 0.94 * toast_alpha],
+                    border_color: [1.0, 1.0, 1.0, 0.56 * toast_alpha],
                     border_width: 1.0,
-                    radius: if state.is_sks_project { 0.0 } else { 2.0 },
+                    radius: 0.0,
                     texture: None,
                 });
                 cmds.push(UiDrawCommand::Quad {
-                    rect: [rect[0], rect[1], 2.5, rect[3]],
+                    rect: [box_x + 14.0, (box_y + (box_h - 5.0) * 0.5).round(), 5.0, 5.0],
                     uv: [0.0, 0.0, 1.0, 1.0],
-                    color: bar_c,
+                    color: [1.0, 1.0, 1.0, toast_alpha],
                     border_color: [0.0; 4],
                     border_width: 0.0,
                     radius: 0.0,
                     texture: None,
                 });
                 let glyphs = self.text.layout_text(
-                    &toast.message,
-                    rect,
-                    [0.0, 16.0, 0.0, 16.0],
-                    "FeiHua Song Ti, PingFang SC",
-                    14.0,
-                    400,
-                    20.0,
-                    0.3,
-                    "center",
-                    txt_c,
-                    glow_c,
+                    &toast_msg,
+                    [box_x + 26.0, box_y, box_w - 38.0, box_h],
+                    [0.0; 4],
+                    font,
+                    12.0,
+                    500,
+                    16.0,
+                    0.7,
+                    "left",
+                    [1.0, 1.0, 1.0, toast_alpha],
+                    None,
                     None,
                     true,
                     true,

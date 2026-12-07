@@ -2020,10 +2020,10 @@ fn gal_pills_wrap_vertical_flow_dy_scrollbar_and_track_selection() {
     assert!(
         f_case_b.draw_commands.iter().any(|cmd| matches!(
             cmd,
-            UiDrawCommand::Quad { rect, radius, texture: None, .. }
-                if (rect[2] - 4.0).abs() < 0.5 && (*radius - 2.0).abs() < 0.5 && rect[0] > 1240.0
+            UiDrawCommand::Quad { rect, radius, color, texture: None, .. }
+                if (rect[2] - 3.0).abs() < 0.5 && *radius <= 0.1 && rect[0] > 1240.0 && color[3] > 0.3
         )),
-        "普通滚动容器 max_scroll > 1.0 时应在右缘绘制 4px 圆角滚动条滑块"
+        "直角风格滚动容器 max_scroll > 1.0 时应在右缘绘制 3px 纯直角滚动条滑块"
     );
 
     // 3. 验证 eval_visibility("item.selected" / "!item.selected")、gallery_tracks is_playing 与行选中继承视觉
@@ -3362,14 +3362,17 @@ fn flowchart_canvas_renders_dynamic_nodes_edges_and_pan_zoom() {
             saki_vm::FlowchartChapterOption {
                 id: "prologue".into(),
                 label: "第0章".into(),
+                ..Default::default()
             },
             saki_vm::FlowchartChapterOption {
                 id: "chapter1".into(),
                 label: "第一章".into(),
+                ..Default::default()
             },
             saki_vm::FlowchartChapterOption {
                 id: "chapter2".into(),
                 label: "第二章".into(),
+                ..Default::default()
             },
         ],
         current_node_id: Some("ch1_branch".into()),
@@ -3388,6 +3391,7 @@ fn flowchart_canvas_renders_dynamic_nodes_edges_and_pan_zoom() {
                 unlocked: true,
                 is_current: false,
                 clickable: true,
+                ..Default::default()
             },
             FlowchartNodeView {
                 id: "ch1_branch".into(),
@@ -3403,6 +3407,7 @@ fn flowchart_canvas_renders_dynamic_nodes_edges_and_pan_zoom() {
                 unlocked: true,
                 is_current: true,
                 clickable: true,
+                ..Default::default()
             },
             FlowchartNodeView {
                 id: "ch1_opt".into(),
@@ -3418,6 +3423,7 @@ fn flowchart_canvas_renders_dynamic_nodes_edges_and_pan_zoom() {
                 unlocked: true,
                 is_current: false,
                 clickable: false,
+                ..Default::default()
             },
             FlowchartNodeView {
                 id: "ch1_end".into(),
@@ -3433,6 +3439,7 @@ fn flowchart_canvas_renders_dynamic_nodes_edges_and_pan_zoom() {
                 unlocked: false,
                 is_current: false,
                 clickable: false,
+                ..Default::default()
             },
         ],
         edges: vec![
@@ -3449,6 +3456,7 @@ fn flowchart_canvas_renders_dynamic_nodes_edges_and_pan_zoom() {
                 to_id: "ch1_end".into(),
             },
         ],
+        ..Default::default()
     };
 
     // 验证动态章节下拉列表反映 state.flowchart.chapters
@@ -5669,10 +5677,8 @@ fn inline_block_cursor_and_no_default_next_arrow_render_cleanly() {
             } if *border_width == 0.0
                 && rect[0] >= 120.0
                 && rect[1] >= 560.0
-                && rect[2] >= 5.0
-                && rect[2] <= 12.0
-                && rect[3] >= 10.0
-                && rect[3] <= 22.0 =>
+                && (rect[2] - 6.0).abs() < 0.5
+                && (rect[3] - 6.0).abs() < 0.5 =>
             {
                 Some((*rect, *color))
             }
@@ -5682,11 +5688,11 @@ fn inline_block_cursor_and_no_default_next_arrow_render_cleanly() {
     assert_eq!(
         block_quads.len(),
         1,
-        ".inline-block-cursor 在打字完成时应绘制 1 枚纯矢量方块光标，实际={block_quads:?}"
+        ".inline-block-cursor 在打字完成时应绘制 1 枚 6×6px 纯白正方光标，实际={block_quads:?}"
     );
     assert!(
         block_quads[0].1[0] > 0.95 && block_quads[0].1[1] > 0.95 && block_quads[0].1[2] > 0.95,
-        "行尾方块光标应继承白色前景色，实际={:?}",
+        "行尾方块光标应为纯白，实际={:?}",
         block_quads[0].1
     );
     assert!(
@@ -5703,8 +5709,8 @@ fn inline_block_cursor_and_no_default_next_arrow_render_cleanly() {
     });
     assert!(!has_orange_glyph, ".inline-block-cursor 不应绘制旧版橙褐色默认箭头");
 
-    // 推进半周期（0.5s），确认呼吸闪烁透明度明显变化
-    let f2 = ui_block.build_frame(0.50, (1280, 720), &state, &custom, &mut renderer);
+    // 推进半周期（1.1s），确认 2.2s 呼吸闪烁透明度明显变化（0.26..0.94）
+    let f2 = ui_block.build_frame(1.10, (1280, 720), &state, &custom, &mut renderer);
     let a2 = f2
         .draw_commands
         .iter()
@@ -5716,10 +5722,8 @@ fn inline_block_cursor_and_no_default_next_arrow_render_cleanly() {
                 border_width,
                 ..
             } if *border_width == 0.0
-                && rect[2] >= 5.0
-                && rect[2] <= 12.0
-                && rect[3] >= 10.0
-                && rect[3] <= 22.0 =>
+                && (rect[2] - 6.0).abs() < 0.5
+                && (rect[3] - 6.0).abs() < 0.5 =>
             {
                 Some(color[3])
             }
@@ -5802,8 +5806,8 @@ fn clock_shift_phase3_white_inversion_xor_slabs_cover_full_impact_window() {
     state.in_game = true;
     state.custom.insert("clock_header".into(), "demo // clock_shift".into());
 
-    // Phase 3 反相冲击段（0.50 / 0.54 / 0.57）全部输出全屏纯白底 + 深黑粗体数字 + 多条纯黑 XOR 切块（PushClip 内纯白反相重绘）
-    for &p in &[0.50f32, 0.54, 0.57] {
+    // Phase 3 Beat 1 反相冲击段（[0.520, 0.558)）输出全屏 #f5f5f5 反相底板 + 纯黑 500 字重数字 + 6 枚纯黑切块（PushClip 内干净 #f5f5f5 反相重绘）
+    for &p in &[0.525f32, 0.540, 0.555] {
         state.script_canvas = Some(saki_vm::ScriptCanvasView {
             id: "builtin.clock_shift".into(),
             elapsed: p * 3.8,
@@ -5816,10 +5820,13 @@ fn clock_shift_phase3_white_inversion_xor_slabs_cover_full_impact_window() {
                 c,
                 UiDrawCommand::Quad { rect, color, texture: None, .. }
                     if rect[2] >= 1279.0 && rect[3] >= 719.0
-                        && color[0] > 0.94 && color[1] > 0.94 && color[2] > 0.94 && color[3] > 0.99
+                        && (color[0] - 245.0 / 255.0).abs() < 0.01
+                        && (color[1] - 245.0 / 255.0).abs() < 0.01
+                        && (color[2] - 245.0 / 255.0).abs() < 0.01
+                        && color[3] > 0.99
             )
         });
-        assert!(has_full_white_bg, "p={p} 应渲染全屏纯白反相底板");
+        assert!(has_full_white_bg, "p={p} 应渲染全屏 #f5f5f5 反相底板");
 
         let push_clip_cnt = frame
             .draw_commands
@@ -5828,26 +5835,60 @@ fn clock_shift_phase3_white_inversion_xor_slabs_cover_full_impact_window() {
             .count();
         assert!(
             push_clip_cnt >= 6,
-            "p={p} 应至少包含 6 枚错位反相 XOR 切块 PushClip，实际={push_clip_cnt}"
+            "p={p} 应至少包含 6 枚反相切块 PushClip，实际={push_clip_cnt}"
         );
 
         let has_black_glyph = frame.draw_commands.iter().any(|c| {
             matches!(
                 c,
                 UiDrawCommand::GlyphRun { glyphs }
-                    if glyphs.iter().any(|g| g.color[0] < 0.08 && g.color[1] < 0.08 && g.color[2] < 0.08)
+                    if glyphs.iter().any(|g| g.color[0] < 0.02 && g.color[1] < 0.02 && g.color[2] < 0.02)
             )
         });
         let has_white_xor_glyph = frame.draw_commands.iter().any(|c| {
             matches!(
                 c,
                 UiDrawCommand::GlyphRun { glyphs }
-                    if glyphs.iter().any(|g| g.color[0] > 0.95 && g.color[1] > 0.95 && g.color[2] > 0.95)
+                    if glyphs.iter().any(|g| g.color[0] > 0.94 && g.color[1] > 0.94 && g.color[2] > 0.94)
             )
         });
         assert!(has_black_glyph, "p={p} 应包含纯黑主字形");
-        assert!(has_white_xor_glyph, "p={p} 切块内部应包含纯白反相字形");
+        assert!(has_white_xor_glyph, "p={p} 切块内部应包含 #f5f5f5 反相字形");
     }
+
+    // Phase 3 Beat 2（[0.592, 0.618)）输出 #e8e8e8 银白短拍底板且右上毫秒徽章非反相（无纯黑徽章块）
+    state.script_canvas = Some(saki_vm::ScriptCanvasView {
+        id: "builtin.clock_shift".into(),
+        elapsed: 0.602 * 3.8,
+        duration: 3.8,
+        progress: 0.602,
+    });
+    let f_b2 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let has_silver_bg = f_b2.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if rect[2] >= 1279.0 && rect[3] >= 719.0
+                    && (color[0] - 232.0 / 255.0).abs() < 0.01
+                    && (color[1] - 232.0 / 255.0).abs() < 0.01
+                    && (color[2] - 232.0 / 255.0).abs() < 0.01
+        )
+    });
+    assert!(has_silver_bg, "p=0.602 Beat 2 应渲染 #e8e8e8 银白底板");
+    let has_inverted_badge = f_b2.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if (rect[0] - (1224.0 - 128.0)).abs() < 2.0
+                    && (rect[1] - 31.0).abs() < 2.0
+                    && (rect[2] - 128.0).abs() < 2.0
+                    && color[0] < 0.05
+        )
+    });
+    assert!(
+        !has_inverted_badge,
+        "Beat 2 应将 badgeInvert 置为 false（右上毫秒不反相实黑块）"
+    );
 }
 
 #[test]
@@ -6041,6 +6082,7 @@ fn flowchart_locked_node_renders_achromatic_dashed_unclickable_placeholder() {
         chapters: vec![saki_vm::FlowchartChapterOption {
             id: "prologue".into(),
             label: "第0章".into(),
+            ..Default::default()
         }],
         current_node_id: Some("n_open".into()),
         nodes: vec![
@@ -6058,6 +6100,7 @@ fn flowchart_locked_node_renders_achromatic_dashed_unclickable_placeholder() {
                 unlocked: true,
                 is_current: true,
                 clickable: true,
+                ..Default::default()
             },
             FlowchartNodeView {
                 id: "n_locked".into(),
@@ -6074,12 +6117,14 @@ fn flowchart_locked_node_renders_achromatic_dashed_unclickable_placeholder() {
                 is_current: false,
                 // 故意设置 true 验证渲染层双保险仍禁止注册命中区
                 clickable: true,
+                ..Default::default()
             },
         ],
         edges: vec![saki_vm::FlowchartEdgeView {
             from_id: "n_open".into(),
             to_id: "n_locked".into(),
         }],
+        ..Default::default()
     };
 
     let frame = ui.build_frame(0.5, (1280, 720), &state, &custom, &mut renderer);
@@ -6242,5 +6287,688 @@ fn grid_overflow_hidden_emits_clip_and_save_slot_labels_follow_per_page_count() 
     assert!(
         ui.hit_targets.iter().all(|h| h.clip == Some([54.0, 152.0, 1172.0, 472.0])),
         "网格子项命中区应绑定容器 clip"
+    );
+}
+
+#[test]
+fn wave1b1_fast_hover_exit_tiers_magnetic_bar_single_pass_and_auto_hide_fade() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let mut btn_sweep = make_node("btn_sweep", [120.0, 660.0, 80.0, 28.0]);
+    btn_sweep.classes = vec!["hover-invert-sweep".into()];
+    btn_sweep.binding.action = Some("open_history".into());
+    btn_sweep.static_text = Some("回顾".into());
+
+    let mut btn_menu = make_node("btn_menu", [220.0, 660.0, 100.0, 28.0]);
+    btn_menu.classes = vec!["hover-invert-sweep-menu".into()];
+    btn_menu.binding.action = Some("open_settings".into());
+    btn_menu.static_text = Some("设置".into());
+
+    let mut btn_bright = make_node("btn_bright", [340.0, 660.0, 90.0, 28.0]);
+    btn_bright.classes = vec!["hover-brighten".into()];
+    btn_bright.binding.action = Some("open_save".into());
+    btn_bright.static_text = Some("微亮".into());
+
+    let mut btn_fast = make_node("btn_fast", [450.0, 660.0, 90.0, 28.0]);
+    btn_fast.classes = vec!["hover-invert-fast".into()];
+    btn_fast.binding.action = Some("close_overlay".into());
+    btn_fast.static_text = Some("返回".into());
+
+    let mut btn_cta = make_node("btn_cta", [560.0, 660.0, 110.0, 32.0]);
+    btn_cta.classes = vec!["hover-confirm-cta".into()];
+    btn_cta.binding.action = Some("confirm_accept".into());
+    btn_cta.static_text = Some("确定".into());
+
+    let mut bar = make_node("quick_bar", [110.0, 654.0, 600.0, 42.0]);
+    bar.classes = vec!["magnetic-bar".into(), "auto-hide-fade".into()];
+    bar.children = vec![btn_sweep, btn_menu, btn_bright, btn_fast, btn_cta];
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "dialogue".into(),
+        source_file: "dialogue.saki.html".into(),
+        nodes: vec![bar],
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = true;
+
+    // 1. 悬停 btn_sweep 直到完全进入，然后移走鼠标 120ms 内必须 100% 干净退场（零 750ms 拖尾）
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let mut cmds = Vec::new();
+    ui.on_pointer_move(150.0, 674.0, &mut cmds);
+    for _ in 0..10 {
+        let _ = ui.build_frame(0.02, (1280, 720), &state, &custom, &mut renderer);
+    }
+    let sweep_uid = "dialogue/quick_bar/btn_sweep";
+    assert!(
+        ui.hover_linear_t(sweep_uid) >= 0.99,
+        "入场后 hover_linear_t 应达 1.0"
+    );
+
+    // 验证 .magnetic-bar 仅绘制 1 条 2px 磁吸白条（彻底消除双重执行 Bug）
+    let f_bar = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let rail_bars = f_bar
+        .draw_commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { rect, color, border_width, .. }
+                    if *border_width == 0.0
+                        && (rect[3] - 2.0).abs() < 0.1
+                        && (rect[2] - 80.0).abs() < 2.0
+                        && color[0] > 0.95 && color[3] > 0.5
+            )
+        })
+        .count();
+    assert_eq!(rail_bars, 1, ".magnetic-bar 只能绘制一遍 2px 纯白滑轨，实际={rail_bars}");
+
+    // 鼠标移出，推进 120ms（6 × 20ms）必须完全归零，且不再发射扫白 PushClip
+    ui.on_pointer_move(10.0, 10.0, &mut cmds);
+    let mut f_exit = ui.build_frame(0.02, (1280, 720), &state, &custom, &mut renderer);
+    for _ in 0..5 {
+        f_exit = ui.build_frame(0.02, (1280, 720), &state, &custom, &mut renderer);
+    }
+    assert!(
+        ui.hover_linear_t(sweep_uid) <= 0.001,
+        "移走鼠标 120ms 后悬停必须 100% 干净退场，实际={}",
+        ui.hover_linear_t(sweep_uid)
+    );
+    let has_residual_sweep = f_exit
+        .draw_commands
+        .iter()
+        .any(|c| matches!(c, UiDrawCommand::PushClip(r) if (r[0] - 120.0).abs() < 1.0));
+    assert!(!has_residual_sweep, "退场 120ms 后不应残留任何白色扫白裁剪");
+
+    // 2. .hover-invert-sweep-menu：仅内部右上 4×4 黑点，绝不画外部 3×3 白点
+    ui.on_pointer_move(260.0, 674.0, &mut cmds);
+    let mut f_menu = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    for _ in 0..4 {
+        f_menu = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    }
+    let has_inner_black_dot = f_menu.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[0] - (220.0 + 100.0 - 8.0)).abs() < 0.5
+                    && (rect[1] - (660.0 + 4.0)).abs() < 0.5
+                    && (rect[2] - 4.0).abs() < 0.2
+                    && color[0] < 0.05 && color[3] > 0.5
+        )
+    });
+    let has_outer_white_dot = f_menu.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, .. }
+                if (rect[0] - 217.0).abs() < 0.5 && (rect[1] - 657.0).abs() < 0.5
+        )
+    });
+    assert!(has_inner_black_dot, ".hover-invert-sweep-menu 应绘内部右上 4×4 黑点");
+    assert!(!has_outer_white_dot, ".hover-invert-sweep-menu 绝不应绘外部左上 3×3 白点");
+
+    // 3. .hover-brighten：仅微亮，绝不绘纯白底填充
+    ui.on_pointer_move(380.0, 674.0, &mut cmds);
+    let mut f_br = ui.build_frame(0.06, (1280, 720), &state, &custom, &mut renderer);
+    for _ in 0..3 {
+        f_br = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    }
+    let has_white_fill_on_brighten = f_br.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[0] - 340.0).abs() < 1.0 && (rect[2] - 90.0).abs() < 1.0
+                    && color[0] > 0.9 && color[1] > 0.9 && color[2] > 0.9 && color[3] > 0.5
+        )
+    });
+    assert!(!has_white_fill_on_brighten, ".hover-brighten 绝不能使用不透明白底填充");
+
+    // 4. .auto-hide-fade：开启 auto_hide_quick_menu 且鼠标在热区外时平滑淡至 0.34，且不左移 -64px
+    state.settings.auto_hide_quick_menu = true;
+    ui.on_pointer_move(20.0, 20.0, &mut cmds);
+    for _ in 0..25 {
+        let _ = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    }
+    let fade_a = ui
+        .auto_hide_fade_alpha
+        .get("dialogue/quick_bar")
+        .copied()
+        .unwrap_or(1.0);
+    assert!(
+        (fade_a - 0.34).abs() < 0.02,
+        ".auto-hide-fade 非悬停时应淡至 0.34，实际={fade_a}"
+    );
+    // 开启 auto_mode 后恢复 1.0
+    state.dialogue.auto_mode = true;
+    for _ in 0..25 {
+        let _ = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    }
+    let fade_a_on = ui
+        .auto_hide_fade_alpha
+        .get("dialogue/quick_bar")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        (fade_a_on - 1.0).abs() < 0.02,
+        ".auto-hide-fade 在 auto_mode 开启时应恢复 1.0，实际={fade_a_on}"
+    );
+}
+
+#[test]
+fn wave1b1_tab_glider_slider_bounce_audio_meter_toast_and_keycap_echo() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    // Settings 屏：包含 .tab-glider-rail + .tab-glider-macro + .slider-matrix + audio_meter + aspect_wireframe + keycap-test + preview
+    let mut tab1 = make_node("tab_display", [54.0, 20.0, 140.0, 68.0]);
+    tab1.binding.selected = Some("settings.tab == 'display'".into());
+    tab1.binding.action = Some("settings_tab:display".into());
+    tab1.static_text = Some("01 显示".into());
+
+    let mut tab2 = make_node("tab_audio", [210.0, 20.0, 160.0, 68.0]);
+    tab2.binding.selected = Some("settings.tab == 'audio'".into());
+    tab2.binding.action = Some("settings_tab:audio".into());
+    tab2.static_text = Some("03 音频".into());
+
+    let mut macro_lbl = make_node("tab_macro", [74.0, 111.0, 220.0, 20.0]);
+    macro_lbl.classes = vec!["tab-glider-macro".into()];
+    macro_lbl.static_text = Some("#[cfg(tab)]".into());
+
+    let mut header = make_node("s1_header", [54.0, 0.0, 1172.0, 138.0]);
+    header.classes = vec!["tab-glider-rail".into()];
+    header.children = vec![tab1, tab2, macro_lbl];
+
+    let mut slider = make_node("vol_slider", [100.0, 200.0, 354.0, 30.0]);
+    slider.classes = vec!["slider-matrix".into()];
+    slider.binding.widget = Some("slider".into());
+    slider.binding.model = Some("settings.master_volume".into());
+
+    let mut meter = make_node("bus_meter", [700.0, 200.0, 260.0, 112.0]);
+    meter.binding.widget = Some("audio_meter".into());
+
+    let mut mute_num = make_node("mute_num", [500.0, 200.0, 90.0, 44.0]);
+    mute_num.classes = vec!["audio-mute-strike".into()];
+    mute_num.static_text = Some("80".into());
+
+    let mut aspect_box = make_node("aspect_box", [700.0, 340.0, 84.0, 54.0]);
+    aspect_box.binding.widget = Some("aspect_wireframe".into());
+
+    let mut kc_card = make_node("kc_space", [100.0, 340.0, 140.0, 110.0]);
+    kc_card.classes = vec!["keycap-test".into()];
+    kc_card.binding.action = Some("keycap_test:Space:推进对话".into());
+    kc_card.static_text = Some("SPACE".into());
+
+    let mut kc_echo = make_node("kc_echo", [100.0, 470.0, 320.0, 24.0]);
+    kc_echo.binding.bind = Some("controls_key_echo".into());
+
+    let mut tw_prev = make_node("tw_prev", [100.0, 510.0, 520.0, 64.0]);
+    tw_prev.classes = vec!["block-cursor".into(), "live-veil-preview".into()];
+    tw_prev.binding.bind = Some("custom.typewriter_preview".into());
+
+    let mut root = make_node("root", [0.0, 0.0, 1280.0, 720.0]);
+    root.children = vec![header, slider, meter, mute_num, aspect_box, kc_card, kc_echo, tw_prev];
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "settings".into(),
+        source_file: "settings.saki.html".into(),
+        nodes: vec![root],
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Settings;
+    state.settings.settings_tab = "display".into();
+    state.settings.master_volume = 0.5;
+    state.settings.music_volume = 0.8;
+    state.settings.sound_volume = 0.6;
+    state.settings.voice_volume = 0.9;
+    state.settings.dialog_opacity = 0.5;
+    state.preview_samples = vec!["自定义预览首句。".into(), "自定义预览次句。".into()];
+
+    // 首帧初始化
+    let f0 = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    // 验证 audio_meter 4×11 = 44 格水平细条
+    let meter_bars = f0
+        .draw_commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                UiDrawCommand::Quad { rect, border_width, .. }
+                    if *border_width == 0.0 && rect[0] >= 700.0 && rect[0] <= 960.0
+                        && rect[1] >= 200.0 && rect[1] <= 312.0 && (rect[3] - 5.0).abs() < 0.1
+            )
+        })
+        .count();
+    assert_eq!(meter_bars, 44, "audio_meter 应精确绘制 4×11 = 44 格电平条，实际={meter_bars}");
+    assert!(ui.audio_meter_active, "非静音且音量>0时 audio_meter 应激活保活");
+
+    // 1. 切换 Tab：验证 .tab-glider-rail 310ms 滑动 + 4 微几何 + 440ms 切线脉冲 + 离场缓存
+    state.settings.settings_tab = "audio".into();
+    let f_tab = ui.build_frame(0.05, (1280, 720), &state, &custom, &mut renderer);
+    assert!(ui.leaving_tab_cmds.is_some(), "切 Tab 应触发 180ms 离场退出动画");
+    assert!(ui.has_active_animations(&state), "Tab 滑块滑动中必须保持活跃重绘");
+    let has_notch = f_tab.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[2] - 14.0).abs() < 0.2 && (rect[3] - 2.0).abs() < 0.2 && color[0] < 0.05
+        )
+    });
+    let has_outer_9x9 = f_tab.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[2] - 9.0).abs() < 0.2 && (rect[3] - 9.0).abs() < 0.2 && color[0] > 0.95
+        )
+    });
+    assert!(has_notch, ".tab-glider-rail 白块左沿应含 14×2 切线黑缺口");
+    assert!(has_outer_9x9, ".tab-glider-rail 白块右上应含 9×9 外延白点");
+
+    // 2. .slider-matrix 220ms 弹跳：改变音量触发前沿格向上弹出（高度 > 28px，底边锁定）
+    state.settings.master_volume = 0.75; // 10 -> 15 格
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let f_bounce = ui.build_frame(0.07, (1280, 720), &state, &custom, &mut renderer);
+    let max_cell_h = f_bounce
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::Quad { rect, border_width, .. }
+                if (*border_width - 1.0).abs() < 0.1
+                    && rect[0] >= 98.0 && rect[0] <= 460.0
+                    && (rect[2] - 12.0).abs() < 0.5 =>
+            {
+                Some(rect[3])
+            }
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_cell_h >= 30.0,
+        ".slider-matrix 变更后活跃格应弹跳超常规高度（>=30px），实际 max_h={max_cell_h}"
+    );
+
+    // 3. 静音冻结 + 2px 纯白删除线
+    state.settings.all_muted = true;
+    let f_mute = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(!ui.audio_meter_active, "静音时 audio_meter 应冻结律动");
+    let has_strike = f_mute.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, .. }
+                if rect[0] >= 498.0 && rect[0] <= 590.0
+                    && (rect[3] - 2.0).abs() < 0.1
+                    && color[0] > 0.95 && color[3] > 0.7
+        )
+    });
+    assert!(has_strike, ".audio-mute-strike 在静音时应绘制 2px 纯白删除线");
+
+    // 4. 操作页真实按键测试回显（Space 命中，Escape 不拦截）
+    state.settings.settings_tab = "controls".into();
+    assert!(!ui.on_key_press("Escape", &state), "Escape 不应被操作页键帽测试拦截");
+    assert!(ui.on_key_press("Space", &state), "Space 应触发键帽测试回显");
+    assert!(
+        ui.controls_key_echo.starts_with("KEY_EVENT :: SPACE ->"),
+        "controls_key_echo 应更新为 KEY_EVENT 格式，实际={}",
+        ui.controls_key_echo
+    );
+
+    // 5. Toast 独立 toast_elapsed 进出场（绝不误用已累计的 screen_elapsed）
+    for _ in 0..20 {
+        let _ = ui.build_frame(0.2, (1280, 720), &state, &custom, &mut renderer);
+    }
+    assert!(ui.screen_elapsed > 3.0);
+    state.toast = Some(saki_vm::ToastNotice {
+        message: "测试独立计时提示".into(),
+        remaining_secs: 2.0,
+    });
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        ui.toast_elapsed < 0.05,
+        "新 Toast 弹出时 toast_elapsed 必须从 0 重新计时，实际={}",
+        ui.toast_elapsed
+    );
+    state.toast = None;
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert!(ui.leaving_toast.is_some(), "Toast 消失后应进入 160ms 离场动画");
+    assert!(ui.has_active_animations(&state), "leaving_toast 进行中必须保持活跃重绘");
+}
+
+#[test]
+fn flowchart_cards_row_and_grid_render_thumbnails_and_dispatch_select_even_on_locked() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    // 准备真实临时背景缩略图（验证 stem / 跨扩展名与 Assets/images/backgrounds 解析绝不黑框）
+    let tmp_root = std::env::temp_dir().join(format!(
+        "saki_fc_cards_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let bg_dir = tmp_root.join("Assets/images/backgrounds");
+    std::fs::create_dir_all(&bg_dir).expect("mkdir bg_dir");
+    let png_path = bg_dir.join("bg_sample_night.png");
+    let img = image::RgbaImage::from_pixel(32, 18, image::Rgba([48, 92, 140, 255]));
+    img.save(&png_path).expect("save sample png");
+
+    let fc_node = CompiledNode {
+        id: "fc_cards".into(),
+        tag: "div".into(),
+        classes: vec![],
+        rect: [54.0, 146.0, 1172.0, 400.0],
+        style: NodeVisualStyle::default(),
+        static_text: None,
+        image_src: None,
+        baked_skin: None,
+        binding: NodeBinding {
+            widget: Some("flowchart_cards".into()),
+            ..Default::default()
+        },
+        children: vec![],
+    };
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "flowchart".into(),
+        source_file: "flowchart.saki.html".into(),
+        nodes: vec![fc_node],
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        tmp_root.clone(),
+        vec![tmp_root.clone()],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Flowchart;
+    state.flowchart.active_layout = "cards_row".into();
+    state.flowchart.nodes = vec![
+        FlowchartNodeView {
+            id: "p1".into(),
+            kind: FlowchartNodeKind::Chapter,
+            display_name: "故障自检".into(),
+            type_label: "PROLOGUE".into(),
+            chapter_id: "prologue".into(),
+            target_label: "prologue".into(),
+            unlocked: true,
+            is_current: false,
+            clickable: true,
+            code: "00-1".into(),
+            kicker: "PROLOGUE :: 01".into(),
+            node_tag: "NODE_00_1".into(),
+            preview_kind: Some("terminal".into()),
+            preview_lines: vec![
+                "[ 0.418 ] nvme0: offline".into(),
+                "fallback :: /dev/nvme1n1".into(),
+                "STATE :: S3_STANDBY _".into(),
+            ],
+            ..Default::default()
+        },
+        FlowchartNodeView {
+            id: "p2".into(),
+            kind: FlowchartNodeKind::Chapter,
+            display_name: "两片夜空".into(),
+            type_label: "PROLOGUE".into(),
+            chapter_id: "prologue".into(),
+            target_label: "scene_02".into(),
+            unlocked: true,
+            is_current: true,
+            is_selected: true,
+            clickable: true,
+            code: "00-2".into(),
+            kicker: "PROLOGUE :: 02".into(),
+            node_tag: "NODE_00_2".into(),
+            preview_kind: Some("image".into()),
+            // 故意传无后缀/异后缀名，验证跨扩展名解析到真实 png 文件
+            preview_image: Some("images/backgrounds/bg_sample_night.jpg".into()),
+            ..Default::default()
+        },
+        FlowchartNodeView {
+            id: "p3".into(),
+            kind: FlowchartNodeKind::Chapter,
+            display_name: "零点".into(),
+            type_label: "PROLOGUE".into(),
+            chapter_id: "prologue".into(),
+            target_label: "scene_03".into(),
+            unlocked: true,
+            is_current: false,
+            clickable: true,
+            code: "00-3".into(),
+            kicker: "PROLOGUE :: 03".into(),
+            node_tag: "NODE_00_3".into(),
+            preview_kind: Some("badge".into()),
+            preview_badge: Some("00:00:00".into()),
+            ..Default::default()
+        },
+    ];
+
+    let f_row = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert_eq!(ui.hit_targets.len(), 3, "cards_row 3 张卡应注册 3 个 HitTarget");
+    assert!(
+        ui.flowchart_cards_breathing_active && ui.has_active_animations(&state),
+        "含 CURRENT 卡时必须保持呼吸动画保活"
+    );
+    let has_resolved_thumb = f_row.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { texture: Some(TextureKey::FilePath(p)), .. }
+                if p.ends_with("bg_sample_night.png")
+        )
+    });
+    assert!(
+        has_resolved_thumb,
+        "preview_image 应解析为真实磁盘缩略图纹理（跨扩展名命中 bg_sample_night.png）"
+    );
+    let has_selected_7x7_dot = f_row.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { rect, color, texture: None, .. }
+                if (rect[2] - 7.0).abs() < 0.2 && (rect[3] - 7.0).abs() < 0.2
+                    && color[0] > 0.95 && color[3] > 0.95
+        )
+    });
+    assert!(has_selected_7x7_dot, "选中卡与轴线端应绘制 7×7px 纯白方点");
+
+    // 切换到 cards_grid（2×3 含 4 张未解锁加密卡），验证锁定卡仍注册 HitTarget 并点击发射 FlowchartSelectNode
+    state.flowchart.active_layout = "cards_grid".into();
+    state.flowchart.nodes = (1..=6)
+        .map(|i| FlowchartNodeView {
+            id: format!("c{i}"),
+            kind: FlowchartNodeKind::Chapter,
+            display_name: format!("第{i}章"),
+            chapter_id: "part1".into(),
+            target_label: format!("ch_{i}"),
+            unlocked: i <= 2,
+            is_current: i == 2,
+            is_selected: i == 2,
+            clickable: i <= 2,
+            code: format!("{i:02}"),
+            kicker: format!("CHAPTER {i:02}"),
+            node_tag: format!("NODE_{i:02}"),
+            preview_kind: if i <= 2 { Some("image".into()) } else { None },
+            preview_image: if i <= 2 {
+                Some("bg_sample_night".into())
+            } else {
+                None
+            },
+            ..Default::default()
+        })
+        .collect();
+    let f_grid = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    assert_eq!(
+        ui.hit_targets.len(),
+        6,
+        "cards_grid 全部 6 张卡（含未解锁卡）都必须注册 HitTarget"
+    );
+    let has_grid_thumb = f_grid.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::Quad { texture: Some(TextureKey::FilePath(p)), .. }
+                if p.ends_with("bg_sample_night.png")
+        )
+    });
+    assert!(has_grid_thumb, "cards_grid 裸 stem preview_image 应正确解析到缩略图");
+
+    // 点击第 4 张未解锁卡（c4），验证发射 UiCommand::FlowchartSelectNode("c4")
+    let c4_rect = ui
+        .hit_targets
+        .iter()
+        .find(|t| t.node_uid == "fc_card/c4")
+        .expect("应存在未解锁卡 c4 的 HitTarget")
+        .rect;
+    let cx = c4_rect[0] + c4_rect[2] * 0.5;
+    let cy = c4_rect[1] + c4_rect[3] * 0.5;
+    let mut out_cmds = Vec::new();
+    assert!(ui.on_pointer_down(cx, cy, &mut out_cmds));
+    assert!(ui.on_pointer_up(cx, cy, &state, &mut out_cmds));
+    assert!(
+        out_cmds.contains(&UiCommand::FlowchartSelectNode("c4".into())),
+        "点击未解锁卡应发射 FlowchartSelectNode(\"c4\") 以便 VM 弹 Toast，实际={out_cmds:?}"
+    );
+
+    // 验证悬停已解锁卡（c1）触发 hover_anim 并纳入 has_active_animations
+    let c1_rect = ui
+        .hit_targets
+        .iter()
+        .find(|t| t.node_uid == "fc_card/c1")
+        .expect("应存在已解锁卡 c1 的 HitTarget")
+        .rect;
+    ui.on_pointer_move(c1_rect[0] + 20.0, c1_rect[1] + 20.0, &mut out_cmds);
+    let _ = ui.build_frame(0.04, (1280, 720), &state, &custom, &mut renderer);
+    assert!(
+        ui.hover_linear_t("fc_card/c1") > 0.05,
+        "悬停已解锁卡片应推进 hover_anim 动画"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn builtin_linux_boot_supports_three_part_header_footer_right_and_9x16_cursor() {
+    let (a, m, c) = screens::script_canvas::split_linux_header_segments(
+        "#[panic_handler] use demo::boot; // initramfs",
+    );
+    assert_eq!(a, "#[panic_handler]");
+    assert_eq!(m, "use demo::boot;");
+    assert_eq!(c, "// initramfs");
+
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "dialogue".into(),
+        source_file: "dialogue.saki.html".into(),
+        nodes: Vec::new(),
+    }]);
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        Vec::new(),
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.custom.insert(
+        "canvas.builtin.linux_boot.header".into(),
+        "#[panic_handler] use demo::boot; // initramfs".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.linux_boot.footer".into(),
+        "Err(nvme0) => fallback(nvme1)".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.linux_boot.footer_right".into(),
+        "STATE :: S3_STANDBY".into(),
+    );
+    state.script_canvas = Some(saki_vm::ScriptCanvasView {
+        id: "builtin.linux_boot".into(),
+        elapsed: 3.4,
+        duration: 6.8,
+        progress: 0.50,
+    });
+
+    let frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+
+    // 验证 9×16 光标（而非旧 8×18）
+    let has_9x16_cursor = frame.draw_commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if (rect[2] - 9.0).abs() < 0.1 && (rect[3] - 16.0).abs() < 0.1
+        )
+    });
+    assert!(has_9x16_cursor, "linux_boot 光标尺寸应校准为 9×16px");
+
+    // 传入 footer_right 时不应绘制冲突的 160×2px 右侧进度条
+    let has_progress_bar = frame.draw_commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            UiDrawCommand::Quad { rect, texture: None, .. }
+                if (rect[2] - 160.0).abs() < 0.5 && (rect[3] - 2.0).abs() < 0.1 && rect[1] > 640.0
+        )
+    });
+    assert!(
+        !has_progress_bar,
+        "传入 footer_right 时不应绘制冲突的右侧进度微条"
+    );
+
+    // 顶栏三段着色（0.62 / 0.88 / 0.40）应产出三个不同透明度的 GlyphRun
+    let top_alphas: Vec<f32> = frame
+        .draw_commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            UiDrawCommand::GlyphRun { glyphs }
+                if glyphs.first().is_some_and(|g| g.rect[1] < 90.0 && g.rect[0] < 800.0) =>
+            {
+                Some(glyphs[0].color[3])
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        top_alphas.iter().any(|a| (*a - 0.62).abs() < 0.04)
+            && top_alphas.iter().any(|a| (*a - 0.88).abs() < 0.04)
+            && top_alphas.iter().any(|a| (*a - 0.40).abs() < 0.04),
+        "linux_boot 顶栏三段应按 0.62 / 0.88 / 0.40 分层着色，实际 alphas={top_alphas:?}"
     );
 }

@@ -7,23 +7,131 @@ use saki_ui_compiler::CompiledNode;
 use saki_vm::UiState;
 
 use crate::anim::{
-    ease_in_out, ease_out_back, ease_out_cubic, ease_out_expo, ease_out_quart, eval_builtin_anim,
+    ease_in_out, ease_out_back, ease_out_cubic, ease_out_quart, ease_s1_expo, eval_builtin_anim,
+    eval_logo_reveal, eval_wipe_stagger_frac,
 };
-use crate::bindings::{eval_visibility, interpolate_item_template};
+use crate::bindings::{build_list_items, eval_visibility, interpolate_item_template};
 use crate::geom::{
     compute_cover_uv, draw_scrollbar_thumb, horizontal_flow_stride, is_horizontal_flow_child,
-    is_vertical_flow_child,
+    is_vertical_flow_child, point_in_rect,
 };
+use crate::input::{normalize_keycap_name, parse_keycap_spec};
 use crate::render::chrome::ChromeRenderArgs;
 use crate::render::list_layout::ListLayoutArgs;
 use crate::render::text_node::TextNodeRenderArgs;
-use crate::theme::{has_class, is_mm_theme_icon_node, is_tooltip_node, lerp_sks_dark_color};
+use crate::theme::{
+    has_any_class, has_class, is_mm_theme_icon_node, is_tooltip_node, lerp_sks_dark_color,
+};
 use crate::types::{
-    CustomListItem, CustomUiData, DialogueVisualMode, DropdownMeta, HitTarget, RenderCtx,
-    THEME_ICON_SECS,
+    CustomListItem, CustomUiData, DialogueVisualMode, DropdownMeta, HitTarget, MagneticBarRail,
+    RenderCtx, TabGliderState, THEME_ICON_SECS,
 };
 use crate::widgets::WidgetRenderArgs;
 use crate::NativeUiRuntime;
+
+fn root_screen_key(uid_prefix: &str) -> &str {
+    uid_prefix.split('/').next().unwrap_or(uid_prefix)
+}
+
+fn extract_node_keycap_spec(node: &CompiledNode) -> Option<(String, String)> {
+    for raw in [
+        node.binding.action.as_deref(),
+        node.binding.custom_hook.as_deref(),
+        node.binding.part.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(parsed) = parse_keycap_spec(raw) {
+            return Some(parsed);
+        }
+        if let Some((k, act)) = raw.split_once(':') {
+            if has_any_class(node, &["keycap-test", "s1-keycap-block"]) && !k.trim().is_empty() {
+                return Some((normalize_keycap_name(k), act.trim().to_string()));
+            }
+        }
+    }
+    if !has_any_class(node, &["keycap-test", "s1-keycap-block"]) {
+        return None;
+    }
+    let mut texts: Vec<String> = Vec::new();
+    fn collect_texts(n: &CompiledNode, out: &mut Vec<String>) {
+        if let Some(t) = n.static_text.as_deref() {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        for c in &n.children {
+            collect_texts(c, out);
+        }
+    }
+    collect_texts(node, &mut texts);
+    if texts.is_empty() {
+        return None;
+    }
+    let key = normalize_keycap_name(&texts[0]);
+    if key.is_empty() {
+        return None;
+    }
+    let action = texts.get(1).cloned().unwrap_or_else(|| key.clone());
+    Some((key, action))
+}
+
+fn find_selected_tab_rect(
+    rail_node: &CompiledNode,
+    origin: [f32; 2],
+    scale: [f32; 2],
+    offset: [f32; 2],
+    state: &UiState,
+    custom: &CustomUiData,
+    item_ctx: Option<&CustomListItem>,
+) -> Option<[f32; 4]> {
+    // 1. 若当前节点自身或某子节点是 data-saki-for 列表（如 flowchart_chapters），定位其中 selected 项的水平矩形
+    if let Some(for_src) = rail_node.binding.for_source.as_deref() {
+        let items = build_list_items(for_src, state, custom);
+        if let Some(tpl) = rail_node.children.first() {
+            let tpl_w = tpl.rect[2].max(80.0);
+            let gap = 12.0f32;
+            let start_x = rail_node.rect[0] + offset[0] + rail_node.style.padding[3];
+            let start_y = rail_node.rect[1] + offset[1] + rail_node.style.padding[0];
+            if let Some((idx, _)) = items.iter().enumerate().find(|(_, it)| it.selected) {
+                let ux = start_x + idx as f32 * (tpl_w + gap);
+                return Some([
+                    origin[0] + ux * scale[0],
+                    origin[1] + start_y * scale[1],
+                    tpl_w * scale[0],
+                    tpl.rect[3].max(32.0) * scale[1],
+                ]);
+            }
+        }
+    }
+    // 2. 遍历子节点寻找带 binding.selected 且当前求值为 true 的 Tab 节点
+    for ch in &rail_node.children {
+        if ch.binding.visible.as_deref().is_some_and(|v| !eval_visibility(v, state, item_ctx)) {
+            continue;
+        }
+        let is_tab_sel = ch
+            .binding
+            .selected
+            .as_deref()
+            .is_some_and(|e| eval_visibility(e, state, item_ctx));
+        if is_tab_sel && ch.rect[2] > 1.0 {
+            return Some([
+                origin[0] + (ch.rect[0] + offset[0]) * scale[0],
+                origin[1] + (ch.rect[1] + offset[1]) * scale[1],
+                ch.rect[2] * scale[0],
+                ch.rect[3] * scale[1],
+            ]);
+        }
+        if let Some(found) =
+            find_selected_tab_rect(ch, origin, scale, offset, state, custom, item_ctx)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
 
 fn is_dialogue_screen_uid(uid_prefix: &str) -> bool {
     uid_prefix == "dialogue"
@@ -222,26 +330,80 @@ impl NativeUiRuntime {
 
         let uid = format!("{uid_prefix}/{}", node.id);
 
-        // 若是设置/帮助/鉴赏分页组，子项进场改用 tab_elapsed 以在切分页时重播错峰动效
+        // 若是设置/帮助/鉴赏/存读档/回顾/流程分页组或带 wipe-stagger/.s1-block-wipe，改用 tab_elapsed 驱动错峰揭幕
+        let has_wipe_class = has_class(node, "s1-block-wipe");
+        let has_wipe_anim = has_wipe_class
+            || node
+                .binding
+                .anim
+                .as_deref()
+                .is_some_and(|a| a.split_whitespace().any(|t| t == "wipe-stagger"));
         let is_tab_group = node.binding.visible.as_deref().is_some_and(|v| {
             v.contains("settings.tab")
                 || v.contains("settings.help_tab")
                 || v.contains("gallery.tab")
+                || v.contains("history.is_")
+                || v.contains("flowchart.chapter")
         });
         let local_elapsed = if let Some(ov) = override_anim_elapsed {
             ov
-        } else if is_tab_group && ctx.interactive {
+        } else if (is_tab_group || has_wipe_anim) && ctx.interactive {
             self.tab_elapsed
         } else {
             ctx.anim_elapsed
         };
 
-        let (anim_dx, anim_dy, anim_scale, anim_alpha) = eval_builtin_anim(
+        let (mut anim_dx, mut anim_dy, mut anim_scale, mut anim_alpha) = eval_builtin_anim(
             node.binding.anim.as_deref(),
             local_elapsed,
             self.clock,
             ctx.stagger_index,
         );
+        // 支持仅靠 .s1-block-wipe 类名触发 340ms wipe-stagger（避免与 data-saki-anim="wipe-stagger" 叠加双算）
+        let wipe_clip_frac = eval_wipe_stagger_frac(
+            node.binding.anim.as_deref(),
+            has_wipe_class,
+            local_elapsed,
+            ctx.stagger_index,
+        );
+        if has_wipe_class
+            && !node
+                .binding
+                .anim
+                .as_deref()
+                .is_some_and(|a| a.split_whitespace().any(|t| t == "wipe-stagger"))
+        {
+            if let Some(e) = wipe_clip_frac {
+                anim_dx += (1.0 - e) * 22.0;
+                anim_alpha *= e;
+            }
+        }
+        // Confirm 四角 .modal-corner-* 240ms 向心锁角（从 ±18px 锁入至 0）
+        if has_any_class(
+            node,
+            &[
+                "modal-corner-tl",
+                "modal-corner-tr",
+                "modal-corner-bl",
+                "modal-corner-br",
+            ],
+        ) {
+            let lock_t = (local_elapsed / 0.24).clamp(0.0, 1.0);
+            let inv = 1.0 - ease_s1_expo(lock_t);
+            if has_class(node, "modal-corner-tl") {
+                anim_dx -= 18.0 * inv;
+                anim_dy -= 18.0 * inv;
+            } else if has_class(node, "modal-corner-tr") {
+                anim_dx += 18.0 * inv;
+                anim_dy -= 18.0 * inv;
+            } else if has_class(node, "modal-corner-bl") {
+                anim_dx -= 18.0 * inv;
+                anim_dy += 18.0 * inv;
+            } else if has_class(node, "modal-corner-br") {
+                anim_dx += 18.0 * inv;
+                anim_dy += 18.0 * inv;
+            }
+        }
 
         // 子节点级粒子槽（如主菜单 `.mm-fireflies` 或显式 `data-saki-particles`）：按声明 Z 序绘制在底图之上、按钮之下
         if !self.particles_emitted_this_frame && !uid_prefix.starts_with("leave/") {
@@ -280,17 +442,32 @@ impl NativeUiRuntime {
             } else {
                 node.binding.model.as_deref()
             };
+        let keycap_spec = extract_node_keycap_spec(node);
+        let is_hist_row_fx = has_class(node, "hist-row-fx");
+        let is_disabled_node = has_any_class(node, &["is-disabled", "disabled", "is-empty-load"]);
         let is_interactive_node = !node.style.pointer_events_none
+            && !is_disabled_node
             && (resolved_action.is_some()
+                || keycap_spec.is_some()
+                || is_hist_row_fx
                 || matches!(
                     eff_widget_str,
                     Some("button" | "slider" | "toggle" | "checkbox" | "dropdown" | "input")
                 ));
         let is_own_interactive = !node.style.pointer_events_none
-            && (node.binding.action.is_some() || eff_widget_str.is_some());
+            && !is_disabled_node
+            && (node.binding.action.is_some()
+                || keycap_spec.is_some()
+                || is_hist_row_fx
+                || eff_widget_str.is_some());
 
         let own_hover_t = if ctx.interactive {
-            self.hover_blend.get(&uid).copied().unwrap_or(0.0)
+            self.hover_linear_t(&uid)
+        } else {
+            0.0
+        };
+        let own_hover_sweep_t = if ctx.interactive {
+            self.hover_sweep_t(&uid)
         } else {
             0.0
         };
@@ -299,6 +476,53 @@ impl NativeUiRuntime {
         } else {
             own_hover_t.max(ctx.inherited_hover_t)
         };
+
+        // 45ms 按压下沉缩放（.hover-invert-sweep / .hover-invert-fast）
+        let press_t = if ctx.interactive
+            && has_any_class(node, &["hover-invert-sweep", "hover-invert-fast"])
+        {
+            self.press_anim.get(&uid).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if press_t > 0.001 {
+            anim_dy += 1.5 * press_t;
+            anim_scale *= 1.0 - 0.03 * press_t;
+        }
+
+        // 操作页键帽 190ms 反相按压态（dy +2px + 整卡反相白底黑字 / 键帽黑底白字）
+        let own_keycap_inverted = keycap_spec
+            .as_ref()
+            .is_some_and(|(k, _)| self.keycap_flash.contains_key(k));
+        let eff_keycap_inverted = own_keycap_inverted || ctx.keycap_inverted;
+        if own_keycap_inverted {
+            anim_dy += 2.0;
+            ctx.keycap_inverted = true;
+        }
+
+        // 回顾行内右侧跳转按钮滑入（.hist-jump-reveal）：非 hover 隐藏，hover 160ms 从右滑入展开
+        let is_hist_jump_reveal = has_class(node, "hist-jump-reveal");
+        let hist_jump_t = if is_hist_jump_reveal {
+            let t = own_hover_t.max(ctx.inherited_hover_t);
+            if t <= 0.005 {
+                return 0.0;
+            }
+            anim_dx += (1.0 - t) * 8.0;
+            anim_alpha *= t;
+            Some(t)
+        } else {
+            None
+        };
+
+        // 确认弹窗显式 Ok(()) 滑出标签（.confirm-ok-tag）
+        if has_class(node, "confirm-ok-tag") {
+            let t = own_hover_t.max(ctx.inherited_hover_t);
+            if t <= 0.005 {
+                return 0.0;
+            }
+            anim_dx += (1.0 - t) * -10.0;
+            anim_alpha *= t;
+        }
 
         let dropdown_is_open = eff_widget_str == Some("dropdown")
             && self
@@ -353,8 +577,11 @@ impl NativeUiRuntime {
                 (None, 0.0)
             };
 
-        // QuickMenu 自动隐藏水平收缩位移（整棵 .qm-bar 子树含命中区同步左移）
-        let qm_dx = if has_class(node, "qm-bar") && self.qm_slide_t > 0.001 {
+        // QuickMenu 自动隐藏水平收缩位移（仅传统左缘 .qm-bar；带 .auto-hide-fade 的底栏走自身热区平滑淡隐）
+        let qm_dx = if has_class(node, "qm-bar")
+            && !has_class(node, "auto-hide-fade")
+            && self.qm_slide_t > 0.001
+        {
             -64.0 * ease_in_out(self.qm_slide_t)
         } else {
             0.0
@@ -378,11 +605,31 @@ impl NativeUiRuntime {
         let in_windowed_panel =
             (base_eff_scale[0] - 1.0).abs() > 0.001 || (base_eff_scale[1] - 1.0).abs() > 0.001;
 
-        // 悬停位移（例如 `.choice-action:hover` 右滑 +6px，`.choice-arrow` 右滑 +4px）
+        // 悬停位移（例如 `.choice-action:hover` 右滑 +6px，`.hover-card-lift` 平滑上浮 -2.5px）
         let hover_dx = node.style.hover_translate[0] * eff_hover_t;
-        let hover_dy = node.style.hover_translate[1] * eff_hover_t;
+        let card_lift_dy = if has_class(node, "hover-card-lift") && !is_disabled_node {
+            -2.5 * own_hover_t
+        } else {
+            0.0
+        };
+        let hover_dy = node.style.hover_translate[1] * eff_hover_t + card_lift_dy;
 
-        let unscaled_x = node.rect[0] + ctx.offset[0] + anim_dx + hover_dx + tip_dx + qm_dx;
+        // `.tab-glider-macro` 同步水平平移到当前屏滑动白块 cur_x + 20.0（与白块共享 310ms 曲线）
+        let macro_dx = if has_class(node, "tab-glider-macro") {
+            let scr_key = root_screen_key(uid_prefix);
+            if let Some(&glider_x) = self.last_screen_glider_x.get(scr_key) {
+                let raw_screen_x = base_eff_origin[0]
+                    + (node.rect[0] + ctx.offset[0] + anim_dx) * base_eff_scale[0];
+                (glider_x + 20.0 - raw_screen_x) / base_eff_scale[0].max(0.01)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let unscaled_x =
+            node.rect[0] + ctx.offset[0] + anim_dx + hover_dx + tip_dx + qm_dx + macro_dx;
         let unscaled_y = node.rect[1] + ctx.offset[1] + anim_dy + hover_dy;
 
         // `.mm-corner-btn` 悬停弹性缩放（200ms ease_out_back 1.0 -> 1.15，围绕按钮中心缩放自身与子树）
@@ -501,6 +748,33 @@ impl NativeUiRuntime {
             }
         }
 
+        // `.auto-hide-fade` 对话底栏自身热区（外扩 16px）自动半隐（0.34 <-> 1.0）
+        let auto_hide_mul = if has_class(node, "auto-hide-fade") && !uid_prefix.starts_with("leave/")
+        {
+            let hotzone = [rect[0] - 16.0, rect[1] - 16.0, rect[2] + 32.0, rect[3] + 32.0];
+            let in_hotzone = point_in_rect(self.mouse_pos[0], self.mouse_pos[1], hotzone);
+            let should_dim = state.settings.auto_hide_quick_menu
+                && !in_hotzone
+                && !state.dialogue.auto_mode
+                && !state.dialogue.skip_mode;
+            let target = if should_dim { 0.34f32 } else { 1.0f32 };
+            let cur = self.auto_hide_fade_alpha.entry(uid.clone()).or_insert(target);
+            let step = (self.last_frame_dt.max(0.0) / 0.18).clamp(0.0, 1.0);
+            *cur += (target - *cur) * step;
+            if (*cur - target).abs() < 0.004 {
+                *cur = target;
+            }
+            *cur
+        } else {
+            1.0
+        };
+        // `.audio-mute-dim` 静音态整体降暗 0.32
+        let mute_dim_mul = if has_class(node, "audio-mute-dim") && state.settings.all_muted {
+            0.32
+        } else {
+            1.0
+        };
+
         let base_opacity = tooltip_override_opacity.unwrap_or_else(|| {
             if is_selected {
                 node.style.active_opacity.unwrap_or(node.style.opacity)
@@ -512,6 +786,8 @@ impl NativeUiRuntime {
             * anim_alpha
             * nvl_enter_alpha_mul
             * theme_alpha_mul
+            * auto_hide_mul
+            * mute_dim_mul
             * ctx.alpha_mul)
             .clamp(0.0, 1.0);
         if alpha <= 0.004 {
@@ -520,6 +796,9 @@ impl NativeUiRuntime {
 
         // 注册交互命中区域（离场中的屏幕不注册命中区）
         if ctx.interactive && is_interactive_node {
+            if let Some(kc) = keycap_spec {
+                self.keycap_targets.insert(uid.clone(), kc);
+            }
             let dropdown_meta = if eff_widget_str == Some("dropdown") {
                 let maybe_remap = |c: [f32; 4], is_text: bool| {
                     lerp_sks_dark_color(c, is_text, ctx.dark_sks_t)
@@ -555,10 +834,22 @@ impl NativeUiRuntime {
             });
         }
 
+        // 原生卡片式剧情流程图（`data-saki-widget="flowchart_cards"` 或 `.fc-canvas` 处于 `cards_row` / `cards_grid` 布局）
+        let is_flowchart_canvas = node.binding.part.as_deref() == Some("flowchart-canvas")
+            || has_class(node, "fc-canvas");
+        let is_flowchart_cards = eff_widget_str == Some("flowchart_cards")
+            || (is_flowchart_canvas
+                && matches!(
+                    state.flowchart.active_layout.as_str(),
+                    "cards_row" | "cards_grid"
+                ));
+        if is_flowchart_cards {
+            self.render_flowchart_cards(node, rect, alpha, ctx, state, renderer, cmds);
+            return 0.0;
+        }
+
         // 原生交互式剧情流程图画布（`.fc-canvas` / `part="flowchart-canvas"`）
-        if node.binding.part.as_deref() == Some("flowchart-canvas")
-            || has_class(node, "fc-canvas")
-        {
+        if is_flowchart_canvas {
             if ctx.interactive {
                 self.flowchart_canvas_rect = Some(rect);
             }
@@ -639,7 +930,8 @@ impl NativeUiRuntime {
             }
         }
 
-        // 说话人名块从左到右擦除裁剪（settings.speaker_animation == true 且擦除动画进行中）
+        // 说话人名块 / wipe-stagger 块级揭幕 / logo-reveal / hist-jump-reveal 裁剪统一成对管理
+        let mut extra_clips = 0usize;
         let speaker_wipe_clip = is_speaker_badge
             && state.settings.speaker_animation
             && self.speaker_wipe_t < 0.999
@@ -647,6 +939,48 @@ impl NativeUiRuntime {
         if speaker_wipe_clip {
             let clip_w = (rect[2] * ease_out_quart(self.speaker_wipe_t)).max(0.0);
             cmds.push(UiDrawCommand::PushClip([rect[0], rect[1], clip_w, rect[3]]));
+            extra_clips += 1;
+        }
+        if let Some(wf) = wipe_clip_frac {
+            if wf < 0.999 && !uid_prefix.starts_with("leave/") {
+                let clip_w = (rect[2] * wf).max(0.0);
+                cmds.push(UiDrawCommand::PushClip([
+                    rect[0] - 4.0,
+                    rect[1] - 12.0,
+                    clip_w + 8.0,
+                    rect[3] + 24.0,
+                ]));
+                extra_clips += 1;
+            }
+        }
+        if let Some(jt) = hist_jump_t {
+            if jt < 0.999 {
+                let clip_w = (rect[2] * jt).max(0.0);
+                let clip_x = rect[0] + rect[2] - clip_w;
+                cmds.push(UiDrawCommand::PushClip([
+                    clip_x - 2.0,
+                    rect[1] - 4.0,
+                    clip_w + 6.0,
+                    rect[3] + 8.0,
+                ]));
+                extra_clips += 1;
+            }
+        }
+        let logo_reveal_eval = if !uid_prefix.starts_with("leave/") {
+            eval_logo_reveal(node.binding.anim.as_deref(), local_elapsed)
+        } else {
+            None
+        };
+        if let Some((reveal_frac, _)) = logo_reveal_eval {
+            if reveal_frac < 0.999 {
+                cmds.push(UiDrawCommand::PushClip([
+                    rect[0],
+                    rect[1] - 4.0,
+                    (rect[2] * reveal_frac).max(0.0),
+                    rect[3] + 8.0,
+                ]));
+                extra_clips += 1;
+            }
         }
 
         // 节点外观与装饰绘制（阴影、外发光、烘焙皮肤/背景/毛玻璃/四边边线/图片/指示条/下划线）
@@ -656,6 +990,7 @@ impl NativeUiRuntime {
                 rect,
                 alpha,
                 own_hover_t,
+                own_hover_sweep_t,
                 eff_hover_t,
                 own_selected,
                 is_selected,
@@ -675,7 +1010,7 @@ impl NativeUiRuntime {
             cmds,
         );
 
-        // 专用原生控件绘制：Slider / Toggle / Input / Dropdown
+        // 专用原生控件绘制：Slider / Toggle / Input / Dropdown / AudioMeter / AspectWireframe
         let widget_args = WidgetRenderArgs {
             node,
             uid: &uid,
@@ -688,15 +1023,21 @@ impl NativeUiRuntime {
             ctx,
         };
         if self.render_widget_control(eff_widget_str, &widget_args, state, custom, renderer, cmds) {
-            if speaker_wipe_clip {
+            for _ in 0..extra_clips {
                 cmds.push(UiDrawCommand::PopClip);
             }
             return 0.0;
         }
 
-        // `.hover-invert-sweep` 悬停纯白反相横扫裁剪框（同步传递给自身与子标签文字节点）
-        let own_invert_clip = if has_class(node, "hover-invert-sweep") && !is_selected && own_hover_t > 0.005 {
-            let sweep_w = (rect[2] * ease_out_expo(own_hover_t)).clamp(0.0, rect[2]);
+        // `.hover-invert-sweep` / `.hover-invert-sweep-menu` 方向感知纯白反相横扫裁剪框（退场线性零拖尾）
+        let own_invert_clip = if has_any_class(
+            node,
+            &["hover-invert-sweep", "hover-invert-sweep-menu"],
+        ) && !is_selected
+            && !is_disabled_node
+            && own_hover_sweep_t > 0.005
+        {
+            let sweep_w = (rect[2] * own_hover_sweep_t).clamp(0.0, rect[2]);
             if sweep_w > 0.5 {
                 Some([rect[0], rect[1], sweep_w, rect[3]])
             } else {
@@ -708,6 +1049,12 @@ impl NativeUiRuntime {
         let eff_invert_clip = own_invert_clip.or(ctx.inherited_hover_invert_clip);
 
         // 动态/静态文本绘制
+        let mut text_ctx = ctx;
+        if has_class(node, "hover-invert-fast") && !is_selected && !is_disabled_node {
+            text_ctx.inherited_hover_color = Some([0.0, 0.0, 0.0, 1.0]);
+        } else if has_class(node, "hover-brighten") && !is_disabled_node {
+            text_ctx.inherited_hover_color = Some([1.0, 1.0, 1.0, 1.0]);
+        }
         self.render_node_text(
             &TextNodeRenderArgs {
                 node,
@@ -721,15 +1068,174 @@ impl NativeUiRuntime {
                 eff_widget_str,
                 item_ctx,
                 hover_invert_clip: eff_invert_clip,
-                ctx,
+                ctx: text_ctx,
             },
             state,
             renderer,
             cmds,
         );
 
+        // 顶部 S1 滑动白块容器（`.tab-glider-rail`）：
+        // 在子 Tab 绘制之前绘制 310ms 滑动纯白块 + 4 处标志微几何 + 440ms 切线光束脉冲，
+        // 并将 slab 裁剪框注入子树上下文实现实时像素级刀切文字反色！
+        let mut glider_invert_clip = ctx.tab_glider_invert_clip;
+        let child_offset_pre = [
+            ctx.offset[0] + anim_dx + hover_dx + tip_dx + qm_dx + macro_dx,
+            ctx.offset[1] + anim_dy + hover_dy,
+        ];
+        if has_class(node, "tab-glider-rail") && !uid_prefix.starts_with("leave/") {
+            if let Some(tab_rect) = find_selected_tab_rect(
+                node,
+                eff_origin,
+                eff_scale,
+                child_offset_pre,
+                state,
+                custom,
+                item_ctx,
+            ) {
+                let dt = self.last_frame_dt.max(0.0);
+                let frame_seq = self.frame_seq;
+                let entry = self
+                    .tab_gliders
+                    .entry(uid.clone())
+                    .or_insert_with(|| TabGliderState::new(tab_rect[0], tab_rect[2], frame_seq));
+                if !entry.initialized {
+                    *entry = TabGliderState::new(tab_rect[0], tab_rect[2], frame_seq);
+                } else {
+                    if (tab_rect[0] - entry.target_x).abs() > 0.5
+                        || (tab_rect[2] - entry.target_w).abs() > 0.5
+                    {
+                        entry.start_x = entry.cur_x;
+                        entry.start_w = entry.cur_w;
+                        entry.target_x = tab_rect[0];
+                        entry.target_w = tab_rect[2];
+                        entry.elapsed = 0.0;
+                        entry.duration = 0.31;
+                        entry.pulse_elapsed = 0.0;
+                    }
+                    if entry.last_frame_seq != frame_seq {
+                        entry.last_frame_seq = frame_seq;
+                        entry.elapsed = (entry.elapsed + dt).min(entry.duration);
+                        entry.pulse_elapsed = (entry.pulse_elapsed + dt).min(1.0);
+                        let e = ease_s1_expo((entry.elapsed / entry.duration).clamp(0.0, 1.0));
+                        entry.cur_x = entry.start_x + (entry.target_x - entry.start_x) * e;
+                        entry.cur_w = entry.start_w + (entry.target_w - entry.start_w) * e;
+                    }
+                }
+                let cur_x = entry.cur_x;
+                let cur_w = entry.cur_w;
+                let pulse_elapsed = entry.pulse_elapsed;
+                let scr_key = root_screen_key(uid_prefix).to_string();
+                self.last_screen_glider_x.insert(scr_key, cur_x);
+
+                let slab_x = (cur_x - 4.0).round();
+                let slab_w = (cur_w + 8.0).round();
+                let (slab_y, slab_h, cutline_y) = if rect[3] >= 110.0 {
+                    let cy = (rect[1] + 84.0).round();
+                    ((cy - 38.0).round(), 58.0f32, cy)
+                } else {
+                    let sy = (rect[1] + 22.0).round();
+                    let sh = 58.0f32.min(rect[3].max(44.0));
+                    (sy, sh, (sy + 38.0).round())
+                };
+                let slab_rect = [slab_x, slab_y, slab_w, slab_h];
+                glider_invert_clip = Some(slab_rect);
+
+                // 切线 440ms 脉冲光束（220×3px 渐变纯白横扫）
+                if pulse_elapsed < 0.44 {
+                    let p = ease_s1_expo((pulse_elapsed / 0.44).clamp(0.0, 1.0));
+                    let env = ((p / 0.18).min(1.0) * (1.0 - ((p - 0.82) / 0.18).max(0.0)))
+                        .clamp(0.0, 1.0);
+                    let beam_w = 220.0f32;
+                    let beam_x = rect[0] - 120.0 + p * (rect[2] + 240.0);
+                    cmds.push(UiDrawCommand::PushClip([
+                        rect[0],
+                        cutline_y - 2.0,
+                        rect[2],
+                        5.0,
+                    ]));
+                    const PULSE_SEGS: [(f32, f32, f32); 5] = [
+                        (0.00, 0.25, 0.18),
+                        (0.25, 0.55, 0.62),
+                        (0.55, 0.85, 1.00),
+                        (0.85, 0.94, 0.55),
+                        (0.94, 1.00, 0.14),
+                    ];
+                    for &(f0, f1, w_a) in &PULSE_SEGS {
+                        let sx = beam_x + beam_w * f0;
+                        let sw = (beam_w * (f1 - f0)).max(1.0);
+                        cmds.push(UiDrawCommand::Quad {
+                            rect: [sx, cutline_y - 1.0, sw, 3.0],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0, 1.0, 1.0, (w_a * env * alpha).clamp(0.0, 1.0)],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            radius: 0.0,
+                            texture: None,
+                        });
+                    }
+                    cmds.push(UiDrawCommand::PopClip);
+                }
+
+                // 滑动纯白主块
+                cmds.push(UiDrawCommand::Quad {
+                    rect: slab_rect,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, alpha],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                // 微几何 1：左上内角 5×5 黑点 (+6, +6)
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [slab_x + 6.0, slab_y + 6.0, 5.0, 5.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [0.0, 0.0, 0.0, alpha],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                // 微几何 2：右下内角 5×5 黑点 (w-12, h-11)
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [slab_x + slab_w - 12.0, slab_y + slab_h - 11.0, 5.0, 5.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [0.0, 0.0, 0.0, alpha],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                // 微几何 3：右上外延 9×9 白点 (w, -9)
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [slab_x + slab_w, slab_y - 9.0, 9.0, 9.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, alpha],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+                // 微几何 4：左沿切线黑缺口 14×2 (0, cutline_y - slab_y)
+                let notch_y = slab_y + (cutline_y - slab_y).clamp(0.0, (slab_h - 2.0).max(0.0));
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [slab_x, notch_y, 14.0, 2.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [0.0, 0.0, 0.0, alpha],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+            }
+        }
+
         // 列表容器 `data-saki-for` 动态展开
         if let Some(for_src) = &node.binding.for_source {
+            let mut list_ctx = ctx;
+            list_ctx.tab_glider_invert_clip = glider_invert_clip;
+            list_ctx.keycap_inverted = eff_keycap_inverted;
             let delta = self.render_for_list(
                 &ListLayoutArgs {
                     node,
@@ -743,14 +1249,14 @@ impl NativeUiRuntime {
                     alpha,
                     local_elapsed,
                     eff_widget_str,
-                    ctx,
+                    ctx: list_ctx,
                 },
                 state,
                 custom,
                 renderer,
                 cmds,
             );
-            if speaker_wipe_clip {
+            for _ in 0..extra_clips {
                 cmds.push(UiDrawCommand::PopClip);
             }
             return delta;
@@ -763,92 +1269,6 @@ impl NativeUiRuntime {
         } else {
             0.0
         };
-        // 磁吸底沿滑动标尺（`.magnetic-bar`）：追踪容器内当前悬停/激活按钮的 [x, w]，指数阻尼平滑滑动
-        if has_class(node, "magnetic-bar") && !uid_prefix.starts_with("leave/") {
-            let bar_prefix = format!("{uid}/");
-            let hovered_target = self.hovered_uid.as_deref().and_then(|h_uid| {
-                if h_uid.starts_with(&bar_prefix) {
-                    self.hit_targets
-                        .iter()
-                        .rev()
-                        .find(|t| t.node_uid == h_uid)
-                        .map(|t| [t.rect[0], t.rect[2]])
-                } else {
-                    None
-                }
-            });
-            let active_target = hovered_target.or_else(|| {
-                self.hit_targets
-                    .iter()
-                    .find(|t| t.node_uid.starts_with(&bar_prefix) && t.selected)
-                    .map(|t| [t.rect[0], t.rect[2]])
-            });
-            let dt = self.last_frame_dt.clamp(0.0, 0.05);
-            let k = 1.0 - (-18.0 * dt).exp();
-            let state_entry = self
-                .magnetic_bar_rails
-                .entry(uid.clone())
-                .or_insert([rect[0], 0.0, 0.0]);
-            if let Some([tx, tw]) = active_target {
-                if state_entry[2] <= 0.01 || state_entry[1] <= 0.5 {
-                    state_entry[0] = tx;
-                    state_entry[1] = tw;
-                } else {
-                    state_entry[0] += (tx - state_entry[0]) * k;
-                    state_entry[1] += (tw - state_entry[1]) * k;
-                }
-                state_entry[2] += (1.0 - state_entry[2]) * k;
-            } else {
-                state_entry[2] += (0.0 - state_entry[2]) * k;
-                if state_entry[2] < 0.005 {
-                    state_entry[2] = 0.0;
-                }
-            }
-            let [cur_x, cur_w, cur_a] = *state_entry;
-            if cur_a > 0.01 && cur_w > 1.0 {
-                let rail_y = rect[1] + rect[3] - 1.0;
-                // 淡底轨线
-                cmds.push(UiDrawCommand::Quad {
-                    rect: [rect[0], rail_y, rect[2], 1.0],
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, (0.14 * cur_a * alpha).clamp(0.0, 1.0)],
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 0.0,
-                    texture: None,
-                });
-                // 2px 纯白磁吸滑动标尺
-                let bar_a = (cur_a * alpha).clamp(0.0, 1.0);
-                cmds.push(UiDrawCommand::Quad {
-                    rect: [cur_x, rail_y - 0.5, cur_w, 2.0],
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, bar_a],
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 0.0,
-                    texture: None,
-                });
-                // 左右 3×3 纯白端方点
-                cmds.push(UiDrawCommand::Quad {
-                    rect: [cur_x - 1.0, rail_y - 1.0, 3.0, 3.0],
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, bar_a],
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 0.0,
-                    texture: None,
-                });
-                cmds.push(UiDrawCommand::Quad {
-                    rect: [cur_x + cur_w - 2.0, rail_y - 1.0, 3.0, 3.0],
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, bar_a],
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 0.0,
-                    texture: None,
-                });
-            }
-        }
 
         if is_scroll {
             cmds.push(UiDrawCommand::PushClip(rect));
@@ -856,13 +1276,19 @@ impl NativeUiRuntime {
 
         let child_clip = if is_scroll { Some(rect) } else { ctx.clip };
         let child_offset = [
-            ctx.offset[0] + anim_dx + hover_dx + tip_dx + qm_dx,
+            ctx.offset[0] + anim_dx + hover_dx + tip_dx + qm_dx + macro_dx,
             ctx.offset[1] + anim_dy + hover_dy - scroll_y,
         ];
         let propagate_hover = is_interactive_node || ctx.inherited_hover_t > 0.0;
         let child_hover_t = if propagate_hover { eff_hover_t } else { 0.0 };
         let child_hover_col = if is_interactive_node {
-            node.style.hover_color.or(ctx.inherited_hover_color)
+            if has_class(node, "hover-invert-fast") && !is_selected {
+                Some([0.0, 0.0, 0.0, 1.0])
+            } else if has_class(node, "hover-brighten") {
+                node.style.hover_color.or(Some([1.0, 1.0, 1.0, 1.0]))
+            } else {
+                node.style.hover_color.or(ctx.inherited_hover_color)
+            }
         } else {
             ctx.inherited_hover_color
         };
@@ -903,10 +1329,9 @@ impl NativeUiRuntime {
                         ));
                 if ch_interactive {
                     let ch_uid = format!("{uid}/{}", ch.id);
-                    if let Some(&hv) = self.hover_blend.get(&ch_uid) {
-                        if hv > max_h {
-                            max_h = hv;
-                        }
+                    let hv = self.hover_linear_t(&ch_uid);
+                    if hv > max_h {
+                        max_h = hv;
                     }
                 }
             }
@@ -917,6 +1342,13 @@ impl NativeUiRuntime {
 
         let child_in_qm = ctx.in_quick_menu || has_class(node, "qm-btn");
         let child_in_mm_theme_btn = ctx.in_mm_theme_btn || has_class(node, "mm-theme-btn");
+        let has_stagger_children = is_tab_group
+            || node.children.iter().any(|ch| {
+                has_class(ch, "s1-block-wipe")
+                    || ch.binding.anim.as_deref().is_some_and(|a| {
+                        a.contains("wipe-stagger") || a.contains("item-stagger") || a.contains("stagger")
+                    })
+            });
         let track_flow_dy = is_scroll
             || has_class(node, "gal-char-controls")
             || node.children.iter().any(|ch| ch.binding.for_source.is_some());
@@ -940,7 +1372,7 @@ impl NativeUiRuntime {
                     eff_scale,
                     alpha,
                     local_elapsed,
-                    if is_tab_group { ci } else { ctx.stagger_index },
+                    if has_stagger_children { ci } else { ctx.stagger_index },
                     child_in_mm_theme_btn,
                     sibling_hover_t,
                     child_in_qm,
@@ -977,7 +1409,7 @@ impl NativeUiRuntime {
                 child_clip,
                 alpha,
                 local_elapsed,
-                if is_tab_group { ci } else { ctx.stagger_index },
+                if has_stagger_children { ci } else { ctx.stagger_index },
                 child_in_mm_theme_btn,
                 child_in_qm,
             );
@@ -985,6 +1417,8 @@ impl NativeUiRuntime {
             child_ctx.inherited_hover_color = child_hover_col;
             child_ctx.inherited_hover_text_glow = child_hover_glow;
             child_ctx.inherited_hover_invert_clip = eff_invert_clip;
+            child_ctx.tab_glider_invert_clip = glider_invert_clip;
+            child_ctx.keycap_inverted = eff_keycap_inverted;
             child_ctx.inherited_selected = child_sel;
             child_ctx.inherited_active_color = child_active_col;
             child_ctx.inherited_active_text_glow = child_active_glow;
@@ -1015,7 +1449,8 @@ impl NativeUiRuntime {
             }
         }
 
-        // 磁吸底沿滑动标尺（`.magnetic-bar`）：追踪容器内当前悬停/激活按钮的 [x, w]，指数阻尼平滑滑动
+        // 磁吸底沿滑动标尺（`.magnetic-bar`）：仅在子节点绘制完、hit_targets 完备后执行一遍，
+        // 180ms 指数阻尼平滑滑动并纳入 has_active_animations 保活！
         if has_class(node, "magnetic-bar") && !uid_prefix.starts_with("leave/") {
             let bar_prefix = format!("{uid}/");
             let hovered_target = self.hovered_uid.as_deref().and_then(|h_uid| {
@@ -1036,27 +1471,47 @@ impl NativeUiRuntime {
                     .map(|t| [t.rect[0], t.rect[2]])
             });
             let dt = self.last_frame_dt.clamp(0.0, 0.05);
-            let k = 1.0 - (-18.0 * dt).exp();
-            let state_entry = self
+            let k = 1.0 - (-dt / 0.055).exp();
+            let rail = self
                 .magnetic_bar_rails
                 .entry(uid.clone())
-                .or_insert([rect[0], 0.0, 0.0]);
+                .or_insert(MagneticBarRail {
+                    cur_x: rect[0],
+                    cur_w: 0.0,
+                    cur_a: 0.0,
+                    target_x: rect[0],
+                    target_w: 0.0,
+                    target_a: 0.0,
+                });
             if let Some([tx, tw]) = active_target {
-                if state_entry[2] <= 0.01 || state_entry[1] <= 0.5 {
-                    state_entry[0] = tx;
-                    state_entry[1] = tw;
+                rail.target_x = tx;
+                rail.target_w = tw;
+                rail.target_a = 1.0;
+                if rail.cur_a <= 0.01 || rail.cur_w <= 0.5 {
+                    rail.cur_x = tx;
+                    rail.cur_w = tw;
                 } else {
-                    state_entry[0] += (tx - state_entry[0]) * k;
-                    state_entry[1] += (tw - state_entry[1]) * k;
+                    rail.cur_x += (tx - rail.cur_x) * k;
+                    rail.cur_w += (tw - rail.cur_w) * k;
+                    if (rail.cur_x - tx).abs() < 0.2 {
+                        rail.cur_x = tx;
+                    }
+                    if (rail.cur_w - tw).abs() < 0.2 {
+                        rail.cur_w = tw;
+                    }
                 }
-                state_entry[2] += (1.0 - state_entry[2]) * k;
+                rail.cur_a += (1.0 - rail.cur_a) * k;
+                if (1.0 - rail.cur_a).abs() < 0.005 {
+                    rail.cur_a = 1.0;
+                }
             } else {
-                state_entry[2] += (0.0 - state_entry[2]) * k;
-                if state_entry[2] < 0.005 {
-                    state_entry[2] = 0.0;
+                rail.target_a = 0.0;
+                rail.cur_a += (0.0 - rail.cur_a) * k;
+                if rail.cur_a < 0.005 {
+                    rail.cur_a = 0.0;
                 }
             }
-            let [cur_x, cur_w, cur_a] = *state_entry;
+            let (cur_x, cur_w, cur_a) = (rail.cur_x, rail.cur_w, rail.cur_a);
             if cur_a > 0.01 && cur_w > 1.0 {
                 let rail_y = rect[1] + rect[3] - 1.0;
                 // 淡底轨线
@@ -1130,8 +1585,22 @@ impl NativeUiRuntime {
             );
             cmds.push(UiDrawCommand::PopClip);
         }
-        if speaker_wipe_clip {
+        for _ in 0..extra_clips {
             cmds.push(UiDrawCommand::PopClip);
+        }
+        // `logo-reveal` 纯白扫光块横扫（460ms，绘制在展开后的 Logo 之上）
+        if let Some((_, Some((trail, lead)))) = logo_reveal_eval {
+            let bar_x = rect[0] + rect[2] * trail;
+            let bar_w = (rect[2] * (lead - trail)).max(1.0);
+            cmds.push(UiDrawCommand::Quad {
+                rect: [bar_x, rect[1], bar_w, rect[3]],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, 1.0, 1.0, alpha],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                texture: None,
+            });
         }
         if !is_scroll && track_flow_dy {
             flow_dy

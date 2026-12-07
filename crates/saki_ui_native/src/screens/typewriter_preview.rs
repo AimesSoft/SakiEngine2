@@ -4,29 +4,44 @@ use crate::NativeUiRuntime;
 
 impl NativeUiRuntime {
     pub(crate) fn tick_typewriter_preview(&mut self, dt: f32, state: &UiState) {
-        let quotes = preview_quotes_for_lang(&state.settings.script_language);
-        if state.settings.script_language != self.tw_preview_last_lang
+        let quotes = resolve_preview_quotes(state);
+        let q_len = quotes.len().max(1);
+
+        let replay_changed = state.preview_replay_seq != self.tw_preview_last_replay_seq;
+        let params_changed = state.settings.script_language != self.tw_preview_last_lang
             || (state.settings.text_cps - self.tw_preview_last_cps).abs() > 0.5
-        {
+            || state.settings.punctuation_pause != self.tw_preview_last_punct_pause
+            || (state.settings.auto_forward_time - self.tw_preview_last_auto_time).abs() > 0.05;
+
+        if replay_changed || params_changed {
+            if replay_changed {
+                self.tw_preview_last_replay_seq = state.preview_replay_seq;
+                self.tw_preview_quote_idx = (self.tw_preview_quote_idx + 1) % q_len;
+            }
             self.tw_preview_last_lang = state.settings.script_language.clone();
             self.tw_preview_last_cps = state.settings.text_cps;
+            self.tw_preview_last_punct_pause = state.settings.punctuation_pause;
+            self.tw_preview_last_auto_time = state.settings.auto_forward_time;
             self.tw_preview_chars = 0;
             self.tw_preview_char_accum = 0.0;
             self.tw_preview_pause_timer = 0.0;
             self.tw_preview_hold_timer = 0.0;
             self.tw_preview_fade.reset();
         }
-        let q_idx = self.tw_preview_quote_idx % quotes.len();
+
+        let q_idx = self.tw_preview_quote_idx % q_len;
         let q = quotes[q_idx];
         let q_chars: Vec<char> = q.chars().collect();
         let total_chars = q_chars.len();
         let cps = state.settings.text_cps;
         let instant = cps <= 0.5 || cps >= 200.0;
+        let hold_limit = state.settings.auto_forward_time.clamp(0.8, 5.0);
+
         if instant {
             self.tw_preview_chars = total_chars;
             self.tw_preview_hold_timer += dt;
-            if self.tw_preview_hold_timer >= 2.2 {
-                self.tw_preview_quote_idx = (self.tw_preview_quote_idx + 1) % quotes.len();
+            if self.tw_preview_hold_timer >= hold_limit {
+                self.tw_preview_quote_idx = (self.tw_preview_quote_idx + 1) % q_len;
                 self.tw_preview_chars = 0;
                 self.tw_preview_char_accum = 0.0;
                 self.tw_preview_pause_timer = 0.0;
@@ -35,8 +50,8 @@ impl NativeUiRuntime {
             }
         } else if self.tw_preview_chars >= total_chars {
             self.tw_preview_hold_timer += dt;
-            if self.tw_preview_hold_timer >= 2.2 {
-                self.tw_preview_quote_idx = (self.tw_preview_quote_idx + 1) % quotes.len();
+            if self.tw_preview_hold_timer >= hold_limit {
+                self.tw_preview_quote_idx = (self.tw_preview_quote_idx + 1) % q_len;
                 self.tw_preview_chars = 0;
                 self.tw_preview_char_accum = 0.0;
                 self.tw_preview_pause_timer = 0.0;
@@ -46,23 +61,28 @@ impl NativeUiRuntime {
         } else if self.tw_preview_pause_timer > 0.0 {
             self.tw_preview_pause_timer = (self.tw_preview_pause_timer - dt).max(0.0);
         } else {
-            self.tw_preview_char_accum += dt * cps.max(10.0);
+            let eff_cps = cps.max(10.0);
+            let char_interval = 1.0 / eff_cps;
+            self.tw_preview_char_accum += dt * eff_cps;
             while self.tw_preview_char_accum >= 1.0 && self.tw_preview_chars < total_chars {
                 self.tw_preview_char_accum -= 1.0;
+                let emitted_ch = q_chars[self.tw_preview_chars];
                 self.tw_preview_chars += 1;
-                if state.settings.punctuation_pause {
-                    if let Some(pause_secs) =
-                        saki_vm::punctuation_pause_duration(&q_chars, self.tw_preview_chars)
-                    {
-                        self.tw_preview_pause_timer = pause_secs;
-                        self.tw_preview_char_accum = 0.0;
-                        break;
-                    }
+                if state.settings.punctuation_pause
+                    && self.tw_preview_chars < total_chars
+                    && is_preview_pause_punct(emitted_ch)
+                    && !q_chars
+                        .get(self.tw_preview_chars)
+                        .is_some_and(|&next| is_preview_pause_punct(next) || is_closing_quote(next))
+                {
+                    self.tw_preview_pause_timer = char_interval * 5.2;
+                    self.tw_preview_char_accum = 0.0;
+                    break;
                 }
             }
         }
 
-        let active_idx = self.tw_preview_quote_idx % quotes.len();
+        let active_idx = self.tw_preview_quote_idx % q_len;
         let active_q = quotes[active_idx];
         let active_total = active_q.chars().count();
         let vis = if instant {
@@ -83,8 +103,8 @@ impl NativeUiRuntime {
     }
 
     pub(crate) fn current_tw_preview_text(&self, state: &UiState) -> String {
-        let quotes = preview_quotes_for_lang(&state.settings.script_language);
-        let q = quotes[self.tw_preview_quote_idx % quotes.len()];
+        let quotes = resolve_preview_quotes(state);
+        let q = quotes[self.tw_preview_quote_idx % quotes.len().max(1)];
         let cps = state.settings.text_cps;
         if cps <= 0.5 || cps >= 200.0 {
             q.to_string()
@@ -98,10 +118,36 @@ impl NativeUiRuntime {
         if cps <= 0.5 || cps >= 200.0 {
             return false;
         }
-        let quotes = preview_quotes_for_lang(&state.settings.script_language);
-        let q = quotes[self.tw_preview_quote_idx % quotes.len()];
+        let quotes = resolve_preview_quotes(state);
+        let q = quotes[self.tw_preview_quote_idx % quotes.len().max(1)];
         self.tw_preview_chars < q.chars().count()
     }
+}
+
+fn is_preview_pause_punct(ch: char) -> bool {
+    matches!(ch, '，' | '。' | '—' | '？' | '！' | '、' | ',' | '.' | '?' | '!')
+}
+
+fn is_closing_quote(ch: char) -> bool {
+    matches!(ch, '”' | '」' | '』' | '’' | '）' | ')' | '"' | '\'')
+}
+
+fn resolve_preview_quotes<'a>(state: &'a UiState) -> Vec<&'a str> {
+    if !state.preview_samples.is_empty() {
+        let custom: Vec<&str> = state
+            .preview_samples
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if !custom.is_empty() {
+            return custom;
+        }
+    }
+    preview_quotes_for_lang(&state.settings.script_language)
+        .iter()
+        .copied()
+        .collect()
 }
 
 fn preview_quotes_for_lang(lang: &str) -> &'static [&'static str; 8] {

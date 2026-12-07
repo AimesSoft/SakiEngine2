@@ -1557,12 +1557,26 @@ impl AppController for RuntimeController {
     }
 
     fn on_modifiers_changed(&mut self, modifiers: AppModifiers) {
+        let ctrl_newly_pressed = modifiers.ctrl && !self.ctrl_held;
         self.ctrl_held = modifiers.ctrl;
         self.super_held = modifiers.super_key;
         if let Some(p) = self.pixel_ui.as_mut() {
             p.shift_held = modifiers.shift;
         }
         self.sync_hold_skip();
+        if ctrl_newly_pressed
+            && self.pixel_ui.is_none()
+            && !self.vm.ui.is_splash_blocking()
+            && self.vm.ui.confirm.is_none()
+            && self.vm.ui.screen == ActiveScreen::Settings
+            && self.vm.ui.settings.settings_tab == "controls"
+        {
+            if let Some(ui) = self.ui.as_mut() {
+                if ui.on_key_press("ControlLeft", &self.vm.ui) {
+                    self.flush_ui_sounds();
+                }
+            }
+        }
     }
 
     fn on_cursor_in_window_changed(&mut self, in_window: bool) {
@@ -1591,8 +1605,22 @@ impl AppController for RuntimeController {
     fn on_key(&mut self, key: AppKey, pressed: bool, modifiers: AppModifiers) {
         match key {
             AppKey::Control => {
+                let newly_pressed = pressed && !self.ctrl_held;
                 self.ctrl_held = pressed;
                 self.sync_hold_skip();
+                if newly_pressed
+                    && self.pixel_ui.is_none()
+                    && !self.vm.ui.is_splash_blocking()
+                    && self.vm.ui.confirm.is_none()
+                    && self.vm.ui.screen == ActiveScreen::Settings
+                    && self.vm.ui.settings.settings_tab == "controls"
+                {
+                    if let Some(ui) = self.ui.as_mut() {
+                        if ui.on_key_press("ControlLeft", &self.vm.ui) {
+                            self.flush_ui_sounds();
+                        }
+                    }
+                }
                 return;
             }
             AppKey::Super => {
@@ -1684,6 +1712,27 @@ impl AppController for RuntimeController {
                 self.pending_commands.push(UiCommand::SetFullscreen(next));
             }
             return;
+        }
+        if !has_cmd_mod
+            && self.vm.ui.confirm.is_none()
+            && self.vm.ui.screen == ActiveScreen::Settings
+            && self.vm.ui.settings.settings_tab == "controls"
+        {
+            let controls_key = match &key {
+                AppKey::Space => Some("Space"),
+                AppKey::Char(c) if c.eq_ignore_ascii_case("h") => Some("KeyH"),
+                AppKey::Char(c) if c.eq_ignore_ascii_case("l") => Some("KeyL"),
+                AppKey::Char(c) if c.eq_ignore_ascii_case("a") => Some("KeyA"),
+                _ => None,
+            };
+            if let Some(key_name) = controls_key {
+                if let Some(ui) = self.ui.as_mut() {
+                    if ui.on_key_press(key_name, &self.vm.ui) {
+                        self.flush_ui_sounds();
+                        return;
+                    }
+                }
+            }
         }
         match key {
             AppKey::Space | AppKey::Enter if !has_cmd_mod => {

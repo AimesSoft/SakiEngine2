@@ -1,10 +1,10 @@
-use saki_vm::{UiCommand, UiSoundKind, UiState, parse_ui_action};
+use saki_vm::{ActiveScreen, UiCommand, UiSoundKind, UiState, parse_ui_action};
 
 use crate::NativeUiRuntime;
 use crate::bindings::{slider_model_to_command, toggle_model_to_command};
 use crate::geom::point_in_rect;
 use crate::theme::is_switch_class;
-use crate::types::{CustomUiData, DropdownMeta, HitTarget, OpenDropdown};
+use crate::types::{ClickFlash, CustomUiData, DropdownMeta, HitTarget, OpenDropdown};
 
 impl NativeUiRuntime {
     pub fn has_hovered_target(&self) -> bool {
@@ -181,6 +181,11 @@ impl NativeUiRuntime {
                 self.focused_input_model = hit.model;
                 return true;
             }
+            if let Some((key_code, action_desc)) = self.keycap_targets.get(&hit.node_uid).cloned() {
+                self.trigger_keycap_test(&key_code, &action_desc);
+                self.pending_sounds.push(UiSoundKind::Button);
+                return true;
+            }
             return hit.action.is_some() || hit.widget.is_some();
         }
         false
@@ -267,8 +272,23 @@ impl NativeUiRuntime {
                 }
             }
         }
+        if self.keycap_targets.contains_key(&hit.node_uid) {
+            return true;
+        }
         if let Some(raw_act) = &hit.action {
+            if let Some((key_code, action_desc)) = parse_keycap_spec(raw_act) {
+                self.trigger_keycap_test(&key_code, &action_desc);
+                self.pending_sounds.push(UiSoundKind::Button);
+                return true;
+            }
             if let Some(cmd) = parse_ui_action(raw_act) {
+                if hit.classes.iter().any(|c| c == "hover-invert-sweep") {
+                    self.click_flashes.push(ClickFlash {
+                        rect: hit.rect,
+                        elapsed: 0.0,
+                        duration: 0.26,
+                    });
+                }
                 let kind = match &cmd {
                     UiCommand::ConfirmAccept => UiSoundKind::Confirm,
                     UiCommand::ConfirmCancel | UiCommand::CloseOverlay => UiSoundKind::Cancel,
@@ -281,6 +301,43 @@ impl NativeUiRuntime {
             }
         }
         false
+    }
+
+    /// 操作页（`settings.tab == "controls"`）真实按键测试回显：
+    /// 响应 `Space` / `H` / `L` / `Control` / `A`（不拦截 `Escape` 退出键），
+    /// 触发对应键帽卡 `190ms` 整卡反相按压态并更新 `controls_key_echo`。
+    pub fn on_key_press(&mut self, key: &str, state: &UiState) -> bool {
+        if state.screen != ActiveScreen::Settings || state.settings.settings_tab != "controls" {
+            return false;
+        }
+        let norm = normalize_keycap_name(key);
+        if norm.is_empty() || norm == "ESC" {
+            return false;
+        }
+        let matched = self
+            .keycap_targets
+            .values()
+            .find(|(k, _)| normalize_keycap_name(k) == norm)
+            .cloned()
+            .or_else(|| default_controls_keycap_action(&norm).map(|act| (norm.clone(), act.to_string())));
+        if let Some((k, action_desc)) = matched {
+            self.trigger_keycap_test(&k, &action_desc);
+            self.pending_sounds.push(UiSoundKind::Button);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn trigger_keycap_test(&mut self, key: &str, action: &str) {
+        let norm = normalize_keycap_name(key);
+        let display_key = if norm.is_empty() {
+            key.trim().to_ascii_uppercase()
+        } else {
+            norm
+        };
+        let clean_action = action.trim();
+        self.controls_key_echo = format!("KEY_EVENT :: {display_key} -> {clean_action}");
+        self.keycap_flash.insert(display_key, 0.0001);
     }
 
     pub fn on_scroll(&mut self, delta_y: f32) {
@@ -342,6 +399,44 @@ impl NativeUiRuntime {
             let in_clip = t.clip.map(|c| point_in_rect(x, y, c)).unwrap_or(true);
             in_clip && point_in_rect(x, y, t.rect)
         })
+    }
+}
+
+pub(crate) fn normalize_keycap_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "space" | " " | "spacebar" | "enter / space" | "space / enter" => "SPACE".into(),
+        "h" | "keyh" => "H".into(),
+        "l" | "keyl" => "L".into(),
+        "ctrl" | "control" | "controlleft" | "controlright" | "lctrl" | "rctrl" => "CTRL".into(),
+        "a" | "keya" => "A".into(),
+        "esc" | "escape" => "ESC".into(),
+        other if !other.is_empty() => other.to_ascii_uppercase(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn parse_keycap_spec(raw: &str) -> Option<(String, String)> {
+    let body = raw
+        .strip_prefix("keycap_test:")
+        .or_else(|| raw.strip_prefix("custom:keycap:"))
+        .or_else(|| raw.strip_prefix("keycap:"))?;
+    let (k, act) = body.split_once(':')?;
+    let k = k.trim();
+    let act = act.trim();
+    if k.is_empty() {
+        return None;
+    }
+    Some((normalize_keycap_name(k), act.to_string()))
+}
+
+fn default_controls_keycap_action(norm_key: &str) -> Option<&'static str> {
+    match norm_key {
+        "SPACE" => Some("推进对话 / 确认"),
+        "H" => Some("隐藏 / 显示界面"),
+        "L" => Some("打开历史回顾"),
+        "CTRL" => Some("按住快进"),
+        "A" => Some("切换自动推进"),
+        _ => None,
     }
 }
 

@@ -447,34 +447,57 @@ impl NativeUiRuntime {
         cmds: &mut Vec<UiDrawCommand>,
     ) -> (f32, f32) {
         let node = args.node;
-        let text_node = tpl.children.iter().find(|c| has_class(c, "rev-text"));
-        let gap = if state.is_sks_project { 5.33f32 } else { 12.0f32 };
+        let text_node = tpl.children.iter().find(|c| {
+            has_class(c, "rev-text")
+                || has_class(c, "hist-text")
+                || matches!(
+                    c.binding.bind.as_deref(),
+                    Some("item.raw_text" | "item.text")
+                )
+        });
+        let gap = if has_class(node, "hist-list") || has_class(tpl, "hist-row-fx") {
+            0.0f32
+        } else if state.is_sks_project {
+            5.33f32
+        } else {
+            12.0f32
+        };
         let mut laid_out: Vec<(f32, f32)> = Vec::with_capacity(items.len());
         let mut cur_y = 0.0f32;
         if let Some(tn) = text_node {
             let head_h = (tn.rect[1] - tpl.rect[1]).max(0.0);
-            let bottom_pad = tpl.style.padding[2];
+            let bottom_pad = tpl.style.padding[2].max(head_h.min(16.0));
             let line_h = if tn.style.line_height > 4.0 {
                 tn.style.line_height
             } else {
                 (tn.style.font_size * tn.style.line_height.max(1.2)).max(20.0)
             };
+            let use_raw_text = tn.binding.bind.as_deref() == Some("item.raw_text");
             for item in items {
                 let has_speaker = item
                     .fields
                     .get("has_speaker")
                     .is_some_and(|v| v == "true");
-                let narr_indent = if state.is_sks_project && !has_speaker {
-                    10.67
-                } else {
-                    0.0
-                };
+                let narr_indent =
+                    if state.is_sks_project && !has_speaker && has_class(tn, "rev-text") {
+                        10.67
+                    } else {
+                        0.0
+                    };
                 let text_max_w = (tn.rect[2]
                     - tn.style.padding[1]
                     - tn.style.padding[3]
                     - narr_indent)
                     .max(80.0);
-                let txt = item.fields.get("text").map(String::as_str).unwrap_or("");
+                let txt = if use_raw_text {
+                    item.fields
+                        .get("raw_text")
+                        .or_else(|| item.fields.get("text"))
+                        .map(String::as_str)
+                        .unwrap_or("")
+                } else {
+                    item.fields.get("text").map(String::as_str).unwrap_or("")
+                };
                 let text_h = self.text.measure_wrapped_height(
                     txt,
                     text_max_w,
@@ -569,22 +592,24 @@ impl NativeUiRuntime {
     ) -> (f32, f32) {
         let node = args.node;
         let tpl_w = tpl.rect[2].max(80.0);
-        let gap = if args.for_src == "gallery_tracks" {
-            0.0f32
+        let (row_gap, col_gap) = if has_class(node, "save-matrix-grid") {
+            (18.0f32, 22.0f32)
+        } else if args.for_src == "gallery_tracks" {
+            (0.0f32, 0.0f32)
         } else if tpl_h <= 30.0 {
-            3.0f32
+            (3.0f32, 3.0f32)
         } else {
-            12.0f32
+            (12.0f32, 12.0f32)
         };
         let cols = if is_grid {
-            ((node.rect[2] - node.style.padding[1] - node.style.padding[3] + gap)
-                / (tpl_w + gap))
+            ((node.rect[2] - node.style.padding[1] - node.style.padding[3] + col_gap)
+                / (tpl_w + col_gap))
                 .floor()
                 .max(1.0) as usize
         } else {
             1
         };
-        let stride_y = tpl_h + gap;
+        let stride_y = tpl_h + row_gap;
         let total_rows = items.len().div_ceil(cols);
         let content_h = (total_rows as f32 * stride_y).max(0.0);
         let actual_h = if total_rows == 0 {
@@ -592,7 +617,7 @@ impl NativeUiRuntime {
         } else {
             node.style.padding[0]
                 + total_rows as f32 * tpl_h
-                + (total_rows - 1) as f32 * gap
+                + (total_rows - 1) as f32 * row_gap
                 + node.style.padding[2]
         };
 
@@ -605,7 +630,7 @@ impl NativeUiRuntime {
             if screen_y + tpl_h * args.eff_scale[1] < vis_top || screen_y > vis_bottom {
                 continue;
             }
-            let target_x = start_x + col_i as f32 * (tpl_w + gap);
+            let target_x = start_x + col_i as f32 * (tpl_w + col_gap);
             let dx = target_x - tpl.rect[0];
             let dy = target_y - tpl.rect[1];
             let item_uid = format!("{}#{i}", args.uid);

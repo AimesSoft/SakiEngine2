@@ -60,6 +60,112 @@ pub(crate) struct OpenDropdown {
     pub(crate) seen_this_frame: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HoverAnim {
+    pub(crate) t: f32,
+    pub(crate) entering: bool,
+    pub(crate) enter_dur: f32,
+    pub(crate) exit_dur: f32,
+}
+
+impl HoverAnim {
+    /// 返回方向感知扫白进度：入场采用 `ease_out_expo` 爆发加速，退场采用线性快退（零拖尾）。
+    pub(crate) fn sweep_curve(self) -> f32 {
+        if self.entering {
+            crate::anim::ease_out_expo(self.t)
+        } else {
+            self.t.clamp(0.0, 1.0)
+        }
+    }
+
+    pub(crate) fn is_active(self) -> bool {
+        self.t > 0.001 && self.t < 0.999
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClickFlash {
+    pub(crate) rect: [f32; 4],
+    pub(crate) elapsed: f32,
+    pub(crate) duration: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MagneticBarRail {
+    pub(crate) cur_x: f32,
+    pub(crate) cur_w: f32,
+    pub(crate) cur_a: f32,
+    pub(crate) target_x: f32,
+    pub(crate) target_w: f32,
+    pub(crate) target_a: f32,
+}
+
+impl MagneticBarRail {
+    pub(crate) fn is_animating(&self) -> bool {
+        (self.cur_x - self.target_x).abs() > 0.25
+            || (self.cur_w - self.target_w).abs() > 0.25
+            || (self.cur_a - self.target_a).abs() > 0.008
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TabGliderState {
+    pub(crate) cur_x: f32,
+    pub(crate) cur_w: f32,
+    pub(crate) start_x: f32,
+    pub(crate) start_w: f32,
+    pub(crate) target_x: f32,
+    pub(crate) target_w: f32,
+    pub(crate) elapsed: f32,
+    pub(crate) duration: f32,
+    pub(crate) pulse_elapsed: f32,
+    pub(crate) initialized: bool,
+    pub(crate) last_frame_seq: u64,
+}
+
+impl TabGliderState {
+    pub(crate) fn new(x: f32, w: f32, frame_seq: u64) -> Self {
+        Self {
+            cur_x: x,
+            cur_w: w,
+            start_x: x,
+            start_w: w,
+            target_x: x,
+            target_w: w,
+            elapsed: 0.31,
+            duration: 0.31,
+            pulse_elapsed: 1.0,
+            initialized: true,
+            last_frame_seq: frame_seq,
+        }
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        self.elapsed < self.duration || self.pulse_elapsed < 0.44
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MatrixSliderRipple {
+    pub(crate) last_filled: Option<usize>,
+    pub(crate) cell_anim: [f32; 20],
+}
+
+impl Default for MatrixSliderRipple {
+    fn default() -> Self {
+        Self {
+            last_filled: None,
+            cell_anim: [0.0; 20],
+        }
+    }
+}
+
+impl MatrixSliderRipple {
+    pub(crate) fn is_animating(&self) -> bool {
+        self.cell_anim.iter().any(|&t| t > 0.0 && t < 0.22)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HitTarget {
     pub(crate) node_uid: String,
@@ -332,6 +438,8 @@ pub(crate) struct RenderCtx {
     pub(crate) inherited_hover_color: Option<[f32; 4]>,
     pub(crate) inherited_hover_text_glow: Option<[f32; 4]>,
     pub(crate) inherited_hover_invert_clip: Option<[f32; 4]>,
+    pub(crate) tab_glider_invert_clip: Option<[f32; 4]>,
+    pub(crate) keycap_inverted: bool,
     pub(crate) inherited_selected: bool,
     pub(crate) inherited_active_color: Option<[f32; 4]>,
     pub(crate) inherited_active_text_glow: Option<[f32; 4]>,
@@ -387,6 +495,7 @@ impl RenderCtx {
             inherited_hover_color: None,
             inherited_hover_text_glow: None,
             inherited_hover_invert_clip: None,
+            keycap_inverted: false,
             inherited_selected: false,
             inherited_active_color: None,
             inherited_active_text_glow: None,
@@ -420,6 +529,7 @@ impl RenderCtx {
             inherited_hover_color: None,
             inherited_hover_text_glow: None,
             inherited_hover_invert_clip: None,
+            keycap_inverted: false,
             inherited_selected: false,
             inherited_active_color: None,
             inherited_active_text_glow: None,

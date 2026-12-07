@@ -94,6 +94,27 @@ fn lookup_canvas_param<'a>(
         .unwrap_or(default)
 }
 
+/// 将内核启动终端顶栏文案自动拆分为三段分层着色片段：
+/// `(属性前缀如 #[panic_handler], 主语句如 use ...;, 尾注 // ...)`。
+pub(crate) fn split_linux_header_segments(header: &str) -> (&str, &str, &str) {
+    let trimmed = header.trim();
+    let (attr, rest) = if trimmed.starts_with("#[") || trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            (&trimmed[..=end], trimmed[end + 1..].trim_start())
+        } else {
+            ("", trimmed)
+        }
+    } else {
+        ("", trimmed)
+    };
+    let (main, comment) = if let Some(pos) = rest.find("//") {
+        (rest[..pos].trim_end(), rest[pos..].trim_start())
+    } else {
+        (rest.trim(), "")
+    };
+    (attr, main, comment)
+}
+
 #[inline]
 fn push_quad(cmds: &mut Vec<UiDrawCommand>, rect: [f32; 4], color: [f32; 4]) {
     if rect[2] <= 0.0 || rect[3] <= 0.0 || color[3] <= 0.0005 {
@@ -161,7 +182,7 @@ impl ClockSlotLayout {
             let tc = to_chars.get(i).copied().unwrap_or('0');
             let fc = from_chars.get(i).copied().unwrap_or(tc);
             let w = if is_sep_char(tc) && is_sep_char(fc) {
-                48.0
+                46.0
             } else {
                 86.0
             };
@@ -536,7 +557,7 @@ fn draw_clock_time_glyphs(
                 [0.0; 4],
                 font_family,
                 layout.digit_size,
-                700,
+                500,
                 line_h,
                 0.0,
                 "center",
@@ -591,8 +612,8 @@ fn format_clock_ms(p: f32, from_str: &str, pre_str: &str, to_str: &str) -> Strin
     if p < 0.28 {
         let ms = ((p / 0.28) * 1000.0).floor().clamp(0.0, 999.0) as u32;
         format!("{from_str}.{ms:03}")
-    } else if p < 0.49 {
-        let ms = (((p - 0.28) / 0.21) * 1000.0).floor().clamp(0.0, 999.0) as u32;
+    } else if p < 0.52 {
+        let ms = (((p - 0.28) / 0.24) * 1000.0).floor().clamp(0.0, 999.0) as u32;
         format!("{pre_str}.{ms:03}")
     } else {
         format!("{to_str}.000")
@@ -807,7 +828,7 @@ fn draw_clock_corner_hud(
     let rail_w = 180.0f32;
     push_quad(cmds, [rail_x, foot_y, rail_w, 1.0], ink_rail);
     push_quad(cmds, [rail_x, foot_y, (rail_w * p).round(), 1.0], ink_strong);
-    for m in [0.28f32, 0.49, 0.64, 0.86] {
+    for m in [0.28f32, 0.52, 0.64, 0.86] {
         push_quad(
             cmds,
             [(rail_x + rail_w * m).round(), foot_y - 3.0, 1.0, 7.0],
@@ -1121,12 +1142,12 @@ impl NativeUiRuntime {
         }
 
         // =========================================================================
-        // STAGE 2: p in [0.28, 0.49) — Mechanical Step & 28 Converging Micro-Squares
+        // STAGE 2: p in [0.28, 0.52) — Mechanical Step & 28 Converging Micro-Squares
         // =========================================================================
-        if p < 0.49 {
-            let step_raw = ((p - 0.28) / 0.08).clamp(0.0, 1.0);
+        if p < 0.52 {
+            let step_raw = ((p - 0.28) / 0.09).clamp(0.0, 1.0);
             let step_t = ease_out_quint(step_raw);
-            let charge_raw = ((p - 0.36) / 0.13).clamp(0.0, 1.0);
+            let charge_raw = ((p - 0.37) / 0.15).clamp(0.0, 1.0);
             let charge_eased = ease_in_out_cubic(charge_raw);
 
             let wing_alpha = 0.58 + 0.40 * charge_eased;
@@ -1212,7 +1233,7 @@ impl NativeUiRuntime {
                         [0.0; 4],
                         font_family,
                         layout.digit_size,
-                        700,
+                        500,
                         line_h,
                         0.0,
                         "center",
@@ -1234,7 +1255,7 @@ impl NativeUiRuntime {
                         [0.0; 4],
                         font_family,
                         layout.digit_size,
-                        700,
+                        500,
                         line_h,
                         0.0,
                         "center",
@@ -1262,7 +1283,7 @@ impl NativeUiRuntime {
                         [0.0; 4],
                         font_family,
                         layout.digit_size,
-                        700,
+                        500,
                         line_h,
                         0.0,
                         "center",
@@ -1374,41 +1395,23 @@ impl NativeUiRuntime {
         }
 
         // =========================================================================
-        // STAGE 3: p in [0.49, 0.64) — Dual-Beat Polarity Inversion Blast 00:00:00
+        // STAGE 3: p in [0.52, 0.64) — Dual-Beat Polarity Inversion Blast 00:00:00
         // =========================================================================
         if p < 0.64 {
-            // --- Beat 1: [0.490, 0.595) Full Polarity Inversion (#f6f6f6 bg / #0a0a0a Bold ink + XOR cut blocks) ---
-            if p < 0.595 {
-                let b1 = ((p - 0.490) / 0.105).clamp(0.0, 1.0);
+            // --- Beat 1: [0.520, 0.558) Full Polarity Inversion (#f5f5f5 bg / #000000 ink) ---
+            if p < 0.558 {
+                let b1 = ((p - 0.520) / 0.038).clamp(0.0, 1.0);
                 let impact = ease_out_expo(b1);
-                let inv_white = [246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 1.0];
-                let pure_white = [1.0, 1.0, 1.0, 1.0];
-                let ink_black = [10.0 / 255.0, 10.0 / 255.0, 10.0 / 255.0, 1.0];
+                let inv_white = [245.0 / 255.0, 245.0 / 255.0, 245.0 / 255.0, 1.0];
+                let ink_black = [0.0, 0.0, 0.0, 1.0];
 
                 push_quad(cmds, full_rect, inv_white);
 
-                // 反相居中水平标尺与刻度线 + 极淡建筑角框线 + 秒位外框
-                draw_horizon_wing_ruler(
-                    cmds,
-                    360.0,
-                    1.0,
-                    [0.04, 0.04, 0.04],
-                    0.46,
-                    0.12,
-                    0.28,
-                    7.0,
-                );
+                // 极淡建筑角框线
                 push_quad(cmds, [56.0, 286.0, 560.0, 1.0], [0.0, 0.0, 0.0, 0.14]);
                 push_quad(cmds, [664.0, 434.0, 560.0, 1.0], [0.0, 0.0, 0.0, 0.14]);
                 push_quad(cmds, [306.0, 268.0, 1.0, 184.0], [0.0, 0.0, 0.0, 0.24]);
                 push_quad(cmds, [974.0, 268.0, 1.0, 184.0], [0.0, 0.0, 0.0, 0.24]);
-                push_bordered_quad(
-                    cmds,
-                    anchor_rect,
-                    [0.0; 4],
-                    [0.04, 0.04, 0.04, 0.42],
-                    1.5,
-                );
 
                 // 上下双轨纯黑切线
                 let twin_spread = (22.0 + 5.0 * impact).round();
@@ -1426,7 +1429,7 @@ impl NativeUiRuntime {
                 push_quad(cmds, [38.0, y_dn - 4.0, 9.0, 9.0], ink_black);
                 push_quad(cmds, [1233.0, y_dn - 4.0, 9.0, 9.0], ink_black);
 
-                // ±4px 水平错位切带残影
+                // ±4px 水平错位切带轻残影
                 let shear = (4.0 * (1.0 - b1 * 0.25)).round();
                 for &(by, bh, dx) in &[(y_up, 14.0, shear), (y_dn - 14.0, 14.0, -shear)] {
                     cmds.push(UiDrawCommand::PushClip([310.0, by, 660.0, bh]));
@@ -1435,7 +1438,7 @@ impl NativeUiRuntime {
                         cmds,
                         &layout,
                         &to_chars,
-                        [0.04, 0.04, 0.04, 0.28],
+                        [0.0, 0.0, 0.0, 0.28],
                         font_family,
                         pixel_scale,
                         dx,
@@ -1445,7 +1448,7 @@ impl NativeUiRuntime {
                     cmds.push(UiDrawCommand::PopClip);
                 }
 
-                // 核心 Bold 700 纯黑巨字
+                // 核心 500 字重纯黑巨字
                 draw_clock_time_glyphs(
                     &mut self.text,
                     cmds,
@@ -1459,25 +1462,20 @@ impl NativeUiRuntime {
                     None,
                 );
 
-                // 6 枚错落纯黑反相切块（PushClip 内部以纯白 #FFFFFF + ±3..5px 微错位重绘，还原 XOR 切割视觉）
-                for (slab_idx, slab) in CS_BEAT1_SLABS.iter().enumerate() {
+                // 6 枚错落纯黑反相切块（PushClip 内部干净以 #f5f5f5 反相重绘，无水平错位）
+                for slab in CS_BEAT1_SLABS {
                     let srect = [
                         (slab.x + slab.vx * impact * 0.42).round(),
                         (slab.y + slab.vy * impact * 0.42).round(),
                         slab.w,
                         slab.h,
                     ];
-                    let micro_shear = if slab_idx % 2 == 0 {
-                        3.0 + (slab_idx % 3) as f32
-                    } else {
-                        -(3.0 + (slab_idx % 3) as f32)
-                    };
                     draw_inverted_logo_slab(
                         &mut self.text,
                         cmds,
                         srect,
                         ink_black,
-                        pure_white,
+                        inv_white,
                         slab.punch_outs,
                         slab.satellites,
                         |text, cmds, fg| {
@@ -1489,7 +1487,7 @@ impl NativeUiRuntime {
                                 fg,
                                 font_family,
                                 pixel_scale,
-                                micro_shear,
+                                0.0,
                                 0.0,
                                 None,
                             );
@@ -1525,7 +1523,7 @@ impl NativeUiRuntime {
                     to_str,
                     font_family,
                     pixel_scale,
-                    [0.04, 0.04, 0.04],
+                    [0.0, 0.0, 0.0],
                     true,
                     1.0,
                     "03",
@@ -1535,9 +1533,9 @@ impl NativeUiRuntime {
                 return;
             }
 
-            // --- Aftershock Gap: [0.595, 0.614) Snap back to #000 + Scan-Slice + 40 Particles ---
-            if p < 0.614 {
-                let gap_t = ((p - 0.595) / 0.019).clamp(0.0, 1.0);
+            // --- Aftershock Gap: [0.558, 0.592) Snap back to #000 + Scan-Slice + 40 Particles ---
+            if p < 0.592 {
+                let gap_t = ((p - 0.558) / 0.034).clamp(0.0, 1.0);
                 let eased_gap = ease_out_quint(gap_t);
 
                 draw_horizon_wing_ruler(cmds, 360.0, 1.0, [1.0, 1.0, 1.0], 0.44, 0.16, 0.20, 7.0);
@@ -1656,11 +1654,11 @@ impl NativeUiRuntime {
                 return;
             }
 
-            // --- Beat 2: [0.614, 0.632) Silver-White Short Beat (#ebebeb, 65% force) ---
-            if p < 0.632 {
-                let b2 = ((p - 0.614) / 0.018).clamp(0.0, 1.0);
+            // --- Beat 2: [0.592, 0.618) Silver-White Short Beat (#e8e8e8, 65% force, badgeInvert=false) ---
+            if p < 0.618 {
+                let b2 = ((p - 0.592) / 0.026).clamp(0.0, 1.0);
                 let snap = ease_out_quint(b2);
-                let silver_bg = [235.0 / 255.0, 235.0 / 255.0, 235.0 / 255.0, 1.0];
+                let silver_bg = [232.0 / 255.0, 232.0 / 255.0, 232.0 / 255.0, 1.0];
 
                 push_quad(cmds, full_rect, silver_bg);
 
@@ -1688,7 +1686,7 @@ impl NativeUiRuntime {
                     None,
                 );
 
-                // 3 枚收束反相切块（65% 力度）
+                // 3 枚收束反相切块（65% 力度，无水平错位）
                 let beat2_slabs: &[([f32; 4], &[SlabPunch], &[SlabPunch])] = &[
                     (
                         [326.0, 306.0, 54.0, 48.0],
@@ -1714,14 +1712,13 @@ impl NativeUiRuntime {
                         }],
                     ),
                 ];
-                for (idx, &(srect, punches, sats)) in beat2_slabs.iter().enumerate() {
-                    let b2_shear = if idx % 2 == 0 { 3.0 } else { -3.0 };
+                for &(srect, punches, sats) in beat2_slabs {
                     draw_inverted_logo_slab(
                         &mut self.text,
                         cmds,
                         srect,
-                        [0.04, 0.04, 0.04, 1.0],
-                        [1.0, 1.0, 1.0, 1.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        silver_bg,
                         punches,
                         sats,
                         |text, cmds, fg| {
@@ -1733,7 +1730,7 @@ impl NativeUiRuntime {
                                 fg,
                                 font_family,
                                 pixel_scale,
-                                b2_shear,
+                                0.0,
                                 0.0,
                                 None,
                             );
@@ -1751,18 +1748,18 @@ impl NativeUiRuntime {
                     to_str,
                     font_family,
                     pixel_scale,
-                    [0.04, 0.04, 0.04],
+                    [0.0, 0.0, 0.0],
                     true,
                     1.0,
                     "03",
                     to_str,
-                    true,
+                    false,
                 );
                 return;
             }
 
-            // --- Lock-in: [0.632, 0.640) Snap to Vacuum Silence ---
-            let lock_t = ease_out_quint(((p - 0.632) / 0.008).clamp(0.0, 1.0));
+            // --- Lock-in: [0.618, 0.640) Snap to Vacuum Silence ---
+            let lock_t = ease_out_quint(((p - 0.618) / 0.022).clamp(0.0, 1.0));
             draw_horizon_wing_ruler(cmds, baseline_y, 1.0, [1.0, 1.0, 1.0], 0.62, 0.34, 0.22, 7.0);
             draw_clock_time_glyphs(
                 &mut self.text,
@@ -2142,11 +2139,12 @@ impl NativeUiRuntime {
             "footer",
             "Err(nvme0) => fallback(nvme1)    STATE :: S3_STANDBY",
         );
+        let footer_right = lookup_canvas_param(state, &cv.id, "footer_right", "");
         let font_family = lookup_canvas_param(
             state,
             &cv.id,
             "font",
-            "IBM Plex Mono, SF Mono, Menlo, JetBrains Mono, Consolas, PingFang SC, SourceHanSansCN-Bold",
+            "IBM Plex Mono, SF Mono, Menlo, JetBrains Mono, Consolas, Sarasa UI SC, PingFang SC, Microsoft YaHei, SourceHanSansCN-Bold",
         );
         let impact_at = lookup_canvas_param(state, &cv.id, "impact_at", "0.18")
             .parse::<f32>()
@@ -2319,27 +2317,42 @@ impl NativeUiRuntime {
         let content_w = 1096.0f32;
         let top_y = 54.0f32 + shake_y;
 
-        // 顶栏：左上 6×6 实心白方点 + header + 右上等宽计时 + 1px 底沿贯穿细白线
+        // 顶栏：左上 6×6 实心白方点 + 三段分层着色 header（属性 0.62 / 主语句 0.88 / 注释 0.40）+ 右上等宽计时 + 1px 底沿贯穿细白线
         push_quad(cmds, [pad_x, top_y + 7.0, 6.0, 6.0], [1.0, 1.0, 1.0, 0.92 * term_fade_in]);
-        let hdr_glyphs = self.text.layout_text(
-            header,
-            [pad_x + 16.0, top_y, content_w - 220.0, 22.0],
-            [0.0; 4],
-            font_family,
-            12.0,
-            500,
-            18.0,
-            0.8,
-            "left",
-            [1.0, 1.0, 1.0, 0.88 * term_fade_in],
-            None,
-            None,
-            true,
-            true,
-            pixel_scale,
-        );
-        if !hdr_glyphs.is_empty() {
-            cmds.push(UiDrawCommand::GlyphRun { glyphs: hdr_glyphs });
+        let (hdr_attr, hdr_main, hdr_comment) = split_linux_header_segments(header);
+        let mut hdr_x = pad_x + 16.0;
+        let hdr_right_limit = pad_x + content_w - 220.0;
+        for &(seg_txt, seg_alpha, seg_weight) in &[
+            (hdr_attr, 0.62f32, 400u16),
+            (hdr_main, 0.88f32, 500u16),
+            (hdr_comment, 0.40f32, 400u16),
+        ] {
+            if seg_txt.is_empty() || hdr_x >= hdr_right_limit {
+                continue;
+            }
+            let (seg_glyphs, seg_caret) = self.text.layout_text_with_caret(
+                seg_txt,
+                [hdr_x, top_y, (hdr_right_limit - hdr_x).max(20.0), 22.0],
+                [0.0; 4],
+                font_family,
+                12.0,
+                seg_weight,
+                18.0,
+                0.8,
+                "left",
+                [1.0, 1.0, 1.0, seg_alpha * term_fade_in],
+                None,
+                None,
+                true,
+                true,
+                pixel_scale,
+            );
+            if !seg_glyphs.is_empty() {
+                cmds.push(UiDrawCommand::GlyphRun { glyphs: seg_glyphs });
+            }
+            if let Some([cx, _, _]) = seg_caret {
+                hdr_x = cx + 8.0;
+            }
         }
 
         let tty_clock = format!("tty0 · {:05.2}s", elapsed);
@@ -2434,14 +2447,14 @@ impl NativeUiRuntime {
                     cmds.push(UiDrawCommand::GlyphRun { glyphs: ts_glyphs });
                 }
                 if let Some([cx, _, _]) = ts_caret {
-                    text_end_x = cx + 10.0;
+                    text_end_x = cx + 12.0;
                 } else {
-                    text_end_x = pad_x + 150.0;
+                    text_end_x = pad_x + 148.0;
                 }
             }
 
             if !body_part.is_empty() {
-                let body_x = if ts_part.is_empty() { pad_x } else { (pad_x + 148.0).max(text_end_x) };
+                let body_x = if ts_part.is_empty() { pad_x } else { text_end_x };
                 let (b_glyphs, b_caret) = self.text.layout_text_with_caret(
                     body_part,
                     [body_x, ly, (pad_x + content_w - body_x).max(120.0), 30.0],
@@ -2463,7 +2476,7 @@ impl NativeUiRuntime {
                     cmds.push(UiDrawCommand::GlyphRun { glyphs: b_glyphs });
                 }
                 if let Some([cx, cy, _]) = b_caret {
-                    cursor_pos = Some([cx + 4.0, cy + 2.0]);
+                    cursor_pos = Some([cx + 4.0, cy + 3.0]);
                 } else {
                     cursor_pos = Some([body_x + 8.0, ly + 6.0]);
                 }
@@ -2472,34 +2485,40 @@ impl NativeUiRuntime {
             }
         }
 
-        // 当前行末高频闪烁 8×18 纯白方块光标
-        let blink_on = ((elapsed * 3.8) as i32 % 2) == 0;
-        let cursor_alpha = if blink_on { 0.96 } else { 0.14 } * term_fade_in;
+        // 当前行末 9×16 纯白方块光标（1.1s 周期：0..55% 亮 1.0，55..100% 暗 0.14）
+        let blink_phase = (elapsed.rem_euclid(1.1)) / 1.1;
+        let blink_on = blink_phase < 0.55;
+        let cursor_alpha = if blink_on { 1.0 } else { 0.14 } * term_fade_in;
         let [cur_x, cur_y] = cursor_pos.unwrap_or([pad_x, stream_top_y + 6.0]);
         push_quad(
             cmds,
-            [cur_x.min(pad_x + content_w - 10.0), cur_y, 8.0, 18.0],
+            [cur_x.min(pad_x + content_w - 10.0), cur_y, 9.0, 16.0],
             [1.0, 1.0, 1.0, cursor_alpha],
         );
 
-        // 底栏：1px 细线 + footer 状态标 + 进度微条
+        // 底栏：1px 细线 + 左下 footer (0.84) + 右侧 footer_right (0.48) 或兼容进度微条
         let foot_y = 636.0f32 + shake_y;
         push_quad(
             cmds,
             [pad_x, foot_y, content_w, 1.0],
-            [1.0, 1.0, 1.0, 0.18 * term_fade_in],
+            [1.0, 1.0, 1.0, 0.16 * term_fade_in],
         );
+        let foot_left_w = if !footer_right.is_empty() {
+            content_w * 0.62
+        } else {
+            content_w - 200.0
+        };
         let foot_glyphs = self.text.layout_text(
             footer,
-            [pad_x, foot_y + 12.0, content_w - 200.0, 22.0],
+            [pad_x, foot_y + 12.0, foot_left_w, 22.0],
             [0.0; 4],
             font_family,
-            11.5,
+            11.0,
             400,
             16.0,
             0.8,
             "left",
-            [1.0, 1.0, 1.0, 0.76 * term_fade_in],
+            [1.0, 1.0, 1.0, 0.84 * term_fade_in],
             None,
             None,
             true,
@@ -2510,12 +2529,36 @@ impl NativeUiRuntime {
             cmds.push(UiDrawCommand::GlyphRun { glyphs: foot_glyphs });
         }
 
-        let bar_w = 160.0f32;
-        let bar_x = pad_x + content_w - bar_w;
-        let bar_y = foot_y + 22.0;
-        let boot_p = ((p - impact_end) / (0.88 - impact_end).max(0.01)).clamp(0.0, 1.0);
-        push_quad(cmds, [bar_x, bar_y, bar_w, 2.0], [1.0, 1.0, 1.0, 0.18 * term_fade_in]);
-        push_quad(cmds, [bar_x, bar_y, (bar_w * boot_p).round(), 2.0], [1.0, 1.0, 1.0, 0.88 * term_fade_in]);
+        if !footer_right.is_empty() {
+            let fr_w = content_w * 0.45;
+            let fr_glyphs = self.text.layout_text(
+                footer_right,
+                [pad_x + content_w - fr_w, foot_y + 12.0, fr_w, 22.0],
+                [0.0; 4],
+                font_family,
+                11.0,
+                400,
+                16.0,
+                0.8,
+                "right",
+                [1.0, 1.0, 1.0, 0.48 * term_fade_in],
+                None,
+                None,
+                true,
+                true,
+                pixel_scale,
+            );
+            if !fr_glyphs.is_empty() {
+                cmds.push(UiDrawCommand::GlyphRun { glyphs: fr_glyphs });
+            }
+        } else {
+            let bar_w = 160.0f32;
+            let bar_x = pad_x + content_w - bar_w;
+            let bar_y = foot_y + 22.0;
+            let boot_p = ((p - impact_end) / (0.88 - impact_end).max(0.01)).clamp(0.0, 1.0);
+            push_quad(cmds, [bar_x, bar_y, bar_w, 2.0], [1.0, 1.0, 1.0, 0.18 * term_fade_in]);
+            push_quad(cmds, [bar_x, bar_y, (bar_w * boot_p).round(), 2.0], [1.0, 1.0, 1.0, 0.88 * term_fade_in]);
+        }
 
         // =========================================================================
         // PHASE 4: [0.88, 1.00] — S3 休眠离散方块溶解隐没至绝对纯黑

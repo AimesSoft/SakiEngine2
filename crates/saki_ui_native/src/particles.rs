@@ -92,10 +92,29 @@ impl ParticleSystem {
                 "snow" => (-12.0 + h1 * 24.0, 26.0 + h3 * 28.0, 3.0 + h3 * 3.5, 0.55 + h3 * 0.35),
                 "stars" => (0.0, 0.0, 2.0 + h3 * 3.0, 0.3 + h3 * 0.6),
                 "embers" => (-8.0 + h1 * 16.0, -(22.0 + h3 * 35.0), 2.5 + h3 * 3.0, 0.5 + h3 * 0.4),
-                "squares" => (
-                    0.0,
-                    -(6.0 + h3 * 12.0),
-                    if i % 5 == 0 {
+                "squares" => {
+                    let (mut sx, mut sy) = (h1 * 1280.0, 90.0 + h2 * 520.0);
+                    // 严格避开右上月亮区（x > 760 && y < 370）：确定性重采样直到安全区
+                    let mut attempt = 1.0f32;
+                    while sx > 760.0 && sy < 370.0 && attempt < 16.0 {
+                        let rh1 = ((f * 12.9898 + attempt * 17.31).sin() * 43758.5453)
+                            .fract()
+                            .abs();
+                        let rh2 = ((f * 78.233 + attempt * 29.17).sin() * 23421.631)
+                            .fract()
+                            .abs();
+                        sx = rh1 * 1280.0;
+                        sy = 90.0 + rh2 * 520.0;
+                        attempt += 1.0;
+                    }
+                    if sx > 760.0 && sy < 370.0 {
+                        sx = (sx - 760.0) * 1.4;
+                    }
+                    let sq_size = if i % 9 == 0 {
+                        // 水平 dash 短线（width 12..34px, height 1px）
+                        (12.0 + h3 * 22.0).round()
+                    } else if i % 5 == 0 {
+                        // 空心方框（5..6px）
                         if h3 > 0.5 { 6.0 } else { 5.0 }
                     } else if h3 > 0.65 {
                         4.0
@@ -103,9 +122,21 @@ impl ParticleSystem {
                         3.0
                     } else {
                         2.0
-                    },
-                    0.30 + h3 * 0.34,
-                ),
+                    };
+                    let sq_alpha = 0.14 + h3 * 0.40; // 0.14..0.54
+                    particles.push(Particle {
+                        x: sx,
+                        y: sy,
+                        vx: 0.0,
+                        vy: -(6.0 + h3 * 12.0),
+                        size: sq_size,
+                        phase: h3 * std::f32::consts::TAU,
+                        alpha: sq_alpha,
+                        speed: 0.0,
+                        direction: 0.0,
+                    });
+                    continue;
+                }
                 _ => (-5.0 + h1 * 10.0, -(6.0 + h3 * 14.0), 2.2 + h3 * 2.8, 0.22 + h3 * 0.35),
             };
             particles.push(Particle {
@@ -158,6 +189,29 @@ impl ParticleSystem {
                 }
 
                 p.phase += 0.03 * frame_step;
+            }
+            return;
+        }
+
+        if self.preset == "squares" {
+            for p in &mut self.particles {
+                p.x += (self.time * 0.55 + p.phase).sin() * 2.5 * dt;
+                p.y += p.vy * dt;
+                if p.x < 4.0 {
+                    p.x += 1272.0;
+                } else if p.x > 1276.0 {
+                    p.x -= 1272.0;
+                }
+                // 限制垂直带 y ∈ [90.0, 610.0]
+                if p.y < 90.0 {
+                    p.y += 520.0;
+                } else if p.y > 610.0 {
+                    p.y -= 520.0;
+                }
+                // 若漂入右上月亮区（x > 760 && y < 370），安全折返到左侧区域
+                if p.x > 760.0 && p.y < 370.0 {
+                    p.x = (p.x - 760.0).clamp(16.0, 740.0);
+                }
             }
             return;
         }
@@ -243,15 +297,35 @@ impl ParticleSystem {
             }
         } else if self.preset == "squares" {
             for (idx, p) in self.particles.iter().enumerate() {
+                // 双重保险：严格避开右上月亮区与垂直带外区域（绝不穿透底栏菜单区）
+                if (p.x > 760.0 && p.y < 370.0) || p.y < 90.0 || p.y > 610.0 {
+                    continue;
+                }
+                // 顶部 70px（90..160）与底部 60px（550..610）平滑淡出
+                let top_fade = ((p.y - 90.0) / 70.0).clamp(0.0, 1.0);
+                let bot_fade = ((610.0 - p.y) / 60.0).clamp(0.0, 1.0);
+                let edge_fade = top_fade.min(bot_fade);
                 let twinkle = 0.66 + 0.34 * (self.time * 1.15 + p.phase).sin();
-                let a = (p.alpha * twinkle).clamp(0.0, 0.85);
-                if a <= 0.02 {
+                let a = (p.alpha * twinkle * edge_fade).clamp(0.0, 0.54);
+                if a <= 0.015 {
                     continue;
                 }
                 let rx = p.x.round();
                 let ry = p.y.round();
-                let hollow = idx % 5 == 0;
-                if hollow {
+                if idx % 9 == 0 {
+                    // 水平 dash 短线（width 12..34px, height 1px）
+                    let w = p.size.clamp(12.0, 34.0);
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: [rx, ry, w, 1.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, a],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                } else if idx % 5 == 0 {
+                    // 空心方框（5..6px）
                     cmds.push(UiDrawCommand::Quad {
                         rect: [rx, ry, p.size, p.size],
                         uv: [0.0, 0.0, 1.0, 1.0],
@@ -262,6 +336,7 @@ impl ParticleSystem {
                         texture: None,
                     });
                 } else {
+                    // 实心微方块（2..4px）
                     cmds.push(UiDrawCommand::Quad {
                         rect: [rx, ry, p.size, p.size],
                         uv: [0.0, 0.0, 1.0, 1.0],
@@ -320,5 +395,55 @@ mod tests {
             })
             .sum();
         assert_eq!(core_count, 8);
+    }
+
+    #[test]
+    fn squares_preset_avoids_moon_zone_stays_in_vertical_band_and_emits_dashes() {
+        let mut ps = ParticleSystem::new("squares");
+        assert_eq!(ps.preset(), "squares");
+
+        for step in 0..30 {
+            if step > 0 {
+                ps.tick(0.25);
+            }
+            let mut cmds = Vec::new();
+            ps.emit_draw_commands(&mut cmds);
+            assert!(!cmds.is_empty(), "squares 预设应发射可见微粒指令");
+            let mut dash_cnt = 0usize;
+            let mut hollow_cnt = 0usize;
+            for cmd in &cmds {
+                if let UiDrawCommand::Quad {
+                    rect,
+                    color,
+                    border_width,
+                    ..
+                } = cmd
+                {
+                    assert!(
+                        !(rect[0] > 760.0 && rect[1] < 370.0),
+                        "squares 粒子严禁落入右上月亮禁区: rect={rect:?}"
+                    );
+                    assert!(
+                        rect[1] >= 90.0 && rect[1] <= 610.0,
+                        "squares 粒子严禁越出垂直安全带 [90, 610]: rect={rect:?}"
+                    );
+                    assert!(
+                        color[3] <= 0.55,
+                        "squares 粒子透明度上限应为 0.54: a={}",
+                        color[3]
+                    );
+                    if (rect[3] - 1.0).abs() < 0.01 && rect[2] >= 12.0 && rect[2] <= 34.0 {
+                        dash_cnt += 1;
+                    }
+                    if *border_width > 0.5 {
+                        hollow_cnt += 1;
+                    }
+                }
+            }
+            if step == 0 {
+                assert!(dash_cnt >= 1, "squares 应包含水平 dash 短线，实际={dash_cnt}");
+                assert!(hollow_cnt >= 1, "squares 应包含空心方框，实际={hollow_cnt}");
+            }
+        }
     }
 }
