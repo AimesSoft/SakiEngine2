@@ -226,6 +226,49 @@ pub(crate) fn build_list_items(
                 })
                 .unwrap_or_default();
         }
+        "custom.flowchart_chapters" | "flowchart_chapters" => {
+            if let Some(ext) = custom.lists.get("flowchart_chapters") {
+                return ext.clone();
+            }
+            return state
+                .flowchart
+                .chapters
+                .iter()
+                .enumerate()
+                .map(|(idx, ch)| {
+                    let mut fields = BTreeMap::new();
+                    fields.insert("id".into(), ch.id.clone());
+                    fields.insert("label".into(), ch.label.clone());
+                    let idx_padded = if !ch.index_padded.is_empty() {
+                        ch.index_padded.clone()
+                    } else {
+                        format!("{:02}", idx + 1)
+                    };
+                    fields.insert("index_padded".into(), idx_padded);
+                    fields.insert(
+                        "selected".into(),
+                        if ch.selected { "true" } else { "" }.into(),
+                    );
+                    fields.insert(
+                        "locked".into(),
+                        if ch.locked { "true" } else { "" }.into(),
+                    );
+                    fields.insert(
+                        "not_locked".into(),
+                        if !ch.locked { "true" } else { "" }.into(),
+                    );
+                    fields.insert("action".into(), format!("flowchart_chapter:{}", ch.id));
+                    fields.insert("layout".into(), ch.layout.clone());
+                    fields.insert("macro_tag".into(), ch.macro_tag.clone());
+                    CustomListItem {
+                        id: ch.id.clone(),
+                        fields,
+                        selected: ch.selected,
+                        accent_color: None,
+                    }
+                })
+                .collect();
+        }
         _ => {}
     }
     if let Some(key) = for_src.strip_prefix("custom.") {
@@ -254,18 +297,33 @@ pub(crate) fn build_list_items(
                 .get("history_time_labels")
                 .map(|s| s.split('\n').collect())
                 .unwrap_or_default();
+            let dialogue_only = state.history_filter == "dialogue";
             state
                 .history
                 .iter()
                 .enumerate()
+                .filter(|(_, h)| !dialogue_only || !h.speaker.trim().is_empty())
                 .map(|(idx_i, h)| {
                     let mut fields = BTreeMap::new();
                     fields.insert("index".into(), h.index.to_string());
                     fields.insert("display_index".into(), (h.index + 1).to_string());
+                    fields.insert(
+                        "display_index_padded".into(),
+                        format!("{:03}", h.index + 1),
+                    );
                     fields.insert("speaker".into(), h.speaker.clone());
+                    let has_spk = !h.speaker.trim().is_empty();
                     fields.insert(
                         "has_speaker".into(),
-                        if h.speaker.is_empty() { "" } else { "true" }.into(),
+                        if has_spk { "true" } else { "" }.into(),
+                    );
+                    fields.insert(
+                        "is_monologue".into(),
+                        if !has_spk { "true" } else { "" }.into(),
+                    );
+                    fields.insert(
+                        "can_jump".into(),
+                        if h.can_jump { "true" } else { "" }.into(),
                     );
                     let time_lbl = if !h.time_label.is_empty() {
                         h.time_label.as_str()
@@ -277,8 +335,9 @@ pub(crate) fn build_list_items(
                             .unwrap_or("刚刚")
                     };
                     fields.insert("time_label".into(), time_lbl.to_string());
+                    fields.insert("raw_text".into(), h.text.clone());
                     let text = if state.is_sks_project
-                        && !h.speaker.is_empty()
+                        && has_spk
                         && !h.text.starts_with('「')
                     {
                         format!("「{}」", h.text)
@@ -301,18 +360,22 @@ pub(crate) fn build_list_items(
             .map(|s| {
                 let mut fields = BTreeMap::new();
                 fields.insert("slot_id".into(), s.slot_id.clone());
+                let per_page = if state.save_slots.is_empty() {
+                    if state.is_sks_project { 24 } else { 6 }
+                } else {
+                    state.save_slots.len()
+                };
+                let global_idx = s.page.saturating_sub(1) * per_page + s.index_in_page;
+                let slot_num_padded = format!("{:02}", global_idx);
                 let slot_label = if state.is_sks_project {
-                    let per_page = if state.save_slots.is_empty() {
-                        24
-                    } else {
-                        state.save_slots.len()
-                    };
-                    let global_idx = s.page.saturating_sub(1) * per_page + s.index_in_page;
                     format!("档位 {:02}", global_idx)
                 } else {
                     format!("NO. {:02}", s.index_in_page)
                 };
                 fields.insert("slot_label".into(), slot_label);
+                fields.insert("slot_num_padded".into(), slot_num_padded.clone());
+                fields.insert("some_tag".into(), format!("Some({slot_num_padded})"));
+                fields.insert("empty_meta".into(), format!("SLOT {slot_num_padded} :: EMPTY"));
                 fields.insert("save_name".into(), s.save_name.clone());
                 fields.insert("excerpt".into(), s.excerpt.clone());
                 fields.insert(
@@ -336,8 +399,29 @@ pub(crate) fn build_list_items(
                     if !s.exists { "true" } else { "" }.into(),
                 );
                 fields.insert(
+                    "is_exists".into(),
+                    if s.exists { "true" } else { "" }.into(),
+                );
+                fields.insert(
+                    "is_empty_in_load".into(),
+                    if !s.exists && state.screen == ActiveScreen::Load {
+                        "true"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                );
+                fields.insert(
                     "is_locked".into(),
                     if s.is_locked { "true" } else { "" }.into(),
+                );
+                fields.insert(
+                    "not_locked".into(),
+                    if !s.is_locked { "true" } else { "" }.into(),
+                );
+                fields.insert(
+                    "lock_label".into(),
+                    if s.is_locked { "已锁" } else { "锁定" }.into(),
                 );
                 fields.insert(
                     "is_odd".into(),
@@ -572,6 +656,8 @@ pub(crate) fn screen_tab_cache_key(screen_id: &str, state: Option<&UiState>) -> 
         ("gallery", Some(st)) => format!("{canon}:{}", st.gallery.tab),
         ("settings", Some(st)) => format!("{canon}:{}", st.settings.settings_tab),
         ("help", Some(st)) => format!("{canon}:{}", st.settings.help_tab),
+        ("history", Some(st)) => format!("{canon}:{}", st.history_filter),
+        ("flowchart", Some(st)) => format!("{canon}:{}", st.flowchart.chapter),
         ("main_menu", Some(st)) => format!(
             "{canon}:{}",
             if st.main_menu_theme_light {

@@ -2,7 +2,7 @@
 
 use saki_assets::MainMenuPixelConfig;
 use saki_renderer::UiDrawCommand;
-use saki_vm::{ActiveScreen, UiState};
+use saki_vm::{ActiveScreen, UiCommand, UiState};
 
 use crate::pixel_ui::draw_helpers::{
     HitAction, PixelCursorKind, PixelHitRegion, TextShadowSpec, cover_uv_centered,
@@ -163,6 +163,7 @@ pub(crate) fn tick_loading(
     dt: f32,
 ) {
     let mut should_clear = false;
+    let mut should_start_game = false;
     let mut should_force_quit = false;
     let has_bg_video = rt.main_menu_bg_video().is_some();
 
@@ -186,7 +187,7 @@ pub(crate) fn tick_loading(
             }
             LoadingKind::NewGame => {
                 if (state.in_game && state.screen == ActiveScreen::Dialogue)
-                    || loading.elapsed >= loading.duration
+                    || loading.elapsed >= loading.min_display_secs
                 {
                     loading.ready_to_complete = true;
                 }
@@ -194,11 +195,17 @@ pub(crate) fn tick_loading(
                     let comp = loading.completion_elapsed.get_or_insert(0.0);
                     *comp += dt;
                     if *comp >= loading.completion_duration_secs {
-                        loading.completed = true;
-                        let fade = loading.fade_out_elapsed.get_or_insert(0.0);
-                        *fade += dt;
-                        if *fade >= LOADING_FADE_OUT_SECS {
-                            should_clear = true;
+                        if !state.in_game && !loading.start_game_dispatched {
+                            // 进度满格时再派发 `StartGame`，本帧保持遮罩不透明，待下帧首场画面就绪后再淡出揭幕
+                            loading.start_game_dispatched = true;
+                            should_start_game = true;
+                        } else if state.in_game || loading.elapsed >= loading.duration {
+                            loading.completed = true;
+                            let fade = loading.fade_out_elapsed.get_or_insert(0.0);
+                            *fade += dt;
+                            if *fade >= LOADING_FADE_OUT_SECS {
+                                should_clear = true;
+                            }
                         }
                     }
                 }
@@ -215,6 +222,9 @@ pub(crate) fn tick_loading(
         }
     }
 
+    if should_start_game {
+        rt.push_vm_cmd(UiCommand::StartGame);
+    }
     if should_force_quit {
         rt.push_host_action(PixelHostAction::ForceQuit);
     }

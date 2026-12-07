@@ -511,6 +511,7 @@ impl EmbeddedGameSession {
             );
             // 工作台启动直接进入实时舞台预览，不被开场 2 秒加载页遮挡
             pixel_ui.dismiss_loading_for_test();
+            vm.set_external_loading_blocking(false);
             EmbeddedUi::Pixel(Box::new(EmbeddedPixelUiHost::new(pixel_ui)))
         } else {
             // 标准声明式 UI：确保纯数据 UI 清单存在（优先复用已有 ui_baked，避免在无 Chrome 机器上阻塞加载）
@@ -619,6 +620,7 @@ impl EmbeddedGameSession {
             EmbeddedUi::Pixel(p) => {
                 if self.vm.ui.in_game {
                     p.ui.dismiss_loading_for_test();
+                    self.vm.set_external_loading_blocking(false);
                 }
             }
         }
@@ -999,6 +1001,8 @@ impl EmbeddedGameSession {
                 };
                 renderer.set_stage_viewport(stage_vp);
 
+                self.vm
+                    .set_external_loading_blocking(out.want_main_menu_bgm_blocked);
                 p.sync_bg_video(
                     &self.vm,
                     renderer,

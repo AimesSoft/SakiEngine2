@@ -1740,6 +1740,9 @@ pub struct ProjectConfig {
     /// 可选声明式剧情流程图配置（未配置或为空时自动回退脚本静态分析）。
     #[serde(default)]
     pub flowchart: Option<FlowchartConfig>,
+    /// 设置页打字机实时预览自定义示例台词（供 `custom.typewriter_preview` 使用）。
+    #[serde(default)]
+    pub preview_samples: Vec<String>,
     #[serde(default)]
     pub custom: serde_json::Map<String, serde_json::Value>,
     #[serde(flatten)]
@@ -1772,6 +1775,24 @@ pub struct FlowchartChapterConfig {
     pub always_visible: bool,
     #[serde(default)]
     pub order: i32,
+    /// 章节展示布局：`"graph"`（默认）| `"cards_row"` | `"cards_grid"`。
+    #[serde(default)]
+    pub layout: Option<String>,
+    /// 章节顶部滑移宏标签（如 `"prologue"` / `"part_01"`）。
+    #[serde(default)]
+    pub macro_tag: Option<String>,
+    /// 是否默认处于锁定态。
+    #[serde(default)]
+    pub locked: bool,
+    /// 访问到任意指定 label 时自动解锁该章。
+    #[serde(default)]
+    pub unlock_on_labels: Vec<String>,
+    /// 锁定态展示标题（默认 `"？？"`）。
+    #[serde(default)]
+    pub locked_label: Option<String>,
+    /// 即使未解锁也在顶栏以锁定标签形式展示（点击弹提示不切章）。
+    #[serde(default)]
+    pub show_when_locked: bool,
 }
 
 /// 声明式剧情流程图节点定义。
@@ -1794,6 +1815,30 @@ pub struct FlowchartNodeConfig {
     pub x: Option<f32>,
     #[serde(default)]
     pub y: Option<f32>,
+    /// 卡片编号（如 `"00-1"` / `"01"`）。
+    #[serde(default)]
+    pub code: Option<String>,
+    /// 卡片眉标（如 `"PROLOGUE :: 01"` / `"CHAPTER 01"`）。
+    #[serde(default)]
+    pub kicker: Option<String>,
+    /// 剧透安全一行简介（未解锁绝不下发）。
+    #[serde(default)]
+    pub recap: Option<String>,
+    /// 节点技术标识（如 `"NODE_00_1"`）。
+    #[serde(default)]
+    pub node_tag: Option<String>,
+    /// 卡片预览类型：`"image"` | `"terminal"` | `"badge"`。
+    #[serde(default)]
+    pub preview_kind: Option<String>,
+    /// 资产图片 stem 或路径（未解锁绝不下发）。
+    #[serde(default)]
+    pub preview_image: Option<String>,
+    /// 终端预览文本行（未解锁绝不下发）。
+    #[serde(default)]
+    pub preview_lines: Vec<String>,
+    /// 徽章预览大字（如 `"00:00:00"`，未解锁绝不下发）。
+    #[serde(default)]
+    pub preview_badge: Option<String>,
 }
 
 fn default_flowchart_node_kind() -> String {
@@ -1851,6 +1896,7 @@ impl Default for ProjectConfig {
             dialogue_ext: DialogueExtConfig::default(),
             script_extensions: ScriptExtensionsConfig::default(),
             flowchart: None,
+            preview_samples: Vec::new(),
             custom: serde_json::Map::new(),
             extra: serde_json::Map::new(),
         }
@@ -2731,6 +2777,15 @@ impl ProjectConfig {
                         "flowchart.chapters 中存在空的章节 id".into(),
                     ));
                 }
+                if let Some(layout) = &ch.layout {
+                    let layout_lower = layout.trim().to_ascii_lowercase();
+                    if !matches!(layout_lower.as_str(), "graph" | "cards_row" | "cards_grid") {
+                        return Err(AssetError::InvalidConfig(format!(
+                            "flowchart.chapters[{}].layout 非法（允许 graph|cards_row|cards_grid）: {}",
+                            ch.id, layout
+                        )));
+                    }
+                }
             }
             for node in &fc.nodes {
                 if node.id.trim().is_empty() || node.chapter.trim().is_empty() {
@@ -2748,6 +2803,15 @@ impl ProjectConfig {
                         "flowchart.nodes[{}].kind 非法（允许 chapter|branch|option|merge|ending）: {}",
                         node.id, node.kind
                     )));
+                }
+                if let Some(pk) = &node.preview_kind {
+                    let pk_lower = pk.trim().to_ascii_lowercase();
+                    if !matches!(pk_lower.as_str(), "image" | "terminal" | "badge") {
+                        return Err(AssetError::InvalidConfig(format!(
+                            "flowchart.nodes[{}].preview_kind 非法（允许 image|terminal|badge）: {}",
+                            node.id, pk
+                        )));
+                    }
                 }
                 if let Some(x) = node.x {
                     if !x.is_finite() {
@@ -5375,5 +5439,88 @@ mod tests {
                 "save_slots_per_page={invalid} 应校验失败"
             );
         }
+    }
+
+    #[test]
+    fn project_config_card_flowchart_and_preview_samples_deserialize_and_validate() {
+        let json = r#"{
+            "version": 1,
+            "preview_samples": ["第一句示例台词。", "第二句示例台词。"],
+            "flowchart": {
+                "chapters": [
+                    {
+                        "id": "prologue",
+                        "label": "序章",
+                        "always_visible": true,
+                        "order": 0,
+                        "layout": "cards_row",
+                        "macro_tag": "prologue"
+                    },
+                    {
+                        "id": "part_02",
+                        "label": "第二篇",
+                        "order": 2,
+                        "layout": "cards_grid",
+                        "macro_tag": "part_02",
+                        "locked": true,
+                        "unlock_on_labels": ["p2_start"],
+                        "locked_label": "？？",
+                        "show_when_locked": true
+                    }
+                ],
+                "nodes": [
+                    {
+                        "id": "p1",
+                        "chapter": "prologue",
+                        "kind": "chapter",
+                        "label": "系统自检",
+                        "target_label": "start",
+                        "always_unlocked": true,
+                        "code": "00-1",
+                        "kicker": "PROLOGUE :: 01",
+                        "recap": "终端从休眠状态唤醒。",
+                        "node_tag": "NODE_00_1",
+                        "preview_kind": "terminal",
+                        "preview_lines": ["[0.00] boot", "[0.12] init", "[0.48] ok"]
+                    },
+                    {
+                        "id": "p3",
+                        "chapter": "prologue",
+                        "kind": "branch",
+                        "label": "零点切换",
+                        "target_label": "midnight",
+                        "code": "00-3",
+                        "preview_kind": "badge",
+                        "preview_badge": "00:00:00"
+                    }
+                ]
+            }
+        }"#;
+        let cfg: ProjectConfig = serde_json::from_str(json).expect("parse card flowchart config");
+        cfg.validate().expect("valid card flowchart config should pass");
+        assert_eq!(cfg.preview_samples.len(), 2);
+        let fc = cfg.flowchart.as_ref().unwrap();
+        assert_eq!(fc.chapters[0].layout.as_deref(), Some("cards_row"));
+        assert_eq!(fc.chapters[1].locked, true);
+        assert_eq!(fc.chapters[1].show_when_locked, true);
+        assert_eq!(fc.chapters[1].locked_label.as_deref(), Some("？？"));
+        assert_eq!(fc.chapters[1].unlock_on_labels, vec!["p2_start".to_string()]);
+        assert_eq!(fc.nodes[0].code.as_deref(), Some("00-1"));
+        assert_eq!(fc.nodes[0].preview_kind.as_deref(), Some("terminal"));
+        assert_eq!(fc.nodes[0].preview_lines.len(), 3);
+        assert_eq!(fc.nodes[1].preview_badge.as_deref(), Some("00:00:00"));
+
+        // 非法 layout / preview_kind 应校验失败
+        let bad_layout: ProjectConfig = serde_json::from_str(
+            r#"{"version": 1, "flowchart": {"chapters": [{"id": "c1", "label": "C1", "layout": "invalid"}]}}"#,
+        )
+        .unwrap();
+        assert!(bad_layout.validate().is_err());
+
+        let bad_preview: ProjectConfig = serde_json::from_str(
+            r#"{"version": 1, "flowchart": {"nodes": [{"id": "n1", "chapter": "c1", "label": "N1", "preview_kind": "video"}]}}"#,
+        )
+        .unwrap();
+        assert!(bad_preview.validate().is_err());
     }
 }

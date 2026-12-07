@@ -997,6 +997,7 @@ impl AppController for RuntimeController {
             p.configure_renderer(&mut self.vm, renderer);
             if self.skip_splash || self.auto_start || self.initial_screen.is_some() {
                 p.ui.dismiss_loading_for_test();
+                self.vm.set_external_loading_blocking(false);
             }
         }
         if self.skip_splash || self.auto_start || self.initial_screen.is_some() {

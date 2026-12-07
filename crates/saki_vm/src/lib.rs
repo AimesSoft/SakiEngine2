@@ -309,6 +309,7 @@ pub struct GameVm {
     main_menu_enter_sound_path: Option<String>,
     main_menu_bgm_path: Option<String>,
     main_menu_bgm_active: bool,
+    external_loading_blocking: bool,
     gallery_media_started: bool,
     extended_rt: extended::ExtendedRuntime,
     persistent_dirty: bool,
@@ -691,6 +692,7 @@ impl GameVm {
             main_menu_enter_sound_path: None,
             main_menu_bgm_path: None,
             main_menu_bgm_active: false,
+            external_loading_blocking: false,
             gallery_media_started: false,
             extended_rt: extended::ExtendedRuntime::default(),
             persistent_dirty: false,
@@ -701,6 +703,7 @@ impl GameVm {
         vm.apply_project_config_to_scene();
         vm.ui.speaker_styles = vm.project_config.dialogue_speaker_styles.clone();
         vm.ui.ui_transition = vm.project_config.ui_transition.clone();
+        vm.ui.preview_samples = vm.project_config.preview_samples.clone();
         for (k, v) in &vm.project_config.defines {
             vm.vars.entry(k.clone()).or_insert_with(|| save::json_to_value(v));
         }
@@ -711,6 +714,9 @@ impl GameVm {
         vm.init_ui_sounds();
         vm.init_main_menu_bgm();
         vm.init_studio_splash();
+        // `pixel_pip` 预设启动即展示开场分段加载页（LoadingKind::Startup），
+        // 在加载页完成淡出释放前阻塞主菜单 BGM 与主菜单入场音效，避免加载阶段提前出声。
+        vm.external_loading_blocking = vm.project_config.uses_pixel_ui();
         let hidden_unlocked = vm
             .project_config
             .gallery_unlock
@@ -752,7 +758,10 @@ impl GameVm {
         vm.refresh_has_continue_save();
         vm.sync_audio_volumes();
         vm.sync_main_menu_bgm();
-        if vm.ui.splash.is_none() && vm.ui.screen == ActiveScreen::MainMenu {
+        if vm.ui.splash.is_none()
+            && !vm.external_loading_blocking
+            && vm.ui.screen == ActiveScreen::MainMenu
+        {
             vm.play_main_menu_enter_sound();
         }
         vm.append_file_log("BOOT", &format!("VM initialized for project {}", vm.ui.game_title));
@@ -1554,15 +1563,40 @@ impl GameVm {
         self.main_menu_bgm_active
     }
 
+    pub fn is_external_loading_blocking(&self) -> bool {
+        self.external_loading_blocking
+    }
+
+    /// 供外部加载覆层（如 `pixel_ui` 启动/返主菜单/开始游戏加载页）同步音频阻塞状态。
+    /// 阻塞期间禁止主菜单 BGM 起播；从阻塞解除瞬间若处于主菜单且无开场 Logo 遮挡，立即同步起播主菜单 BGM 与入场音效。
+    pub fn set_external_loading_blocking(&mut self, blocking: bool) {
+        if self.external_loading_blocking == blocking {
+            return;
+        }
+        self.external_loading_blocking = blocking;
+        self.sync_main_menu_bgm();
+        if !blocking
+            && !self.ui.in_game
+            && self.ui.screen == ActiveScreen::MainMenu
+            && !self.ui.is_splash_blocking()
+        {
+            self.play_main_menu_enter_sound();
+        }
+    }
+
     /// 判断当前上下文是否应播放主菜单 BGM（对齐原版 `shouldPlayMainMenuMusic` 与 `studio_splash.rpy`）：
-    /// - 开场 Studio Logo 展示/淡出期间静默等待；进入揭幕（`Leaving`）或结束后开始播放；
+    /// - 开场 Studio Logo 展示/淡出或外部加载页遮盖期间静默等待；进入揭幕或结束后开始播放；
     /// - 主菜单及从主菜单打开的设置/存读档/帮助页连贯播放不打断；
     /// - 从主菜单进入鉴赏档案时，在用户主动播放音乐/影片前继续保持，播放过媒体后在离开鉴赏前不再重启。
     fn should_play_main_menu_bgm(&self) -> bool {
         if self.main_menu_bgm_path.is_none() {
             return false;
         }
-        if self.ui.in_game || self.ui.video_playing || self.ui.is_splash_blocking() {
+        if self.ui.in_game
+            || self.ui.video_playing
+            || self.ui.is_splash_blocking()
+            || self.external_loading_blocking
+        {
             return false;
         }
         match self.ui.screen {
@@ -3991,16 +4025,69 @@ impl GameVm {
         }
     }
 
+    fn open_confirm(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+        confirm_action: impl Into<String>,
+    ) {
+        let title = title.into();
+        self.ui.custom.insert("confirm_title".into(), title.clone());
+        self.ui.confirm = Some(ConfirmModal {
+            title,
+            message: message.into(),
+            detail: detail.into(),
+            confirm_action: confirm_action.into(),
+        });
+    }
+
+    fn select_flowchart_chapter(&mut self, ch: &str) {
+        let norm = self.normalize_flowchart_chapter(ch);
+        let is_locked = self
+            .ui
+            .flowchart
+            .chapters
+            .iter()
+            .find(|c| c.id == norm)
+            .is_some_and(|c| c.locked)
+            || (self.flowchart_graph.is_declarative
+                && self
+                    .flowchart_graph
+                    .is_chapter_locked(&norm, &self.ui.flowchart.unlocked_nodes));
+        if is_locked {
+            self.show_toast("尚未解锁该篇章");
+            return;
+        }
+        self.ui.flowchart.chapter = norm;
+        // 切章后清空旧选中节点，让 refresh_flowchart_view 自动选中该章最新到达/首个已解锁节点
+        self.ui.flowchart.selected_node_id = None;
+        self.refresh_flowchart_view();
+    }
+
     fn refresh_flowchart_view(&mut self) {
         let view = flowchart::build_flowchart_view(
             &self.flowchart_graph,
             &self.ui.flowchart.chapter,
             &self.ui.flowchart.unlocked_nodes,
             self.ui.flowchart.current_node_id.as_deref(),
+            self.ui.flowchart.selected_node_id.as_deref(),
         );
         self.ui.flowchart.chapters = view.chapters;
         self.ui.flowchart.nodes = view.nodes;
         self.ui.flowchart.edges = view.edges;
+        self.ui.flowchart.active_layout = view.active_layout;
+        self.ui.flowchart.active_macro_text = view.active_macro_text;
+        self.ui.flowchart.selected_node_id = view.selected_node_id;
+        self.ui.flowchart.selected_code = view.selected_code;
+        self.ui.flowchart.selected_state = view.selected_state;
+        self.ui.flowchart.selected_title = view.selected_title;
+        self.ui.flowchart.selected_recap = view.selected_recap;
+        self.ui.flowchart.selected_can_jump = view.selected_can_jump;
+        self.ui.flowchart.unlocked_count = view.unlocked_count;
+        self.ui.flowchart.total_count = view.total_count;
+        self.ui.flowchart.progress_unlocked_padded = view.progress_unlocked_padded;
+        self.ui.flowchart.progress_total_padded = view.progress_total_padded;
         self.ui.custom.insert(
             "flowchart_chapter".into(),
             self.ui.flowchart.chapter_label(),
@@ -4131,10 +4218,19 @@ impl GameVm {
                 .flowchart
                 .chapters
                 .iter()
-                .any(|c| c.id == self.ui.flowchart.chapter)
+                .any(|c| c.id == self.ui.flowchart.chapter && !c.locked)
         {
-            if let Some(first_ch) = self.ui.flowchart.chapters.first().map(|c| c.id.clone()) {
+            if let Some(first_ch) = self
+                .ui
+                .flowchart
+                .chapters
+                .iter()
+                .find(|c| !c.locked)
+                .or_else(|| self.ui.flowchart.chapters.first())
+                .map(|c| c.id.clone())
+            {
                 self.ui.flowchart.chapter = first_ch;
+                self.ui.flowchart.selected_node_id = None;
                 self.refresh_flowchart_view();
             }
         }
@@ -4534,18 +4630,26 @@ impl GameVm {
         self.current_music_spec = None;
         self.main_menu_bgm_active = false;
         self.gallery_media_started = false;
+        if self.project_config.uses_pixel_ui() {
+            self.external_loading_blocking = true;
+        }
         self.audio.set_music_track_gain(1.0);
         self.audio.set_video_gain_scale(1.0);
         self.audio.stop(AudioChannel::Voice, 0.0);
         self.audio.stop(AudioChannel::Sound, 0.2);
-        if self.main_menu_bgm_path.is_none() {
+        if self.main_menu_bgm_path.is_none()
+            || self.external_loading_blocking
+            || self.ui.is_splash_blocking()
+        {
             self.audio.stop(AudioChannel::Music, 0.3);
         }
         self.sync_unlock_and_theme_state();
         self.refresh_has_continue_save();
         self.refresh_main_menu_copyright();
         self.sync_main_menu_bgm();
-        self.play_main_menu_enter_sound();
+        if !self.external_loading_blocking && !self.ui.is_splash_blocking() {
+            self.play_main_menu_enter_sound();
+        }
         self.flush_persistent();
         self.append_file_log("SCREEN", "return_to_main_menu");
         if let Some(msg) = toast {
@@ -4720,6 +4824,13 @@ impl GameVm {
             UiCommand::CloseOverlay => {
                 if self.ui.confirm.is_some() {
                     self.ui.confirm = None;
+                } else if self.ui.screen == ActiveScreen::MainMenu
+                    && self.scene.active_canvas.is_some()
+                {
+                    let prev_id = self.scene.active_canvas.as_ref().map(|c| c.id.clone());
+                    self.scene.clear_script_canvas();
+                    self.clear_script_canvas_custom_params(prev_id.as_deref());
+                    self.sync_script_canvas_view();
                 } else if self.ui.screen == ActiveScreen::Gallery {
                     if self.ui.gallery.viewer_kind.is_some() {
                         self.gallery_close_viewer();
@@ -4736,21 +4847,28 @@ impl GameVm {
                 }
             }
             UiCommand::RequestReturnToTitle => {
-                self.ui.custom.insert("confirm_title".into(), "确认".into());
-                self.ui.confirm = Some(ConfirmModal {
-                    message: "确定要返回主菜单吗？未保存的进度将会丢失。".into(),
-                    confirm_action: "return_to_title_now".into(),
-                });
+                self.open_confirm(
+                    "返回标题",
+                    "确定要返回主菜单吗？",
+                    "未保存的当前阅读进度将会丢失。",
+                    "return_to_title_now",
+                );
             }
             UiCommand::ReturnToTitle => {
                 self.return_to_main_menu_clean(None);
             }
             UiCommand::RequestQuit => {
-                self.ui.custom.insert("confirm_title".into(), "确认".into());
-                self.ui.confirm = Some(ConfirmModal {
-                    message: "确定要退出游戏吗？".into(),
-                    confirm_action: "quit_game_now".into(),
-                });
+                let msg = if !self.ui.game_title.trim().is_empty() {
+                    format!("确定要退出《{}》吗？", self.ui.game_title.trim())
+                } else {
+                    "确定要退出游戏吗？".into()
+                };
+                self.open_confirm(
+                    "退出程序",
+                    msg,
+                    "未保存的当前阅读进度将不会保留。",
+                    "quit_game_now",
+                );
             }
             UiCommand::QuitGame => {
                 if self.persistent_dirty {
@@ -4790,19 +4908,51 @@ impl GameVm {
                 }
             }
             UiCommand::ClickSaveSlot(slot_id) => {
+                let slot_name = self
+                    .ui
+                    .save_slots
+                    .iter()
+                    .find(|s| s.slot_id == slot_id && s.exists)
+                    .map(|s| s.save_name.clone())
+                    .filter(|s| !s.trim().is_empty());
                 if self.ui.screen == ActiveScreen::Save {
                     if self.persistent.locked_slots.contains(&slot_id) {
                         self.show_toast(&format!("档位 {slot_id} 已锁定，无法覆盖"));
                     } else if self.ui.in_game {
-                        if self.save_to_slot(&slot_id, screenshot_png).is_ok() {
+                        if self.slot_exists(&slot_id) {
+                            let msg = match slot_name {
+                                Some(name) => format!("确定要覆盖档位 {slot_id}「{name}」吗？"),
+                                None => format!("确定要覆盖档位 {slot_id} 的存档吗？"),
+                            };
+                            self.open_confirm(
+                                "覆盖存档",
+                                msg,
+                                "原存档记录将被当前阅读进度替换。",
+                                format!("save_slot:{slot_id}"),
+                            );
+                        } else if self.save_to_slot(&slot_id, screenshot_png).is_ok() {
                             self.refresh_save_slots_for_current_screen();
                             self.show_toast(&format!("已保存到档位 {slot_id}"));
                         }
                     } else {
                         self.show_toast("请先进入游戏再存档");
                     }
-                } else if self.load_from_slot(&slot_id).is_ok() {
-                    self.show_toast(&format!("已读取档位 {slot_id}"));
+                } else if self.slot_exists(&slot_id) {
+                    let msg = match slot_name {
+                        Some(name) => format!("确定要读取档位 {slot_id}「{name}」吗？"),
+                        None => format!("确定要读取档位 {slot_id} 的存档吗？"),
+                    };
+                    let detail = if self.ui.in_game {
+                        "当前未保存的阅读进度将被替换。"
+                    } else {
+                        "将载入该存档记录的剧情进度。"
+                    };
+                    self.open_confirm(
+                        "读取存档",
+                        msg,
+                        detail,
+                        format!("load_slot:{slot_id}"),
+                    );
                 } else {
                     self.show_toast("该档位为空");
                 }
@@ -4920,13 +5070,23 @@ impl GameVm {
                     self.show_toast("该档位为空");
                     return;
                 }
-                self.ui
-                    .custom
-                    .insert("confirm_title".into(), "删除存档".into());
-                self.ui.confirm = Some(ConfirmModal {
-                    message: format!("确定要删除档位 {slot_id} 的存档吗？此操作无法撤销。"),
-                    confirm_action: format!("delete_slot:{slot_id}"),
-                });
+                let slot_name = self
+                    .ui
+                    .save_slots
+                    .iter()
+                    .find(|s| s.slot_id == slot_id && s.exists)
+                    .map(|s| s.save_name.clone())
+                    .filter(|s| !s.trim().is_empty());
+                let msg = match slot_name {
+                    Some(name) => format!("确定要删除档位 {slot_id}「{name}」吗？"),
+                    None => format!("确定要删除档位 {slot_id} 的存档吗？"),
+                };
+                self.open_confirm(
+                    "删除存档",
+                    msg,
+                    "删除后该存档数据将被清空且无法恢复。",
+                    format!("delete_slot:{slot_id}"),
+                );
             }
             UiCommand::DeleteSlot(slot_id) => {
                 if self.persistent.locked_slots.contains(&slot_id) {
@@ -4987,11 +5147,12 @@ impl GameVm {
                         .map(|h| h.can_jump)
                         .unwrap_or(false);
                 if jumpable {
-                    self.ui.custom.insert("confirm_title".into(), "确认".into());
-                    self.ui.confirm = Some(ConfirmModal {
-                        message: "确定要跳转到这句对话吗？当前进度会回退到该位置。".into(),
-                        confirm_action: format!("history_jump_now:{idx}"),
-                    });
+                    self.open_confirm(
+                        "跳转记录",
+                        "确定要跳转到这句对话吗？",
+                        "当前进度将回退到该条历史记录所在位置。",
+                        format!("history_jump_now:{idx}"),
+                    );
                 } else {
                     self.show_toast("这条历史记录已经不能跳转。");
                 }
@@ -5015,6 +5176,34 @@ impl GameVm {
                     self.show_toast("已回跳至所选历史对白");
                 } else {
                     self.show_toast("这条历史记录已经不能跳转。");
+                }
+            }
+            UiCommand::SetHistoryFilter(filter) => {
+                self.ui.history_filter = if filter.trim() == "dialogue" {
+                    "dialogue".into()
+                } else {
+                    "all".into()
+                };
+            }
+            UiCommand::ReplayTypewriterPreview => {
+                self.ui.preview_replay_seq = self.ui.preview_replay_seq.wrapping_add(1);
+                self.play_ui_sound(UiSoundKind::Button);
+            }
+            UiCommand::PreviewClockShift => {
+                if self.ui.screen == ActiveScreen::MainMenu {
+                    self.clear_script_canvas_custom_params(Some("builtin.clock_shift"));
+                    self.ui
+                        .custom
+                        .insert("canvas.builtin.clock_shift.from".into(), "23:59:58".into());
+                    self.ui
+                        .custom
+                        .insert("canvas.builtin.clock_shift.pre".into(), "23:59:59".into());
+                    self.ui
+                        .custom
+                        .insert("canvas.builtin.clock_shift.to".into(), "00:00:00".into());
+                    self.scene
+                        .start_script_canvas("builtin.clock_shift", 3.8, false, true);
+                    self.sync_script_canvas_view();
                 }
             }
             UiCommand::ToggleMainMenuTheme => {
@@ -5060,13 +5249,16 @@ impl GameVm {
                 self.persist_settings();
             }
             UiCommand::RequestResetSettings => {
+                self.open_confirm(
+                    "恢复默认",
+                    "确定要将全部设置恢复为初始默认值吗？",
+                    "所有滑块与开关将重置为默认参数并立即生效。",
+                    "reset_settings_now",
+                );
+                // 保持旧版 `custom.confirm_title` 键向后兼容
                 self.ui
                     .custom
                     .insert("confirm_title".into(), "恢复默认设置".into());
-                self.ui.confirm = Some(ConfirmModal {
-                    message: "确定要恢复所有设置到默认值吗？此操作无法撤销。".into(),
-                    confirm_action: "reset_settings_now".into(),
-                });
             }
             UiCommand::ResetSettings => {
                 self.ui.confirm = None;
@@ -5323,10 +5515,35 @@ impl GameVm {
             UiCommand::PreviewCharVoice(character) => {
                 self.preview_character_voice(&character);
             }
-            UiCommand::FlowchartSetChapter(ch) => {
-                let norm = self.normalize_flowchart_chapter(&ch);
-                self.ui.flowchart.chapter = norm;
-                self.refresh_flowchart_view();
+            UiCommand::FlowchartSetChapter(ch) | UiCommand::FlowchartSelectChapter(ch) => {
+                self.select_flowchart_chapter(&ch);
+            }
+            UiCommand::FlowchartSelectNode(node_id) => {
+                let raw = node_id.trim();
+                let graph_key = Self::canonical_flowchart_graph_key(raw);
+                if let Some(node) = self.flowchart_graph.find_node(&graph_key).cloned() {
+                    let is_unlocked = self
+                        .flowchart_graph
+                        .is_node_unlocked(&node, &self.ui.flowchart.unlocked_nodes);
+                    if !is_unlocked {
+                        self.play_ui_sound(UiSoundKind::Cancel);
+                        self.show_toast("尚未抵达该节点");
+                        return;
+                    }
+                    self.ui.flowchart.selected_node_id = Some(node.id);
+                    self.refresh_flowchart_view();
+                } else {
+                    self.play_ui_sound(UiSoundKind::Cancel);
+                    self.show_toast("尚未抵达该节点");
+                }
+            }
+            UiCommand::FlowchartJumpSelected => {
+                if let Some(sel_id) = self.ui.flowchart.selected_node_id.clone() {
+                    self.dispatch(UiCommand::FlowchartRequestJump(sel_id), screenshot_png);
+                } else {
+                    self.play_ui_sound(UiSoundKind::Cancel);
+                    self.show_toast("尚未抵达该节点");
+                }
             }
             UiCommand::FlowchartRequestJump(node_id) => {
                 let raw = node_id.trim();
@@ -5336,16 +5553,23 @@ impl GameVm {
                         .flowchart_graph
                         .is_node_unlocked(&node, &self.ui.flowchart.unlocked_nodes);
                     if !is_unlocked {
-                        self.show_toast("该剧情节点尚未解锁");
+                        self.show_toast("尚未抵达该节点");
                         return;
                     }
-                    self.ui
-                        .custom
-                        .insert("confirm_title".into(), "剧情跳转".into());
-                    self.ui.confirm = Some(ConfirmModal {
-                        message: format!("确定要加载到「{}」吗？", node.display_name),
-                        confirm_action: format!("flowchart_jump_now:{}", node.id),
-                    });
+                    let detail = if !node.code.is_empty() {
+                        format!(
+                            "节点编号 {}，将从该节点开端重新开始剧情进度。",
+                            node.code
+                        )
+                    } else {
+                        "将从该节点开端重新开始剧情进度。".to_string()
+                    };
+                    self.open_confirm(
+                        "节点跳转",
+                        format!("确定要从「{}」继续阅读吗？", node.display_name),
+                        detail,
+                        format!("flowchart_jump_now:{}", node.id),
+                    );
                     return;
                 }
                 let resolved = self
@@ -5360,13 +5584,12 @@ impl GameVm {
                         }
                     });
                 if let Some((label, name)) = resolved {
-                    self.ui
-                        .custom
-                        .insert("confirm_title".into(), "剧情跳转".into());
-                    self.ui.confirm = Some(ConfirmModal {
-                        message: format!("确定要加载到「{name}」吗？"),
-                        confirm_action: format!("flowchart_jump_now:{label}"),
-                    });
+                    self.open_confirm(
+                        "节点跳转",
+                        format!("确定要从「{name}」继续阅读吗？"),
+                        "将从该节点开端重新开始剧情进度。",
+                        format!("flowchart_jump_now:{label}"),
+                    );
                 } else {
                     self.show_toast("未找到对应的剧情节点");
                 }
@@ -5436,22 +5659,29 @@ impl GameVm {
                 if choice == self.ui.settings.graphics_backend {
                     return;
                 }
-                let msg = if self.ui.in_game {
-                    format!(
-                        "确定要将图形渲染后端切换为 {} 吗？\n游戏将立即重启以生效，当前未保存的进度将会丢失。若新后端启动异常，下次会自动回退。",
-                        choice.label()
+                let (msg, detail) = if self.ui.in_game {
+                    (
+                        format!(
+                            "确定要将图形渲染后端切换为 {} 吗？当前未保存的进度将会丢失。",
+                            choice.label()
+                        ),
+                        "游戏将立即重启以生效；若新后端启动异常，下次启动会自动回退。",
                     )
                 } else {
-                    format!(
-                        "确定要将图形渲染后端切换为 {} 吗？\n游戏将立即重启以应用新的渲染后端；若新后端不兼容或启动异常，下次启动会自动回退。",
-                        choice.label()
+                    (
+                        format!(
+                            "确定要将图形渲染后端切换为 {} 吗？",
+                            choice.label()
+                        ),
+                        "游戏将立即重启以应用新后端；若新后端不兼容或启动异常，下次启动会自动回退。",
                     )
                 };
-                self.ui.custom.insert("confirm_title".into(), "确认".into());
-                self.ui.confirm = Some(ConfirmModal {
-                    message: msg,
-                    confirm_action: format!("set_backend_now:{}", choice.slug()),
-                });
+                self.open_confirm(
+                    "切换渲染后端",
+                    msg,
+                    detail,
+                    format!("set_backend_now:{}", choice.slug()),
+                );
             }
             UiCommand::SetGraphicsBackend(choice) => {
                 self.ui.confirm = None;
@@ -13887,6 +14117,99 @@ label start:
             vm2.tick(0.1);
         }
         assert!(vm2.ui.splash.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pixel_pip_startup_and_return_to_main_menu_gate_main_menu_bgm() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_vm_pixel_pip_loading_bgm_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("game/codes")).unwrap();
+        std::fs::create_dir_all(base.join("game/assets/audio")).unwrap();
+
+        let wav = {
+            let sr: u32 = 8000;
+            let num_samples: u32 = 800;
+            let data_size = num_samples * 2;
+            let mut b = Vec::with_capacity(44 + data_size as usize);
+            b.extend_from_slice(b"RIFF");
+            b.extend_from_slice(&(36 + data_size).to_le_bytes());
+            b.extend_from_slice(b"WAVEfmt ");
+            b.extend_from_slice(&16u32.to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&sr.to_le_bytes());
+            b.extend_from_slice(&(sr * 2).to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.extend_from_slice(&16u16.to_le_bytes());
+            b.extend_from_slice(b"data");
+            b.extend_from_slice(&data_size.to_le_bytes());
+            b.resize(44 + data_size as usize, 0);
+            b
+        };
+        std::fs::write(base.join("game/assets/audio/main_menu.wav"), &wav).unwrap();
+        std::fs::write(
+            base.join("game/saki.config.json"),
+            r#"{
+                "ui_profile": "pixel_pip",
+                "splash": { "enabled": false },
+                "audio": {
+                    "main_menu_bgm": "assets/audio/main_menu.wav"
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("game/codes/start.rpy"),
+            "label start:\n    \"开场对白\"\n    return\n",
+        )
+        .unwrap();
+
+        let tmp_saves = base.join("saves");
+        let mut vm = GameVm::load_project(
+            base.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(tmp_saves).unwrap()),
+        )
+        .expect("load pixel_pip project");
+
+        // 1. 冷启动进入 pixel_pip 开头加载页：默认阻塞主菜单 BGM，即使持续 tick 也不抢跑
+        assert_eq!(vm.main_menu_bgm_path(), Some("assets/audio/main_menu.wav"));
+        assert!(vm.is_external_loading_blocking());
+        assert!(!vm.is_main_menu_bgm_active());
+        for _ in 0..10 {
+            vm.tick(0.1);
+            assert!(!vm.is_main_menu_bgm_active());
+        }
+
+        // 2. 启动加载页释放瞬间解除阻塞，主菜单 BGM 立刻起播
+        vm.set_external_loading_blocking(false);
+        assert!(!vm.is_external_loading_blocking());
+        assert!(vm.is_main_menu_bgm_active());
+
+        // 3. 进入 NewGame 加载页期间再次阻塞主菜单 BGM，主菜单音乐立刻停播
+        vm.set_external_loading_blocking(true);
+        assert!(!vm.is_main_menu_bgm_active());
+
+        // 4. 开始游戏后从局内返回主菜单：重新激活外部加载阻塞，避免返回加载页期间提前播歌
+        vm.dispatch(UiCommand::StartGame, None);
+        assert!(vm.ui.in_game);
+        vm.set_external_loading_blocking(false);
+        vm.dispatch(UiCommand::ReturnToTitle, None);
+        assert!(!vm.ui.in_game);
+        assert!(vm.is_external_loading_blocking());
+        assert!(!vm.is_main_menu_bgm_active());
+        for _ in 0..5 {
+            vm.tick(0.1);
+            assert!(!vm.is_main_menu_bgm_active());
+        }
+
+        // 5. 返回主菜单加载页释放后再次同步起播
+        vm.set_external_loading_blocking(false);
+        assert!(vm.is_main_menu_bgm_active());
 
         let _ = std::fs::remove_dir_all(&base);
     }

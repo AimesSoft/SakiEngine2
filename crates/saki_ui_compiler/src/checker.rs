@@ -64,6 +64,9 @@ const ALLOWED_WIDGETS: &[&str] = &[
     "grid",
     "input",
     "typewriter",
+    "audio_meter",
+    "aspect_wireframe",
+    "flowchart_cards",
 ];
 
 const ALLOWED_ANIMS: &[&str] = &[
@@ -89,6 +92,10 @@ const ALLOWED_ANIMS: &[&str] = &[
     "modal-enter",
     "item-stagger",
     "cue-bob",
+    "logo-reveal",
+    "wipe-stagger",
+    "modal-lock",
+    "toast-slide",
 ];
 
 const ALLOWED_PARTICLES: &[&str] = &[
@@ -109,6 +116,7 @@ const ALLOWED_FOR_SOURCES: &[&str] = &[
     "gallery_cgs",
     "gallery_tracks",
     "gallery_films",
+    "flowchart_chapters",
 ];
 
 const BANNED_HTML_TAGS: &[&str] = &["script", "iframe", "object", "embed", "applet", "canvas"];
@@ -331,11 +339,12 @@ fn check_html_file(
 
         if let Some(act) = val.attr("data-saki-action") {
             let act_t = act.trim();
-            // 允许模板项占位符如 `choose:{{item.index}}`、`save_slot:{{item.slot_id}}`
+            // 允许模板项占位符如 `choose:{{item.index}}`、`save_slot:{{item.slot_id}}`、`{{item.action}}`
             let sample_act = act_t
                 .replace("{{item.index}}", "0")
                 .replace("{{item.slot_id}}", "1-1")
-                .replace("{{item.id}}", "sample");
+                .replace("{{item.id}}", "sample")
+                .replace("{{item.action}}", "flowchart_chapter:sample");
             if parse_ui_action(&sample_act).is_none() {
                 let (line, col) = find_line_col(src, act_t);
                 diags.push(Diagnostic {
@@ -771,5 +780,78 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checker_accepts_wave1a_widgets_anims_actions_for_sources_and_binds() {
+        let dir = std::env::temp_dir().join("saki_ui_checker_wave1a_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("screens.saki.html"),
+            r#"
+            <section data-saki-screen="main_menu">
+              <div data-saki-anim="logo-reveal"></div>
+              <button data-saki-action="preview_clock_shift" data-saki-widget="button">00:00:00</button>
+            </section>
+            <section data-saki-screen="flowchart">
+              <div data-saki-for="flowchart_chapters">
+                <button data-saki-action="{{item.action}}" data-saki-bind="item.label"></button>
+              </div>
+              <div data-saki-widget="flowchart_cards" data-saki-anim="wipe-stagger"></div>
+              <span data-saki-bind="flowchart.active_macro_text"></span>
+              <span data-saki-bind="flowchart.progress_unlocked_padded"></span>
+              <span data-saki-bind="flowchart.progress_total_padded"></span>
+              <span data-saki-bind="flowchart.selected_title"></span>
+              <span data-saki-bind="flowchart.selected_recap"></span>
+              <button data-saki-action="flowchart_select:n1">选节点</button>
+              <button data-saki-action="flowchart_jump_selected">继续</button>
+            </section>
+            <section data-saki-screen="settings">
+              <span data-saki-bind="settings.text_cps_num"></span>
+              <span data-saki-bind="settings.auto_forward_num"></span>
+              <span data-saki-bind="settings.dialog_opacity_num"></span>
+              <span data-saki-bind="settings.master_volume_num"></span>
+              <span data-saki-bind="settings.punct_pause_label"></span>
+              <span data-saki-bind="settings.preview_telemetry"></span>
+              <span data-saki-bind="settings.audio_bus_status"></span>
+              <span data-saki-bind="settings.display_mode_short"></span>
+              <span data-saki-bind="settings.display_mode_tag"></span>
+              <span data-saki-bind="settings.backend_active_label"></span>
+              <span data-saki-bind="settings.resolution_by_aspect"></span>
+              <span data-saki-bind="settings.parallax_tag"></span>
+              <span data-saki-bind="settings.fps_hud_tag"></span>
+              <div data-saki-widget="audio_meter"></div>
+              <div data-saki-widget="aspect_wireframe"></div>
+              <button data-saki-action="replay_preview">重播</button>
+              <button data-saki-action="settings_set:aspect_ratio:16:10">16:10</button>
+            </section>
+            <section data-saki-screen="history">
+              <button data-saki-action="history_filter:all">全部</button>
+              <button data-saki-action="history_filter:dialogue">对白</button>
+              <span data-saki-bind="history.entries_label"></span>
+              <span data-saki-bind="history.macro_text"></span>
+            </section>
+            <section data-saki-screen="save">
+              <span data-saki-bind="save.page_counter"></span>
+              <div data-saki-anim="modal-lock">
+                <span data-saki-bind="confirm.title"></span>
+                <span data-saki-bind="confirm.detail"></span>
+              </div>
+              <div data-saki-anim="toast-slide"></div>
+            </section>
+            "#,
+        )
+        .unwrap();
+
+        let rep = ui_check(&dir).unwrap();
+        assert!(
+            rep.ok && rep.error_count() == 0 && rep.warning_count() == 0,
+            "wave1a 新增契约应 0 错误 0 警告，实际: {:?}",
+            rep.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

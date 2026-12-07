@@ -3129,3 +3129,109 @@ fn skip_mode_renders_full_dialogue_text_at_full_opacity_on_first_frame() {
         rt.dialogue.last_visible_chars
     );
 }
+
+#[test]
+fn loading_gates_main_menu_bgm_and_defers_start_game_until_completion() {
+    let cfg = sample_project_config();
+    let mut rt = PixelUiRuntime::new(Vec::new(), None, PathBuf::new(), cfg);
+    let mut state = UiState::default();
+    state.in_game = false;
+    state.screen = ActiveScreen::MainMenu;
+
+    // 1. Startup 加载遮盖期间每帧均阻塞主菜单 BGM，且与背景视频暂停在完全同一帧释放
+    let mut released_together = false;
+    for _ in 0..35 {
+        let host = PixelHostInput {
+            dt: 0.1,
+            bg_video_ready: true,
+            ..Default::default()
+        };
+        let out = rt.build_frame(&state, &host);
+        if !out.want_bg_video_paused {
+            assert!(
+                !out.want_main_menu_bgm_blocked,
+                "Startup 加载页进入淡出释放瞬间，主菜单 BGM 门控必须与背景视频暂停同帧解除"
+            );
+            released_together = true;
+            break;
+        }
+        assert!(
+            out.want_main_menu_bgm_blocked,
+            "Startup 加载遮盖期间每帧必须保持 want_main_menu_bgm_blocked=true"
+        );
+    }
+    assert!(released_together, "Startup 加载页应在 2s 左右完成并同步释放");
+
+    // 跑完 0.26s 淡出，进入正常主菜单
+    for _ in 0..5 {
+        let host = PixelHostInput {
+            dt: 0.1,
+            bg_video_ready: true,
+            ..Default::default()
+        };
+        let out = rt.build_frame(&state, &host);
+        assert!(!out.want_main_menu_bgm_blocked);
+    }
+    assert!(rt.loading.is_none());
+
+    // 2. 点击 START 进入 NewGame 加载页：主菜单 BGM 立刻被阻塞，且进度未满格前绝不抢跑 StartGame
+    rt.dispatch_hit_action(
+        &crate::pixel_ui::HitAction::MainMenuStart,
+        [960.0, 540.0],
+        &state,
+    );
+    assert!(
+        rt.loading
+            .as_ref()
+            .is_some_and(|l| l.kind == LoadingKind::NewGame)
+    );
+    assert!(
+        rt.pending_vm_commands.is_empty(),
+        "点击 START 瞬间不得提前派发 UiCommand::StartGame"
+    );
+
+    let mut start_dispatched_at_secs = None;
+    let mut elapsed = 0.0f32;
+    for _ in 0..30 {
+        let host = PixelHostInput {
+            dt: 0.1,
+            ..Default::default()
+        };
+        elapsed += host.dt;
+        let out = rt.build_frame(&state, &host);
+        assert!(
+            out.want_main_menu_bgm_blocked,
+            "NewGame 加载期间应持续阻塞主菜单 BGM"
+        );
+        if out.vm_commands.contains(&UiCommand::StartGame) {
+            start_dispatched_at_secs = Some(elapsed);
+            assert!(
+                rt.loading
+                    .as_ref()
+                    .and_then(|l| l.fade_out_elapsed)
+                    .is_none(),
+                "派发 StartGame 的当帧应保持加载遮罩完全不透明，避免闪现主菜单"
+            );
+            // 模拟宿主下一帧执行 StartGame 切入局内
+            state.in_game = true;
+            state.screen = ActiveScreen::Dialogue;
+            break;
+        }
+    }
+    let dispatched_at = start_dispatched_at_secs.expect("NewGame 进度满格时应派发一次 StartGame");
+    assert!(
+        dispatched_at >= 1.6,
+        "StartGame 应在 min_display_secs + completion 完成后再派发，实际在 {dispatched_at:.2}s"
+    );
+
+    // 3. 切入局内后加载页平滑淡出并清除，且不再重复派发 StartGame
+    for _ in 0..5 {
+        let host = PixelHostInput {
+            dt: 0.1,
+            ..Default::default()
+        };
+        let out = rt.build_frame(&state, &host);
+        assert!(!out.vm_commands.contains(&UiCommand::StartGame));
+    }
+    assert!(rt.loading.is_none(), "进入首场画面后 NewGame 加载页应淡出清除");
+}

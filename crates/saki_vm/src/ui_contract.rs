@@ -44,26 +44,43 @@ impl ActiveScreen {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlowchartNodeKind {
     Chapter,
+    #[default]
     Branch,
     Option,
     Merge,
     Ending,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_flowchart_layout() -> String {
+    "graph".into()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowchartChapterOption {
     pub id: String,
     pub label: String,
+    #[serde(default = "default_flowchart_layout")]
+    pub layout: String,
+    #[serde(default)]
+    pub macro_tag: String,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub index_padded: String,
+    #[serde(default)]
+    pub selected: bool,
 }
+
+pub type FlowchartChapterView = FlowchartChapterOption;
 
 /// 未解锁流程图节点的无剧透加密占位文本（绝不暴露未玩章节/分支/结局名）。
 pub const LOCKED_FLOWCHART_PLACEHOLDER: &str = "LOCKED // ----";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FlowchartNodeView {
     pub id: String,
     pub kind: FlowchartNodeKind,
@@ -78,6 +95,24 @@ pub struct FlowchartNodeView {
     pub unlocked: bool,
     pub is_current: bool,
     pub clickable: bool,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub kicker: String,
+    #[serde(default)]
+    pub recap: String,
+    #[serde(default)]
+    pub node_tag: String,
+    #[serde(default)]
+    pub preview_kind: Option<String>,
+    #[serde(default)]
+    pub preview_image: Option<String>,
+    #[serde(default)]
+    pub preview_lines: Vec<String>,
+    #[serde(default)]
+    pub preview_badge: Option<String>,
+    #[serde(default)]
+    pub is_selected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +137,33 @@ pub struct FlowchartState {
     pub nodes: Vec<FlowchartNodeView>,
     #[serde(default)]
     pub edges: Vec<FlowchartEdgeView>,
+    #[serde(default = "default_flowchart_layout")]
+    pub active_layout: String,
+    #[serde(default)]
+    pub active_macro_text: String,
+    #[serde(default)]
+    pub selected_node_id: Option<String>,
+    #[serde(default)]
+    pub selected_code: String,
+    #[serde(default)]
+    pub selected_state: String,
+    #[serde(default)]
+    pub selected_title: String,
+    #[serde(default)]
+    pub selected_recap: String,
+    #[serde(default)]
+    pub selected_can_jump: bool,
+    #[serde(default)]
+    pub unlocked_count: usize,
+    #[serde(default)]
+    pub total_count: usize,
+    #[serde(default)]
+    pub progress_unlocked_padded: String,
+    #[serde(default)]
+    pub progress_total_padded: String,
 }
+
+pub type FlowchartView = FlowchartState;
 
 fn default_flowchart_chapter() -> String {
     "prologue".into()
@@ -122,6 +183,18 @@ impl Default for FlowchartState {
             current_node_id: None,
             nodes: Vec::new(),
             edges: Vec::new(),
+            active_layout: default_flowchart_layout(),
+            active_macro_text: "#[cfg(arc = \"prologue\")]".into(),
+            selected_node_id: None,
+            selected_code: "--".into(),
+            selected_state: "LOCKED".into(),
+            selected_title: String::new(),
+            selected_recap: String::new(),
+            selected_can_jump: false,
+            unlocked_count: 0,
+            total_count: 0,
+            progress_unlocked_padded: "00".into(),
+            progress_total_padded: "00".into(),
         }
     }
 }
@@ -479,11 +552,17 @@ impl Default for SettingsState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfirmModal {
+    #[serde(default)]
+    pub title: String,
     pub message: String,
+    #[serde(default)]
+    pub detail: String,
     pub confirm_action: String,
 }
+
+pub type ConfirmState = ConfirmModal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -543,9 +622,21 @@ pub struct UiState {
     pub dialogue: DialogueState,
     pub choices: Vec<ChoiceItem>,
     pub history: Vec<HistoryEntry>,
+    /// 回顾页筛选模式：`"all"`（默认，全部记录）| `"dialogue"`（仅看对白）。
+    #[serde(default = "default_history_filter")]
+    pub history_filter: String,
     pub save_page: usize,
+    /// 存读档总页数（默认 5，供 `save.total_pages_padded` / `save.page_counter` 展示）。
+    #[serde(default = "default_save_total_pages")]
+    pub save_total_pages: usize,
     pub save_slots: Vec<SaveSlotInfo>,
     pub settings: SettingsState,
+    /// 设置页打字机预览示例台词（由 `ProjectConfig.preview_samples` 注入）。
+    #[serde(default)]
+    pub preview_samples: Vec<String>,
+    /// 设置页打字机预览重播序号（点击「重播试看」时递增，触发渲染器切换下一句并从第 0 字重播）。
+    #[serde(default)]
+    pub preview_replay_seq: u64,
     pub confirm: Option<ConfirmModal>,
     pub toast: Option<ToastNotice>,
     #[serde(default)]
@@ -580,6 +671,14 @@ pub struct UiState {
     pub ui_transition: Option<String>,
 }
 
+fn default_history_filter() -> String {
+    "all".into()
+}
+
+fn default_save_total_pages() -> usize {
+    5
+}
+
 impl Default for UiState {
     fn default() -> Self {
         Self {
@@ -592,9 +691,13 @@ impl Default for UiState {
             dialogue: DialogueState::default(),
             choices: Vec::new(),
             history: Vec::new(),
+            history_filter: default_history_filter(),
             save_page: 1,
+            save_total_pages: default_save_total_pages(),
             save_slots: Vec::new(),
             settings: SettingsState::default(),
+            preview_samples: Vec::new(),
+            preview_replay_seq: 0,
             confirm: None,
             toast: None,
             splash: None,
@@ -734,6 +837,18 @@ impl UiState {
         s
     }
 
+    /// 按当前 `history_filter` 计算筛选后的回顾条数。
+    pub fn filtered_history_count(&self) -> usize {
+        if self.history_filter == "dialogue" {
+            self.history
+                .iter()
+                .filter(|h| !h.speaker.trim().is_empty())
+                .count()
+        } else {
+            self.history.len()
+        }
+    }
+
     /// 编译期契约白名单：判断某个 `data-saki-bind` 路径是否合法。
     pub fn is_valid_bind_path(path: &str) -> bool {
         if path.starts_with("custom.") || path.starts_with("gallery.") {
@@ -776,17 +891,42 @@ impl UiState {
                 | "flowchart.chapter"
                 | "flowchart.chapter_label"
                 | "flowchart.reset_counter"
+                | "flowchart.active_layout"
+                | "flowchart.active_macro_text"
+                | "flowchart.selected_node_id"
+                | "flowchart.selected_code"
+                | "flowchart.selected_state"
+                | "flowchart.selected_title"
+                | "flowchart.selected_recap"
+                | "flowchart.selected_can_jump"
+                | "flowchart.unlocked_count"
+                | "flowchart.total_count"
+                | "flowchart.progress_unlocked_padded"
+                | "flowchart.progress_total_padded"
+                | "flowchart.progress_label"
                 | "choices.visible"
                 | "confirm.visible"
+                | "confirm.title"
                 | "confirm.message"
+                | "confirm.detail"
+                | "confirm.has_detail"
                 | "toast.visible"
                 | "toast.message"
                 | "save.page"
                 | "save.page_label"
+                | "save.page_padded"
+                | "save.total_pages_padded"
+                | "save.page_counter"
                 | "save.eyebrow"
                 | "save.mode_title"
                 | "save.footer_hint"
                 | "history.count_label"
+                | "history.filter"
+                | "history.is_all"
+                | "history.is_dialogue"
+                | "history.filtered_count_padded"
+                | "history.entries_label"
+                | "history.macro_text"
                 | "settings.mouse_wheel_mode"
                 | "settings.fullscreen"
                 | "settings.mouse_parallax"
@@ -795,24 +935,38 @@ impl UiState {
                 | "settings.text_cps"
                 | "settings.text_cps_short"
                 | "settings.text_speed_short"
+                | "settings.text_cps_num"
                 | "settings.dialog_opacity"
                 | "settings.dialog_opacity_label"
+                | "settings.dialog_opacity_num"
                 | "settings.punctuation_pause"
+                | "settings.punct_pause_label"
+                | "settings.preview_telemetry"
                 | "settings.auto_forward_enabled"
                 | "settings.auto_forward_time"
                 | "settings.auto_forward_time_short"
                 | "settings.auto_speed_short"
+                | "settings.auto_forward_num"
                 | "settings.skip_after_choices"
                 | "settings.skip_unseen"
                 | "settings.master_volume"
                 | "settings.music_volume"
                 | "settings.sound_volume"
                 | "settings.voice_volume"
+                | "settings.master_volume_num"
+                | "settings.music_volume_num"
+                | "settings.sound_volume_num"
+                | "settings.voice_volume_num"
                 | "settings.voice_sustain"
                 | "settings.wait_voice"
                 | "settings.all_muted"
+                | "settings.not_all_muted"
+                | "settings.audio_bus_status"
+                | "settings.display_mode_short"
+                | "settings.display_mode_tag"
                 | "settings.graphics_backend"
                 | "settings.active_backend_name"
+                | "settings.backend_active_label"
                 | "settings.has_backend_switch"
                 | "settings.supports_metal"
                 | "settings.supports_vulkan"
@@ -834,6 +988,9 @@ impl UiState {
                 | "settings.menu_display_mode"
                 | "settings.menu_display_mode_label"
                 | "settings.aspect_ratio"
+                | "settings.resolution_by_aspect"
+                | "settings.parallax_tag"
+                | "settings.fps_hud_tag"
                 | "settings.fast_forward_mode"
                 | "settings.fast_forward_mode_label"
                 | "settings.speaker_animation"
@@ -1153,10 +1310,26 @@ impl UiState {
             }
             "dialogue.nvl_mode" => self.dialogue.nvl_mode.clone().unwrap_or_default(),
             "dialogue.web_text" => self.dialogue.web_text.clone().unwrap_or_default(),
+            "confirm.title" => self
+                .confirm
+                .as_ref()
+                .map(|c| {
+                    if c.title.is_empty() {
+                        "确认".to_string()
+                    } else {
+                        c.title.clone()
+                    }
+                })
+                .unwrap_or_default(),
             "confirm.message" => self
                 .confirm
                 .as_ref()
                 .map(|c| c.message.clone())
+                .unwrap_or_default(),
+            "confirm.detail" => self
+                .confirm
+                .as_ref()
+                .map(|c| c.detail.clone())
                 .unwrap_or_default(),
             "toast.message" => self
                 .toast
@@ -1165,6 +1338,15 @@ impl UiState {
                 .unwrap_or_default(),
             "save.page" => self.save_page.to_string(),
             "save.page_label" => format!("第 {} 页", self.save_page),
+            "save.page_padded" => format!("{:02}", self.save_page),
+            "save.total_pages_padded" => {
+                format!("{:02}", self.save_total_pages.max(self.save_page).max(1))
+            }
+            "save.page_counter" => format!(
+                "{:02} / {:02}",
+                self.save_page,
+                self.save_total_pages.max(self.save_page).max(1)
+            ),
             "save.eyebrow" => {
                 if self.screen == ActiveScreen::Save {
                     "SAVE ARCHIVE".into()
@@ -1193,11 +1375,25 @@ impl UiState {
                 }
             }
             "history.count_label" => format!("{} 段记录", self.history.len()),
+            "history.filter" => self.history_filter.clone(),
+            "history.filtered_count_padded" => format!("{:02}", self.filtered_history_count()),
+            "history.entries_label" => format!("{:02} ENTRIES", self.filtered_history_count()),
+            "history.macro_text" => {
+                if self.history_filter == "dialogue" {
+                    "#[cfg(filter = \"dialogue\")]".into()
+                } else {
+                    "#[cfg(filter = \"all\")]".into()
+                }
+            }
             "settings.mouse_wheel_mode" => self.settings.mouse_wheel_mode.clone(),
             "settings.master_volume" => format!("{}%", (self.settings.master_volume * 100.0).round() as i32),
             "settings.music_volume" => format!("{}%", (self.settings.music_volume * 100.0).round() as i32),
             "settings.sound_volume" => format!("{}%", (self.settings.sound_volume * 100.0).round() as i32),
             "settings.voice_volume" => format!("{}%", (self.settings.voice_volume * 100.0).round() as i32),
+            "settings.master_volume_num" => format!("{}", (self.settings.master_volume * 100.0).round() as i32),
+            "settings.music_volume_num" => format!("{}", (self.settings.music_volume * 100.0).round() as i32),
+            "settings.sound_volume_num" => format!("{}", (self.settings.sound_volume * 100.0).round() as i32),
+            "settings.voice_volume_num" => format!("{}", (self.settings.voice_volume * 100.0).round() as i32),
             "settings.text_cps" => {
                 let v = self.settings.text_cps.round() as i32;
                 if v <= 0 || v >= 200 {
@@ -1214,6 +1410,14 @@ impl UiState {
                     format!("{v} cps")
                 }
             }
+            "settings.text_cps_num" => {
+                let v = self.settings.text_cps.round() as i32;
+                if v <= 0 || v >= 200 {
+                    "MAX".into()
+                } else {
+                    v.to_string()
+                }
+            }
             "settings.dialog_opacity" => {
                 format!("{}%", (self.settings.dialog_opacity * 100.0).round() as i32)
             }
@@ -1222,6 +1426,51 @@ impl UiState {
                     "当前透明度: {}%",
                     (self.settings.dialog_opacity * 100.0).round() as i32
                 )
+            }
+            "settings.dialog_opacity_num" => {
+                format!("{}", (self.settings.dialog_opacity * 100.0).round() as i32)
+            }
+            "settings.punct_pause_label" => {
+                if self.settings.punctuation_pause {
+                    "ON".into()
+                } else {
+                    "OFF".into()
+                }
+            }
+            "settings.preview_telemetry" => {
+                let v = self.settings.text_cps.round() as i32;
+                let cps_part = if v <= 0 || v >= 200 {
+                    "MAX".to_string()
+                } else {
+                    format!("{v} CPS")
+                };
+                let pause_part = if self.settings.punctuation_pause {
+                    "ON"
+                } else {
+                    "OFF"
+                };
+                format!("LIVE PREVIEW · {cps_part} · PAUSE: {pause_part}")
+            }
+            "settings.audio_bus_status" => {
+                if self.settings.all_muted {
+                    "MUTED".into()
+                } else {
+                    "ACTIVE".into()
+                }
+            }
+            "settings.display_mode_short" => {
+                if self.settings.fullscreen {
+                    "FULL".into()
+                } else {
+                    "WIN".into()
+                }
+            }
+            "settings.display_mode_tag" => {
+                if self.settings.fullscreen {
+                    "FULLSCREEN".into()
+                } else {
+                    "WINDOWED".into()
+                }
             }
             "settings.auto_forward_time" => {
                 let v = self.settings.auto_forward_time;
@@ -1234,8 +1483,26 @@ impl UiState {
             "settings.auto_forward_time_short" | "settings.auto_speed_short" => {
                 format!("{:.1} s", self.settings.auto_forward_time)
             }
+            "settings.auto_forward_num" => format!("{:.1}", self.settings.auto_forward_time),
             "settings.graphics_backend" => self.settings.graphics_backend.label().into(),
             "settings.active_backend_name" => self.settings.active_backend_name.clone(),
+            "settings.backend_active_label" => {
+                let active_upper = match self.settings.active_backend_name.trim().to_ascii_lowercase().as_str() {
+                    "directx 12" | "directx12" | "d3d12" | "dx12" => "DX12".to_string(),
+                    "opengl" | "gl" => "OPENGL".to_string(),
+                    "vulkan" | "vk" => "VULKAN".to_string(),
+                    "metal" => "METAL".to_string(),
+                    "" => "AUTO".to_string(),
+                    other => other.to_ascii_uppercase(),
+                };
+                match self.settings.graphics_backend {
+                    GraphicsBackendChoice::Auto => format!("ACTIVE :: AUTO ({active_upper})"),
+                    GraphicsBackendChoice::Metal => "ACTIVE :: METAL".into(),
+                    GraphicsBackendChoice::Vulkan => "ACTIVE :: VULKAN".into(),
+                    GraphicsBackendChoice::Dx12 => "ACTIVE :: DX12".into(),
+                    GraphicsBackendChoice::Opengl => "ACTIVE :: OPENGL".into(),
+                }
+            }
             "settings.tab" => self.settings.settings_tab.clone(),
             "settings.help_tab" => self.settings.help_tab.clone(),
             "settings.script_language" => self.settings.script_language.clone(),
@@ -1270,6 +1537,25 @@ impl UiState {
                 }
             }
             "settings.aspect_ratio" => self.settings.aspect_ratio.clone(),
+            "settings.resolution_by_aspect" => match self.settings.aspect_ratio.as_str() {
+                "16:10" => "1280 × 800".into(),
+                "5:4" => "1280 × 1024".into(),
+                _ => "1280 × 720".into(),
+            },
+            "settings.parallax_tag" => {
+                if self.settings.mouse_parallax {
+                    "PARALLAX: ON".into()
+                } else {
+                    "PARALLAX: OFF".into()
+                }
+            }
+            "settings.fps_hud_tag" => {
+                if self.settings.show_fps {
+                    "FPS HUD: ON".into()
+                } else {
+                    "FPS HUD: OFF".into()
+                }
+            }
             "settings.fast_forward_mode" => self.settings.fast_forward_mode.clone(),
             "settings.fast_forward_mode_label" => {
                 if self.settings.fast_forward_mode == "force" {
@@ -1281,6 +1567,23 @@ impl UiState {
             "flowchart.chapter" => self.flowchart.chapter.clone(),
             "flowchart.chapter_label" => self.flowchart.chapter_label().to_string(),
             "flowchart.reset_counter" => self.flowchart.reset_counter.to_string(),
+            "flowchart.active_layout" => self.flowchart.active_layout.clone(),
+            "flowchart.active_macro_text" => self.flowchart.active_macro_text.clone(),
+            "flowchart.selected_node_id" => {
+                self.flowchart.selected_node_id.clone().unwrap_or_default()
+            }
+            "flowchart.selected_code" => self.flowchart.selected_code.clone(),
+            "flowchart.selected_state" => self.flowchart.selected_state.clone(),
+            "flowchart.selected_title" => self.flowchart.selected_title.clone(),
+            "flowchart.selected_recap" => self.flowchart.selected_recap.clone(),
+            "flowchart.unlocked_count" => self.flowchart.unlocked_count.to_string(),
+            "flowchart.total_count" => self.flowchart.total_count.to_string(),
+            "flowchart.progress_unlocked_padded" => self.flowchart.progress_unlocked_padded.clone(),
+            "flowchart.progress_total_padded" => self.flowchart.progress_total_padded.clone(),
+            "flowchart.progress_label" => format!(
+                "{} / {}",
+                self.flowchart.progress_unlocked_padded, self.flowchart.progress_total_padded
+            ),
             "canvas.id" => self
                 .script_canvas
                 .as_ref()
@@ -1432,6 +1735,13 @@ impl UiState {
             "dialogue.use_default_arrow" => self.dialogue.use_default_arrow,
             "choices.visible" => !self.choices.is_empty(),
             "confirm.visible" => self.confirm.is_some(),
+            "confirm.has_detail" => self
+                .confirm
+                .as_ref()
+                .is_some_and(|c| !c.detail.trim().is_empty()),
+            "flowchart.selected_can_jump" => self.flowchart.selected_can_jump,
+            "history.is_all" => self.history_filter != "dialogue",
+            "history.is_dialogue" => self.history_filter == "dialogue",
             "toast.visible" => self.toast.is_some(),
             "settings.fullscreen" => self.settings.fullscreen,
             "settings.mouse_parallax" => self.settings.mouse_parallax,
@@ -1444,6 +1754,7 @@ impl UiState {
             "settings.voice_sustain" => self.settings.voice_sustain,
             "settings.wait_voice" => self.settings.wait_voice,
             "settings.all_muted" => self.settings.all_muted,
+            "settings.not_all_muted" => !self.settings.all_muted,
             "settings.has_backend_switch" => self.settings.supported_backends.len() > 1,
             "settings.supports_metal" => self.settings.supported_backends.contains(&GraphicsBackendChoice::Metal),
             "settings.supports_vulkan" => self.settings.supported_backends.contains(&GraphicsBackendChoice::Vulkan),
@@ -1544,7 +1855,10 @@ pub enum UiCommand {
     SavePageDelta(i32),
     RequestHistoryJump(usize),
     HistoryJump(usize),
+    SetHistoryFilter(String),
     ReplayVoice(String),
+    ReplayTypewriterPreview,
+    PreviewClockShift,
     ToggleMainMenuTheme,
     SetSettingsTab(String),
     SetHelpTab(String),
@@ -1579,6 +1893,9 @@ pub enum UiCommand {
     SetCharVoice { character: String, value: f32 },
     PreviewCharVoice(String),
     FlowchartSetChapter(String),
+    FlowchartSelectChapter(String),
+    FlowchartSelectNode(String),
+    FlowchartJumpSelected,
     FlowchartRequestJump(String),
     FlowchartJumpNow(String),
     FlowchartResetView,
@@ -1681,7 +1998,14 @@ pub fn parse_ui_action(raw: &str) -> Option<UiCommand> {
     if let Some(ch) = s.strip_prefix("flowchart_chapter:") {
         let ch = ch.trim();
         if !ch.is_empty() {
-            return Some(UiCommand::FlowchartSetChapter(ch.to_string()));
+            return Some(UiCommand::FlowchartSelectChapter(ch.to_string()));
+        }
+        return None;
+    }
+    if let Some(node_id) = s.strip_prefix("flowchart_select:") {
+        let node_id = node_id.trim();
+        if !node_id.is_empty() {
+            return Some(UiCommand::FlowchartSelectNode(node_id.to_string()));
         }
         return None;
     }
@@ -1827,7 +2151,10 @@ pub fn parse_ui_action(raw: &str) -> Option<UiCommand> {
         };
         return Some(UiCommand::SetMenuDisplayMode(norm.to_string()));
     }
-    if let Some(ratio) = s.strip_prefix("set_aspect_ratio:") {
+    if let Some(ratio) = s
+        .strip_prefix("set_aspect_ratio:")
+        .or_else(|| s.strip_prefix("settings_set:aspect_ratio:"))
+    {
         let norm = match ratio.trim() {
             "16:9" | "16_9" => "16:9",
             "16:10" | "16_10" => "16:10",
@@ -1890,6 +2217,14 @@ pub fn parse_ui_action(raw: &str) -> Option<UiCommand> {
     }
     if let Some(idx) = s.strip_prefix("history_jump_now:") {
         return idx.parse::<usize>().ok().map(UiCommand::HistoryJump);
+    }
+    if let Some(filter) = s.strip_prefix("history_filter:") {
+        let norm = match filter.trim() {
+            "dialogue" => "dialogue",
+            "all" => "all",
+            _ => return None,
+        };
+        return Some(UiCommand::SetHistoryFilter(norm.to_string()));
     }
     if let Some(rest) = s.strip_prefix("gallery:") {
         if let Some(tab) = rest.strip_prefix("tab:") {
@@ -2045,6 +2380,9 @@ pub fn parse_ui_action(raw: &str) -> Option<UiCommand> {
         "reset_settings" => Some(UiCommand::RequestResetSettings),
         "reset_settings_now" => Some(UiCommand::ResetSettings),
         "flowchart_reset_view" => Some(UiCommand::FlowchartResetView),
+        "flowchart_jump_selected" => Some(UiCommand::FlowchartJumpSelected),
+        "replay_preview" => Some(UiCommand::ReplayTypewriterPreview),
+        "preview_clock_shift" => Some(UiCommand::PreviewClockShift),
         "skip_splash" => Some(UiCommand::SkipSplash),
         "skip_video" => Some(UiCommand::SkipVideo),
         "play_op_video" => Some(UiCommand::PlayOpVideo),

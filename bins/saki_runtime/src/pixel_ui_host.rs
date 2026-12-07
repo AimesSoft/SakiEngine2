@@ -1278,7 +1278,8 @@ impl PixelUiRuntimeHost {
         };
         renderer.set_stage_viewport(stage_vp);
 
-        // 8. 同步三通道视频池状态（bg_video / crt_video / glitch_video）
+        // 8. 同步加载期主菜单 BGM 门控与三通道视频池状态（bg_video / crt_video / glitch_video）
+        vm.set_external_loading_blocking(out.want_main_menu_bgm_blocked);
         self.sync_bg_video(
             vm,
             renderer,

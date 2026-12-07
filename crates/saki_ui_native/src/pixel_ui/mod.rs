@@ -269,6 +269,8 @@ pub struct PixelFrameOutput {
     pub want_bg_video_restart: bool,
     /// 本帧是否请求宿主在预热首帧后暂停主菜单背景视频在 `0.0s`（Startup Loading 遮盖期间为 `true`，待释放瞬间再正式起播）。
     pub want_bg_video_paused: bool,
+    /// 本帧加载页是否正阻塞主菜单 BGM 起播（Startup 遮盖期间与 NewGame/Quit 加载期间为 `true`；Startup 淡出释放瞬间变 `false` 与背景视频同步起播）。
+    pub want_main_menu_bgm_blocked: bool,
     pub want_glitch_trigger: Option<PixelGlitchRequest>,
     pub cursor_visible: bool,
     pub active_cursor: PixelCursorKind,
@@ -307,6 +309,7 @@ pub struct LoadingOverlayState {
     pub completion_elapsed: Option<f32>,
     pub fade_out_elapsed: Option<f32>,
     pub completed: bool,
+    pub start_game_dispatched: bool,
     pub quit_dispatched: bool,
 }
 
@@ -335,6 +338,7 @@ impl LoadingOverlayState {
             completion_elapsed: None,
             fade_out_elapsed: None,
             completed: false,
+            start_game_dispatched: false,
             quit_dispatched: false,
         }
     }
@@ -363,6 +367,7 @@ impl LoadingOverlayState {
             completion_elapsed: None,
             fade_out_elapsed: None,
             completed: false,
+            start_game_dispatched: false,
             quit_dispatched: false,
         }
     }
@@ -391,6 +396,7 @@ impl LoadingOverlayState {
             completion_elapsed: None,
             fade_out_elapsed: None,
             completed: false,
+            start_game_dispatched: false,
             quit_dispatched: false,
         }
     }
@@ -1721,6 +1727,10 @@ impl PixelUiRuntime {
                 .loading
                 .as_ref()
                 .is_some_and(|l| l.kind == LoadingKind::Startup && l.fade_out_elapsed.is_none());
+        let want_main_menu_bgm_blocked = self.loading.as_ref().is_some_and(|l| match l.kind {
+            LoadingKind::Startup => l.fade_out_elapsed.is_none(),
+            LoadingKind::NewGame | LoadingKind::Quit => true,
+        });
 
         PixelFrameOutput {
             commands: cmds,
@@ -1742,6 +1752,7 @@ impl PixelUiRuntime {
             want_bg_video_seek,
             want_bg_video_restart,
             want_bg_video_paused,
+            want_main_menu_bgm_blocked,
             want_glitch_trigger,
             cursor_visible: !hide_system_cursor,
             active_cursor: self.active_cursor,
@@ -2344,8 +2355,9 @@ impl PixelUiRuntime {
         match action {
             HitAction::MainMenuStart => {
                 self.push_sound(sfx::CLICK);
+                // 延迟到 NewGame 加载进度条满格即将淡出揭幕时再派发 `UiCommand::StartGame`，
+                // 避免在加载遮盖期间提前触发剧本开场音效/BGM。
                 self.start_loading(LoadingKind::NewGame);
-                self.push_vm_cmd(UiCommand::StartGame);
             }
             HitAction::MainMenuLoad => {
                 self.push_sound(sfx::CLICK);

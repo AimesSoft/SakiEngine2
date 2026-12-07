@@ -33,6 +33,14 @@ pub(crate) struct FlowNode {
     pub show_locked_placeholder: bool,
     pub custom_x: Option<f32>,
     pub custom_y: Option<f32>,
+    pub code: String,
+    pub kicker: String,
+    pub recap: String,
+    pub node_tag: String,
+    pub preview_kind: Option<String>,
+    pub preview_image: Option<String>,
+    pub preview_lines: Vec<String>,
+    pub preview_badge: Option<String>,
     pub script_index: usize,
     pub parent_ids: Vec<String>,
     pub child_ids: Vec<String>,
@@ -40,10 +48,24 @@ pub(crate) struct FlowNode {
 }
 
 #[derive(Debug, Clone, Default)]
+pub(crate) struct FlowChapterMeta {
+    pub id: String,
+    pub label: String,
+    pub always_visible: bool,
+    pub layout: String,
+    pub macro_tag: String,
+    pub locked: bool,
+    pub unlock_on_labels: Vec<String>,
+    pub locked_label: String,
+    pub show_when_locked: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct FlowchartGraph {
     pub nodes: HashMap<String, FlowNode>,
     pub node_order: Vec<String>,
     pub chapter_order: Vec<(String, String)>,
+    pub chapter_meta: HashMap<String, FlowChapterMeta>,
     pub always_visible_chapters: HashSet<String>,
     pub is_declarative: bool,
     pub pc_to_node_id: HashMap<usize, String>,
@@ -130,6 +152,27 @@ impl FlowchartGraph {
             Some(candidate)
         } else {
             None
+        }
+    }
+
+    pub fn is_chapter_locked(&self, chapter_id: &str, unlocked_nodes: &[String]) -> bool {
+        let Some(meta) = self.chapter_meta.get(chapter_id) else {
+            return false;
+        };
+        let unlocked_ids = compute_unlocked_node_ids(self, unlocked_nodes);
+        let has_unlocked_node = self.node_order.iter().any(|nid| {
+            self.nodes
+                .get(nid)
+                .is_some_and(|n| n.chapter_id == chapter_id && unlocked_ids.contains(n.id.as_str()))
+        });
+        let unlocked_by_label = meta
+            .unlock_on_labels
+            .iter()
+            .any(|l| unlocked_nodes.iter().any(|u| u == l));
+        if meta.locked {
+            !(has_unlocked_node || unlocked_by_label)
+        } else {
+            !(has_unlocked_node || unlocked_by_label || meta.always_visible)
         }
     }
 
@@ -745,6 +788,14 @@ pub(crate) fn analyze_flowchart(
                     show_locked_placeholder: false,
                     custom_x: None,
                     custom_y: None,
+                    code: String::new(),
+                    kicker: String::new(),
+                    recap: String::new(),
+                    node_tag: String::new(),
+                    preview_kind: None,
+                    preview_image: None,
+                    preview_lines: Vec::new(),
+                    preview_badge: None,
                     script_index: item.order_idx,
                     parent_ids: Vec::new(),
                     child_ids: Vec::new(),
@@ -993,6 +1044,14 @@ pub(crate) fn analyze_flowchart(
             show_locked_placeholder: false,
             custom_x: None,
             custom_y: None,
+            code: String::new(),
+            kicker: String::new(),
+            recap: String::new(),
+            node_tag: String::new(),
+            preview_kind: None,
+            preview_image: None,
+            preview_lines: Vec::new(),
+            preview_badge: None,
             script_index: *sidx,
             parent_ids: Vec::new(),
             child_ids: Vec::new(),
@@ -1037,6 +1096,14 @@ pub(crate) fn analyze_flowchart(
             show_locked_placeholder: false,
             custom_x: None,
             custom_y: None,
+            code: String::new(),
+            kicker: String::new(),
+            recap: String::new(),
+            node_tag: String::new(),
+            preview_kind: None,
+            preview_image: None,
+            preview_lines: Vec::new(),
+            preview_badge: None,
             script_index: br.script_index,
             parent_ids: Vec::new(),
             child_ids: Vec::new(),
@@ -1058,6 +1125,14 @@ pub(crate) fn analyze_flowchart(
                 show_locked_placeholder: false,
                 custom_x: None,
                 custom_y: None,
+                code: String::new(),
+                kicker: String::new(),
+                recap: String::new(),
+                node_tag: String::new(),
+                preview_kind: None,
+                preview_image: None,
+                preview_lines: Vec::new(),
+                preview_badge: None,
                 script_index: opt.script_index,
                 parent_ids: Vec::new(),
                 child_ids: Vec::new(),
@@ -1110,6 +1185,14 @@ pub(crate) fn analyze_flowchart(
                 show_locked_placeholder: false,
                 custom_x: None,
                 custom_y: None,
+                code: String::new(),
+                kicker: String::new(),
+                recap: String::new(),
+                node_tag: String::new(),
+                preview_kind: None,
+                preview_image: None,
+                preview_lines: Vec::new(),
+                preview_badge: None,
                 script_index: ret.script_index,
                 parent_ids: Vec::new(),
                 child_ids: Vec::new(),
@@ -1166,6 +1249,14 @@ pub(crate) fn analyze_flowchart(
                     show_locked_placeholder: false,
                     custom_x: None,
                     custom_y: None,
+                    code: String::new(),
+                    kicker: String::new(),
+                    recap: String::new(),
+                    node_tag: String::new(),
+                    preview_kind: None,
+                    preview_image: None,
+                    preview_lines: Vec::new(),
+                    preview_badge: None,
                     script_index: last_sidx + 1,
                     parent_ids: Vec::new(),
                     child_ids: Vec::new(),
@@ -1207,6 +1298,53 @@ pub(crate) fn build_declarative_flowchart(
         if ch.always_visible {
             graph.always_visible_chapters.insert(ch_id.clone());
         }
+        let layout = ch
+            .layout
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|s| matches!(s.as_str(), "graph" | "cards_row" | "cards_grid"))
+            .unwrap_or_else(|| "graph".into());
+        let macro_tag = ch
+            .macro_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ch_id)
+            .to_string();
+        let locked_label = ch
+            .locked_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("？？")
+            .to_string();
+        let ch_unlock_labels: Vec<String> = ch
+            .unlock_on_labels
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for ul in &ch_unlock_labels {
+            graph
+                .label_to_chapter
+                .entry(ul.clone())
+                .or_insert_with(|| ch_id.clone());
+        }
+        graph.chapter_meta.insert(
+            ch_id.clone(),
+            FlowChapterMeta {
+                id: ch_id.clone(),
+                label: ch_label.clone(),
+                always_visible: ch.always_visible,
+                layout,
+                macro_tag,
+                locked: ch.locked,
+                unlock_on_labels: ch_unlock_labels,
+                locked_label,
+                show_when_locked: ch.show_when_locked,
+            },
+        );
         chapter_labels.insert(ch_id.clone(), ch_label.clone());
         graph.chapter_order.push((ch_id, ch_label));
     }
@@ -1264,6 +1402,53 @@ pub(crate) fn build_declarative_flowchart(
             }
         }
         let clickable = !inherits_unlock(kind) && !target_label.is_empty();
+        let code = n
+            .code
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let kicker = n
+            .kicker
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let recap = n
+            .recap
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let node_tag = n
+            .node_tag
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let preview_kind = n
+            .preview_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let preview_image = n
+            .preview_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let preview_lines: Vec<String> = n
+            .preview_lines
+            .iter()
+            .map(|s| s.trim_end().to_string())
+            .collect();
+        let preview_badge = n
+            .preview_badge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         graph.insert_node(FlowNode {
             id,
             kind,
@@ -1277,6 +1462,14 @@ pub(crate) fn build_declarative_flowchart(
             show_locked_placeholder: n.show_locked_placeholder,
             custom_x: n.x.filter(|v| v.is_finite()),
             custom_y: n.y.filter(|v| v.is_finite()),
+            code,
+            kicker,
+            recap,
+            node_tag,
+            preview_kind,
+            preview_image,
+            preview_lines,
+            preview_badge,
             script_index: idx,
             parent_ids: Vec::new(),
             child_ids: Vec::new(),
@@ -1299,16 +1492,24 @@ pub(crate) struct FlowchartViewOutput {
     pub chapters: Vec<FlowchartChapterOption>,
     pub nodes: Vec<FlowchartNodeView>,
     pub edges: Vec<FlowchartEdgeView>,
+    pub active_layout: String,
+    pub active_macro_text: String,
+    pub selected_node_id: Option<String>,
+    pub selected_code: String,
+    pub selected_state: String,
+    pub selected_title: String,
+    pub selected_recap: String,
+    pub selected_can_jump: bool,
+    pub unlocked_count: usize,
+    pub total_count: usize,
+    pub progress_unlocked_padded: String,
+    pub progress_total_padded: String,
 }
 
-/// 根据已解锁节点集合与当前选中章节，执行可见性传播、严格防剧透锁定占位与 BFS/自定义坐标布局。
-pub(crate) fn build_flowchart_view(
-    graph: &FlowchartGraph,
-    selected_chapter: &str,
+fn compute_unlocked_node_ids<'a>(
+    graph: &'a FlowchartGraph,
     unlocked_nodes: &[String],
-    current_node_id: Option<&str>,
-) -> FlowchartViewOutput {
-    // 1. 判定真正已解锁节点（含 Option / Merge 沿父边继承解锁）
+) -> HashSet<&'a str> {
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut unlocked_ids: HashSet<&str> = HashSet::new();
     let mut pending: VecDeque<&str> = VecDeque::new();
@@ -1343,6 +1544,35 @@ pub(crate) fn build_flowchart_view(
             }
         }
     }
+    unlocked_ids
+}
+
+/// 根据已解锁节点集合与当前选中章节，执行可见性传播、严格防剧透锁定占位与 BFS/自定义坐标布局。
+pub(crate) fn build_flowchart_view(
+    graph: &FlowchartGraph,
+    selected_chapter: &str,
+    unlocked_nodes: &[String],
+    current_node_id: Option<&str>,
+    selected_node_id: Option<&str>,
+) -> FlowchartViewOutput {
+    // 1. 判定真正已解锁节点（含 Option / Merge 沿父边继承解锁）
+    let unlocked_ids = compute_unlocked_node_ids(graph, unlocked_nodes);
+
+    // 统计全局主节点解锁进度（排除继承型 Option / Merge 辅助节点）
+    let mut total_count = 0usize;
+    let mut unlocked_count = 0usize;
+    for id in &graph.node_order {
+        if let Some(node) = graph.nodes.get(id) {
+            if !inherits_unlock(node.kind) {
+                total_count += 1;
+                if unlocked_ids.contains(node.id.as_str()) {
+                    unlocked_count += 1;
+                }
+            }
+        }
+    }
+    let progress_unlocked_padded = format!("{:02}", unlocked_count);
+    let progress_total_padded = format!("{:02}", total_count);
 
     // 2. 判定可见的未解锁防剧透占位节点：
     //    `show_locked_placeholder == true` 或（声明式配置下）存在任意已解锁上游父节点
@@ -1364,24 +1594,62 @@ pub(crate) fn build_flowchart_view(
         }
     }
 
-    // 3. 组装章节列表：仅含已解锁节点或 always_visible == true（静态模式保留默认 prologue）
+    // 3. 组装章节列表：含已解锁章节、always_visible 章节以及 show_when_locked 锁定占位章
     let mut chapters: Vec<FlowchartChapterOption> = Vec::new();
     for (ch_id, ch_label) in &graph.chapter_order {
+        let meta = graph.chapter_meta.get(ch_id);
         let has_unlocked = graph.node_order.iter().any(|nid| {
             graph
                 .nodes
                 .get(nid)
                 .is_some_and(|n| n.chapter_id == *ch_id && unlocked_ids.contains(n.id.as_str()))
         });
+        let unlocked_by_label = meta.is_some_and(|m| {
+            m.unlock_on_labels
+                .iter()
+                .any(|l| unlocked_nodes.iter().any(|u| u == l))
+        });
         let always_vis = if graph.is_declarative {
             graph.always_visible_chapters.contains(ch_id)
         } else {
             ch_id == "prologue"
         };
-        if has_unlocked || always_vis {
+        let is_locked = if let Some(m) = meta {
+            if m.locked {
+                !(has_unlocked || unlocked_by_label)
+            } else {
+                !(has_unlocked || unlocked_by_label || always_vis)
+            }
+        } else {
+            !(has_unlocked || always_vis)
+        };
+        let show_when_locked = meta.is_some_and(|m| m.show_when_locked);
+        if !is_locked || show_when_locked {
+            let index_padded = format!("{:02}", chapters.len() + 1);
+            let display_label = if is_locked {
+                meta.map(|m| m.locked_label.clone())
+                    .unwrap_or_else(|| "？？".into())
+            } else {
+                ch_label.clone()
+            };
+            let layout = meta
+                .map(|m| m.layout.clone())
+                .unwrap_or_else(|| "graph".into());
+            let macro_tag = if is_locked {
+                String::new()
+            } else {
+                meta.map(|m| m.macro_tag.clone())
+                    .unwrap_or_else(|| ch_id.clone())
+            };
+            let selected = !is_locked && ch_id == selected_chapter;
             chapters.push(FlowchartChapterOption {
                 id: ch_id.clone(),
-                label: ch_label.clone(),
+                label: display_label,
+                layout,
+                macro_tag,
+                locked: is_locked,
+                index_padded,
+                selected,
             });
         }
     }
@@ -1389,8 +1657,38 @@ pub(crate) fn build_flowchart_view(
         chapters.push(FlowchartChapterOption {
             id: "prologue".into(),
             label: "第0章".into(),
+            layout: "graph".into(),
+            macro_tag: "prologue".into(),
+            locked: false,
+            index_padded: "01".into(),
+            selected: selected_chapter == "prologue",
         });
     }
+
+    let active_chapter_opt = chapters
+        .iter()
+        .find(|c| c.id == selected_chapter && !c.locked);
+    let active_layout = active_chapter_opt
+        .map(|c| c.layout.clone())
+        .or_else(|| {
+            graph
+                .chapter_meta
+                .get(selected_chapter)
+                .map(|m| m.layout.clone())
+        })
+        .unwrap_or_else(|| "graph".into());
+    let active_macro_tag = active_chapter_opt
+        .map(|c| c.macro_tag.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            graph
+                .chapter_meta
+                .get(selected_chapter)
+                .map(|m| m.macro_tag.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(selected_chapter);
+    let active_macro_text = format!("#[cfg(arc = \"{active_macro_tag}\")]");
 
     // 4. 过滤当前选中章节下的可见节点（已解锁 + 防剧透占位）
     let chapter_visible: HashMap<&str, &FlowNode> = graph
@@ -1411,6 +1709,18 @@ pub(crate) fn build_flowchart_view(
             chapters,
             nodes: Vec::new(),
             edges: Vec::new(),
+            active_layout,
+            active_macro_text,
+            selected_node_id: None,
+            selected_code: "--".into(),
+            selected_state: "LOCKED".into(),
+            selected_title: LOCKED_FLOWCHART_PLACEHOLDER.into(),
+            selected_recap: String::new(),
+            selected_can_jump: false,
+            unlocked_count,
+            total_count,
+            progress_unlocked_padded,
+            progress_total_padded,
         };
     }
 
@@ -1477,41 +1787,108 @@ pub(crate) fn build_flowchart_view(
             let x = node.custom_x.unwrap_or(bfs_x);
             let y = node.custom_y.unwrap_or(bfs_y);
             let is_unlocked = unlocked_ids.contains(node.id.as_str());
-            let (display_name, type_label, target_label, clickable, is_current) = if is_unlocked {
-                (
-                    node.display_name.clone(),
-                    node.type_label.clone(),
-                    node.target_label.clone(),
-                    node.clickable,
-                    current_node_id == Some(node.id.as_str()),
-                )
-            } else {
-                (
-                    LOCKED_FLOWCHART_PLACEHOLDER.to_string(),
-                    String::new(),
-                    String::new(),
-                    false,
-                    false,
-                )
-            };
             laid_out_ids.insert(node.id.clone());
-            nodes.push(FlowchartNodeView {
-                id: node.id.clone(),
-                kind: node.kind,
-                display_name,
-                type_label,
-                chapter_id: node.chapter_id.clone(),
-                target_label,
-                x,
-                y,
-                w,
-                h,
-                unlocked: is_unlocked,
-                is_current,
-                clickable,
-            });
+            if is_unlocked {
+                nodes.push(FlowchartNodeView {
+                    id: node.id.clone(),
+                    kind: node.kind,
+                    display_name: node.display_name.clone(),
+                    type_label: node.type_label.clone(),
+                    chapter_id: node.chapter_id.clone(),
+                    target_label: node.target_label.clone(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    unlocked: true,
+                    is_current: current_node_id == Some(node.id.as_str()),
+                    clickable: node.clickable,
+                    code: node.code.clone(),
+                    kicker: node.kicker.clone(),
+                    recap: node.recap.clone(),
+                    node_tag: node.node_tag.clone(),
+                    preview_kind: node.preview_kind.clone(),
+                    preview_image: node.preview_image.clone(),
+                    preview_lines: node.preview_lines.clone(),
+                    preview_badge: node.preview_badge.clone(),
+                    is_selected: false,
+                });
+            } else {
+                // 严格零剧透保证：未解锁节点绝不下发真实标题/target/recap/preview_* 内容
+                nodes.push(FlowchartNodeView {
+                    id: node.id.clone(),
+                    kind: node.kind,
+                    display_name: LOCKED_FLOWCHART_PLACEHOLDER.to_string(),
+                    type_label: String::new(),
+                    chapter_id: node.chapter_id.clone(),
+                    target_label: String::new(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    unlocked: false,
+                    is_current: false,
+                    clickable: false,
+                    code: node.code.clone(),
+                    kicker: String::new(),
+                    recap: String::new(),
+                    node_tag: String::new(),
+                    preview_kind: None,
+                    preview_image: None,
+                    preview_lines: Vec::new(),
+                    preview_badge: None,
+                    is_selected: false,
+                });
+            }
         }
     }
+
+    // 6. 解析当前选中节点（优先显式选中 -> 当前所在节点 -> 本章最新到达已解锁节点）
+    let resolved_selected_idx = selected_node_id
+        .and_then(|sid| nodes.iter().position(|n| n.id == sid && n.unlocked))
+        .or_else(|| {
+            current_node_id.and_then(|cid| nodes.iter().position(|n| n.id == cid && n.unlocked))
+        })
+        .or_else(|| nodes.iter().rposition(|n| n.unlocked));
+
+    let (
+        resolved_selected_id,
+        selected_code,
+        selected_state,
+        selected_title,
+        selected_recap,
+        selected_can_jump,
+    ) = if let Some(sidx) = resolved_selected_idx {
+        nodes[sidx].is_selected = true;
+        let sel = &nodes[sidx];
+        let code = if !sel.code.is_empty() {
+            sel.code.clone()
+        } else {
+            format!("{:02}", sidx + 1)
+        };
+        let state_str = if sel.is_current {
+            "CURRENT".to_string()
+        } else {
+            "PASSED".to_string()
+        };
+        (
+            Some(sel.id.clone()),
+            code,
+            state_str,
+            sel.display_name.clone(),
+            sel.recap.clone(),
+            sel.unlocked && sel.clickable,
+        )
+    } else {
+        (
+            None,
+            "--".into(),
+            "LOCKED".into(),
+            LOCKED_FLOWCHART_PLACEHOLDER.into(),
+            String::new(),
+            false,
+        )
+    };
 
     let mut edges: Vec<FlowchartEdgeView> = Vec::new();
     let mut seen_edges: HashSet<(String, String)> = HashSet::new();
@@ -1532,5 +1909,17 @@ pub(crate) fn build_flowchart_view(
         chapters,
         nodes,
         edges,
+        active_layout,
+        active_macro_text,
+        selected_node_id: resolved_selected_id,
+        selected_code,
+        selected_state,
+        selected_title,
+        selected_recap,
+        selected_can_jump,
+        unlocked_count,
+        total_count,
+        progress_unlocked_padded,
+        progress_total_padded,
     }
 }
