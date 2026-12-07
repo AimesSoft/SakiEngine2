@@ -16,6 +16,7 @@ mod discovery;
 mod embedded_game;
 mod localization_panel;
 mod menu_bar_ui;
+mod stage_config_editor;
 mod tasks;
 mod theme;
 
@@ -43,7 +44,10 @@ use saki_devtools::{
 use saki_renderer::{TextureKey, UiDrawCommand, SakiRenderer, ViewportFit, ViewportTransform};
 use saki_scene::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use saki_script::convert::{ConvertOptions, ConvertSeverity, ConvertTarget, convert_script_text};
-use saki_script::{ScriptFormat, detect_script_format};
+use saki_script::{
+    ScriptFormat, delete_animation_in_sks_text, delete_pose_in_sks_text, detect_script_format,
+    upsert_animation_in_sks_text, upsert_pose_in_sks_text,
+};
 use saki_steam::{SteamAchievementInfo, read_project_steam_appid};
 use saki_ui_compiler::{
     BakeOptions, UiDevServerHandle, bake_ui, build_ai_handoff_prompt, find_manifest_path_in_dir,
@@ -62,6 +66,7 @@ use discovery::{
 use embedded_game::{EmbeddedGameSession, VIEWPORT_TEX_NAME};
 use localization_panel::{LocPanelEvent, LocalizationPanel};
 use menu_bar_ui::{CustomMenuBarUi, TitleBarEvent};
+use stage_config_editor::{StageConfigEditor, StageConfigEditorEvent};
 use tasks::{BackgroundTaskRunner, EnvStatus, TaskEvent};
 use theme::{AppearanceMode, LauncherPrefs, LauncherThemePreset, ResolvedLauncherTheme};
 
@@ -140,6 +145,9 @@ struct LauncherApp {
     localization_panel: LocalizationPanel,
     dev_state: DevToolsState,
     dev_ui: DevToolsPanelUi,
+    stage_config_editor: StageConfigEditor,
+    stage_editor_preview_tag: Option<String>,
+    stage_editor_preview_spawned: bool,
     custom_menu_ui: CustomMenuBarUi,
     force_custom_menu_bar: bool,
     viewport_focused: bool,
@@ -237,7 +245,8 @@ impl LauncherApp {
 
         let launcher_prefs = LauncherPrefs::load();
         let system_is_dark = detect_system_dark_mode();
-        let dev_ui = DevToolsPanelUi::new();
+        let mut dev_ui = DevToolsPanelUi::new();
+        dev_ui.set_allow_config_editing(true);
         let code_editor = RpyCodeEditor::new();
 
         let mut app = Self {
@@ -283,6 +292,9 @@ impl LauncherApp {
             localization_panel: LocalizationPanel::new(),
             dev_state: DevToolsState::default(),
             dev_ui,
+            stage_config_editor: StageConfigEditor::new(),
+            stage_editor_preview_tag: None,
+            stage_editor_preview_spawned: false,
             custom_menu_ui: CustomMenuBarUi::new(),
             force_custom_menu_bar: false,
             viewport_focused: false,
@@ -369,6 +381,7 @@ impl LauncherApp {
         };
         self.code_editor.set_theme(ed_theme);
         self.dev_ui.set_theme(dev_theme);
+        self.stage_config_editor.set_theme(dev_theme);
         self.sync_theme_ui_fields();
     }
 
@@ -3304,7 +3317,18 @@ impl LauncherApp {
                     };
 
                     let edited = if self.code_editor.is_sks_file() {
-                        self.code_editor.apply_sks_studio_edit(editor_edit)
+                        let applied = self.code_editor.apply_sks_studio_edit(editor_edit);
+                        if !applied {
+                            if let StudioEditOp::SwitchPose { pose_id } = op {
+                                let fallback = self.build_pose_insert_fallback_snippet(pose_id);
+                                self.code_editor.insert_script_snippet(&fallback);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
                     } else {
                         let snippet = generate_script_snippet(&self.dev_state);
                         if !snippet.trim().is_empty() {
@@ -3427,6 +3451,35 @@ impl LauncherApp {
                         }
                     }
                 }
+                DevToolsAction::PreviewPose { .. } => {
+                    applied_vm_action = true;
+                    keep_live_anim_preview = true;
+                    let mut toast_msg = None;
+                    if let Some(g) = self.game.as_mut() {
+                        toast_msg = apply_devtools_action(&act, &mut g.vm, &mut self.dev_state);
+                        g.anim_preview_active = g.vm.scene.has_active_atl();
+                    }
+                    if let Some(msg) = toast_msg {
+                        self.show_toast(&msg);
+                    }
+                }
+                DevToolsAction::RestorePosePreview => {
+                    applied_vm_action = true;
+                    let mut toast_msg = None;
+                    if let Some(g) = self.game.as_mut() {
+                        g.anim_preview_active = false;
+                        toast_msg = apply_devtools_action(&act, &mut g.vm, &mut self.dev_state);
+                    }
+                    if let Some(msg) = toast_msg {
+                        self.show_toast(&msg);
+                    }
+                }
+                DevToolsAction::OpenPoseEditor { ref pose_id } => {
+                    self.open_stage_pose_editor(pose_id.as_deref());
+                }
+                DevToolsAction::OpenAnimationEditor { ref anim_name } => {
+                    self.open_stage_animation_editor(anim_name.as_deref());
+                }
                 DevToolsAction::PreviewAnimation { .. } => {
                     applied_vm_action = true;
                     keep_live_anim_preview = true;
@@ -3522,6 +3575,16 @@ impl LauncherApp {
                         radius: 0.0,
                         texture: Some(TextureKey::Named(VIEWPORT_TEX_NAME.into())),
                     });
+                    if self.stage_config_editor.is_open() {
+                        let metrics = self.current_stage_editor_metrics();
+                        let gizmo_cmds = self.stage_config_editor.render_stage_gizmo(
+                            vp_rect,
+                            metrics.as_ref(),
+                            &mut self.ui_runtime.text,
+                            pixel_scale,
+                        );
+                        cmds.extend(gizmo_cmds);
+                    }
                 }
 
                 // 2. 中下专职区：五大可视化舞台调试器（常驻显示，完整 608×324 高度）
@@ -3626,6 +3689,17 @@ impl LauncherApp {
                 );
                 cmds.extend(ab_cmds);
             }
+
+            // 3.5 非遮挡站位/动画配置浮窗（叠于右侧代码区上方，完整暴露 16:9 实时舞台）
+            if self.stage_config_editor.is_open() {
+                let panel_rect = self.stage_config_panel_rect();
+                let modal_cmds = self.stage_config_editor.render_panel(
+                    panel_rect,
+                    &mut self.ui_runtime.text,
+                    pixel_scale,
+                );
+                cmds.extend(modal_cmds);
+            }
         }
 
         // 4. 跨平台无边框窗口控制（macOS 为沉浸式全幅无独立顶栏返回空命令；Windows/Linux 自绘三大键 + 工作台内嵌菜单）
@@ -3727,6 +3801,7 @@ impl AppController for LauncherApp {
         let vp_rect = self.viewport_rect();
         self.custom_menu_ui.is_hovered_interactive()
             || self.ui_runtime.has_hovered_target()
+            || (self.in_workbench && self.stage_config_editor.is_hovered_interactive())
             || (self.in_workbench && self.dev_ui.is_hovered())
             || (self.in_workbench
                 && self.wb_right_tab == "assets"
@@ -3929,6 +4004,9 @@ impl AppController for LauncherApp {
             // 60fps 离屏渲染嵌入式游戏到槽位 1 -> TextureKey::Named("editor_game_view")
             if let Some(g) = self.game.as_mut() {
                 g.tick_and_render_into_viewport(dt, renderer);
+                if self.stage_config_editor.is_anim_mode() && !g.vm.scene.has_active_atl() {
+                    self.stage_config_editor.sync_playback_finished();
+                }
                 self.dev_state.sync_stage_from_vm(&g.vm);
             }
             self.sync_editor_with_vm_location();
@@ -3970,6 +4048,21 @@ impl AppController for LauncherApp {
                 }
             } else {
                 let vp_rect = self.viewport_rect();
+                if self.stage_config_editor.is_open() {
+                    let metrics = self.current_stage_editor_metrics();
+                    let (consumed, evs) =
+                        self.stage_config_editor
+                            .on_pointer_move(vx, vy, vp_rect, metrics.as_ref());
+                    if !evs.is_empty() {
+                        self.handle_stage_config_editor_events(evs);
+                    }
+                    if consumed {
+                        if let Some(g) = self.game.as_mut() {
+                            g.on_viewport_pointer_leave();
+                        }
+                        return;
+                    }
+                }
                 self.dev_ui.on_pointer_move(vx, vy);
                 if self.wb_right_tab == "assets" {
                     self.asset_browser.on_pointer_move(vx, vy);
@@ -4025,6 +4118,25 @@ impl AppController for LauncherApp {
             let vp_rect = self.viewport_rect();
             let center_rect = self.center_dock_rect();
             let right_rect = self.right_editor_rect();
+
+            if !editor_fs && button == PointerButton::Left && self.stage_config_editor.is_open() {
+                let metrics = self.current_stage_editor_metrics();
+                let (consumed, evs) =
+                    self.stage_config_editor
+                        .on_pointer_down(vx, vy, vp_rect, metrics.as_ref());
+                if consumed {
+                    self.blur_viewport();
+                    self.ui_runtime.clear_focus();
+                    self.code_editor.focused = false;
+                    self.code_editor.find_focused = false;
+                    self.asset_browser.filter_focused = false;
+                    self.localization_panel.clear_focus();
+                    if !evs.is_empty() {
+                        self.handle_stage_config_editor_events(evs);
+                    }
+                    return;
+                }
+            }
 
             if !editor_fs && button == PointerButton::Left && point_in_rect(vx, vy, center_rect) {
                 self.blur_viewport();
@@ -4190,6 +4302,13 @@ impl AppController for LauncherApp {
     fn on_pointer_up(&mut self, vx: f32, vy: f32, button: PointerButton) {
         self.pointer = [vx, vy];
         if self.in_workbench {
+            let (stage_up_consumed, stage_up_evs) = self.stage_config_editor.on_pointer_up();
+            if !stage_up_evs.is_empty() {
+                self.handle_stage_config_editor_events(stage_up_evs);
+            }
+            if stage_up_consumed {
+                return;
+            }
             self.code_editor.on_pointer_up();
             self.localization_panel.on_pointer_up();
             if !self.is_editor_fullscreen() {
@@ -4220,6 +4339,23 @@ impl AppController for LauncherApp {
     fn on_scroll_xy(&mut self, delta_x: f32, delta_y: f32) {
         if self.in_workbench {
             let [mx, my] = self.pointer;
+            if self.stage_config_editor.is_open() {
+                let vp_rect = self.viewport_rect();
+                let metrics = self.current_stage_editor_metrics();
+                let (consumed, evs) = self.stage_config_editor.on_scroll(
+                    mx,
+                    my,
+                    delta_y,
+                    vp_rect,
+                    metrics.as_ref(),
+                );
+                if !evs.is_empty() {
+                    self.handle_stage_config_editor_events(evs);
+                }
+                if consumed {
+                    return;
+                }
+            }
             let right_rect = self.right_editor_rect();
             if self.wb_right_tab == "editor" && point_in_rect(mx, my, right_rect) {
                 let _ = self.code_editor.on_scroll_xy(delta_x, delta_y);
@@ -4233,6 +4369,22 @@ impl AppController for LauncherApp {
         if self.in_workbench {
             let [mx, my] = self.pointer;
             let vp_rect = self.viewport_rect();
+            if self.stage_config_editor.is_open() {
+                let metrics = self.current_stage_editor_metrics();
+                let (consumed, evs) = self.stage_config_editor.on_scroll(
+                    mx,
+                    my,
+                    delta_y,
+                    vp_rect,
+                    metrics.as_ref(),
+                );
+                if !evs.is_empty() {
+                    self.handle_stage_config_editor_events(evs);
+                }
+                if consumed {
+                    return;
+                }
+            }
             let center_rect = self.center_dock_rect();
             let right_rect = self.right_editor_rect();
             if self.wb_right_tab == "assets" && self.asset_browser.on_scroll(delta_y) {
@@ -4267,6 +4419,7 @@ impl AppController for LauncherApp {
     }
 
     fn on_modifiers_changed(&mut self, modifiers: AppModifiers) {
+        self.stage_config_editor.set_shift_held(modifiers.shift);
         if self.in_workbench {
             if let Some(g) = self.game.as_mut() {
                 if self.viewport_focused && !self.ui_runtime.is_input_focused() {
@@ -4296,6 +4449,7 @@ impl AppController for LauncherApp {
     }
 
     fn on_key(&mut self, key: AppKey, pressed: bool, modifiers: AppModifiers) {
+        self.stage_config_editor.set_shift_held(modifiers.shift);
         if !pressed {
             if self.in_workbench
                 && (self.viewport_focused || matches!(key, AppKey::Control | AppKey::Super))
@@ -4314,6 +4468,31 @@ impl AppController for LauncherApp {
         {
             self.custom_menu_ui.close();
             return;
+        }
+
+        // 站位/动画编辑浮窗处于打开态时优先处理键盘（输入、粘贴、保存、Esc 关闭）
+        if self.in_workbench && self.stage_config_editor.is_open() {
+            if cmd
+                && self.stage_config_editor.is_text_input_focused()
+                && matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("v"))
+            {
+                if let Some(clip) = paste_from_clipboard() {
+                    let (_, evs) = self.stage_config_editor.on_paste(&clip);
+                    if !evs.is_empty() {
+                        self.handle_stage_config_editor_events(evs);
+                    }
+                }
+                self.clear_viewport_hold_skip();
+                return;
+            }
+            let (consumed, evs) = self.stage_config_editor.on_key(key.clone(), modifiers);
+            if !evs.is_empty() {
+                self.handle_stage_config_editor_events(evs);
+            }
+            if consumed {
+                self.clear_viewport_hold_skip();
+                return;
+            }
         }
 
         // 右侧素材库搜索框聚焦
@@ -4370,11 +4549,13 @@ impl AppController for LauncherApp {
             return;
         }
 
-        // 工作台按下 Esc 且舞台调试器处于音乐试听/Canvas 预览/动画演示或动画搜索聚焦态时，立即还原
+        // 工作台按下 Esc 且舞台调试器处于音乐试听/Canvas/站位/动画预览或搜索聚焦态时，立即还原
         if self.in_workbench
             && matches!(key, AppKey::Escape)
             && (self.dev_state.music_preview_original.is_some()
                 || self.dev_state.canvas_preview_original.is_some()
+                || self.dev_state.pose_preview_active
+                || self.dev_state.pose_search_focused
                 || self.dev_state.anim_preview_target.is_some()
                 || self.dev_state.anim_search_focused)
         {
@@ -4384,8 +4565,10 @@ impl AppController for LauncherApp {
             return;
         }
 
-        // 舞台调试器动画搜索框键盘编辑（退格 / 回车）
-        if self.in_workbench && self.dev_state.anim_search_focused {
+        // 舞台调试器站位/动画搜索框键盘编辑（退格 / 回车）
+        if self.in_workbench
+            && (self.dev_state.anim_search_focused || self.dev_state.pose_search_focused)
+        {
             match key {
                 AppKey::Backspace => {
                     let _ = self.dev_ui.on_backspace(&mut self.dev_state);
@@ -4457,6 +4640,15 @@ impl AppController for LauncherApp {
 
     fn on_text_commit(&mut self, text: &str) {
         if self.in_workbench {
+            if self.stage_config_editor.is_open() {
+                let (consumed, evs) = self.stage_config_editor.on_text_commit(text);
+                if !evs.is_empty() {
+                    self.handle_stage_config_editor_events(evs);
+                }
+                if consumed {
+                    return;
+                }
+            }
             if self.wb_right_tab == "assets" && self.asset_browser.on_text_commit(text) {
                 return;
             }
@@ -4523,6 +4715,603 @@ impl LauncherApp {
             self.sync_workbench_ui_fields();
         }
     }
+
+    fn stage_config_panel_rect(&self) -> [f32; 4] {
+        StageConfigEditor::panel_rect(self.viewport_rect(), VIRTUAL_WIDTH, VIRTUAL_HEIGHT)
+    }
+
+    fn preferred_stage_editor_char(&self) -> Option<String> {
+        self.stage_editor_preview_tag
+            .clone()
+            .or_else(|| self.dev_state.pose_preview_char_tag.clone())
+            .or_else(|| {
+                self.dev_state
+                    .anim_preview_target
+                    .as_ref()
+                    .map(|(t, _)| t.clone())
+            })
+            .or_else(|| self.dev_state.active_stage_char.clone())
+            .or_else(|| self.dev_state.active_character_tag().map(str::to_string))
+    }
+
+    fn current_stage_editor_metrics(&self) -> Option<saki_vm::StageCharacterMetrics> {
+        let g = self.game.as_ref()?;
+        let preferred = self.preferred_stage_editor_char();
+        let base_pose_decl = self
+            .stage_config_editor
+            .active_base_pose_id()
+            .and_then(|pid| {
+                g.vm.catalog.sks_poses.get(pid).or_else(|| {
+                    g.vm.catalog
+                        .sks_poses
+                        .values()
+                        .find(|p| p.id.eq_ignore_ascii_case(pid))
+                })
+            });
+        g.vm.dev_get_character_stage_metrics(preferred.as_deref(), base_pose_decl)
+    }
+
+    fn build_pose_insert_fallback_snippet(&self, pose_id: &str) -> String {
+        let pid = pose_id.trim();
+        let tag = self
+            .dev_state
+            .active_stage_char
+            .as_deref()
+            .or_else(|| self.dev_state.active_character_tag())
+            .unwrap_or("char");
+        let attrs = if self
+            .dev_state
+            .active_character_tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+        {
+            self.dev_state.active_character_attrs()
+        } else {
+            Vec::new()
+        };
+        if attrs.is_empty() {
+            format!("show {tag} at {pid}")
+        } else {
+            format!("show {tag} {} at {pid}", attrs.join(" "))
+        }
+    }
+
+    fn resolve_project_sks_config_path(&self, kind: &str) -> Option<(PathBuf, String)> {
+        let proj = self.selected_project()?;
+        let file_name = if kind == "poses" {
+            "poses.sks"
+        } else {
+            "animation.sks"
+        };
+
+        // 1. 优先复用 VM 已加载的同类配置文件（偏好 GameScript/configs/ 下）
+        if let Some(g) = self.game.as_ref() {
+            let mut matches: Vec<String> = g
+                .vm
+                .list_script_files()
+                .into_iter()
+                .filter(|rel| {
+                    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+                    let fname = Path::new(&lower)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if kind == "poses" {
+                        fname == "poses.sks"
+                    } else {
+                        fname == "animation.sks" || fname == "animations.sks"
+                    }
+                })
+                .collect();
+            matches.sort_by_key(|rel| {
+                let lower = rel.replace('\\', "/").to_ascii_lowercase();
+                if lower.ends_with("gamescript/configs/poses.sks")
+                    || lower.ends_with("gamescript/configs/animation.sks")
+                {
+                    0
+                } else if lower.contains("/configs/") || lower.starts_with("configs/") {
+                    1
+                } else {
+                    2
+                }
+            });
+            for rel in matches {
+                let in_game_dir = proj.game_dir.join(&rel);
+                if in_game_dir.is_file() {
+                    return Some((in_game_dir, rel));
+                }
+                let in_proj = proj.path.join(&rel);
+                if in_proj.is_file() {
+                    return Some((in_proj, rel));
+                }
+            }
+        }
+
+        // 2. 扫描磁盘常见目录
+        let candidates = [
+            (
+                proj.game_dir.join("GameScript/configs").join(file_name),
+                format!("GameScript/configs/{file_name}"),
+            ),
+            (
+                proj.path.join("GameScript/configs").join(file_name),
+                format!("GameScript/configs/{file_name}"),
+            ),
+            (
+                proj.game_dir.join("configs").join(file_name),
+                format!("configs/{file_name}"),
+            ),
+            (
+                proj.game_dir
+                    .join("Assets/GameScript/configs")
+                    .join(file_name),
+                format!("Assets/GameScript/configs/{file_name}"),
+            ),
+        ];
+        for (disk, rel) in &candidates {
+            if disk.is_file() {
+                return Some((disk.clone(), rel.clone()));
+            }
+        }
+
+        // 3. 若均不存在，默认在 <game_dir>/GameScript/configs/<file_name> 新建
+        let default_rel = format!("GameScript/configs/{file_name}");
+        let default_disk = proj.game_dir.join(&default_rel);
+        Some((default_disk, default_rel))
+    }
+
+    fn open_stage_pose_editor(&mut self, pose_id: Option<&str>) {
+        if self.is_editor_fullscreen() {
+            self.set_editor_fullscreen(false);
+        }
+        // 继承已有的站位临时预览立绘归属，确保取消时可无损清理
+        if self.dev_state.pose_preview_active {
+            if self.stage_editor_preview_tag.is_none() {
+                self.stage_editor_preview_tag = self.dev_state.pose_preview_char_tag.clone();
+                self.stage_editor_preview_spawned = self.dev_state.pose_preview_spawned;
+            }
+        } else if self.dev_state.anim_preview_target.is_some() {
+            if let Some(g) = self.game.as_mut() {
+                g.anim_preview_active = false;
+                let _ = apply_devtools_action(
+                    &DevToolsAction::RestoreAnimationPreview,
+                    &mut g.vm,
+                    &mut self.dev_state,
+                );
+            }
+        }
+
+        let (existing, existing_ids) = if let Some(g) = self.game.as_ref() {
+            let ids: Vec<String> = g.vm.catalog.sks_poses.keys().cloned().collect();
+            let found = pose_id.and_then(|pid| {
+                let t = pid.trim();
+                g.vm.catalog.sks_poses.get(t).cloned().or_else(|| {
+                    g.vm.catalog
+                        .sks_poses
+                        .values()
+                        .find(|p| p.id.eq_ignore_ascii_case(t))
+                        .cloned()
+                })
+            });
+            (found, ids)
+        } else {
+            (None, Vec::new())
+        };
+
+        let evs = self
+            .stage_config_editor
+            .open_pose_editor(existing.as_ref(), existing_ids);
+        self.handle_stage_config_editor_events(evs);
+    }
+
+    fn open_stage_animation_editor(&mut self, anim_name: Option<&str>) {
+        if self.is_editor_fullscreen() {
+            self.set_editor_fullscreen(false);
+        }
+        if let Some((tag, spawned)) = self.dev_state.anim_preview_target.clone() {
+            if self.stage_editor_preview_tag.is_none() {
+                self.stage_editor_preview_tag = Some(tag);
+                self.stage_editor_preview_spawned = spawned;
+            }
+        } else if self.dev_state.pose_preview_active {
+            if let Some(g) = self.game.as_mut() {
+                g.anim_preview_active = false;
+                let _ = apply_devtools_action(
+                    &DevToolsAction::RestorePosePreview,
+                    &mut g.vm,
+                    &mut self.dev_state,
+                );
+            }
+        }
+
+        let (existing, existing_names, available_poses) = if let Some(g) = self.game.as_ref() {
+            let names: Vec<String> = g.vm.catalog.sks_animations.keys().cloned().collect();
+            let poses: Vec<String> = g
+                .vm
+                .list_catalog_poses()
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            let found = anim_name.and_then(|name| {
+                let t = name.trim();
+                g.vm.catalog.sks_animations.get(t).cloned().or_else(|| {
+                    g.vm.catalog
+                        .sks_animations
+                        .values()
+                        .find(|a| a.name.eq_ignore_ascii_case(t))
+                        .cloned()
+                })
+            });
+            (found, names, poses)
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
+
+        let evs = self.stage_config_editor.open_animation_editor(
+            existing.as_ref(),
+            existing_names,
+            available_poses,
+        );
+        self.handle_stage_config_editor_events(evs);
+    }
+
+    fn record_stage_editor_preview_target(&mut self, actual_tag: String, newly_spawned: bool) {
+        let same_tag = self
+            .stage_editor_preview_tag
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(&actual_tag));
+        let was_spawned = newly_spawned || (same_tag && self.stage_editor_preview_spawned);
+        self.stage_editor_preview_tag = Some(actual_tag);
+        self.stage_editor_preview_spawned = was_spawned;
+    }
+
+    fn reload_after_stage_config_write(
+        &mut self,
+        saved_disk: &Path,
+        saved_rel: &str,
+        select_pose: Option<&str>,
+        select_anim: Option<&str>,
+    ) -> Result<(), String> {
+        let editor_matches = self
+            .code_editor
+            .current_disk_path()
+            .is_some_and(|p| p == saved_disk)
+            || self.code_editor.current_rel_path() == Some(saved_rel);
+        if editor_matches && !self.code_editor.is_dirty() {
+            self.reload_open_script_if_clean();
+        }
+
+        if let Some(g) = self.game.as_mut() {
+            g.vm.reload_scripts_preserving_position()
+                .map_err(|e| e.to_string())?;
+            g.pump_vm_events();
+            if g.paused {
+                g.vm.scene.settle_for_snapshot();
+                g.clear_transient_dialogue_transitions();
+            }
+            g.anim_preview_active = false;
+            self.dev_state.sync_from_vm(&g.vm);
+        }
+
+        self.stage_editor_preview_tag = None;
+        self.stage_editor_preview_spawned = false;
+        self.dev_state.pose_preview_active = false;
+        self.dev_state.pose_preview_char_tag = None;
+        self.dev_state.pose_preview_spawned = false;
+        self.dev_state.anim_preview_target = None;
+
+        if let Some(pid) = select_pose {
+            self.dev_state.selected_pose = Some(pid.to_string());
+            self.dev_state.tab = DevTab::Pose;
+            self.dev_state.snippet_kind = SnippetKind::Pose;
+        }
+        if let Some(an) = select_anim {
+            self.dev_state.selected_animation_name = Some(an.to_string());
+            self.dev_state.tab = DevTab::Animation;
+            self.dev_state.snippet_kind = SnippetKind::Animation;
+        }
+        self.sync_workbench_ui_fields();
+        Ok(())
+    }
+
+    fn handle_stage_config_editor_events(&mut self, events: Vec<StageConfigEditorEvent>) {
+        for ev in events {
+            match ev {
+                StageConfigEditorEvent::PreviewPose { decl } => {
+                    let preferred = self.preferred_stage_editor_char();
+                    let res = self.game.as_mut().map(|g| {
+                        let r = g
+                            .vm
+                            .dev_preview_pose_decl(preferred.as_deref(), &decl, false);
+                        g.anim_preview_active = false;
+                        r
+                    });
+                    if let Some(Ok((tag, spawned))) = res {
+                        self.record_stage_editor_preview_target(tag, spawned);
+                    }
+                }
+                StageConfigEditorEvent::PreviewAnimationFrame {
+                    decl,
+                    frame_index,
+                    base_pose_id,
+                }
+                | StageConfigEditorEvent::StopAnimation {
+                    decl,
+                    frame_index,
+                    base_pose_id,
+                } => {
+                    let preferred = self.preferred_stage_editor_char();
+                    let res = self.game.as_mut().map(|g| {
+                        let base_decl = base_pose_id.as_deref().and_then(|pid| {
+                            g.vm.catalog.sks_poses.get(pid).cloned().or_else(|| {
+                                g.vm.catalog
+                                    .sks_poses
+                                    .values()
+                                    .find(|p| p.id.eq_ignore_ascii_case(pid))
+                                    .cloned()
+                            })
+                        });
+                        let r = g.vm.dev_preview_animation_frame_decl(
+                            preferred.as_deref(),
+                            &decl,
+                            frame_index,
+                            base_decl.as_ref(),
+                        );
+                        g.anim_preview_active = false;
+                        r
+                    });
+                    if let Some(Ok((tag, spawned))) = res {
+                        self.record_stage_editor_preview_target(tag, spawned);
+                    }
+                }
+                StageConfigEditorEvent::PlayAnimation {
+                    decl,
+                    repeat_count,
+                    base_pose_id,
+                } => {
+                    let preferred = self.preferred_stage_editor_char();
+                    let res = self.game.as_mut().map(|g| {
+                        let base_decl = base_pose_id.as_deref().and_then(|pid| {
+                            g.vm.catalog.sks_poses.get(pid).cloned().or_else(|| {
+                                g.vm.catalog
+                                    .sks_poses
+                                    .values()
+                                    .find(|p| p.id.eq_ignore_ascii_case(pid))
+                                    .cloned()
+                            })
+                        });
+                        let r = g.vm.dev_preview_animation_decl(
+                            preferred.as_deref(),
+                            &decl,
+                            repeat_count,
+                            base_decl.as_ref(),
+                        );
+                        g.anim_preview_active = g.vm.scene.has_active_atl();
+                        r
+                    });
+                    if let Some(Ok((tag, spawned))) = res {
+                        self.record_stage_editor_preview_target(tag, spawned);
+                    }
+                }
+                StageConfigEditorEvent::SavePose {
+                    original_id,
+                    decl,
+                    insert_into_script,
+                } => {
+                    let Some((disk_path, rel_path)) =
+                        self.resolve_project_sks_config_path("poses")
+                    else {
+                        self.show_toast("未找到当前项目目录，无法保存站位");
+                        continue;
+                    };
+                    let src = fs::read_to_string(&disk_path).unwrap_or_default();
+                    let updated = upsert_pose_in_sks_text(&src, original_id.as_deref(), &decl);
+                    if let Err(e) = write_text_atomically(&disk_path, &updated) {
+                        let msg = format!("写入 {} 失败：{e}", rel_path);
+                        self.push_log(&msg);
+                        self.show_toast(&msg);
+                        continue;
+                    }
+                    match self.reload_after_stage_config_write(
+                        &disk_path,
+                        &rel_path,
+                        Some(&decl.id),
+                        None,
+                    ) {
+                        Ok(()) => {
+                            self.stage_config_editor.dismiss_after_commit();
+                            if insert_into_script {
+                                self.pending_dev_actions.push(DevToolsAction::ApplyStudioEdit(
+                                    StudioEditOp::SwitchPose {
+                                        pose_id: decl.id.clone(),
+                                    },
+                                ));
+                                let msg = format!("已保存站位 {} 并插入当前剧本", decl.id);
+                                self.push_log(&msg);
+                                self.show_toast(&msg);
+                            } else {
+                                let msg = format!("已保存站位 {} 并热重载", decl.id);
+                                self.push_log(&msg);
+                                self.show_toast(&msg);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("已写入 {rel_path}，热重载失败：{e}");
+                            self.push_log(&msg);
+                            self.show_toast(&msg);
+                        }
+                    }
+                }
+                StageConfigEditorEvent::DeletePose { id } => {
+                    let Some((disk_path, rel_path)) =
+                        self.resolve_project_sks_config_path("poses")
+                    else {
+                        self.show_toast("未找到当前项目目录，无法删除站位");
+                        continue;
+                    };
+                    let src = fs::read_to_string(&disk_path).unwrap_or_default();
+                    let updated = delete_pose_in_sks_text(&src, &id);
+                    if let Err(e) = write_text_atomically(&disk_path, &updated) {
+                        let msg = format!("写入 {rel_path} 失败：{e}");
+                        self.push_log(&msg);
+                        self.show_toast(&msg);
+                        continue;
+                    }
+                    if self
+                        .dev_state
+                        .selected_pose
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&id))
+                    {
+                        self.dev_state.selected_pose = None;
+                    }
+                    match self.reload_after_stage_config_write(&disk_path, &rel_path, None, None) {
+                        Ok(()) => {
+                            self.stage_config_editor.dismiss_after_commit();
+                            let msg = format!("已删除站位 {id} 并热重载");
+                            self.push_log(&msg);
+                            self.show_toast(&msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("已删除 {id}，热重载失败：{e}");
+                            self.push_log(&msg);
+                            self.show_toast(&msg);
+                        }
+                    }
+                }
+                StageConfigEditorEvent::SaveAnimation {
+                    original_name,
+                    decl,
+                    insert_into_script,
+                } => {
+                    let Some((disk_path, rel_path)) =
+                        self.resolve_project_sks_config_path("animation")
+                    else {
+                        self.show_toast("未找到当前项目目录，无法保存动画");
+                        continue;
+                    };
+                    let src = fs::read_to_string(&disk_path).unwrap_or_default();
+                    let updated =
+                        upsert_animation_in_sks_text(&src, original_name.as_deref(), &decl);
+                    if let Err(e) = write_text_atomically(&disk_path, &updated) {
+                        let msg = format!("写入 {rel_path} 失败：{e}");
+                        self.push_log(&msg);
+                        self.show_toast(&msg);
+                        continue;
+                    }
+                    match self.reload_after_stage_config_write(
+                        &disk_path,
+                        &rel_path,
+                        None,
+                        Some(&decl.name),
+                    ) {
+                        Ok(()) => {
+                            self.stage_config_editor.dismiss_after_commit();
+                            if insert_into_script {
+                                let snippet = generate_script_snippet(&self.dev_state);
+                                if !snippet.trim().is_empty() {
+                                    self.pending_dev_actions.push(DevToolsAction::InsertSnippet {
+                                        snippet,
+                                        auto_save_reload: self.dev_state.insert_auto_reload,
+                                    });
+                                }
+                                let msg = format!("已保存动画 {} 并插入当前剧本", decl.name);
+                                self.push_log(&msg);
+                                self.show_toast(&msg);
+                            } else {
+                                let msg = format!("已保存动画 {} 并热重载", decl.name);
+                                self.push_log(&msg);
+                                self.show_toast(&msg);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("已写入 {rel_path}，热重载失败：{e}");
+                            self.push_log(&msg);
+                            self.show_toast(&msg);
+                        }
+                    }
+                }
+                StageConfigEditorEvent::DeleteAnimation { name } => {
+                    let Some((disk_path, rel_path)) =
+                        self.resolve_project_sks_config_path("animation")
+                    else {
+                        self.show_toast("未找到当前项目目录，无法删除动画");
+                        continue;
+                    };
+                    let src = fs::read_to_string(&disk_path).unwrap_or_default();
+                    let updated = delete_animation_in_sks_text(&src, &name);
+                    if let Err(e) = write_text_atomically(&disk_path, &updated) {
+                        let msg = format!("写入 {rel_path} 失败：{e}");
+                        self.push_log(&msg);
+                        self.show_toast(&msg);
+                        continue;
+                    }
+                    if self
+                        .dev_state
+                        .selected_animation_name
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&name))
+                    {
+                        self.dev_state.selected_animation_name = None;
+                    }
+                    match self.reload_after_stage_config_write(&disk_path, &rel_path, None, None) {
+                        Ok(()) => {
+                            self.stage_config_editor.dismiss_after_commit();
+                            let msg = format!("已删除动画 {name} 并热重载");
+                            self.push_log(&msg);
+                            self.show_toast(&msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("已删除 {name}，热重载失败：{e}");
+                            self.push_log(&msg);
+                            self.show_toast(&msg);
+                        }
+                    }
+                }
+                StageConfigEditorEvent::Closed { was_pose } => {
+                    let anim_prev = self.dev_state.anim_preview_target.take();
+                    let tag = self
+                        .stage_editor_preview_tag
+                        .take()
+                        .or_else(|| self.dev_state.pose_preview_char_tag.take())
+                        .or_else(|| anim_prev.as_ref().map(|(t, _)| t.clone()));
+                    let spawned = self.stage_editor_preview_spawned
+                        || self.dev_state.pose_preview_spawned
+                        || anim_prev.as_ref().is_some_and(|(_, s)| *s);
+                    self.stage_editor_preview_spawned = false;
+                    self.dev_state.pose_preview_active = false;
+                    self.dev_state.pose_preview_spawned = false;
+
+                    if let Some(g) = self.game.as_mut() {
+                        g.anim_preview_active = false;
+                        if let Some(t) = tag.as_deref() {
+                            if was_pose {
+                                g.vm.dev_restore_pose_preview(t, spawned);
+                            } else {
+                                g.vm.dev_restore_animation_preview(Some(t), spawned);
+                            }
+                        }
+                        if g.paused {
+                            g.vm.scene.settle_for_snapshot();
+                        }
+                        self.dev_state.sync_stage_from_vm(&g.vm);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_text_atomically(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("sks.saki_tmp");
+    fs::write(&tmp, content)?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, content)?;
+    }
+    Ok(())
 }
 
 fn point_in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
@@ -7041,6 +7830,205 @@ mod tests {
         assert!(
             !app.is_editor_fullscreen(),
             "切换到其他右侧 Tab 时应自动退出剧本全屏"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn stage_config_editor_pose_and_animation_e2e_save_drag_and_hot_reload() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = env::temp_dir().join(format!("saki_stage_cfg_e2e_{ts}"));
+        let proj = tmp_root.join("stage_demo");
+        fs::create_dir_all(proj.join("GameScript/configs")).unwrap();
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("Assets/images")).unwrap();
+
+        // 写入最小合法 1x1 PNG 供立绘加载
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(proj.join("Assets/images/heroine_normal.png"), TINY_PNG).unwrap();
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"stage_demo","display_name":"舞台配置闭环测试","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("saki.config.json"),
+            r#"{"version":1,"ui_profile":"pixel_pip","canvas_size":[1280,720],"splash":{"enabled":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/configs/characters.sks"),
+            "//chara//\nheroine : \"雪\" heroine_normal at pose\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/configs/poses.sks"),
+            "//pos//\n// 保留原始站位注释\npose: scale=1.3 xcenter=0.5 ycenter=0.85 anchor=bottomCenter\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/configs/animation.sks"),
+            "//animation//\n// 保留原始动画注释\njump\nease 0.2 ycenter-0.05\nease 0.2 ycenter+0\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            "//label//\nlabel start\nscene black\nheroine \"第一句台词\"\nheroine \"第二句台词\"\n",
+        )
+        .unwrap();
+
+        let tmp_saves = tmp_root.join("saves");
+        fs::create_dir_all(&tmp_saves).unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&ws);
+        let mut app = LauncherApp::new(
+            ws,
+            ui_runtime,
+            None,
+            true,
+            Some(proj.to_string_lossy().into_owned()),
+            false,
+            Some(tmp_saves),
+        );
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init renderer");
+        app.on_ready("Metal", &mut renderer);
+        app.ui_runtime.warmup_all_sync((1280, 720), &mut renderer);
+
+        // 跳入 start 标签第一句对白并暂停舞台
+        if let Some(g) = app.game.as_mut() {
+            g.paused = true;
+            assert!(g.vm.jump_to_file_line("GameScript/labels/start.sks", 4));
+            g.pump_vm_events();
+            app.dev_state.sync_from_vm(&g.vm);
+        }
+        app.open_script_in_editor("GameScript/labels/start.sks", Some(4));
+        let line_before = app.game.as_ref().unwrap().vm.current_source_location();
+
+        // 1. 打开新建站位浮窗
+        app.pending_dev_actions
+            .push(DevToolsAction::OpenPoseEditor { pose_id: None });
+        assert!(app.process_pending_dev_actions(&mut renderer));
+        assert!(app.stage_config_editor.is_open());
+
+        // 渲染一帧确认舞台 Gizmo 与右侧浮窗正常生成绘制指令
+        let cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        assert!(!cmds.is_empty());
+
+        // 2. 在 16:9 舞台内拖拽位置：应更新站位草稿且不推进游戏对白
+        let vp = app.viewport_rect();
+        let sx = vp[0] + vp[2] * 0.5;
+        let sy = vp[1] + vp[3] * 0.5;
+        app.on_pointer_down(sx, sy, PointerButton::Left);
+        app.on_pointer_move(sx + vp[2] * 0.15, sy - vp[3] * 0.12);
+        app.on_pointer_up(sx + vp[2] * 0.15, sy - vp[3] * 0.12, PointerButton::Left);
+
+        assert_eq!(
+            app.game.as_ref().unwrap().vm.current_source_location(),
+            line_before,
+            "编辑弹窗打开时拖拽 16:9 舞台不得误推进游戏对白"
+        );
+        let dragged = app.stage_config_editor.pose_draft().unwrap().clone();
+        assert!((dragged.xcenter - 0.65).abs() < 0.02);
+        assert!((dragged.ycenter - 0.88).abs() < 0.02);
+
+        // 3. 触发保存并插入：应原子写盘、保留原注释、VM 热重载且改写当前剧本行
+        let mut custom_pose = dragged;
+        custom_pose.id = "custom_stage_pose".to_string();
+        app.handle_stage_config_editor_events(vec![StageConfigEditorEvent::SavePose {
+            original_id: None,
+            decl: custom_pose,
+            insert_into_script: true,
+        }]);
+        assert!(app.process_pending_dev_actions(&mut renderer));
+        assert!(!app.stage_config_editor.is_open());
+
+        let poses_disk = fs::read_to_string(proj.join("GameScript/configs/poses.sks")).unwrap();
+        assert!(poses_disk.contains("// 保留原始站位注释"));
+        assert!(poses_disk.contains("custom_stage_pose:"));
+        assert!(
+            app.game
+                .as_ref()
+                .unwrap()
+                .vm
+                .catalog
+                .sks_poses
+                .contains_key("custom_stage_pose"),
+            "热重载后 VM 应立即加载新保存的站位"
+        );
+        assert_eq!(
+            app.dev_state.selected_pose.as_deref(),
+            Some("custom_stage_pose")
+        );
+        let start_disk = fs::read_to_string(proj.join("GameScript/labels/start.sks")).unwrap();
+        assert!(
+            start_disk.contains("custom_stage_pose") || app.code_editor.text().contains("custom_stage_pose"),
+            "保存并插入后剧本应包含 custom_stage_pose"
+        );
+
+        // 4. 打开新建动画浮窗 -> 保存到 animation.sks -> 热重载 -> 再删除并验证保留原注释
+        app.pending_dev_actions
+            .push(DevToolsAction::OpenAnimationEditor { anim_name: None });
+        assert!(app.process_pending_dev_actions(&mut renderer));
+        assert!(app.stage_config_editor.is_anim_mode());
+        let mut anim_draft = app.stage_config_editor.animation_draft().unwrap().clone();
+        anim_draft.name = "custom_bounce".to_string();
+        app.handle_stage_config_editor_events(vec![StageConfigEditorEvent::SaveAnimation {
+            original_name: None,
+            decl: anim_draft,
+            insert_into_script: false,
+        }]);
+        assert!(!app.stage_config_editor.is_open());
+
+        let anim_disk = fs::read_to_string(proj.join("GameScript/configs/animation.sks")).unwrap();
+        assert!(anim_disk.contains("// 保留原始动画注释"));
+        assert!(anim_disk.contains("custom_bounce"));
+        assert!(
+            app.game
+                .as_ref()
+                .unwrap()
+                .vm
+                .catalog
+                .sks_animations
+                .contains_key("custom_bounce"),
+            "热重载后 VM 应立即加载新保存的动画"
+        );
+
+        // 删除新建动画并验证原动画与注释完整保留
+        app.handle_stage_config_editor_events(vec![StageConfigEditorEvent::DeleteAnimation {
+            name: "custom_bounce".to_string(),
+        }]);
+        let anim_disk_after =
+            fs::read_to_string(proj.join("GameScript/configs/animation.sks")).unwrap();
+        assert!(anim_disk_after.contains("// 保留原始动画注释"));
+        assert!(anim_disk_after.contains("jump"));
+        assert!(!anim_disk_after.contains("custom_bounce"));
+        assert!(
+            !app.game
+                .as_ref()
+                .unwrap()
+                .vm
+                .catalog
+                .sks_animations
+                .contains_key("custom_bounce")
         );
 
         let _ = fs::remove_dir_all(&tmp_root);
