@@ -53,7 +53,7 @@ pub fn generate_ui_authoring_spec(
 - 对白：`dialogue.visible`、`dialogue.speaker`、`dialogue.text`、`dialogue.has_speaker`、`dialogue.is_read`、`dialogue.is_nvl`、`dialogue.is_adv`、`dialogue.nvl_mode`、`dialogue.web_text`、`dialogue.auto_mode`、`dialogue.skip_mode`、`dialogue.can_rollback`、`dialogue.hidden`（ADV 对话框容器推荐使用 `data-saki-visible="dialogue.is_adv"` 或 `dialogue.visible`，`dialogue.hidden` 仅代表玩家/脚本手动隐藏 UI）
 - 选项与弹窗：`choices.visible`、`confirm.visible`、`confirm.message`、`toast.visible`、`toast.message`
 - 存档：`save.page`、`save.page_label`、`save.mode_title`
-- 设置：`settings.fullscreen`、`settings.master_volume`、`settings.music_volume`、`settings.sound_volume`、`settings.voice_volume`、`settings.text_cps`、`settings.auto_forward_time`、`settings.skip_unseen`、`settings.mouse_parallax`、`settings.graphics_backend`、`settings.active_backend_name`、`settings.backend_restart_pending`、`settings.tab`
+- 设置：`settings.fullscreen`、`settings.master_volume`、`settings.music_volume`、`settings.sound_volume`、`settings.voice_volume`、`settings.text_cps`、`settings.auto_forward_time`、`settings.skip_unseen`、`settings.mouse_parallax`、`settings.graphics_backend`、`settings.active_backend_name`、`settings.active_backend_upper`、`settings.backend_tag`、`settings.backend_active_label`、`settings.backend_restart_pending`、`settings.tab`
 - 扩展键：`custom.<任意键名>`（由 Rust `CustomUiHooks` 注入）
 
 ### 合法 `data-saki-action` 命令表

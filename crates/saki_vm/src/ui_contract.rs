@@ -679,6 +679,17 @@ fn default_save_total_pages() -> usize {
     5
 }
 
+fn normalize_backend_upper(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "directx 12" | "directx12" | "d3d12" | "dx12" => "DX12".to_string(),
+        "opengl" | "gl" => "OPENGL".to_string(),
+        "vulkan" | "vk" => "VULKAN".to_string(),
+        "metal" => "METAL".to_string(),
+        "" => "AUTO".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         Self {
@@ -966,6 +977,8 @@ impl UiState {
                 | "settings.display_mode_tag"
                 | "settings.graphics_backend"
                 | "settings.active_backend_name"
+                | "settings.active_backend_upper"
+                | "settings.backend_tag"
                 | "settings.backend_active_label"
                 | "settings.has_backend_switch"
                 | "settings.supports_metal"
@@ -1486,15 +1499,15 @@ impl UiState {
             "settings.auto_forward_num" => format!("{:.1}", self.settings.auto_forward_time),
             "settings.graphics_backend" => self.settings.graphics_backend.label().into(),
             "settings.active_backend_name" => self.settings.active_backend_name.clone(),
+            "settings.active_backend_upper" => {
+                normalize_backend_upper(&self.settings.active_backend_name)
+            }
+            "settings.backend_tag" => {
+                let active_upper = normalize_backend_upper(&self.settings.active_backend_name);
+                format!("BACKEND: {active_upper}")
+            }
             "settings.backend_active_label" => {
-                let active_upper = match self.settings.active_backend_name.trim().to_ascii_lowercase().as_str() {
-                    "directx 12" | "directx12" | "d3d12" | "dx12" => "DX12".to_string(),
-                    "opengl" | "gl" => "OPENGL".to_string(),
-                    "vulkan" | "vk" => "VULKAN".to_string(),
-                    "metal" => "METAL".to_string(),
-                    "" => "AUTO".to_string(),
-                    other => other.to_ascii_uppercase(),
-                };
+                let active_upper = normalize_backend_upper(&self.settings.active_backend_name);
                 match self.settings.graphics_backend {
                     GraphicsBackendChoice::Auto => format!("ACTIVE :: AUTO ({active_upper})"),
                     GraphicsBackendChoice::Metal => "ACTIVE :: METAL".into(),

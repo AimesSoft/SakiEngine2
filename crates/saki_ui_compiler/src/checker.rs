@@ -819,6 +819,8 @@ mod tests {
               <span data-saki-bind="settings.display_mode_short"></span>
               <span data-saki-bind="settings.display_mode_tag"></span>
               <span data-saki-bind="settings.backend_active_label"></span>
+              <span data-saki-bind="settings.active_backend_upper"></span>
+              <span data-saki-bind="settings.backend_tag"></span>
               <span data-saki-bind="settings.resolution_by_aspect"></span>
               <span data-saki-bind="settings.parallax_tag"></span>
               <span data-saki-bind="settings.fps_hud_tag"></span>

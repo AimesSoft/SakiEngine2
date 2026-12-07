@@ -23,6 +23,15 @@ pub(super) struct ListLayoutArgs<'a> {
     pub(super) ctx: RenderCtx,
 }
 
+#[inline]
+fn compute_list_max_scroll(content_h: f32, viewport_h: f32) -> f32 {
+    if content_h <= viewport_h {
+        0.0
+    } else {
+        (content_h - viewport_h + 16.0).max(0.0)
+    }
+}
+
 impl NativeUiRuntime {
     pub(super) fn render_for_list(
         &mut self,
@@ -128,7 +137,8 @@ impl NativeUiRuntime {
                 tpl_h,
                 start_x,
                 start_y,
-                scroll_y,
+                is_scroll,
+                &mut scroll_y,
                 vis_top,
                 vis_bottom,
                 child_clip,
@@ -165,7 +175,8 @@ impl NativeUiRuntime {
                 tpl_h,
                 start_x,
                 start_y,
-                scroll_y,
+                is_scroll,
+                &mut scroll_y,
                 is_grid,
                 vis_top,
                 vis_bottom,
@@ -179,7 +190,11 @@ impl NativeUiRuntime {
         };
 
         if is_scroll {
-            let max_scroll = (content_h - node.rect[3] + 16.0).max(0.0);
+            let max_scroll = compute_list_max_scroll(content_h, node.rect[3]);
+            scroll_y = scroll_y.clamp(0.0, max_scroll);
+            if args.ctx.interactive {
+                self.scroll_offsets.insert(args.uid.to_string(), scroll_y);
+            }
             self.scroll_regions
                 .push((args.uid.to_string(), rect, max_scroll));
             draw_scrollbar_thumb(
@@ -339,7 +354,8 @@ impl NativeUiRuntime {
         tpl_h: f32,
         start_x: f32,
         start_y: f32,
-        scroll_y: f32,
+        is_scroll: bool,
+        scroll_y: &mut f32,
         vis_top: f32,
         vis_bottom: f32,
         child_clip: Option<[f32; 4]>,
@@ -386,11 +402,18 @@ impl NativeUiRuntime {
         } else {
             node.style.padding[0] + cur_y + tpl_h + node.style.padding[2]
         };
+        if is_scroll {
+            let max_scroll = compute_list_max_scroll(actual_h, node.rect[3]);
+            *scroll_y = scroll_y.clamp(0.0, max_scroll);
+            if args.ctx.interactive {
+                self.scroll_offsets.insert(args.uid.to_string(), *scroll_y);
+            }
+        }
         let mut visible_seq = 0usize;
         for (i, (item, &(target_x, base_y, item_w))) in
             items.iter().zip(laid_out.iter()).enumerate()
         {
-            let target_y = base_y - scroll_y;
+            let target_y = base_y - *scroll_y;
             let screen_y = args.eff_origin[1] + target_y * args.eff_scale[1];
             if screen_y + tpl_h * args.eff_scale[1] < vis_top || screen_y > vis_bottom {
                 continue;
@@ -524,11 +547,17 @@ impl NativeUiRuntime {
             node.style.padding[0] + (cur_y - gap) + node.style.padding[2]
         };
         let content_h = actual_h;
-        if is_scroll && self.history_pending_scroll_bottom && args.ctx.interactive {
-            let max_scroll = (content_h - node.rect[3] + 16.0).max(0.0);
-            *scroll_y = max_scroll;
-            self.scroll_offsets.insert(args.uid.to_string(), max_scroll);
-            self.history_pending_scroll_bottom = false;
+        if is_scroll {
+            let max_scroll = compute_list_max_scroll(content_h, node.rect[3]);
+            if self.history_pending_scroll_bottom && args.ctx.interactive {
+                *scroll_y = max_scroll;
+                self.history_pending_scroll_bottom = false;
+            } else {
+                *scroll_y = scroll_y.clamp(0.0, max_scroll);
+            }
+            if args.ctx.interactive {
+                self.scroll_offsets.insert(args.uid.to_string(), *scroll_y);
+            }
         }
         let mut visible_seq = 0usize;
         for (i, (item, &(base_y, item_h))) in items.iter().zip(laid_out.iter()).enumerate() {
@@ -579,7 +608,8 @@ impl NativeUiRuntime {
         tpl_h: f32,
         start_x: f32,
         start_y: f32,
-        scroll_y: f32,
+        is_scroll: bool,
+        scroll_y: &mut f32,
         is_grid: bool,
         vis_top: f32,
         vis_bottom: f32,
@@ -621,11 +651,19 @@ impl NativeUiRuntime {
                 + node.style.padding[2]
         };
 
+        if is_scroll {
+            let max_scroll = compute_list_max_scroll(content_h, node.rect[3]);
+            *scroll_y = scroll_y.clamp(0.0, max_scroll);
+            if args.ctx.interactive {
+                self.scroll_offsets.insert(args.uid.to_string(), *scroll_y);
+            }
+        }
+
         let mut visible_seq = 0usize;
         for (i, item) in items.iter().enumerate() {
             let col_i = i % cols;
             let row_i = i / cols;
-            let target_y = start_y + row_i as f32 * stride_y - scroll_y;
+            let target_y = start_y + row_i as f32 * stride_y - *scroll_y;
             let screen_y = args.eff_origin[1] + target_y * args.eff_scale[1];
             if screen_y + tpl_h * args.eff_scale[1] < vis_top || screen_y > vis_bottom {
                 continue;

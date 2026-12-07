@@ -6972,3 +6972,284 @@ fn builtin_linux_boot_supports_three_part_header_footer_right_and_9x16_cursor() 
         "linux_boot 顶栏三段应按 0.62 / 0.88 / 0.40 分层着色，实际 alphas={top_alphas:?}"
     );
 }
+
+#[test]
+fn history_filter_clamp_scroll_from_50_to_1_renders_visible_item_and_jump_button() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let mut list_style = NodeVisualStyle::default();
+    list_style.overflow_scroll = true;
+    let mut text_style = NodeVisualStyle::default();
+    text_style.font_size = 15.0;
+    text_style.line_height = 24.0;
+    text_style.color = [1.0, 1.0, 1.0, 1.0];
+    let mut btn_style = NodeVisualStyle::default();
+    btn_style.font_size = 12.0;
+    btn_style.line_height = 20.0;
+    btn_style.color = [1.0, 1.0, 1.0, 1.0];
+
+    let manifest = make_manifest(vec![CompiledScreen {
+        id: "history".into(),
+        source_file: "screens.saki.html".into(),
+        nodes: vec![CompiledNode {
+            id: "hist_list".into(),
+            tag: "div".into(),
+            classes: vec!["hist-list".into()],
+            rect: [80.0, 140.0, 960.0, 440.0],
+            style: list_style,
+            static_text: None,
+            image_src: None,
+            baked_skin: None,
+            binding: NodeBinding {
+                for_source: Some("history".into()),
+                widget: Some("scroll".into()),
+                ..Default::default()
+            },
+            children: vec![CompiledNode {
+                id: "hist_row".into(),
+                tag: "div".into(),
+                classes: vec!["hist-row-fx".into()],
+                rect: [80.0, 140.0, 960.0, 64.0],
+                style: NodeVisualStyle::default(),
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding::default(),
+                children: vec![
+                    CompiledNode {
+                        id: "hist_text".into(),
+                        tag: "p".into(),
+                        classes: vec!["hist-text".into()],
+                        rect: [100.0, 152.0, 720.0, 32.0],
+                        style: text_style,
+                        static_text: None,
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            bind: Some("item.text".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                    CompiledNode {
+                        id: "hist_jump".into(),
+                        tag: "button".into(),
+                        classes: vec!["hist-jump-btn".into()],
+                        rect: [860.0, 154.0, 96.0, 30.0],
+                        style: btn_style,
+                        static_text: Some("跳转".into()),
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            action: Some("history_jump:{{item.index}}".into()),
+                            widget: Some("button".into()),
+                            ..Default::default()
+                        },
+                        children: vec![],
+                    },
+                ],
+            }],
+        }],
+    }]);
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::History;
+    state.history_filter = "all".into();
+
+    // 50 条记录：49 条旁白 + 1 条带说话人的对白
+    for i in 0..50usize {
+        state.history.push(saki_vm::HistoryEntry {
+            index: i,
+            speaker: if i == 25 { "角色甲".into() } else { String::new() },
+            text: format!("第 {i:02} 条回顾测试文本内容"),
+            voice: None,
+            can_jump: true,
+            time_label: "00:00".into(),
+        });
+    }
+
+    // 首帧进入回顾页应自动滚至底部且 scroll_y > 1000.0
+    let _ = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let scroll_all = ui
+        .scroll_offsets
+        .get("history/hist_list")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        scroll_all > 1000.0,
+        "50 条回顾滚动到底部时 scroll_y 应大于 1000.0，实际={scroll_all}"
+    );
+
+    // 切到 02 仅看对白（仅剩 1 条）并渲染：必须先夹紧 scroll_y == 0.0 且该条文本与跳转按钮都在视口内真实绘制
+    state.history_filter = "dialogue".into();
+    let frame_dlg = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let scroll_dlg = ui
+        .scroll_offsets
+        .get("history/hist_list")
+        .copied()
+        .unwrap_or(-1.0);
+    assert!(
+        scroll_dlg.abs() < 0.01,
+        "切至仅剩 1 条的对白筛选后 scroll_y 必须立即夹紧为 0.0，实际={scroll_dlg}"
+    );
+
+    let has_visible_glyph = frame_dlg.draw_commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            UiDrawCommand::GlyphRun { glyphs }
+                if glyphs.iter().any(|g| g.rect[1] >= 140.0 && g.rect[1] <= 580.0)
+        )
+    });
+    assert!(
+        has_visible_glyph,
+        "切至仅看对白（1 条）后，该条对白文本应在视口 [140, 580] 内真实绘制"
+    );
+
+    let jump_hit = ui
+        .hit_targets
+        .iter()
+        .find(|h| h.action.as_deref() == Some("history_jump:25"));
+    let jump_hit = jump_hit.expect("唯一对白条的跳转按钮 history_jump:25 应被绘制并注册命中区");
+    assert!(
+        jump_hit.rect[1] >= 140.0 && jump_hit.rect[1] + jump_hit.rect[3] <= 580.0,
+        "跳转按钮应落在视口 [140, 580] 内，实际 rect={:?}",
+        jump_hit.rect
+    );
+}
+
+#[test]
+fn aspect_wireframe_renders_centered_ratio_label_and_confirm_detail_zero_height_fallback() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    let mut detail_style = NodeVisualStyle::default();
+    detail_style.font_size = 13.0;
+    detail_style.line_height = 21.0;
+    detail_style.color = [0.65, 0.65, 0.65, 1.0];
+
+    let manifest = make_manifest(vec![
+        CompiledScreen {
+            id: "settings".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "wire_box".into(),
+                tag: "div".into(),
+                classes: vec!["s1-aspect-wire-box".into()],
+                rect: [400.0, 220.0, 84.0, 54.0],
+                style: NodeVisualStyle::default(),
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    widget: Some("aspect_wireframe".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            }],
+        },
+        CompiledScreen {
+            id: "confirm".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "modal_detail".into(),
+                tag: "p".into(),
+                classes: vec!["modal-detail".into()],
+                rect: [420.0, 340.0, 420.0, 0.0],
+                style: detail_style,
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    bind: Some("confirm.detail".into()),
+                    visible: Some("confirm.has_detail".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            }],
+        },
+    ]);
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Settings;
+
+    for ratio in ["16:9", "16:10", "5:4"] {
+        state.settings.aspect_ratio = ratio.into();
+        let frame = ui.build_frame(0.30, (1280, 720), &state, &custom, &mut renderer);
+        let glyphs: Vec<_> = frame
+            .draw_commands
+            .iter()
+            .filter_map(|c| match c {
+                UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            !glyphs.is_empty(),
+            "aspect_wireframe 在 {ratio} 下应在内线框中央绘制比例字样"
+        );
+        let min_x = glyphs.iter().map(|g| g.rect[0]).fold(f32::INFINITY, f32::min);
+        let max_x = glyphs
+            .iter()
+            .map(|g| g.rect[0] + g.rect[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = glyphs.iter().map(|g| g.rect[1]).fold(f32::INFINITY, f32::min);
+        let max_y = glyphs
+            .iter()
+            .map(|g| g.rect[1] + g.rect[3])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        assert!(
+            (cx - 442.0).abs() <= 4.0 && (cy - 247.0).abs() <= 4.0,
+            "aspect_wireframe({ratio}) 居中文字中心 ({cx:.1}, {cy:.1}) 应对齐框中心 (442, 247)"
+        );
+    }
+
+    // 验证 confirm.detail 即使烘焙 rect[3]==0 也能兜底绘出副说明字形
+    state.confirm = Some(saki_vm::ConfirmModal {
+        title: "退出程序".into(),
+        message: "确定要退出游戏吗？".into(),
+        detail: "未保存的当前进度将会丢失。".into(),
+        confirm_action: "quit_game_now".into(),
+    });
+    let frame_confirm = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let has_detail_glyph = frame_confirm.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::GlyphRun { glyphs }
+                if glyphs.iter().any(|g| g.rect[0] >= 420.0 && g.rect[1] >= 340.0 && g.rect[1] <= 380.0)
+        )
+    });
+    assert!(
+        has_detail_glyph,
+        "confirm.detail 即使烘焙 rect[3]==0 也应正常绘出副说明字形"
+    );
+}

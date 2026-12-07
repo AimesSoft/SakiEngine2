@@ -266,6 +266,7 @@ impl NativeUiRuntime {
             last_screen: String::new(),
             screen_elapsed: 0.0,
             history_pending_scroll_bottom: false,
+            last_history_filter: String::new(),
             leaving_screen: None,
             curtain_timer: None,
             matrix_wipe_timer: None,

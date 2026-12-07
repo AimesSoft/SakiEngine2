@@ -344,9 +344,19 @@ impl NativeUiRuntime {
         } else {
             node.style.font_family.as_str()
         };
+        let text_rect = if node.binding.bind.is_some() && rect[2] > 2.0 && rect[3] <= 2.0 {
+            [
+                rect[0],
+                rect[1],
+                rect[2],
+                (eff_line_h + scaled_padding[0] + scaled_padding[2]).max(16.0),
+            ]
+        } else {
+            rect
+        };
         let (glyphs, caret_pos) = self.text.layout_text_with_caret(
             &txt,
-            rect,
+            text_rect,
             text_pad,
             font_family,
             scaled_font_size,
@@ -367,12 +377,12 @@ impl NativeUiRuntime {
         // 悬停扫白反相 & 顶部 S1 滑动白块实时像素级文字反色：在白块裁剪框内用纯黑重绘文字
         let active_invert_clip = args.hover_invert_clip.or_else(|| {
             ctx.tab_glider_invert_clip
-                .filter(|slab| rect_intersect(*slab, rect).is_some())
+                .filter(|slab| rect_intersect(*slab, text_rect).is_some())
         });
         if let Some(sweep_clip) = active_invert_clip {
             let inv_glyphs = self.text.layout_text(
                 &txt,
-                rect,
+                text_rect,
                 text_pad,
                 font_family,
                 scaled_font_size,

@@ -598,9 +598,20 @@ impl NativeUiRuntime {
             if active_id == "history" {
                 self.history_pending_scroll_bottom = true;
             }
+            self.last_history_filter = state.history_filter.clone();
         } else {
             if active_id != self.last_screen {
                 self.last_screen = active_id.clone();
+            }
+            if !self.last_history_filter.is_empty()
+                && state.history_filter != self.last_history_filter
+            {
+                if active_id == "history" {
+                    self.history_pending_scroll_bottom = true;
+                }
+                self.last_history_filter = state.history_filter.clone();
+            } else if self.last_history_filter.is_empty() {
+                self.last_history_filter = state.history_filter.clone();
             }
             self.screen_elapsed += dt;
         }

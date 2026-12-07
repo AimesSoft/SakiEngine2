@@ -249,8 +249,10 @@ impl NativeUiRuntime {
         let ih = (self.aspect_wireframe_cur[1] * scale_y).clamp(12.0, outer[3] - 4.0);
         let ix = (outer[0] + (outer[2] - iw) * 0.5).round();
         let iy = (outer[1] + (outer[3] - ih) * 0.5).round();
+        let iw_r = iw.round();
+        let ih_r = ih.round();
         cmds.push(UiDrawCommand::Quad {
-            rect: [ix, iy, iw.round(), ih.round()],
+            rect: [ix, iy, iw_r, ih_r],
             uv: [0.0, 0.0, 1.0, 1.0],
             color: [1.0, 1.0, 1.0, 0.06 * alpha],
             border_color: [1.0, 1.0, 1.0, alpha],
@@ -269,7 +271,7 @@ impl NativeUiRuntime {
             texture: None,
         });
         cmds.push(UiDrawCommand::Quad {
-            rect: [ix + iw.round() - 2.0, iy + ih.round() - 2.0, 4.0, 4.0],
+            rect: [ix + iw_r - 2.0, iy + ih_r - 2.0, 4.0, 4.0],
             uv: [0.0, 0.0, 1.0, 1.0],
             color: [1.0, 1.0, 1.0, alpha],
             border_color: [0.0; 4],
@@ -277,5 +279,31 @@ impl NativeUiRuntime {
             radius: 0.0,
             texture: None,
         });
+        // 内线框正中央比例字样（16:9 / 16:10 / 5:4，11px mono #ffffff，水平垂直精确居中）
+        let ratio_label = match state.settings.aspect_ratio.as_str() {
+            "16:10" => "16:10",
+            "5:4" => "5:4",
+            _ => "16:9",
+        };
+        let glyphs = self.text.layout_text(
+            ratio_label,
+            [ix, iy, iw_r, ih_r],
+            [0.0; 4],
+            "JetBrains Mono, Consolas, Menlo, monospace",
+            11.0,
+            500,
+            14.0,
+            0.4,
+            "center",
+            [1.0, 1.0, 1.0, alpha],
+            None,
+            None,
+            true,
+            true,
+            args.ctx.pixel_scale,
+        );
+        if !glyphs.is_empty() {
+            cmds.push(UiDrawCommand::GlyphRun { glyphs });
+        }
     }
 }

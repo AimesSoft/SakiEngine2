@@ -533,6 +533,8 @@ fn build_preview_page(
         'settings.auto_forward_num': Number(MOCK.settings.auto_forward_time || 1.5).toFixed(1),
         'settings.graphics_backend': 'Metal',
         'settings.active_backend_name': 'Metal',
+        'settings.active_backend_upper': 'METAL',
+        'settings.backend_tag': 'BACKEND: METAL',
         'settings.backend_active_label': 'ACTIVE :: AUTO (METAL)',
         'settings.aspect_ratio': MOCK.settings.aspect_ratio || '16:9',
         'settings.resolution_by_aspect': '1280 × 720',

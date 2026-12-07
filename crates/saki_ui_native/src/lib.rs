@@ -92,6 +92,7 @@ pub struct NativeUiRuntime {
     last_screen: String,
     screen_elapsed: f32,
     history_pending_scroll_bottom: bool,
+    last_history_filter: String,
     leaving_screen: Option<LeavingScreen>,
     curtain_timer: Option<(f32, f32)>, // (elapsed, total_duration)
     matrix_wipe_timer: Option<(f32, f32)>, // (elapsed, total_duration) for 20x12 matrix_wipe

@@ -4866,7 +4866,7 @@ impl GameVm {
                 self.open_confirm(
                     "退出程序",
                     msg,
-                    "未保存的当前阅读进度将不会保留。",
+                    "未保存的当前进度将会丢失。",
                     "quit_game_now",
                 );
             }
@@ -18813,8 +18813,26 @@ return
             vm.ui.resolve_string("settings.backend_active_label"),
             "ACTIVE :: AUTO (DX12)"
         );
+        assert_eq!(vm.ui.resolve_string("settings.active_backend_upper"), "DX12");
+        assert_eq!(vm.ui.resolve_string("settings.backend_tag"), "BACKEND: DX12");
         assert_eq!(vm.ui.resolve_string("settings.parallax_tag"), "PARALLAX: ON");
         assert_eq!(vm.ui.resolve_string("settings.fps_hud_tag"), "FPS HUD: OFF");
+
+        for (raw, expected_upper) in [
+            ("DirectX 12", "DX12"),
+            ("Vulkan", "VULKAN"),
+            ("Metal", "METAL"),
+            ("OpenGL", "OPENGL"),
+            ("", "AUTO"),
+        ] {
+            vm.ui.settings.active_backend_name = raw.into();
+            assert_eq!(vm.ui.resolve_string("settings.active_backend_upper"), expected_upper);
+            assert_eq!(
+                vm.ui.resolve_string("settings.backend_tag"),
+                format!("BACKEND: {expected_upper}")
+            );
+        }
+        vm.ui.settings.active_backend_name = "DirectX 12".into();
 
         vm.ui.settings.text_cps = 200.0;
         assert_eq!(vm.ui.resolve_string("settings.text_cps_num"), "MAX");
@@ -18889,21 +18907,46 @@ return
 
         vm.dispatch(UiCommand::RequestDeleteSlot("1-1".into()), None);
         assert_eq!(vm.ui.resolve_string("confirm.title"), "删除存档");
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        assert!(!vm.ui.resolve_string("confirm.detail").trim().is_empty());
         vm.dispatch(UiCommand::ConfirmCancel, None);
 
         vm.dispatch(UiCommand::RequestResetSettings, None);
         assert_eq!(vm.ui.resolve_string("confirm.title"), "恢复默认");
         assert_eq!(vm.ui.resolve_string("custom.confirm_title"), "恢复默认设置");
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        assert!(!vm.ui.resolve_string("confirm.detail").trim().is_empty());
         vm.dispatch(UiCommand::ConfirmCancel, None);
 
         vm.dispatch(UiCommand::RequestReturnToTitle, None);
         assert_eq!(vm.ui.resolve_string("confirm.title"), "返回标题");
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        assert!(!vm.ui.resolve_string("confirm.detail").trim().is_empty());
+        vm.dispatch(UiCommand::ConfirmCancel, None);
+
+        vm.dispatch(UiCommand::RequestHistoryJump(0), None);
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "跳转记录");
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        assert!(!vm.ui.resolve_string("confirm.detail").trim().is_empty());
+        vm.dispatch(UiCommand::ConfirmCancel, None);
+
+        vm.dispatch(
+            UiCommand::RequestGraphicsBackend(GraphicsBackendChoice::Vulkan),
+            None,
+        );
+        assert_eq!(vm.ui.resolve_string("confirm.title"), "切换渲染后端");
+        assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        assert!(!vm.ui.resolve_string("confirm.detail").trim().is_empty());
         vm.dispatch(UiCommand::ConfirmCancel, None);
 
         vm.dispatch(UiCommand::RequestQuit, None);
         assert_eq!(vm.ui.resolve_string("confirm.title"), "退出程序");
         assert!(vm.ui.resolve_string("confirm.message").contains("测试作品"));
         assert!(vm.ui.resolve_bool("confirm.has_detail"));
+        assert_eq!(
+            vm.ui.resolve_string("confirm.detail"),
+            "未保存的当前进度将会丢失。"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

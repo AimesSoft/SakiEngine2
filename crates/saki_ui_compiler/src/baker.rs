@@ -1041,6 +1041,22 @@ fn run_cdp_bake_session(
                 await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
                 const root = all[{idx}];
                 if (!root) return [];
+                const patchedEmptyBinds = [];
+                for (const bEl of root.querySelectorAll('[data-saki-bind]')) {{
+                    const tagL = bEl.tagName.toLowerCase();
+                    if (['img', 'input', 'textarea', 'hr', 'br', 'svg', 'canvas'].includes(tagL)) continue;
+                    if (bEl.children.length === 0 && (bEl.textContent || '').trim().length === 0) {{
+                        const br = bEl.getBoundingClientRect();
+                        if (br.height < 2) {{
+                            patchedEmptyBinds.push([bEl, bEl.textContent]);
+                            bEl.textContent = '\u00A0';
+                            bEl.setAttribute('data-__bake-empty-bind', '1');
+                        }}
+                    }}
+                }}
+                if (patchedEmptyBinds.length) {{
+                    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                }}
                 const screenId = {screen_id_json};
                 let counter = 0;
                 function walk(el) {{
@@ -1050,10 +1066,12 @@ fn run_cdp_bake_session(
                     const nid = el.id || ('n_' + (++counter));
                     el.setAttribute('data-__bake-key', screenId + ':' + nid);
                     let directText = '';
-                    for (const child of el.childNodes) {{
-                        if (child.nodeType === 3) directText += child.nodeValue;
+                    if (!el.hasAttribute('data-__bake-empty-bind')) {{
+                        for (const child of el.childNodes) {{
+                            if (child.nodeType === 3) directText += child.nodeValue;
+                        }}
+                        directText = directText.replace(/\s+/g, ' ').trim();
                     }}
-                    directText = directText.replace(/\s+/g, ' ').trim();
                     const children = [];
                     for (const ch of el.children) {{
                         const c = walk(ch);
@@ -1152,6 +1170,10 @@ fn run_cdp_bake_session(
                     }};
                 }}
                 const r = walk(root);
+                for (const [bEl, orig] of patchedEmptyBinds) {{
+                    bEl.textContent = orig;
+                    bEl.removeAttribute('data-__bake-empty-bind');
+                }}
                 return r ? [r] : [];
             }})()"#
         );
