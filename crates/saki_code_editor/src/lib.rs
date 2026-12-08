@@ -298,8 +298,25 @@ pub enum SksStudioEdit {
     SwitchMusic { music_name: Option<String> },
     /// 切换 Canvas 特效/覆盖层（`None` 表示 `hide canvas`）。
     SwitchCanvas { canvas_id: Option<String> },
-    /// 切换当前 `show <tag>` 或角色对白行的站位（原地替换/插入 `at <pose_id>`；非角色/show 行返回 `false` 退化走常规文本插入）。
-    SwitchPose { pose_id: String },
+    /// 切换站位：优先原地改写当前/锚定说话人对话行或同演出块内 `show` 行的 `at <pose_id>`
+    /// （插在说话人差分后面、`an`/`repeat`/`with` 之前）；仅当同演出块无可用说话人行或 `show` 行时才前置插入 `show`。
+    SwitchPose {
+        pose_id: String,
+        char_id: Option<String>,
+        aliases: Vec<String>,
+        attrs: Vec<String>,
+        explicit_char: bool,
+    },
+    /// 切换/插入角色动画：优先原地改写当前/锚定说话人对话行或同演出块内 `show` 行的 `an <anim_name>`
+    /// （插在说话人差分与 `at <pose>` 后面、`repeat`/`with` 之前）；仅当同演出块无可用说话人行或 `show` 行时才前置插入 `show`。
+    SwitchAnimation {
+        anim_name: String,
+        char_id: Option<String>,
+        aliases: Vec<String>,
+        attrs: Vec<String>,
+        default_pos: Option<String>,
+        explicit_char: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -870,25 +887,7 @@ impl RpyCodeEditor {
             .map(|i| self.line_text_no_newline(i))
             .collect();
 
-        enum PlannedEdit {
-            ReplaceLine {
-                line_idx: usize,
-                new_text: String,
-                anchor_after: usize,
-            },
-            InsertBeforeLine {
-                line_idx: usize,
-                new_line: String,
-                anchor_after: usize,
-            },
-            InsertAfterLine {
-                line_idx: usize,
-                new_line: String,
-                anchor_after: usize,
-            },
-        }
-
-        let plan: Option<PlannedEdit> = match edit {
+        let plan: Option<PlannedSksStudioEdit> = match edit {
             SksStudioEdit::SwitchSpeaker { char_id } => {
                 let Some(anchor) = find_dialogue_anchor_nearest(&raw_lines, cur_line_idx) else {
                     return false;
@@ -900,7 +899,7 @@ impl RpyCodeEditor {
                 if new_text == *line {
                     return false;
                 }
-                Some(PlannedEdit::ReplaceLine {
+                Some(PlannedSksStudioEdit::ReplaceLine {
                     line_idx: anchor,
                     new_text,
                     anchor_after: anchor,
@@ -972,7 +971,7 @@ impl RpyCodeEditor {
                     if new_text == raw_lines[found_idx] {
                         return false;
                     }
-                    Some(PlannedEdit::ReplaceLine {
+                    Some(PlannedSksStudioEdit::ReplaceLine {
                         line_idx: found_idx,
                         new_text,
                         anchor_after: anchor,
@@ -989,19 +988,19 @@ impl RpyCodeEditor {
                         default_pos.as_deref(),
                     );
                     if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
-                        Some(PlannedEdit::ReplaceLine {
+                        Some(PlannedSksStudioEdit::ReplaceLine {
                             line_idx: anchor,
                             new_text: new_show,
                             anchor_after: anchor,
                         })
                     } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
-                        Some(PlannedEdit::InsertAfterLine {
+                        Some(PlannedSksStudioEdit::InsertAfterLine {
                             line_idx: anchor,
                             new_line: new_show,
                             anchor_after: anchor + 1,
                         })
                     } else {
-                        Some(PlannedEdit::InsertBeforeLine {
+                        Some(PlannedSksStudioEdit::InsertBeforeLine {
                             line_idx: anchor,
                             new_line: new_show,
                             anchor_after: anchor + 1,
@@ -1028,7 +1027,7 @@ impl RpyCodeEditor {
                     if new_text == raw_lines[found_idx] {
                         return false;
                     }
-                    Some(PlannedEdit::ReplaceLine {
+                    Some(PlannedSksStudioEdit::ReplaceLine {
                         line_idx: found_idx,
                         new_text,
                         anchor_after: anchor,
@@ -1042,19 +1041,19 @@ impl RpyCodeEditor {
                     };
                     let new_line = format!("{indent}{cmd} {bg}");
                     if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
-                        Some(PlannedEdit::ReplaceLine {
+                        Some(PlannedSksStudioEdit::ReplaceLine {
                             line_idx: anchor,
                             new_text: new_line,
                             anchor_after: anchor,
                         })
                     } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
-                        Some(PlannedEdit::InsertAfterLine {
+                        Some(PlannedSksStudioEdit::InsertAfterLine {
                             line_idx: anchor,
                             new_line,
                             anchor_after: anchor + 1,
                         })
                     } else {
-                        Some(PlannedEdit::InsertBeforeLine {
+                        Some(PlannedSksStudioEdit::InsertBeforeLine {
                             line_idx: anchor,
                             new_line,
                             anchor_after: anchor + 1,
@@ -1084,7 +1083,7 @@ impl RpyCodeEditor {
                     if new_text == raw_lines[found_idx] {
                         return false;
                     }
-                    Some(PlannedEdit::ReplaceLine {
+                    Some(PlannedSksStudioEdit::ReplaceLine {
                         line_idx: found_idx,
                         new_text,
                         anchor_after: anchor,
@@ -1093,19 +1092,19 @@ impl RpyCodeEditor {
                     let indent = leading_whitespace_str(&raw_lines[anchor]);
                     let new_line = format!("{indent}{stmt}");
                     if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
-                        Some(PlannedEdit::ReplaceLine {
+                        Some(PlannedSksStudioEdit::ReplaceLine {
                             line_idx: anchor,
                             new_text: new_line,
                             anchor_after: anchor,
                         })
                     } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
-                        Some(PlannedEdit::InsertAfterLine {
+                        Some(PlannedSksStudioEdit::InsertAfterLine {
                             line_idx: anchor,
                             new_line,
                             anchor_after: anchor + 1,
                         })
                     } else {
-                        Some(PlannedEdit::InsertBeforeLine {
+                        Some(PlannedSksStudioEdit::InsertBeforeLine {
                             line_idx: anchor,
                             new_line,
                             anchor_after: anchor + 1,
@@ -1135,7 +1134,7 @@ impl RpyCodeEditor {
                     if new_text == raw_lines[found_idx] {
                         return false;
                     }
-                    Some(PlannedEdit::ReplaceLine {
+                    Some(PlannedSksStudioEdit::ReplaceLine {
                         line_idx: found_idx,
                         new_text,
                         anchor_after: anchor,
@@ -1144,19 +1143,19 @@ impl RpyCodeEditor {
                     let indent = leading_whitespace_str(&raw_lines[anchor]);
                     let new_line = format!("{indent}{stmt}");
                     if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
-                        Some(PlannedEdit::ReplaceLine {
+                        Some(PlannedSksStudioEdit::ReplaceLine {
                             line_idx: anchor,
                             new_text: new_line,
                             anchor_after: anchor,
                         })
                     } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
-                        Some(PlannedEdit::InsertAfterLine {
+                        Some(PlannedSksStudioEdit::InsertAfterLine {
                             line_idx: anchor,
                             new_line,
                             anchor_after: anchor + 1,
                         })
                     } else {
-                        Some(PlannedEdit::InsertBeforeLine {
+                        Some(PlannedSksStudioEdit::InsertBeforeLine {
                             line_idx: anchor,
                             new_line,
                             anchor_after: anchor + 1,
@@ -1164,28 +1163,63 @@ impl RpyCodeEditor {
                     }
                 }
             }
-            SksStudioEdit::SwitchPose { pose_id } => {
+            SksStudioEdit::SwitchPose {
+                pose_id,
+                char_id,
+                aliases,
+                attrs,
+                explicit_char,
+            } => {
                 let pid = pose_id.trim();
                 if pid.is_empty() {
                     return false;
                 }
-                let line = &raw_lines[cur_line_idx];
-                let Some(new_text) = rewrite_sks_line_pose(line, pid) else {
-                    return false;
-                };
-                if new_text == *line {
+                let char_id_clean = char_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                plan_sks_char_modifier_edit(
+                    &raw_lines,
+                    cur_line_idx,
+                    char_id_clean,
+                    &aliases,
+                    explicit_char,
+                    |line| rewrite_sks_line_pose(line, pid),
+                    |indent, cid| build_sks_new_pose_show_line(indent, cid, &attrs, pid),
+                )
+            }
+            SksStudioEdit::SwitchAnimation {
+                anim_name,
+                char_id,
+                aliases,
+                attrs,
+                default_pos,
+                explicit_char,
+            } => {
+                let anim = anim_name.trim();
+                if anim.is_empty() {
                     return false;
                 }
-                Some(PlannedEdit::ReplaceLine {
-                    line_idx: cur_line_idx,
-                    new_text,
-                    anchor_after: cur_line_idx,
-                })
+                let char_id_clean = char_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                plan_sks_char_modifier_edit(
+                    &raw_lines,
+                    cur_line_idx,
+                    char_id_clean,
+                    &aliases,
+                    explicit_char,
+                    |line| rewrite_sks_line_animation(line, anim),
+                    |indent, cid| {
+                        build_sks_new_anim_show_line(
+                            indent,
+                            cid,
+                            &attrs,
+                            default_pos.as_deref(),
+                            anim,
+                        )
+                    },
+                )
             }
         };
 
         match plan {
-            Some(PlannedEdit::ReplaceLine {
+            Some(PlannedSksStudioEdit::ReplaceLine {
                 line_idx,
                 new_text,
                 anchor_after,
@@ -1195,7 +1229,7 @@ impl RpyCodeEditor {
                 anchor_after,
                 orig_col,
             ),
-            Some(PlannedEdit::InsertBeforeLine {
+            Some(PlannedSksStudioEdit::InsertBeforeLine {
                 line_idx,
                 new_line,
                 anchor_after,
@@ -1207,7 +1241,7 @@ impl RpyCodeEditor {
                 self.finish_sks_studio_edit(anchor_after, orig_col);
                 true
             }
-            Some(PlannedEdit::InsertAfterLine {
+            Some(PlannedSksStudioEdit::InsertAfterLine {
                 line_idx,
                 new_line,
                 anchor_after,
@@ -4573,10 +4607,156 @@ fn build_sks_new_show_line(
     format!("{indent}{}", parts.join(" "))
 }
 
+enum PlannedSksStudioEdit {
+    ReplaceLine {
+        line_idx: usize,
+        new_text: String,
+        anchor_after: usize,
+    },
+    InsertBeforeLine {
+        line_idx: usize,
+        new_line: String,
+        anchor_after: usize,
+    },
+    InsertAfterLine {
+        line_idx: usize,
+        new_line: String,
+        anchor_after: usize,
+    },
+}
+
+fn plan_sks_char_modifier_edit<F, G>(
+    raw_lines: &[String],
+    cur_line_idx: usize,
+    char_id: Option<&str>,
+    aliases: &[String],
+    explicit_char: bool,
+    rewrite_line: F,
+    build_fallback_show: G,
+) -> Option<PlannedSksStudioEdit>
+where
+    F: Fn(&str) -> Option<String>,
+    G: Fn(&str, &str) -> String,
+{
+    if raw_lines.is_empty() {
+        return None;
+    }
+    let cur = cur_line_idx.min(raw_lines.len() - 1);
+
+    // 1. 当前光标就在一条 `show <tag>` 行上，且匹配目标角色（或未显式锁定其他角色）-> 原地改写该行
+    if let Some(show_char) = sks_show_target_char(&raw_lines[cur]) {
+        let matched = !explicit_char
+            || char_id.is_none_or(|cid| matches_char_id_or_alias(show_char, cid, aliases));
+        if matched {
+            let new_text = rewrite_line(&raw_lines[cur])?;
+            if new_text == raw_lines[cur] {
+                return None;
+            }
+            return Some(PlannedSksStudioEdit::ReplaceLine {
+                line_idx: cur,
+                new_text,
+                anchor_after: cur,
+            });
+        }
+    }
+
+    // 2. 锚定当前演出块的目标对话行；若为说话人对话行且匹配（或未显式锁定其他非说话人），直接挂载到说话人差分后面
+    let (anchor, is_dialogue_anchor) = find_stage_edit_anchor(raw_lines, cur);
+    if is_dialogue_anchor {
+        if let Some(speaker) = sks_dialogue_speaker(&raw_lines[anchor])
+            .filter(|s| !is_sks_non_speaker_keyword(s))
+        {
+            let matched = !explicit_char
+                || char_id.is_none_or(|cid| matches_char_id_or_alias(speaker, cid, aliases));
+            if matched {
+                let new_text = rewrite_line(&raw_lines[anchor])?;
+                if new_text == raw_lines[anchor] {
+                    return None;
+                }
+                return Some(PlannedSksStudioEdit::ReplaceLine {
+                    line_idx: anchor,
+                    new_text,
+                    anchor_after: anchor,
+                });
+            }
+        }
+    }
+
+    // 3. 向上扫描同演出命令块内已有的 `show` 行并原地改写（优先匹配目标角色，未显式锁定角色时回退匹配最近的 `show`）
+    let scan_start = if is_dialogue_anchor {
+        anchor.checked_sub(1)
+    } else {
+        Some(anchor)
+    };
+    let found_show = scan_start.and_then(|start| {
+        if let Some(cid) = char_id {
+            scan_upward_in_command_block(raw_lines, start, true, |line| {
+                sks_show_target_char(line)
+                    .is_some_and(|c| matches_char_id_or_alias(c, cid, aliases))
+            })
+            .or_else(|| {
+                if !explicit_char {
+                    scan_upward_in_command_block(raw_lines, start, true, |line| {
+                        sks_show_target_char(line).is_some()
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            scan_upward_in_command_block(raw_lines, start, true, |line| {
+                sks_show_target_char(line).is_some()
+            })
+        }
+    });
+    if let Some(found_idx) = found_show {
+        let new_text = rewrite_line(&raw_lines[found_idx])?;
+        if new_text == raw_lines[found_idx] {
+            return None;
+        }
+        return Some(PlannedSksStudioEdit::ReplaceLine {
+            line_idx: found_idx,
+            new_text,
+            anchor_after: anchor,
+        });
+    }
+
+    // 4. 仅当同演出块内既没有可挂载的说话人对话行，也没有对应的 `show` 行时，才前置插入新 `show`
+    let cid = char_id?;
+    let indent = leading_whitespace_str(&raw_lines[anchor]);
+    let new_show = build_fallback_show(indent, cid);
+    if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
+        Some(PlannedSksStudioEdit::ReplaceLine {
+            line_idx: anchor,
+            new_text: new_show,
+            anchor_after: anchor,
+        })
+    } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
+        Some(PlannedSksStudioEdit::InsertAfterLine {
+            line_idx: anchor,
+            new_line: new_show,
+            anchor_after: anchor + 1,
+        })
+    } else {
+        Some(PlannedSksStudioEdit::InsertBeforeLine {
+            line_idx: anchor,
+            new_line: new_show,
+            anchor_after: anchor + 1,
+        })
+    }
+}
+
 fn is_sks_pose_stop_kw(token: &str) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
         "an" | "with" | "repeat" | "timer" | "fx"
+    )
+}
+
+fn is_sks_anim_stop_kw(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "repeat" | "with" | "timer" | "fx"
     )
 }
 
@@ -4607,22 +4787,84 @@ fn is_sks_non_speaker_keyword(token: &str) -> bool {
 }
 
 fn splice_sks_at_pose(tokens: &[&str], pose_id: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 2);
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].eq_ignore_ascii_case("at") {
+            i += 1;
+            if i < tokens.len() && !is_sks_pose_stop_kw(tokens[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tokens[i].to_string());
+        i += 1;
+    }
+    let insert_idx = out
+        .iter()
+        .position(|t| is_sks_pose_stop_kw(t))
+        .unwrap_or(out.len());
+    out.insert(insert_idx, pose_id.to_string());
+    out.insert(insert_idx, "at".to_string());
+    out
+}
+
+fn splice_sks_an_anim(tokens: &[&str], anim_name: &str) -> Vec<String> {
     let mut out: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
-    if let Some(at_idx) = out.iter().position(|t| t.eq_ignore_ascii_case("at")) {
-        if at_idx + 1 < out.len() && !is_sks_pose_stop_kw(&out[at_idx + 1]) {
-            out[at_idx + 1] = pose_id.to_string();
+    if let Some(an_idx) = out.iter().position(|t| t.eq_ignore_ascii_case("an")) {
+        if an_idx + 1 < out.len()
+            && !is_sks_anim_stop_kw(&out[an_idx + 1])
+            && !out[an_idx + 1].eq_ignore_ascii_case("at")
+        {
+            out[an_idx + 1] = anim_name.to_string();
         } else {
-            out.insert(at_idx + 1, pose_id.to_string());
+            out.insert(an_idx + 1, anim_name.to_string());
         }
     } else {
         let insert_idx = out
             .iter()
-            .position(|t| is_sks_pose_stop_kw(t))
+            .position(|t| is_sks_anim_stop_kw(t))
             .unwrap_or(out.len());
-        out.insert(insert_idx, pose_id.to_string());
-        out.insert(insert_idx, "at".to_string());
+        out.insert(insert_idx, anim_name.to_string());
+        out.insert(insert_idx, "an".to_string());
     }
     out
+}
+
+fn build_sks_new_pose_show_line(indent: &str, char_id: &str, attrs: &[String], pose_id: &str) -> String {
+    let mut parts = vec!["show".to_string(), char_id.to_string()];
+    for a in attrs {
+        let t = a.trim();
+        if !t.is_empty() {
+            parts.push(t.to_string());
+        }
+    }
+    parts.push("at".to_string());
+    parts.push(pose_id.to_string());
+    format!("{indent}{}", parts.join(" "))
+}
+
+fn build_sks_new_anim_show_line(
+    indent: &str,
+    char_id: &str,
+    attrs: &[String],
+    default_pos: Option<&str>,
+    anim_name: &str,
+) -> String {
+    let mut parts = vec!["show".to_string(), char_id.to_string()];
+    for a in attrs {
+        let t = a.trim();
+        if !t.is_empty() {
+            parts.push(t.to_string());
+        }
+    }
+    if let Some(pos) = default_pos.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push("at".to_string());
+        parts.push(pos.to_string());
+    }
+    parts.push("an".to_string());
+    parts.push(anim_name.to_string());
+    format!("{indent}{}", parts.join(" "))
 }
 
 /// 原地改写 SKS `show <tag> ...` 或 `<tag> ... "..."` 对白行的 `at <pose_id>`；
@@ -4658,6 +4900,45 @@ fn rewrite_sks_line_pose(line: &str, pose_id: &str) -> Option<String> {
         let mut rebuilt = Vec::with_capacity(tokens.len() + 2);
         rebuilt.push(speaker.to_string());
         rebuilt.extend(splice_sks_at_pose(&tokens[1..], pid));
+        return Some(format!("{indent}{} {quoted_and_after}", rebuilt.join(" ")));
+    }
+
+    None
+}
+
+/// 原地改写 SKS `show <tag> ...` 或 `<tag> ... "..."` 对白行的 `an <anim_name>`；
+/// 插在说话人差分及 `at <pose>` 之后、`repeat`/`with` 之前；非角色/show 行返回 `None`。
+fn rewrite_sks_line_animation(line: &str, anim_name: &str) -> Option<String> {
+    let anim = anim_name.trim();
+    if anim.is_empty() {
+        return None;
+    }
+    let indent = leading_whitespace_str(line);
+    let (code, comment) = split_sks_inline_comment(line);
+
+    if sks_show_target_char(line).is_some() {
+        let tokens: Vec<&str> = code.trim_start().split_whitespace().collect();
+        if tokens.len() < 2 {
+            return None;
+        }
+        let mut rebuilt = Vec::with_capacity(tokens.len() + 2);
+        rebuilt.push(tokens[0].to_string());
+        rebuilt.push(tokens[1].to_string());
+        rebuilt.extend(splice_sks_an_anim(&tokens[2..], anim));
+        return Some(format!("{indent}{}{comment}", rebuilt.join(" ")));
+    }
+
+    if let Some((first_q, _)) = find_primary_quote_span(code) {
+        let before = code[..first_q].trim();
+        let tokens: Vec<&str> = before.split_whitespace().collect();
+        let speaker = *tokens.first()?;
+        if is_sks_non_speaker_keyword(speaker) {
+            return None;
+        }
+        let quoted_and_after = &line[first_q..];
+        let mut rebuilt = Vec::with_capacity(tokens.len() + 2);
+        rebuilt.push(speaker.to_string());
+        rebuilt.extend(splice_sks_an_anim(&tokens[1..], anim));
         return Some(format!("{indent}{} {quoted_and_after}", rebuilt.join(" ")));
     }
 
@@ -5875,7 +6156,7 @@ mod tests {
     }
 
     #[test]
-    fn sks_studio_edit_switch_pose_rewrites_show_and_dialogue_lines() {
+    fn sks_studio_edit_switch_pose_and_animation_attach_to_speaker_and_show() {
         let mut ed = RpyCodeEditor::new();
         let src = concat!(
             "label start\n",
@@ -5890,77 +6171,194 @@ mod tests {
         );
         ed.load_from_str(None, Some("GameScript/labels/pose_test.sks".into()), src);
 
-        // 1. show 行已有 at：原地替换并保留缩进、an 动画与行内注释
+        let pose_edit = |pose_id: &str| SksStudioEdit::SwitchPose {
+            pose_id: pose_id.into(),
+            char_id: None,
+            aliases: vec![],
+            attrs: vec![],
+            explicit_char: false,
+        };
+        let anim_edit = |anim_name: &str| SksStudioEdit::SwitchAnimation {
+            anim_name: anim_name.into(),
+            char_id: None,
+            aliases: vec![],
+            attrs: vec![],
+            default_pos: None,
+            explicit_char: false,
+        };
+
+        // 1. show 行已有 at/an：原地替换并保留缩进、其他修饰词与行内注释
         ed.goto_line(2);
-        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "close_up".into(),
-        }));
+        assert!(ed.apply_sks_studio_edit(pose_edit("close_up")));
         assert_eq!(
             ed.line_text_no_newline(1),
             "    show aru pose1 happy at close_up an jump // note"
         );
+        assert!(ed.apply_sks_studio_edit(anim_edit("shake")));
+        assert_eq!(
+            ed.line_text_no_newline(1),
+            "    show aru pose1 happy at close_up an shake // note"
+        );
+        // 重复写入相同站位/动画 -> 返回 false 且绝不新增多余 show 行
+        let lines_before = ed.rope.len_lines();
+        assert!(!ed.apply_sks_studio_edit(pose_edit("close_up")));
+        assert!(!ed.apply_sks_studio_edit(anim_edit("shake")));
+        assert_eq!(ed.rope.len_lines(), lines_before);
 
-        // 2. show 行无 at、有 with：在 with 前插入 at
+        // 2. show 行无 at、有 with：在 with 前插入 at / an
         ed.goto_line(3);
-        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "right".into(),
-        }));
+        assert!(ed.apply_sks_studio_edit(pose_edit("right")));
         assert_eq!(
             ed.line_text_no_newline(2),
             "    show aru pose1 calm at right with diss"
         );
+        assert!(ed.apply_sks_studio_edit(anim_edit("bounce")));
+        assert_eq!(
+            ed.line_text_no_newline(2),
+            "    show aru pose1 calm at right an bounce with diss"
+        );
 
-        // 3. show 行无 at 无修饰词：末尾追加 at
+        // 3. show 行无 at 无修饰词：末尾追加 at / an
         ed.goto_line(4);
-        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "pose".into(),
-        }));
+        assert!(ed.apply_sks_studio_edit(pose_edit("pose")));
         assert_eq!(ed.line_text_no_newline(3), "    show aru pose2 at pose");
+        assert!(ed.apply_sks_studio_edit(anim_edit("nod")));
+        assert_eq!(
+            ed.line_text_no_newline(3),
+            "    show aru pose2 at pose an nod"
+        );
 
-        // 4. 角色对白行已有 at：原地替换并保留多语言文本与尾缀
+        // 4. 角色对白行已有 at：原地替换并保留多语言文本与尾缀；再插动画紧跟在 at 后
         ed.goto_line(5);
-        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "center_zoom".into(),
-        }));
+        assert!(ed.apply_sks_studio_edit(pose_edit("center_zoom")));
         assert_eq!(
             ed.line_text_no_newline(4),
             "lh pose1 calm at center_zoom \"/zhs 早上好。/ /en Good morning./\" fuzu"
         );
+        assert!(ed.apply_sks_studio_edit(anim_edit("jump")));
+        assert_eq!(
+            ed.line_text_no_newline(4),
+            "lh pose1 calm at center_zoom an jump \"/zhs 早上好。/ /en Good morning./\" fuzu"
+        );
 
-        // 5. 角色对白行无 at、有 an：在 an 前插入 at
+        // 5. 角色对白行无 at、有 an：在 an 前插入 at；再替换 an
         ed.goto_line(6);
-        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "pose_near".into(),
-        }));
+        assert!(ed.apply_sks_studio_edit(pose_edit("pose_near")));
         assert_eq!(
             ed.line_text_no_newline(5),
             "lh pose1 smile at pose_near an bounce \"太好了！\""
         );
+        assert!(ed.apply_sks_studio_edit(anim_edit("shake")));
+        assert_eq!(
+            ed.line_text_no_newline(5),
+            "lh pose1 smile at pose_near an shake \"太好了！\""
+        );
 
-        // 6. 纯角色对白行无属性：在对白引号前插入 at
+        // 6. 纯角色对白行无属性：在对白引号前插入 at 与 an，且不新增 show 行
         ed.goto_line(7);
-        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "pose".into(),
-        }));
-        assert_eq!(ed.line_text_no_newline(6), "lh at pose \"你好\"");
+        assert!(ed.apply_sks_studio_edit(anim_edit("nod")));
+        assert_eq!(ed.line_text_no_newline(6), "lh an nod \"你好\"");
+        assert!(ed.apply_sks_studio_edit(pose_edit("pose")));
+        assert_eq!(ed.line_text_no_newline(6), "lh at pose an nod \"你好\"");
 
-        // 7. 纯旁白行 / scene 行 / label 行：返回 false 供外层退化走常规文本插入
+        // 7. 纯旁白行/scene/label 行在无 char_id 且无同块 show 时返回 false
         ed.goto_line(8);
-        assert!(!ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "pose".into(),
-        }));
+        assert!(!ed.apply_sks_studio_edit(pose_edit("pose")));
         assert_eq!(ed.line_text_no_newline(7), "\"纯旁白行\"");
 
         ed.goto_line(9);
-        assert!(!ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "pose".into(),
-        }));
+        assert!(!ed.apply_sks_studio_edit(pose_edit("pose")));
         assert_eq!(ed.line_text_no_newline(8), "scene room_day");
+    }
 
-        ed.goto_line(1);
-        assert!(!ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
-            pose_id: "pose".into(),
+    #[test]
+    fn sks_studio_edit_pose_and_animation_anchor_and_explicit_non_speaker() {
+        let mut ed = RpyCodeEditor::new();
+        let src = concat!(
+            "label start\n",
+            "scene room_day\n",
+            "show yk pose1 normal at left\n",
+            "lh pose1 happy --blush \"今天天气真好！\"\n",
+            "show aru pose1 calm\n",
+            "\"微风吹过教室。\"\n",
+            "\"另一句旁白。\"\n",
+        );
+        ed.load_from_str(None, Some("GameScript/labels/s_mod.sks".into()), src);
+
+        // 1. 光标停在 scene 行（命令区）且未显式指定角色 -> 自动锚定到下方说话人 lh 对白行并附在差分后面
+        ed.goto_line(2);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "right".into(),
+            char_id: Some("lh".into()),
+            aliases: vec!["lh".into()],
+            attrs: vec!["pose1".into(), "happy".into()],
+            explicit_char: false,
         }));
+        assert_eq!(
+            ed.line_text_no_newline(3),
+            "lh pose1 happy --blush at right \"今天天气真好！\""
+        );
+        // 紧接着插动画：仍插在 lh 差分与站位后面，不插入新的 show
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchAnimation {
+            anim_name: "bounce".into(),
+            char_id: Some("lh".into()),
+            aliases: vec!["lh".into()],
+            attrs: vec!["pose1".into(), "happy".into()],
+            default_pos: Some("pose".into()),
+            explicit_char: false,
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(3),
+            "lh pose1 happy --blush at right an bounce \"今天天气真好！\""
+        );
+
+        // 2. 光标停在 lh 说话行，但用户显式选中了非说话人 yk -> 改写同块内 `show yk`，绝不破坏 lh 的对白
+        ed.goto_line(4);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchAnimation {
+            anim_name: "nod".into(),
+            char_id: Some("yk".into()),
+            aliases: vec!["yk".into()],
+            attrs: vec!["pose1".into(), "normal".into()],
+            default_pos: Some("left".into()),
+            explicit_char: true,
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(2),
+            "show yk pose1 normal at left an nod"
+        );
+        assert_eq!(
+            ed.line_text_no_newline(3),
+            "lh pose1 happy --blush at right an bounce \"今天天气真好！\""
+        );
+
+        // 3. 光标停在旁白行且同演出块内已有 `show aru` -> 原地更新 `show aru` 而非再插一条新 show
+        ed.goto_line(6);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchPose {
+            pose_id: "close_up".into(),
+            char_id: Some("aru".into()),
+            aliases: vec!["aru".into()],
+            attrs: vec!["pose1".into(), "calm".into()],
+            explicit_char: false,
+        }));
+        assert_eq!(ed.line_text_no_newline(4), "show aru pose1 calm at close_up");
+        assert_eq!(ed.line_text_no_newline(5), "\"微风吹过教室。\"");
+
+        // 4. 光标停在另一句旁白行（前面无同块 show）-> 仅此时才前置插入一条 show
+        ed.goto_line(7);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchAnimation {
+            anim_name: "jump".into(),
+            char_id: Some("aru".into()),
+            aliases: vec!["aru".into()],
+            attrs: vec!["pose1".into(), "calm".into()],
+            default_pos: Some("pose".into()),
+            explicit_char: false,
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(6),
+            "show aru pose1 calm at pose an jump"
+        );
+        assert_eq!(ed.line_text_no_newline(7), "\"另一句旁白。\"");
+        assert_eq!(ed.cursor_line_col().0, 8);
     }
 
     #[test]

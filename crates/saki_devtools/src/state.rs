@@ -73,8 +73,39 @@ pub enum StudioEditOp {
     SwitchMusic { music_name: Option<String> },
     /// 切换 Canvas 特效/覆盖层（`None` 表示 `hide canvas`）。
     SwitchCanvas { canvas_id: Option<String> },
-    /// 切换当前 `show <tag>` 或角色对白行站位（原地替换/插入 `at <pose_id>`）。
-    SwitchPose { pose_id: String },
+    /// 切换站位：优先原地改写当前/锚定说话人对话行或同演出块内 `show` 行的 `at <pose_id>`，
+    /// 仅当同演出块无可用说话人行或 `show` 行时才前置插入 `show`。
+    SwitchPose {
+        pose_id: String,
+        char_id: Option<String>,
+        aliases: Vec<String>,
+        attrs: Vec<String>,
+        explicit_char: bool,
+    },
+    /// 切换/插入角色动画：优先原地改写当前/锚定说话人对话行或同演出块内 `show` 行的 `an <anim_name>`，
+    /// 仅当同演出块无可用说话人行或 `show` 行时才前置插入 `show`。
+    SwitchAnimation {
+        anim_name: String,
+        char_id: Option<String>,
+        aliases: Vec<String>,
+        attrs: Vec<String>,
+        default_pos: Option<String>,
+        explicit_char: bool,
+    },
+}
+
+/// 当前舞台上可见立绘角色的实时状态快照，用于「差分」Tab 标注在场状态与切角色时无损恢复差分/站位。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageCharSnapshot {
+    pub tag: String,
+    pub resource_id: Option<String>,
+    pub pose: Option<String>,
+    pub expression: Option<String>,
+    pub pose_id: Option<String>,
+    pub attributes: Vec<String>,
+    pub auto_position: bool,
+    pub x_milli: i32,
+    pub zorder: i32,
 }
 
 /// 「当前角色」可视化网格卡片条目。
@@ -272,10 +303,16 @@ pub struct DevToolsState {
 
     /// 当前舞台上实际可见的角色（`None` 表示场上当前无立绘，但保留 `characters` 候选目录）。
     pub active_stage_char: Option<String>,
+    /// 当前舞台上所有可见立绘角色的实时快照（含非说话人角色）。
+    pub visible_stage_chars: Vec<StageCharSnapshot>,
     /// 当前舞台上实际可见的 CG（`None` 表示场上当前无 CG，但保留 `cgs` 候选目录）。
     pub active_stage_cg: Option<String>,
     /// 最近一次同步的舞台实况签名，避免每帧重复计算或覆盖用户操作。
     pub last_stage_signature: String,
+    /// 最近一次同步的脚本游标与说话人指纹（仅当切行/步进/改说话人变化时才重置手动选中的差分角色）。
+    pub last_stage_cursor_key: String,
+    /// 最近一次同步的说话人指纹（热重载时用于判断是否仍停留在同一说话人语境下）。
+    pub last_stage_speaker_key: String,
 }
 
 impl Default for DevToolsState {
@@ -343,8 +380,11 @@ impl Default for DevToolsState {
             last_status: String::new(),
             scroll_offsets: [0.0; 8],
             active_stage_char: None,
+            visible_stage_chars: Vec::new(),
             active_stage_cg: None,
             last_stage_signature: String::new(),
+            last_stage_cursor_key: String::new(),
+            last_stage_speaker_key: String::new(),
         }
     }
 }
@@ -375,6 +415,12 @@ impl DevToolsState {
     }
 
     pub fn sync_from_vm(&mut self, vm: &GameVm) {
+        let prev_manual_char = self
+            .char_manual_override
+            .then(|| self.active_character_tag().map(str::to_string))
+            .flatten();
+        let prev_speaker_key = self.last_stage_speaker_key.clone();
+
         let scripts = vm.list_script_files();
         if !scripts.is_empty() {
             let sks_count = scripts
@@ -544,6 +590,23 @@ impl DevToolsState {
         }
 
         self.labels = vm.list_labels();
+        // 热重载若仍在同一说话人语境下，保留用户手动选定的非说话人差分目标，避免写完 `show B ...` 重载后瞬间弹回当前说话人
+        let cur_speaker_key = stage_speaker_key(vm);
+        let preserve_manual_idx = if !prev_speaker_key.is_empty() && cur_speaker_key == prev_speaker_key {
+            prev_manual_char.as_deref().and_then(|name| {
+                self.characters
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+            })
+        } else {
+            None
+        };
+        if let Some(ci) = preserve_manual_idx {
+            self.char_idx = ci;
+            self.char_manual_override = true;
+            self.last_stage_cursor_key = stage_cursor_key(vm);
+            self.last_stage_speaker_key = cur_speaker_key;
+        }
         self.last_stage_signature.clear();
         self.sync_stage_from_vm(vm);
 
@@ -675,7 +738,31 @@ impl DevToolsState {
             return;
         }
         self.last_stage_signature = sig;
-        self.char_manual_override = false;
+
+        // 缓存全部在场立绘快照，供差分 Tab 角色选择器标记「在场」以及切角色时无损恢复差分/站位
+        self.visible_stage_chars = visible_chars
+            .iter()
+            .map(|ch| StageCharSnapshot {
+                tag: ch.tag.clone(),
+                resource_id: ch.sks_resource_id.clone(),
+                pose: ch.sks_pose.clone(),
+                expression: ch.sks_expression.clone(),
+                pose_id: ch.sks_pose_id.clone(),
+                attributes: ch.attributes.clone(),
+                auto_position: ch.auto_position,
+                x_milli: (ch.target_x_fraction() * 1000.0).round() as i32,
+                zorder: ch.zorder,
+            })
+            .collect();
+
+        let cursor_key = stage_cursor_key(vm);
+        let speaker_key = stage_speaker_key(vm);
+        let cursor_changed = cursor_key != self.last_stage_cursor_key;
+        self.last_stage_cursor_key = cursor_key;
+        self.last_stage_speaker_key = speaker_key;
+        if cursor_changed {
+            self.char_manual_override = false;
+        }
 
         // 0. 同步当前对白说话人
         let resolved_speaker = resolve_active_speaker_id(
@@ -684,7 +771,9 @@ impl DevToolsState {
             &vm.ui.dialogue.speaker,
         );
         self.active_stage_speaker_id = resolved_speaker.clone();
-        self.selected_speaker_id = resolved_speaker;
+        if cursor_changed || !self.char_manual_override {
+            self.selected_speaker_id = resolved_speaker;
+        }
 
         // 1. 同步背景与时段光照
         let mut derived_lighting = match vm.scene.current_scene_lighting.as_deref() {
@@ -755,7 +844,7 @@ impl DevToolsState {
             derived_lighting.into()
         };
 
-        // 2. 同步在场立绘角色、图层属性与站位（优先跟随当前说话人在场立绘，否则取顶层立绘）
+        // 2. 同步在场立绘角色、图层属性与站位
         let active_char = self
             .active_stage_speaker_id
             .as_deref()
@@ -775,130 +864,40 @@ impl DevToolsState {
                         })
                 })
             })
-            .or_else(|| visible_chars.into_iter().max_by_key(|o| o.zorder));
+            .or_else(|| visible_chars.iter().copied().max_by_key(|o| o.zorder));
 
-        if let Some(ch_obj) = active_char {
-            let matched_idx = if let Some(res_id) = ch_obj.sks_resource_id.as_deref() {
-                self.characters
-                    .iter()
-                    .position(|c| {
-                        vm.catalog.sks_characters.get(&c.name).is_some_and(|d| {
-                            d.slot_id.as_deref().unwrap_or(d.id.as_str()) == ch_obj.tag
-                                && d.resource_id.eq_ignore_ascii_case(res_id)
-                        })
-                    })
-                    .or_else(|| {
-                        self.characters.iter().position(|c| {
-                            vm.catalog
-                                .sks_characters
-                                .get(&c.name)
-                                .is_some_and(|d| d.resource_id.eq_ignore_ascii_case(res_id))
-                        })
-                    })
-                    .or_else(|| {
-                        self.characters
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(res_id))
-                    })
-            } else {
-                self.characters
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(&ch_obj.tag))
-            };
+        // 先刷新舞台当前默认主立绘名称（供未手动覆盖时的默认目标使用）
+        self.active_stage_char = active_char.map(|ch_obj| {
+            self.match_character_index_for_stage(vm, &ch_obj.tag, ch_obj.sks_resource_id.as_deref())
+                .map(|ci| self.characters[ci].name.clone())
+                .unwrap_or_else(|| ch_obj.tag.clone())
+        });
 
+        if self.char_manual_override && self.char_idx < self.characters.len() {
+            // 用户在当前对话行上手动指定了非说话人差分目标：绝不弹回当前说话人！
+            // 若该目标角色已在舞台上，仅同步其当前的姿势/表情/站位；若尚未上场则保持用户当前选中项不动。
+            let manual_name = self.characters[self.char_idx].name.clone();
+            if let Some(snap) = self.find_stage_snapshot_for_char(&manual_name).cloned() {
+                self.apply_stage_snapshot_to_active_char(&snap, Some(vm));
+            }
+        } else if let Some(ch_obj) = active_char {
+            let matched_idx =
+                self.match_character_index_for_stage(vm, &ch_obj.tag, ch_obj.sks_resource_id.as_deref());
             if let Some(ci) = matched_idx {
                 self.char_idx = ci;
-                self.active_stage_char = Some(self.characters[ci].name.clone());
-                self.normalize_char_group_selections();
-                self.char_standalone_selected.clear();
-
-                let ch_info = &self.characters[ci];
-                if ch_obj.sks_resource_id.is_some() {
-                    if let Some(pose_val) = ch_obj.sks_pose.as_deref() {
-                        if let Some((_, opts)) = ch_info.groups.iter().find(|(g, _)| g == "pose") {
-                            if let Some(pi) = opts.iter().position(|o| o.eq_ignore_ascii_case(pose_val))
-                            {
-                                self.char_group_selections.insert("pose".into(), pi);
-                            }
-                        }
-                    }
-                    if let Some(expr_str) = ch_obj.sks_expression.as_deref() {
-                        for tok in expr_str.split_whitespace() {
-                            if let Some(sa) = ch_info
-                                .standalone_attrs
-                                .iter()
-                                .find(|s| s.eq_ignore_ascii_case(tok))
-                            {
-                                self.char_standalone_selected.insert(sa.clone());
-                            } else if let Some((_, opts)) =
-                                ch_info.groups.iter().find(|(g, _)| g == "expr")
-                            {
-                                if let Some(ei) =
-                                    opts.iter().position(|o| o.eq_ignore_ascii_case(tok))
-                                {
-                                    self.char_group_selections.insert("expr".into(), ei);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for (gname, opts) in &ch_info.groups {
-                        if let Some(idx) = opts.iter().position(|o| {
-                            ch_obj.attributes.iter().any(|a| a.eq_ignore_ascii_case(o))
-                        }) {
-                            self.char_group_selections.insert(gname.clone(), idx);
-                        }
-                    }
-                    for attr in &ch_obj.attributes {
-                        if let Some(sa) = ch_info
-                            .standalone_attrs
-                            .iter()
-                            .find(|s| s.eq_ignore_ascii_case(attr))
-                        {
-                            self.char_standalone_selected.insert(sa.clone());
-                        }
-                    }
+                if let Some(snap) = self
+                    .visible_stage_chars
+                    .iter()
+                    .find(|s| {
+                        s.tag.eq_ignore_ascii_case(&ch_obj.tag)
+                            && s.resource_id.as_deref() == ch_obj.sks_resource_id.as_deref()
+                    })
+                    .cloned()
+                {
+                    self.apply_stage_snapshot_to_active_char(&snap, Some(vm));
                 }
-            } else {
-                self.active_stage_char = Some(ch_obj.tag.clone());
-            }
-
-            // SKS 角色优先读取 obj.sks_pose_id（绝不因 x_frac ≈ 0.5 误覆写为 "center"）
-            if ch_obj.sks_resource_id.is_some() {
-                self.char_position = ch_obj
-                    .sks_pose_id
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        self.active_character_tag()
-                            .and_then(|t| self.char_default_poses.get(t).cloned())
-                    })
-                    .or_else(|| {
-                        if vm.catalog.sks_poses.contains_key("pose") {
-                            Some("pose".into())
-                        } else if vm.catalog.sks_poses.contains_key("auto_pose") {
-                            Some("auto_pose".into())
-                        } else {
-                            Some("pose".into())
-                        }
-                    })
-                    .unwrap_or_else(|| "pose".into());
-            } else {
-                let x_frac = ch_obj.target_x_fraction();
-                self.char_position = if ch_obj.auto_position {
-                    "default".into()
-                } else if (x_frac - 0.25).abs() <= 0.08 {
-                    "left".into()
-                } else if (x_frac - 0.75).abs() <= 0.08 {
-                    "right".into()
-                } else if (x_frac - 0.5).abs() <= 0.05 {
-                    "center".into()
-                } else {
-                    "default".into()
-                };
             }
         } else {
-            self.active_stage_char = None;
             // 场上无立绘时，若当前说话人拥有立绘则自动跟随其目录，方便直接点差分上场
             if let Some(sp_id) = self.active_stage_speaker_id.as_deref() {
                 if let Some(ci) = self.find_character_index_for_speaker(sp_id) {
@@ -1010,6 +1009,241 @@ impl DevToolsState {
 
     pub fn refresh_vars_from_vm(&mut self, vm: &GameVm) {
         self.vars = vm.list_vars();
+    }
+
+    fn match_character_index_for_stage(
+        &self,
+        vm: &GameVm,
+        obj_tag: &str,
+        sks_resource_id: Option<&str>,
+    ) -> Option<usize> {
+        if let Some(res_id) = sks_resource_id {
+            self.characters
+                .iter()
+                .position(|c| {
+                    vm.catalog.sks_characters.get(&c.name).is_some_and(|d| {
+                        d.slot_id.as_deref().unwrap_or(d.id.as_str()) == obj_tag
+                            && d.resource_id.eq_ignore_ascii_case(res_id)
+                    })
+                })
+                .or_else(|| {
+                    self.characters.iter().position(|c| {
+                        vm.catalog
+                            .sks_characters
+                            .get(&c.name)
+                            .is_some_and(|d| d.resource_id.eq_ignore_ascii_case(res_id))
+                    })
+                })
+                .or_else(|| {
+                    self.characters
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(res_id))
+                })
+        } else {
+            self.characters
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(obj_tag))
+        }
+    }
+
+    /// 查找指定立绘角色在当前舞台上的实时快照（按 tag / resource_id / 别名匹配）。
+    pub fn find_stage_snapshot_for_char(&self, char_name: &str) -> Option<&StageCharSnapshot> {
+        let res_id = self
+            .char_resource_ids
+            .get(char_name)
+            .map(String::as_str)
+            .filter(|r| !r.is_empty());
+        let aliases = self.char_aliases.get(char_name);
+        self.visible_stage_chars
+            .iter()
+            .find(|s| {
+                s.tag.eq_ignore_ascii_case(char_name)
+                    && res_id.is_none_or(|r| {
+                        s.resource_id
+                            .as_deref()
+                            .is_none_or(|sr| sr.eq_ignore_ascii_case(r))
+                    })
+            })
+            .or_else(|| {
+                res_id.and_then(|r| {
+                    self.visible_stage_chars.iter().find(|s| {
+                        s.resource_id
+                            .as_deref()
+                            .is_some_and(|sr| sr.eq_ignore_ascii_case(r))
+                    })
+                })
+            })
+            .or_else(|| {
+                aliases.and_then(|al| {
+                    self.visible_stage_chars.iter().find(|s| {
+                        al.iter().any(|a| {
+                            s.tag.eq_ignore_ascii_case(a)
+                                || s.resource_id
+                                    .as_deref()
+                                    .is_some_and(|sr| sr.eq_ignore_ascii_case(a))
+                        })
+                    })
+                })
+            })
+    }
+
+    pub fn is_character_on_stage(&self, char_name: &str) -> bool {
+        self.find_stage_snapshot_for_char(char_name).is_some()
+    }
+
+    pub fn is_character_current_speaker(&self, char_name: &str) -> bool {
+        let Some(sp_id) = self.active_stage_speaker_id.as_deref() else {
+            return false;
+        };
+        if char_name.eq_ignore_ascii_case(sp_id) {
+            return true;
+        }
+        if self
+            .char_aliases
+            .get(char_name)
+            .is_some_and(|al| al.iter().any(|a| a.eq_ignore_ascii_case(sp_id)))
+        {
+            return true;
+        }
+        self.speakers
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(sp_id))
+            .is_some_and(|sp| {
+                !sp.resource_id.is_empty()
+                    && self
+                        .char_resource_ids
+                        .get(char_name)
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&sp.resource_id))
+            })
+    }
+
+    fn apply_stage_snapshot_to_active_char(
+        &mut self,
+        snap: &StageCharSnapshot,
+        vm: Option<&GameVm>,
+    ) {
+        if self.char_idx >= self.characters.len() {
+            return;
+        }
+        self.normalize_char_group_selections();
+        self.char_standalone_selected.clear();
+
+        let ch_info = &self.characters[self.char_idx];
+        if snap.resource_id.is_some() {
+            if let Some(pose_val) = snap.pose.as_deref() {
+                if let Some((_, opts)) = ch_info.groups.iter().find(|(g, _)| g == "pose") {
+                    if let Some(pi) = opts.iter().position(|o| o.eq_ignore_ascii_case(pose_val)) {
+                        self.char_group_selections.insert("pose".into(), pi);
+                    }
+                }
+            }
+            if let Some(expr_str) = snap.expression.as_deref() {
+                for tok in expr_str.split_whitespace() {
+                    if let Some(sa) = ch_info
+                        .standalone_attrs
+                        .iter()
+                        .find(|s| s.eq_ignore_ascii_case(tok))
+                    {
+                        self.char_standalone_selected.insert(sa.clone());
+                    } else if let Some((_, opts)) = ch_info.groups.iter().find(|(g, _)| g == "expr")
+                    {
+                        if let Some(ei) = opts.iter().position(|o| o.eq_ignore_ascii_case(tok)) {
+                            self.char_group_selections.insert("expr".into(), ei);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (gname, opts) in &ch_info.groups {
+                if let Some(idx) = opts.iter().position(|o| {
+                    snap.attributes.iter().any(|a| a.eq_ignore_ascii_case(o))
+                }) {
+                    self.char_group_selections.insert(gname.clone(), idx);
+                }
+            }
+            for attr in &snap.attributes {
+                if let Some(sa) = ch_info
+                    .standalone_attrs
+                    .iter()
+                    .find(|s| s.eq_ignore_ascii_case(attr))
+                {
+                    self.char_standalone_selected.insert(sa.clone());
+                }
+            }
+        }
+
+        // SKS 角色优先读取 snap.pose_id（绝不因 x_frac ≈ 0.5 误覆写为 "center"）
+        if snap.resource_id.is_some() {
+            self.char_position = snap
+                .pose_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    self.active_character_tag()
+                        .and_then(|t| self.char_default_poses.get(t).cloned())
+                })
+                .or_else(|| {
+                    if let Some(vm) = vm {
+                        if vm.catalog.sks_poses.contains_key("pose") {
+                            Some("pose".into())
+                        } else if vm.catalog.sks_poses.contains_key("auto_pose") {
+                            Some("auto_pose".into())
+                        } else {
+                            Some("pose".into())
+                        }
+                    } else {
+                        Some(self.default_pose_for_active_char().to_string())
+                    }
+                })
+                .unwrap_or_else(|| "pose".into());
+        } else {
+            let x_frac = snap.x_milli as f32 / 1000.0;
+            self.char_position = if snap.auto_position {
+                "default".into()
+            } else if (x_frac - 0.25).abs() <= 0.08 {
+                "left".into()
+            } else if (x_frac - 0.75).abs() <= 0.08 {
+                "right".into()
+            } else if (x_frac - 0.5).abs() <= 0.05 {
+                "center".into()
+            } else {
+                "default".into()
+            };
+        }
+    }
+
+    /// 在差分面板中显式切换到任意立绘角色（不改变当前句子的说话人）；
+    /// 若该角色已在舞台上，则自动还原其当前姿势、差分与站位，避免丢失已有状态。
+    pub fn select_expression_character(&mut self, idx: usize) {
+        if idx >= self.characters.len() {
+            return;
+        }
+        self.char_idx = idx;
+        self.char_manual_override = true;
+        self.snippet_kind = SnippetKind::Character;
+        let char_name = self.characters[idx].name.clone();
+        if let Some(snap) = self.find_stage_snapshot_for_char(&char_name).cloned() {
+            self.apply_stage_snapshot_to_active_char(&snap, None);
+        } else {
+            self.normalize_char_group_selections();
+            self.char_standalone_selected.clear();
+            if self.script_syntax_sks {
+                self.char_position = self.default_pose_for_active_char().to_string();
+            }
+        }
+    }
+
+    /// 返回当前面板操作（站位/动画/代码生成）的有效目标角色：
+    /// 若用户在当前句显式切换了非说话人目标则优先返回该目标，否则优先返回舞台当前主立绘。
+    pub fn effective_target_char_tag(&self) -> Option<&str> {
+        if self.char_manual_override {
+            self.active_character_tag()
+                .or(self.active_stage_char.as_deref())
+        } else {
+            self.active_stage_char
+                .as_deref()
+                .or_else(|| self.active_character_tag())
+        }
     }
 
     pub fn find_character_index_for_speaker(&self, speaker_id: &str) -> Option<usize> {
@@ -1215,7 +1449,12 @@ impl DevToolsState {
         } else {
             self.selected_char_expr_layer2()
         };
-        let default_pos = Some(self.effective_sks_pose_id_for_active_char());
+        // 若该角色已在舞台上，前置插入 `show` 时不强行覆写其既有站位；未在场时才附带默认站位出场
+        let default_pos = if self.is_character_on_stage(&char_id) {
+            None
+        } else {
+            Some(self.effective_sks_pose_id_for_active_char())
+        };
         Some(StudioEditOp::SwitchExpression {
             char_id,
             aliases,
@@ -1225,6 +1464,73 @@ impl DevToolsState {
             clear_layer2,
             default_pos,
         })
+    }
+
+    /// 构造站位切换的结构化编辑动作（默认优先挂载到当前说话人差分后面，手动锁非说话人时定向改写该角色）。
+    pub fn build_pose_edit_op(&self, pose_id: String) -> StudioEditOp {
+        let target_tag = self.effective_target_char_tag().map(str::to_string);
+        let aliases = target_tag
+            .as_deref()
+            .and_then(|t| self.char_aliases.get(t).cloned())
+            .unwrap_or_else(|| target_tag.clone().into_iter().collect());
+        let attrs = if target_tag
+            .as_deref()
+            .is_some_and(|t| self.active_character_tag().is_some_and(|a| a.eq_ignore_ascii_case(t)))
+        {
+            self.active_character_attrs()
+        } else {
+            Vec::new()
+        };
+        let explicit_char = self.char_manual_override
+            && target_tag
+                .as_deref()
+                .is_some_and(|t| !self.is_character_current_speaker(t));
+        StudioEditOp::SwitchPose {
+            pose_id,
+            char_id: target_tag,
+            aliases,
+            attrs,
+            explicit_char,
+        }
+    }
+
+    /// 构造动画切换的结构化编辑动作（默认优先挂载到当前说话人差分与站位后面，手动锁非说话人时定向改写该角色）。
+    pub fn build_animation_edit_op(&self, anim_name: String) -> StudioEditOp {
+        let target_tag = self.effective_target_char_tag().map(str::to_string);
+        let aliases = target_tag
+            .as_deref()
+            .and_then(|t| self.char_aliases.get(t).cloned())
+            .unwrap_or_else(|| target_tag.clone().into_iter().collect());
+        let matches_active = target_tag
+            .as_deref()
+            .is_some_and(|t| self.active_character_tag().is_some_and(|a| a.eq_ignore_ascii_case(t)));
+        let attrs = if matches_active {
+            self.active_character_attrs()
+        } else {
+            Vec::new()
+        };
+        let default_pos = target_tag.as_deref().and_then(|t| {
+            if self.is_character_on_stage(t) {
+                None
+            } else if matches_active {
+                let p = self.effective_sks_pose_id_for_active_char();
+                (!p.is_empty()).then_some(p)
+            } else {
+                self.char_default_poses.get(t).cloned()
+            }
+        });
+        let explicit_char = self.char_manual_override
+            && target_tag
+                .as_deref()
+                .is_some_and(|t| !self.is_character_current_speaker(t));
+        StudioEditOp::SwitchAnimation {
+            anim_name,
+            char_id: target_tag,
+            aliases,
+            attrs,
+            default_pos,
+            explicit_char,
+        }
     }
 
     /// 构造当前 Tab 选中项对应的结构化剧本编辑动作（供底部「插入当前行」按钮调用）。
@@ -1239,9 +1545,7 @@ impl DevToolsState {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|pose_id| StudioEditOp::SwitchPose {
-                    pose_id: pose_id.to_string(),
-                }),
+                .map(|pose_id| self.build_pose_edit_op(pose_id.to_string())),
             DevTab::Background => self.active_background_name().map(|bg| {
                 let clean = bg.strip_prefix("bg ").unwrap_or(bg).to_string();
                 StudioEditOp::SwitchBackground { bg_name: clean }
@@ -1252,7 +1556,13 @@ impl DevToolsState {
             DevTab::Canvas => Some(StudioEditOp::SwitchCanvas {
                 canvas_id: self.selected_canvas_id.clone(),
             }),
-            DevTab::Animation | DevTab::Logs => None,
+            DevTab::Animation => self
+                .selected_animation_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|anim_name| self.build_animation_edit_op(anim_name.to_string())),
+            DevTab::Logs => None,
         }
     }
 
@@ -1268,6 +1578,25 @@ impl DevToolsState {
             DevTab::Logs => 7,
         }
     }
+}
+
+fn stage_cursor_key(vm: &GameVm) -> String {
+    format!(
+        "g={};pc={};sp={}:{}",
+        vm.ui.in_game as u8,
+        vm.current_pc(),
+        vm.ui.dialogue.speaker_id,
+        vm.ui.dialogue.speaker,
+    )
+}
+
+fn stage_speaker_key(vm: &GameVm) -> String {
+    format!(
+        "g={};sp={}:{}",
+        vm.ui.in_game as u8,
+        vm.ui.dialogue.speaker_id,
+        vm.ui.dialogue.speaker,
+    )
 }
 
 fn path_stem_str(path: &str) -> &str {
@@ -1524,11 +1853,7 @@ pub fn generate_sks_snippet(state: &DevToolsState) -> String {
             .filter(|s| !s.is_empty())
         {
             Some(pose_id) => {
-                if let Some(tag) = state
-                    .active_stage_char
-                    .as_deref()
-                    .or_else(|| state.active_character_tag())
-                {
+                if let Some(tag) = state.effective_target_char_tag() {
                     let mut cmd = format!("show {tag}");
                     if state
                         .active_character_tag()
@@ -1578,12 +1903,15 @@ pub fn generate_sks_snippet(state: &DevToolsState) -> String {
         },
         SnippetKind::Animation => match state.selected_animation_name.as_deref() {
             Some(anim) if !anim.trim().is_empty() => {
-                if let Some(tag) = state
-                    .active_stage_char
-                    .as_deref()
-                    .or_else(|| state.active_character_tag())
-                {
-                    let attrs = state.active_character_attrs();
+                if let Some(tag) = state.effective_target_char_tag() {
+                    let attrs = if state
+                        .active_character_tag()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+                    {
+                        state.active_character_attrs()
+                    } else {
+                        Vec::new()
+                    };
                     let mut cmd = format!("show {tag}");
                     if !attrs.is_empty() {
                         cmd.push(' ');
@@ -1767,7 +2095,7 @@ pub fn apply_devtools_action(
                     vm.dev_set_character(
                         char_id,
                         &attrs,
-                        default_pos.as_deref(),
+                        default_pos.as_deref().or(Some("keep")),
                         Some("none"),
                     );
                     let msg = format!("应用差分: {char_id} {}", attrs.join(" "));
@@ -1800,17 +2128,41 @@ pub fn apply_devtools_action(
                     state.push_log(msg.clone());
                     Some(msg)
                 }
-                StudioEditOp::SwitchPose { pose_id } => {
+                StudioEditOp::SwitchPose {
+                    pose_id, char_id, ..
+                } => {
                     state.pose_preview_active = false;
                     state.pose_preview_char_tag = None;
                     state.pose_preview_spawned = false;
                     state.selected_pose = Some(pose_id.clone());
-                    let pref = state
-                        .active_stage_char
+                    let pref = char_id
                         .as_deref()
-                        .or_else(|| state.active_character_tag());
+                        .or_else(|| state.effective_target_char_tag());
                     let _ = vm.dev_preview_pose(pref, pose_id, true);
                     let msg = format!("应用站位: {pose_id}");
+                    state.push_log(msg.clone());
+                    Some(msg)
+                }
+                StudioEditOp::SwitchAnimation {
+                    anim_name,
+                    char_id,
+                    attrs,
+                    default_pos,
+                    ..
+                } => {
+                    state.anim_preview_target = None;
+                    state.selected_animation_name = Some(anim_name.clone());
+                    let pref = char_id
+                        .as_deref()
+                        .or_else(|| state.effective_target_char_tag());
+                    let _ = vm.dev_preview_animation(
+                        anim_name,
+                        pref,
+                        attrs,
+                        default_pos.as_deref(),
+                        None,
+                    );
+                    let msg = format!("应用动画: {anim_name}");
                     state.push_log(msg.clone());
                     Some(msg)
                 }
@@ -2151,8 +2503,26 @@ mod tests {
             st.current_studio_edit_op(),
             Some(StudioEditOp::SwitchPose {
                 pose_id: "close_up".into(),
+                char_id: Some("hero".into()),
+                aliases: vec!["hero".into()],
+                attrs: vec!["base2".into(), "smile".into(), "blush".into()],
+                explicit_char: false,
             })
         );
+        st.set_tab(DevTab::Animation);
+        st.selected_animation_name = Some("bounce".into());
+        assert_eq!(
+            st.current_studio_edit_op(),
+            Some(StudioEditOp::SwitchAnimation {
+                anim_name: "bounce".into(),
+                char_id: Some("hero".into()),
+                aliases: vec!["hero".into()],
+                attrs: vec!["base2".into(), "smile".into(), "blush".into()],
+                default_pos: Some("char_center".into()),
+                explicit_char: false,
+            })
+        );
+        st.set_tab(DevTab::Pose);
         st.characters.clear();
         st.active_stage_char = None;
         assert_eq!(generate_script_snippet(&st), "show char at close_up");
@@ -2311,5 +2681,141 @@ mod tests {
         assert_eq!(st.active_cg_name(), Some("cg_cp1_1 happy"));
 
         let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn non_speaker_expression_override_survives_preview_and_reload_until_cursor_advances() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_non_speaker_expr_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "pose: scale=1.2 xcenter=0.5 ycenter=0.7 anchor=center\n\
+             left: scale=1.2 xcenter=0.25 ycenter=0.7 anchor=center\n\
+             right: scale=1.2 xcenter=0.75 ycenter=0.7 anchor=center\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "nr : \"旁白\" : narrator\n\
+             aru : \"阿尔\" : aru at left\n\
+             lin : \"林寒\" : lin at right\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\
+             show aru pose1 happy at left\n\
+             show lin pose1 calm at right\n\
+             aru \"第一句由阿尔说话。\"\n\
+             lin \"第二句轮到林寒说话。\"\n",
+        )
+        .unwrap();
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        for fname in [
+            "aru-pose1.png",
+            "aru-happy.png",
+            "aru-sad.png",
+            "lin-pose1.png",
+            "lin-calm.png",
+            "lin-angry.png",
+        ] {
+            std::fs::write(dir.join("Assets/images/characters").join(fname), tiny_png).unwrap();
+        }
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"NonSpeakerTest","display_name":"NonSpeakerTest","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(dir.join("saves")).unwrap()),
+        )
+        .unwrap();
+        vm.start_new_game();
+
+        let mut st = DevToolsState::default();
+        st.sync_from_vm(&vm);
+        assert_eq!(st.active_stage_speaker_id.as_deref(), Some("aru"));
+        assert_eq!(st.active_character_tag(), Some("aru"));
+
+        // 1. 当前是 aru 说话，用户手动切换到非说话人 lin 的差分面板：应自动还原 lin 当前舞台状态（calm @ right）
+        let lin_idx = st
+            .characters
+            .iter()
+            .position(|c| c.name == "lin")
+            .expect("lin char");
+        st.select_expression_character(lin_idx);
+        assert!(st.char_manual_override);
+        assert_eq!(st.active_character_tag(), Some("lin"));
+        assert_eq!(st.selected_char_expr_layer1().as_deref(), Some("calm"));
+        assert_eq!(st.char_position, "right");
+        assert!(st.is_character_on_stage("lin"));
+
+        // 2. 点击预览 lin 的 angry 差分，执行 ApplyCharacter + sync_stage_from_vm 后绝不能弹回 aru！
+        let angry_idx = st.characters[lin_idx]
+            .groups
+            .iter()
+            .find(|(g, _)| g == "expr")
+            .unwrap()
+            .1
+            .iter()
+            .position(|e| e == "angry")
+            .unwrap();
+        st.char_group_selections.insert("expr".into(), angry_idx);
+        apply_devtools_action(
+            &DevToolsAction::ApplyCharacter {
+                tag: "lin".into(),
+                attrs: st.active_character_attrs(),
+                position: "keep".into(),
+                transition: "none".into(),
+            },
+            &mut vm,
+            &mut st,
+        );
+        st.sync_stage_from_vm(&vm);
+        assert!(st.char_manual_override, "同句预览不得重置手动选择");
+        assert_eq!(st.active_character_tag(), Some("lin"), "预览后不得弹回当前说话人 aru");
+        assert_eq!(st.selected_char_expr_layer1().as_deref(), Some("angry"));
+        assert_eq!(st.char_position, "right", "应保持 lin 原有站位 right");
+
+        // 3. 构造编辑指令应精确指向 lin 且不在场站位字段为 None（保留既有站位）
+        let op = st.build_expression_edit_op(false).unwrap();
+        assert!(matches!(
+            op,
+            StudioEditOp::SwitchExpression {
+                ref char_id,
+                ref expr_layer1,
+                default_pos: None,
+                ..
+            } if char_id == "lin" && expr_layer1.as_deref() == Some("angry")
+        ));
+
+        // 4. 模拟保存并热重载（同一说话人语境）后仍保留手动选中的 lin
+        st.sync_from_vm(&vm);
+        assert!(st.char_manual_override);
+        assert_eq!(st.active_character_tag(), Some("lin"));
+
+        // 5. 推进到下一句对话（pc / 说话人变化）后，自动清除手动覆盖并跟随新句说话人
+        assert!(vm.jump_to_file_line("GameScript/labels/start.sks", 5));
+        st.sync_stage_from_vm(&vm);
+        assert!(!st.char_manual_override);
+        assert_eq!(st.active_stage_speaker_id.as_deref(), Some("lin"));
+        assert_eq!(st.active_character_tag(), Some("lin"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

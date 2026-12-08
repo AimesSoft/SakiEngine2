@@ -976,11 +976,32 @@ impl LauncherApp {
                 self.handle_editor_events(evs);
             }
             "edit.insert_snippet" => {
-                let snippet = generate_script_snippet(&self.dev_state);
-                self.pending_dev_actions.push(DevToolsAction::InsertSnippet {
-                    snippet,
-                    auto_save_reload: self.dev_state.insert_auto_reload,
-                });
+                if self.dev_state.script_syntax_sks {
+                    if let Some(op) = self.dev_state.current_studio_edit_op() {
+                        if matches!(op, StudioEditOp::SwitchPose { .. }) {
+                            self.dev_state.pose_preview_active = false;
+                            self.dev_state.pose_preview_char_tag = None;
+                            self.dev_state.pose_preview_spawned = false;
+                        }
+                        if matches!(op, StudioEditOp::SwitchAnimation { .. }) {
+                            self.dev_state.anim_preview_target = None;
+                        }
+                        self.pending_dev_actions
+                            .push(DevToolsAction::ApplyStudioEdit(op));
+                    } else {
+                        let snippet = generate_script_snippet(&self.dev_state);
+                        self.pending_dev_actions.push(DevToolsAction::InsertSnippet {
+                            snippet,
+                            auto_save_reload: self.dev_state.insert_auto_reload,
+                        });
+                    }
+                } else {
+                    let snippet = generate_script_snippet(&self.dev_state);
+                    self.pending_dev_actions.push(DevToolsAction::InsertSnippet {
+                        snippet,
+                        auto_save_reload: self.dev_state.insert_auto_reload,
+                    });
+                }
             }
 
             "view.assets" => self.handle_custom_action("wb_right", Some("assets")),
@@ -3276,6 +3297,14 @@ impl LauncherApp {
                         StudioEditOp::SwitchCanvas { .. } => {
                             self.dev_state.canvas_preview_original = None;
                         }
+                        StudioEditOp::SwitchPose { .. } => {
+                            self.dev_state.pose_preview_active = false;
+                            self.dev_state.pose_preview_char_tag = None;
+                            self.dev_state.pose_preview_spawned = false;
+                        }
+                        StudioEditOp::SwitchAnimation { .. } => {
+                            self.dev_state.anim_preview_target = None;
+                        }
                         _ => {}
                     }
 
@@ -3311,24 +3340,38 @@ impl LauncherApp {
                         StudioEditOp::SwitchCanvas { canvas_id } => SksStudioEdit::SwitchCanvas {
                             canvas_id: canvas_id.clone(),
                         },
-                        StudioEditOp::SwitchPose { pose_id } => SksStudioEdit::SwitchPose {
+                        StudioEditOp::SwitchPose {
+                            pose_id,
+                            char_id,
+                            aliases,
+                            attrs,
+                            explicit_char,
+                        } => SksStudioEdit::SwitchPose {
                             pose_id: pose_id.clone(),
+                            char_id: char_id.clone(),
+                            aliases: aliases.clone(),
+                            attrs: attrs.clone(),
+                            explicit_char: *explicit_char,
+                        },
+                        StudioEditOp::SwitchAnimation {
+                            anim_name,
+                            char_id,
+                            aliases,
+                            attrs,
+                            default_pos,
+                            explicit_char,
+                        } => SksStudioEdit::SwitchAnimation {
+                            anim_name: anim_name.clone(),
+                            char_id: char_id.clone(),
+                            aliases: aliases.clone(),
+                            attrs: attrs.clone(),
+                            default_pos: default_pos.clone(),
+                            explicit_char: *explicit_char,
                         },
                     };
 
                     let edited = if self.code_editor.is_sks_file() {
-                        let applied = self.code_editor.apply_sks_studio_edit(editor_edit);
-                        if !applied {
-                            if let StudioEditOp::SwitchPose { pose_id } = op {
-                                let fallback = self.build_pose_insert_fallback_snippet(pose_id);
-                                self.code_editor.insert_script_snippet(&fallback);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
-                        }
+                        self.code_editor.apply_sks_studio_edit(editor_edit)
                     } else {
                         let snippet = generate_script_snippet(&self.dev_state);
                         if !snippet.trim().is_empty() {
@@ -4751,30 +4794,6 @@ impl LauncherApp {
         g.vm.dev_get_character_stage_metrics(preferred.as_deref(), base_pose_decl)
     }
 
-    fn build_pose_insert_fallback_snippet(&self, pose_id: &str) -> String {
-        let pid = pose_id.trim();
-        let tag = self
-            .dev_state
-            .active_stage_char
-            .as_deref()
-            .or_else(|| self.dev_state.active_character_tag())
-            .unwrap_or("char");
-        let attrs = if self
-            .dev_state
-            .active_character_tag()
-            .is_some_and(|t| t.eq_ignore_ascii_case(tag))
-        {
-            self.dev_state.active_character_attrs()
-        } else {
-            Vec::new()
-        };
-        if attrs.is_empty() {
-            format!("show {tag} at {pid}")
-        } else {
-            format!("show {tag} {} at {pid}", attrs.join(" "))
-        }
-    }
-
     fn resolve_project_sks_config_path(&self, kind: &str) -> Option<(PathBuf, String)> {
         let proj = self.selected_project()?;
         let file_name = if kind == "poses" {
@@ -5120,11 +5139,9 @@ impl LauncherApp {
                         Ok(()) => {
                             self.stage_config_editor.dismiss_after_commit();
                             if insert_into_script {
-                                self.pending_dev_actions.push(DevToolsAction::ApplyStudioEdit(
-                                    StudioEditOp::SwitchPose {
-                                        pose_id: decl.id.clone(),
-                                    },
-                                ));
+                                let op = self.dev_state.build_pose_edit_op(decl.id.clone());
+                                self.pending_dev_actions
+                                    .push(DevToolsAction::ApplyStudioEdit(op));
                                 let msg = format!("已保存站位 {} 并插入当前剧本", decl.id);
                                 self.push_log(&msg);
                                 self.show_toast(&msg);
@@ -5207,13 +5224,9 @@ impl LauncherApp {
                         Ok(()) => {
                             self.stage_config_editor.dismiss_after_commit();
                             if insert_into_script {
-                                let snippet = generate_script_snippet(&self.dev_state);
-                                if !snippet.trim().is_empty() {
-                                    self.pending_dev_actions.push(DevToolsAction::InsertSnippet {
-                                        snippet,
-                                        auto_save_reload: self.dev_state.insert_auto_reload,
-                                    });
-                                }
+                                let op = self.dev_state.build_animation_edit_op(decl.name.clone());
+                                self.pending_dev_actions
+                                    .push(DevToolsAction::ApplyStudioEdit(op));
                                 let msg = format!("已保存动画 {} 并插入当前剧本", decl.name);
                                 self.push_log(&msg);
                                 self.show_toast(&msg);
@@ -7980,11 +7993,15 @@ mod tests {
         );
         let start_disk = fs::read_to_string(proj.join("GameScript/labels/start.sks")).unwrap();
         assert!(
-            start_disk.contains("custom_stage_pose") || app.code_editor.text().contains("custom_stage_pose"),
-            "保存并插入后剧本应包含 custom_stage_pose"
+            start_disk.contains("heroine at custom_stage_pose \"第一句台词\""),
+            "保存并插入站位应直接附加到说话人对白行后面而不插新 show，实际:\n{start_disk}"
+        );
+        assert!(
+            !start_disk.contains("show heroine"),
+            "说话人对白行插入站位不应多插 show 行，实际:\n{start_disk}"
         );
 
-        // 4. 打开新建动画浮窗 -> 保存到 animation.sks -> 热重载 -> 再删除并验证保留原注释
+        // 4. 打开新建动画浮窗 -> 保存并插入到当前对白行 -> 验证附加在站位后且不插新 show -> 再删除并验证保留原注释
         app.pending_dev_actions
             .push(DevToolsAction::OpenAnimationEditor { anim_name: None });
         assert!(app.process_pending_dev_actions(&mut renderer));
@@ -7994,9 +8011,22 @@ mod tests {
         app.handle_stage_config_editor_events(vec![StageConfigEditorEvent::SaveAnimation {
             original_name: None,
             decl: anim_draft,
-            insert_into_script: false,
+            insert_into_script: true,
         }]);
+        assert!(app.process_pending_dev_actions(&mut renderer));
         assert!(!app.stage_config_editor.is_open());
+
+        let start_disk_after_anim =
+            fs::read_to_string(proj.join("GameScript/labels/start.sks")).unwrap();
+        assert!(
+            start_disk_after_anim
+                .contains("heroine at custom_stage_pose an custom_bounce \"第一句台词\""),
+            "保存并插入动画应直接附加到说话人站位后面而不插新 show，实际:\n{start_disk_after_anim}"
+        );
+        assert!(
+            !start_disk_after_anim.contains("show heroine"),
+            "说话人对白行插入动画不应多插 show 行，实际:\n{start_disk_after_anim}"
+        );
 
         let anim_disk = fs::read_to_string(proj.join("GameScript/configs/animation.sks")).unwrap();
         assert!(anim_disk.contains("// 保留原始动画注释"));

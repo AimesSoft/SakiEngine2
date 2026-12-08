@@ -224,6 +224,8 @@ fn palette(theme: DevToolsTheme) -> DevToolsPalette {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DoubleClickTarget {
     Speaker(Option<String>),
+    ExprPose(String, usize),
+    ExprCharOnly,
     ExprLayer1(String),
     ExprLayer2(String),
     ClearLayer2,
@@ -231,6 +233,7 @@ enum DoubleClickTarget {
     Background(usize),
     Music(Option<usize>),
     Canvas(Option<String>),
+    Animation(String),
 }
 
 #[derive(Debug, Clone)]
@@ -240,8 +243,11 @@ enum HitAction {
     HotReload,
     PickSpeaker(Option<String>),
     CycleExprChar(isize),
+    ToggleExprCharPicker,
+    SelectExprChar(usize),
     SelectPose(String, usize),
     PagePoses(isize),
+    PickExprCharOnly,
     PickExprLayer1(String, usize, String),
     PickExprLayer2(String),
     ClearExprLayer2,
@@ -289,6 +295,11 @@ pub struct DevToolsPanelUi {
     last_click: Option<(DoubleClickTarget, Instant)>,
     last_layer2_toggle_added: bool,
     pose_page: usize,
+    expr_char_picker_open: bool,
+    expr_char_picker_anchor: [f32; 4],
+    expr_char_picker_rect: [f32; 4],
+    expr_char_picker_scroll: f32,
+    expr_char_picker_max_scroll: f32,
     tex_key_cache: HashMap<String, TextureKey>,
     tex_dim_cache: HashMap<String, Option<(u32, u32)>>,
     expr_face_uv_cache: HashMap<String, Option<[f32; 4]>>,
@@ -329,6 +340,14 @@ impl DevToolsPanelUi {
     }
 
     pub fn on_scroll(&mut self, delta_y: f32, state: &mut DevToolsState) -> bool {
+        if self.expr_char_picker_open
+            && state.tab == DevTab::Expression
+            && point_in_rect(self.pointer[0], self.pointer[1], self.expr_char_picker_rect)
+        {
+            self.expr_char_picker_scroll = (self.expr_char_picker_scroll - delta_y * 28.0)
+                .clamp(0.0, self.expr_char_picker_max_scroll);
+            return true;
+        }
         if !point_in_rect(self.pointer[0], self.pointer[1], self.body_rect) {
             return false;
         }
@@ -341,6 +360,7 @@ impl DevToolsPanelUi {
     /// 按下 Esc 取消正在进行的音乐试听、Canvas 实时预览、站位预览或动画演示并还原原始状态。
     pub fn on_escape(&mut self, state: &mut DevToolsState) -> Vec<DevToolsAction> {
         let mut actions = Vec::new();
+        self.expr_char_picker_open = false;
         if state.anim_search_focused {
             state.anim_search_focused = false;
         }
@@ -386,17 +406,25 @@ impl DevToolsPanelUi {
     ) -> (bool, Vec<DevToolsAction>) {
         self.pointer = [x, y];
         if !point_in_rect(x, y, self.panel_rect) {
+            self.expr_char_picker_open = false;
             state.anim_search_focused = false;
             state.pose_search_focused = false;
             return (false, Vec::new());
         }
         let mut actions = Vec::new();
         let Some(idx) = self.hit_index(x, y) else {
+            self.expr_char_picker_open = false;
             state.anim_search_focused = false;
             state.pose_search_focused = false;
             return (true, actions);
         };
         let hit = self.hits[idx].action.clone();
+        if !matches!(
+            hit,
+            HitAction::ToggleExprCharPicker | HitAction::SelectExprChar(_)
+        ) {
+            self.expr_char_picker_open = false;
+        }
         if !matches!(hit, HitAction::FocusAnimSearch | HitAction::ClearAnimSearch) {
             state.anim_search_focused = false;
         }
@@ -422,6 +450,26 @@ impl DevToolsPanelUi {
                     self.anim_preview_started_at = None;
                     self.last_click = None;
                     state.set_tab(next_tab);
+                    // 若刚在「当前角色」Tab 单击选中了非当前说话人的角色（未改写剧本说话人），
+                    // 切到「差分」Tab 时自动定位到该角色的差分列表，绝不改动当前句说话人。
+                    if prev_tab == DevTab::Speaker && next_tab == DevTab::Expression {
+                        let picked_diff = match (
+                            state.selected_speaker_id.as_deref(),
+                            state.active_stage_speaker_id.as_deref(),
+                        ) {
+                            (Some(sel), Some(act)) => !sel.eq_ignore_ascii_case(act),
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if picked_diff {
+                            if let Some(sp_id) = state.selected_speaker_id.clone() {
+                                if let Some(ci) = state.find_character_index_for_speaker(&sp_id) {
+                                    state.select_expression_character(ci);
+                                    self.pose_page = 0;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             HitAction::CloseDrawer => {
@@ -457,13 +505,23 @@ impl DevToolsPanelUi {
             HitAction::CycleExprChar(delta) => {
                 if !state.characters.is_empty() {
                     let len = state.characters.len() as isize;
-                    state.char_idx = (state.char_idx as isize + delta).rem_euclid(len) as usize;
-                    state.char_manual_override = true;
-                    state.normalize_char_group_selections();
-                    if state.script_syntax_sks {
-                        state.char_position = state.default_pose_for_active_char().to_string();
-                    }
-                    state.snippet_kind = SnippetKind::Character;
+                    let next_idx = (state.char_idx as isize + delta).rem_euclid(len) as usize;
+                    state.select_expression_character(next_idx);
+                    self.pose_page = 0;
+                    self.last_click = None;
+                }
+            }
+            HitAction::ToggleExprCharPicker => {
+                if !state.characters.is_empty() {
+                    self.expr_char_picker_open = !self.expr_char_picker_open;
+                    self.expr_char_picker_scroll = 0.0;
+                    self.last_click = None;
+                }
+            }
+            HitAction::SelectExprChar(ci) => {
+                self.expr_char_picker_open = false;
+                if ci < state.characters.len() {
+                    state.select_expression_character(ci);
                     self.pose_page = 0;
                     self.last_click = None;
                 }
@@ -476,12 +534,45 @@ impl DevToolsPanelUi {
                 }
             }
             HitAction::SelectPose(gname, pidx) => {
-                state.char_group_selections.insert(gname, pidx);
+                state.char_group_selections.insert(gname.clone(), pidx);
                 state.snippet_kind = SnippetKind::Character;
-                self.last_click = None;
-                if let Some(tag) = state.active_character_tag().map(str::to_string) {
+                let is_dbl = self.check_double_click(DoubleClickTarget::ExprPose(gname, pidx));
+                if is_dbl {
+                    if let Some(op) = state.build_expression_edit_op(false) {
+                        actions.push(DevToolsAction::ApplyStudioEdit(op));
+                    }
+                } else if let Some(tag) = state.active_character_tag().map(str::to_string) {
                     let pos = if state.script_syntax_sks {
-                        state.effective_sks_pose_id_for_active_char()
+                        if state.is_character_on_stage(&tag) {
+                            "keep".into()
+                        } else {
+                            state.effective_sks_pose_id_for_active_char()
+                        }
+                    } else {
+                        state.char_position.clone()
+                    };
+                    actions.push(DevToolsAction::ApplyCharacter {
+                        tag,
+                        attrs: state.active_character_attrs(),
+                        position: pos,
+                        transition: "none".into(),
+                    });
+                }
+            }
+            HitAction::PickExprCharOnly => {
+                state.snippet_kind = SnippetKind::Character;
+                let is_dbl = self.check_double_click(DoubleClickTarget::ExprCharOnly);
+                if is_dbl {
+                    if let Some(op) = state.build_expression_edit_op(false) {
+                        actions.push(DevToolsAction::ApplyStudioEdit(op));
+                    }
+                } else if let Some(tag) = state.active_character_tag().map(str::to_string) {
+                    let pos = if state.script_syntax_sks {
+                        if state.is_character_on_stage(&tag) {
+                            "keep".into()
+                        } else {
+                            state.effective_sks_pose_id_for_active_char()
+                        }
                     } else {
                         state.char_position.clone()
                     };
@@ -503,7 +594,11 @@ impl DevToolsPanelUi {
                     }
                 } else if let Some(tag) = state.active_character_tag().map(str::to_string) {
                     let pos = if state.script_syntax_sks {
-                        state.effective_sks_pose_id_for_active_char()
+                        if state.is_character_on_stage(&tag) {
+                            "keep".into()
+                        } else {
+                            state.effective_sks_pose_id_for_active_char()
+                        }
                     } else {
                         state.char_position.clone()
                     };
@@ -540,7 +635,11 @@ impl DevToolsPanelUi {
                     self.last_layer2_toggle_added = added;
                     if let Some(tag) = state.active_character_tag().map(str::to_string) {
                         let pos = if state.script_syntax_sks {
-                            state.effective_sks_pose_id_for_active_char()
+                            if state.is_character_on_stage(&tag) {
+                                "keep".into()
+                            } else {
+                                state.effective_sks_pose_id_for_active_char()
+                            }
                         } else {
                             state.char_position.clone()
                         };
@@ -563,7 +662,11 @@ impl DevToolsPanelUi {
                     }
                 } else if let Some(tag) = state.active_character_tag().map(str::to_string) {
                     let pos = if state.script_syntax_sks {
-                        state.effective_sks_pose_id_for_active_char()
+                        if state.is_character_on_stage(&tag) {
+                            "keep".into()
+                        } else {
+                            state.effective_sks_pose_id_for_active_char()
+                        }
                     } else {
                         state.char_position.clone()
                     };
@@ -582,9 +685,9 @@ impl DevToolsPanelUi {
                     state.pose_preview_active = false;
                     state.pose_preview_char_tag = None;
                     state.pose_preview_spawned = false;
-                    actions.push(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchPose {
-                        pose_id,
-                    }));
+                    actions.push(DevToolsAction::ApplyStudioEdit(
+                        state.build_pose_edit_op(pose_id),
+                    ));
                 } else {
                     actions.push(build_preview_pose_action(state, pose_id));
                 }
@@ -690,9 +793,16 @@ impl DevToolsPanelUi {
             HitAction::PickAnimation(anim_name) => {
                 state.selected_animation_name = Some(anim_name.clone());
                 state.snippet_kind = SnippetKind::Animation;
-                self.anim_preview_started_at = Some(Instant::now());
-                self.last_click = None;
-                actions.push(build_preview_animation_action(state, anim_name));
+                if self.check_double_click(DoubleClickTarget::Animation(anim_name.clone())) {
+                    state.anim_preview_target = None;
+                    self.anim_preview_started_at = None;
+                    actions.push(DevToolsAction::ApplyStudioEdit(
+                        state.build_animation_edit_op(anim_name),
+                    ));
+                } else {
+                    self.anim_preview_started_at = Some(Instant::now());
+                    actions.push(build_preview_animation_action(state, anim_name));
+                }
             }
             HitAction::ReplayAnimation => {
                 if let Some(anim_name) = state.selected_animation_name.clone() {
@@ -732,6 +842,10 @@ impl DevToolsPanelUi {
                             state.pose_preview_active = false;
                             state.pose_preview_char_tag = None;
                             state.pose_preview_spawned = false;
+                        }
+                        if matches!(op, StudioEditOp::SwitchAnimation { .. }) {
+                            state.anim_preview_target = None;
+                            self.anim_preview_started_at = None;
                         }
                         if matches!(op, StudioEditOp::SwitchMusic { .. }) {
                             state.music_preview_original = None;
@@ -1499,6 +1613,23 @@ impl DevToolsPanelUi {
             pixel_scale,
         );
 
+        // 差分 Tab 角色下拉选择浮层（渲染在最顶层并后压命中区，保证点击优先命中列表项）
+        if state.tab == DevTab::Expression
+            && self.expr_char_picker_open
+            && !state.characters.is_empty()
+        {
+            self.render_expr_char_picker_popover(
+                &mut cmds,
+                self.panel_rect,
+                state,
+                text,
+                pixel_scale,
+            );
+        } else {
+            self.expr_char_picker_rect = [0.0; 4];
+            self.expr_char_picker_max_scroll = 0.0;
+        }
+
         self.hovered_idx = self.hit_index(self.pointer[0], self.pointer[1]);
         cmds
     }
@@ -1728,32 +1859,30 @@ impl DevToolsPanelUi {
         let char_label = if let Some(tag) = state.active_character_tag() {
             let disp = state.active_character_display_name();
             if disp == tag {
-                truncate_chars(&disp, 12)
+                format!("{} ▾", truncate_chars(&disp, 10))
             } else {
-                truncate_chars(&format!("{disp} ({tag})"), 14)
+                format!("{} ▾", truncate_chars(&format!("{disp} ({tag})"), 12))
             }
         } else {
             "无立绘角色".into()
         };
-        let name_w = (rw * 0.25).clamp(84.0, 132.0);
-        push_quad(
-            cmds,
-            [x, by, name_w, btn_h],
-            pal.card,
-            pal.border,
-            1.0,
-            pal.corner_radius,
-        );
-        push_text(
+        let is_non_speaker_override = state.char_manual_override
+            && state
+                .active_character_tag()
+                .is_some_and(|tag| !state.is_character_current_speaker(tag));
+        let name_w = (rw * 0.27).clamp(92.0, 144.0);
+        let picker_btn_r = [x, by, name_w, btn_h];
+        self.expr_char_picker_anchor = picker_btn_r;
+        self.draw_button(
             cmds,
             text,
+            picker_btn_r,
+            None,
             &char_label,
-            [x + 4.0, by, name_w - 8.0, btn_h],
-            10.6,
-            600,
-            "center",
-            pal.text_bright,
-            true,
+            10.4,
+            self.expr_char_picker_open || is_non_speaker_override,
+            false,
+            HitAction::ToggleExprCharPicker,
             pixel_scale,
         );
         x += name_w + 3.0;
@@ -2115,6 +2244,11 @@ impl DevToolsPanelUi {
                 true,
                 pixel_scale,
             );
+            self.hits.push(HitRegion {
+                rect: card_r,
+                clip: Some(clip),
+                action: HitAction::PickExprCharOnly,
+            });
             y += card_h + gap + 4.0;
         }
 
@@ -2204,6 +2338,160 @@ impl DevToolsPanelUi {
         }
 
         y
+    }
+
+    fn render_expr_char_picker_popover(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        panel_rect: [f32; 4],
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) {
+        let pal = palette(self.theme);
+        let [px, py, pw, ph] = panel_rect;
+        let anchor = self.expr_char_picker_anchor;
+        let pop_w = anchor[2].max(176.0).min((pw - 16.0).max(120.0));
+        let pop_x = anchor[0].clamp(px + 8.0, (px + pw - pop_w - 8.0).max(px + 8.0));
+        let pop_y = (anchor[1] + anchor[3] + 3.0).min(py + ph - 60.0);
+
+        // 排序：当前说话人优先 -> 其他在场角色 -> 其余立绘角色
+        let mut ordered: Vec<(usize, bool, bool)> = state
+            .characters
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let is_sp = state.is_character_current_speaker(&c.name);
+                let on_stage = state.is_character_on_stage(&c.name);
+                (i, is_sp, on_stage)
+            })
+            .collect();
+        ordered.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let row_h = 22.0;
+        let pad_v = 4.0;
+        let content_h = ordered.len() as f32 * row_h + pad_v * 2.0;
+        let max_h = (py + ph - pop_y - 8.0).clamp(48.0, 210.0);
+        let pop_h = content_h.min(max_h);
+        let pop_rect = [pop_x, pop_y, pop_w, pop_h];
+        self.expr_char_picker_rect = pop_rect;
+        self.expr_char_picker_max_scroll = (content_h - pop_h).max(0.0);
+        self.expr_char_picker_scroll = self
+            .expr_char_picker_scroll
+            .clamp(0.0, self.expr_char_picker_max_scroll);
+
+        // 背景板与边框
+        push_quad(
+            cmds,
+            [pop_x + 2.0, pop_y + 2.0, pop_w, pop_h],
+            [0.0, 0.0, 0.0, 0.28],
+            [0.0; 4],
+            0.0,
+            pal.corner_radius + 1.0,
+        );
+        push_quad(
+            cmds,
+            pop_rect,
+            pal.bg_drawer,
+            pal.accent_border,
+            1.0,
+            pal.corner_radius,
+        );
+
+        let list_clip = [pop_x + 2.0, pop_y + 2.0, pop_w - 4.0, (pop_h - 4.0).max(20.0)];
+        cmds.push(UiDrawCommand::PushClip(list_clip));
+        let mut ry = pop_y + pad_v - self.expr_char_picker_scroll;
+        for (orig_idx, is_sp, on_stage) in ordered {
+            let item_r = [pop_x + 3.0, ry, pop_w - 6.0, row_h - 1.0];
+            if item_r[1] + item_r[3] >= list_clip[1] - 2.0
+                && item_r[1] <= list_clip[1] + list_clip[3] + 2.0
+            {
+                let selected = orig_idx == state.char_idx;
+                let hov = point_in_rect(self.pointer[0], self.pointer[1], item_r)
+                    && point_in_rect(self.pointer[0], self.pointer[1], list_clip);
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    [0.0; 4]
+                };
+                if bg[3] > 0.0 {
+                    push_quad(cmds, item_r, bg, [0.0; 4], 0.0, pal.corner_radius);
+                }
+
+                // 在场绿点
+                if on_stage {
+                    push_quad(
+                        cmds,
+                        [item_r[0] + 5.0, item_r[1] + (item_r[3] - 5.0) * 0.5, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+
+                let ch = &state.characters[orig_idx];
+                let disp = state
+                    .char_display_names
+                    .get(&ch.name)
+                    .map(String::as_str)
+                    .unwrap_or(&ch.name);
+                let name_text = if disp == ch.name {
+                    truncate_chars(disp, 14)
+                } else {
+                    truncate_chars(&format!("{disp} ({})", ch.name), 16)
+                };
+                let badge = if is_sp {
+                    Some("说话中")
+                } else if on_stage {
+                    Some("在场")
+                } else {
+                    None
+                };
+                let badge_w = if badge.is_some() { 38.0 } else { 0.0 };
+                let text_x = item_r[0] + if on_stage { 14.0 } else { 6.0 };
+                let text_w = (item_r[2] - (text_x - item_r[0]) - badge_w - 4.0).max(40.0);
+                push_text(
+                    cmds,
+                    text,
+                    &name_text,
+                    [text_x, item_r[1], text_w, item_r[3]],
+                    10.2,
+                    if selected { 600 } else { 400 },
+                    "left",
+                    if selected { pal.accent_text } else { pal.text_bright },
+                    true,
+                    pixel_scale,
+                );
+                if let Some(b) = badge {
+                    push_text(
+                        cmds,
+                        text,
+                        b,
+                        [item_r[0] + item_r[2] - badge_w - 2.0, item_r[1], badge_w, item_r[3]],
+                        9.2,
+                        500,
+                        "right",
+                        if selected { pal.accent_text } else { pal.muted },
+                        true,
+                        pixel_scale,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: item_r,
+                    clip: Some(list_clip),
+                    action: HitAction::SelectExprChar(orig_idx),
+                });
+            }
+            ry += row_h;
+        }
+        cmds.push(UiDrawCommand::PopClip);
     }
 
     // ==================== ②.5 站位（Pose）顶部工具栏 + 16:9 迷你舞台网格 ====================
@@ -4371,12 +4659,9 @@ fn filtered_animations<'a>(state: &'a DevToolsState) -> Vec<&'a AnimationCatalog
         .collect()
 }
 
-/// 构造触发当前舞台立绘（或选中/默认立绘）实时预览站位的 `DevToolsAction`。
+/// 构造触发当前目标立绘（若手动选定了非说话人则优先该角色，否则当前舞台/默认立绘）实时预览站位的 `DevToolsAction`。
 fn build_preview_pose_action(state: &DevToolsState, pose_id: String) -> DevToolsAction {
-    let char_tag = state
-        .active_stage_char
-        .clone()
-        .or_else(|| state.active_character_tag().map(str::to_string));
+    let char_tag = state.effective_target_char_tag().map(str::to_string);
     DevToolsAction::PreviewPose { pose_id, char_tag }
 }
 
@@ -4442,12 +4727,9 @@ fn compact_pose_summary(decl: &SksPoseDecl) -> String {
     }
 }
 
-/// 构造触发当前舞台立绘（或选中/默认立绘）实时演示动画的 `DevToolsAction`。
+/// 构造触发当前目标立绘（若手动选定了非说话人则优先该角色，否则当前舞台/默认立绘）实时演示动画的 `DevToolsAction`。
 fn build_preview_animation_action(state: &DevToolsState, anim_name: String) -> DevToolsAction {
-    let char_tag = state
-        .active_stage_char
-        .clone()
-        .or_else(|| state.active_character_tag().map(str::to_string));
+    let char_tag = state.effective_target_char_tag().map(str::to_string);
     let attrs = state.active_character_attrs();
     let position = if state.script_syntax_sks {
         state.effective_sks_pose_id_for_active_char()
@@ -5149,12 +5431,22 @@ mod tests {
         assert!(vm.tick_scene_animations_only(0.15));
         assert_eq!(vm.current_pc(), pc_before);
 
-        // 3. 再次点击 jump 应可立即重播，且保留 temporary-spawned 标记
+        // 3. 点击「▶ 重播」按钮应可立即重播，且保留 temporary-spawned 标记
+        let replay_rect = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::ReplayAnimation))
+            .expect("replay button hit")
+            .rect;
         let (_, replay_acts) = ui.on_pointer_down(
-            jump_rect[0] + jump_rect[2] * 0.5,
-            jump_rect[1] + jump_rect[3] * 0.5,
+            replay_rect[0] + replay_rect[2] * 0.5,
+            replay_rect[1] + replay_rect[3] * 0.5,
             &mut state,
         );
+        assert!(matches!(
+            replay_acts.first(),
+            Some(DevToolsAction::PreviewAnimation { name, .. }) if name == "jump"
+        ));
         for a in &replay_acts {
             apply_devtools_action(a, &mut vm, &mut state);
         }
@@ -5182,6 +5474,39 @@ mod tests {
             apply_devtools_action(a, &mut vm, &mut state);
         }
         assert!(state.anim_preview_target.is_none());
+
+        // 4.5 回到动画 Tab 双击 jump 卡片应触发结构化编辑 SwitchAnimation（不再退化为硬插 show 片段）
+        state.set_tab(DevTab::Animation);
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let jump_rect2 = ui
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::PickAnimation(n) if n == "jump"))
+            .expect("jump card hit 2")
+            .rect;
+        let _ = ui.on_pointer_down(
+            jump_rect2[0] + jump_rect2[2] * 0.5,
+            jump_rect2[1] + jump_rect2[3] * 0.5,
+            &mut state,
+        );
+        let (_, dbl_acts) = ui.on_pointer_down(
+            jump_rect2[0] + jump_rect2[2] * 0.5,
+            jump_rect2[1] + jump_rect2[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            dbl_acts.first(),
+            Some(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchAnimation { anim_name, .. }))
+                if anim_name == "jump"
+        ));
 
         // 5. 空动画与空角色边界情况渲染与点击不崩溃
         state.set_tab(DevTab::Animation);
@@ -5485,6 +5810,215 @@ mod tests {
             anim_edit_acts.first(),
             Some(DevToolsAction::OpenAnimationEditor { anim_name: Some(n) }) if n == "jump"
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expression_tab_picker_and_speaker_click_switch_non_speaker_without_changing_speaker() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_expr_picker_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "left: scale=1.2 xcenter=0.25 ycenter=0.7 anchor=center\n\
+             right: scale=1.2 xcenter=0.75 ycenter=0.7 anchor=center\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "nr : \"旁白\" : narrator\n\
+             aru : \"阿尔\" : aru at left\n\
+             lin : \"林寒\" : lin at right\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\
+             show aru pose1 happy at left\n\
+             show lin pose1 calm at right\n\
+             aru \"现在是阿尔在说话。\"\n",
+        )
+        .unwrap();
+        let tiny_png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255,
+            255, 255, 127, 0, 9, 251, 3, 253, 167, 74, 146, 213, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ];
+        for fname in [
+            "aru-pose1.png",
+            "aru-happy.png",
+            "lin-pose1.png",
+            "lin-calm.png",
+            "lin-angry.png",
+        ] {
+            std::fs::write(dir.join("Assets/images/characters").join(fname), tiny_png).unwrap();
+        }
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"ExprPickerTest","display_name":"ExprPickerTest","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(dir.join("saves")).unwrap()),
+        )
+        .unwrap();
+        vm.start_new_game();
+
+        let mut state = DevToolsState::default();
+        state.sync_from_vm(&vm);
+        let mut ui = DevToolsPanelUi::new();
+        let mut text = TextEngine::new();
+
+        // 1. 在「差分」Tab 中点击角色名下拉按钮，从列表选中非说话人 lin，然后点击/双击 lin 的 angry 差分
+        state.set_tab(DevTab::Expression);
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let picker_btn = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::ToggleExprCharPicker))
+            .expect("picker button")
+            .rect;
+        let _ = ui.on_pointer_down(
+            picker_btn[0] + picker_btn[2] * 0.5,
+            picker_btn[1] + picker_btn[3] * 0.5,
+            &mut state,
+        );
+        assert!(ui.expr_char_picker_open);
+
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let lin_idx = state
+            .characters
+            .iter()
+            .position(|c| c.name == "lin")
+            .expect("lin idx");
+        let lin_row = ui
+            .hits
+            .iter()
+            .rev()
+            .find(|h| matches!(h.action, HitAction::SelectExprChar(i) if i == lin_idx))
+            .expect("lin picker row")
+            .rect;
+        let (_, sel_acts) = ui.on_pointer_down(
+            lin_row[0] + lin_row[2] * 0.5,
+            lin_row[1] + lin_row[3] * 0.5,
+            &mut state,
+        );
+        // 切换差分目标角色绝不发出 SwitchSpeaker
+        assert!(sel_acts.is_empty());
+        assert!(!ui.expr_char_picker_open);
+        assert_eq!(state.active_character_tag(), Some("lin"));
+        assert_eq!(state.active_stage_speaker_id.as_deref(), Some("aru"));
+
+        // 渲染 lin 的差分网格，单击预览 angry + 触发 sync_stage_from_vm 后仍保持 lin，再双击发出针对 lin 的 SwitchExpression
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let angry_card = ui
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::PickExprLayer1(_, _, e) if e == "angry"))
+            .expect("angry card")
+            .rect;
+        let (_, click1_acts) = ui.on_pointer_down(
+            angry_card[0] + angry_card[2] * 0.5,
+            angry_card[1] + angry_card[3] * 0.5,
+            &mut state,
+        );
+        for a in &click1_acts {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        state.sync_stage_from_vm(&vm);
+        assert_eq!(state.active_character_tag(), Some("lin"), "单击预览后不得弹回 aru");
+
+        let (_, click2_acts) = ui.on_pointer_down(
+            angry_card[0] + angry_card[2] * 0.5,
+            angry_card[1] + angry_card[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            click2_acts.first(),
+            Some(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchExpression {
+                char_id,
+                expr_layer1,
+                ..
+            })) if char_id == "lin" && expr_layer1.as_deref() == Some("angry")
+        ));
+
+        // 2. 在「当前角色」Tab 单击 lin（不双击改说话人），再切到「差分」Tab 自动定位到 lin 且不改说话人
+        state.char_manual_override = false;
+        state.char_idx = state
+            .characters
+            .iter()
+            .position(|c| c.name == "aru")
+            .unwrap();
+        state.set_tab(DevTab::Speaker);
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        let lin_sp_card = ui
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::PickSpeaker(Some(id)) if id == "lin"))
+            .expect("lin speaker card")
+            .rect;
+        let (_, sp_click_acts) = ui.on_pointer_down(
+            lin_sp_card[0] + lin_sp_card[2] * 0.5,
+            lin_sp_card[1] + lin_sp_card[3] * 0.5,
+            &mut state,
+        );
+        assert!(sp_click_acts.is_empty(), "单击角色卡片不应改写当前说话人");
+        let expr_tab = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::SwitchTab(DevTab::Expression)))
+            .expect("expr tab")
+            .rect;
+        let _ = ui.on_pointer_down(
+            expr_tab[0] + expr_tab[2] * 0.5,
+            expr_tab[1] + expr_tab[3] * 0.5,
+            &mut state,
+        );
+        assert_eq!(state.tab, DevTab::Expression);
+        assert_eq!(state.active_character_tag(), Some("lin"));
+        assert!(state.char_manual_override);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
