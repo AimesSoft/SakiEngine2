@@ -310,6 +310,16 @@ impl GalleryCatalog {
         config: &ProjectConfig,
         hidden_end_unlocked: bool,
     ) -> Self {
+        Self::load_from_store_with_config_and_files(store, config, hidden_end_unlocked, None)
+    }
+
+    /// 加载鉴赏目录，支持复用调用方已枚举的资产文件列表以避免初始化期重复递归扫盘。
+    pub fn load_from_store_with_config_and_files(
+        store: &dyn AssetStore,
+        config: &ProjectConfig,
+        hidden_end_unlocked: bool,
+        prefetched_files: Option<&[String]>,
+    ) -> Self {
         let catalog_candidates = [
             "gallery/catalog.json",
             "assets/gallery/catalog.json",
@@ -327,7 +337,10 @@ impl GalleryCatalog {
             }
         }
 
-        let mut catalog = Self::scan_from_store(store, config);
+        let mut catalog = match prefetched_files {
+            Some(files) => Self::scan_from_file_list(store, files, config),
+            None => Self::scan_from_store(store, config),
+        };
         catalog.apply_project_config_overrides(config);
         catalog.apply_unlock_state(hidden_end_unlocked);
         catalog
@@ -375,6 +388,14 @@ impl GalleryCatalog {
     /// 通用资源目录自动扫描：从 `images/characters/`、`stickers/`、`images/cg/`、`images/backgrounds/`、`music/`、`movies/` 动态生成鉴赏目录。
     pub fn scan_from_store(store: &dyn AssetStore, config: &ProjectConfig) -> Self {
         let all_files = store.list_files();
+        Self::scan_from_file_list(store, &all_files, config)
+    }
+
+    pub fn scan_from_file_list(
+        store: &dyn AssetStore,
+        all_files: &[String],
+        config: &ProjectConfig,
+    ) -> Self {
         let mut catalog = Self::default();
 
         // 1. 角色立绘（按 `images/characters/` 下的 `<char_id>-<token>.<ext>` 自动分组）
@@ -384,7 +405,7 @@ impl GalleryCatalog {
             all_by_stem: BTreeMap<String, String>,
         }
         let mut char_buckets: BTreeMap<String, CharBucket> = BTreeMap::new();
-        for f in &all_files {
+        for f in all_files {
             let norm = strip_assets_prefix(f);
             let Some(rest) = norm.strip_prefix("images/characters/") else {
                 continue;
@@ -504,7 +525,7 @@ impl GalleryCatalog {
 
         // 2. 表情包（`stickers/` 目录）
         let mut stickers: Vec<(u32, GalleryStickerEntry)> = Vec::new();
-        for f in &all_files {
+        for f in all_files {
             let norm = strip_assets_prefix(f);
             let Some(rest) = norm.strip_prefix("stickers/") else {
                 continue;
@@ -540,7 +561,7 @@ impl GalleryCatalog {
             animated: bool,
         }
         let mut cg_buckets: BTreeMap<String, CgBucket> = BTreeMap::new();
-        for f in &all_files {
+        for f in all_files {
             let norm = strip_assets_prefix(f);
             let Some(rest) = norm.strip_prefix("images/cg/") else {
                 continue;
@@ -626,7 +647,7 @@ impl GalleryCatalog {
             variants: Vec<(GalleryBackgroundVariant, GallerySceneVariant)>,
         }
         let mut bg_buckets: BTreeMap<String, BgBucket> = BTreeMap::new();
-        for f in &all_files {
+        for f in all_files {
             let norm = strip_assets_prefix(f);
             let Some(rest) = norm
                 .strip_prefix("images/backgrounds/")
@@ -695,7 +716,7 @@ impl GalleryCatalog {
 
         // 5. 音乐（`music/` 或 `bgm/` 目录）
         let mut music_files: Vec<(String, String)> = Vec::new();
-        for f in &all_files {
+        for f in all_files {
             let norm = strip_assets_prefix(f);
             let Some(rest) = norm
                 .strip_prefix("music/")
@@ -729,7 +750,7 @@ impl GalleryCatalog {
 
         // 6. 影片（`movies/` 或 `videos/` 目录，排除 `web_overlay/videos/` 后期滤镜）
         let mut film_files: Vec<(String, String)> = Vec::new();
-        for f in &all_files {
+        for f in all_files {
             let norm = strip_assets_prefix(f);
             if norm.starts_with("web_overlay/videos/") {
                 continue;

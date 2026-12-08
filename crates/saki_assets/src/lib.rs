@@ -1115,8 +1115,11 @@ impl LocalAssetStore {
         Ok(())
     }
 
-    /// 扫描指定目录下的背景图，返回 `(image_name, logical_path)` 列表（对应原 `auto_backgrounds.rpy`）。
-    pub fn discover_auto_backgrounds(&self, prefix: &str) -> Vec<(String, String)> {
+    /// 从已枚举的文件列表中筛选指定目录下的背景图，避免重复递归遍历磁盘。
+    pub fn discover_auto_backgrounds_from_files(
+        all_files: &[String],
+        prefix: &str,
+    ) -> Vec<(String, String)> {
         let norm_prefix = normalize_asset_path(prefix).unwrap_or_default();
         let norm_prefix = if norm_prefix.ends_with('/') || norm_prefix.is_empty() {
             norm_prefix
@@ -1124,7 +1127,7 @@ impl LocalAssetStore {
             format!("{norm_prefix}/")
         };
         let mut result = Vec::new();
-        for rel in self.list_files() {
+        for rel in all_files {
             if !rel.starts_with(&norm_prefix) {
                 continue;
             }
@@ -1146,9 +1149,15 @@ impl LocalAssetStore {
                 continue;
             }
             let image_name = format!("bg {}", tokens.join(" "));
-            result.push((image_name, rel));
+            result.push((image_name, rel.clone()));
         }
         result
+    }
+
+    /// 扫描指定目录下的背景图，返回 `(image_name, logical_path)` 列表（对应原 `auto_backgrounds.rpy`）。
+    pub fn discover_auto_backgrounds(&self, prefix: &str) -> Vec<(String, String)> {
+        let files = self.list_files();
+        Self::discover_auto_backgrounds_from_files(&files, prefix)
     }
 }
 

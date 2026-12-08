@@ -10,6 +10,7 @@
 
 pub mod syntax;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -364,6 +365,25 @@ struct UndoEntry {
     rev: u64,
 }
 
+#[derive(Debug, Clone)]
+struct EditorDraftSnapshot {
+    rope: Rope,
+    disk_path: Option<PathBuf>,
+    rel_path: String,
+    cursor: usize,
+    anchor: Option<usize>,
+    preferred_col: Option<usize>,
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+    current_rev: u64,
+    next_rev: u64,
+    saved_rev: u64,
+    scroll_y: f32,
+    scroll_x: f32,
+    lang_view: ScriptLangView,
+    rich_preview: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorEvent {
     SaveRequested,
@@ -443,6 +463,9 @@ pub struct RpyCodeEditor {
     find_matches: Vec<(usize, usize)>,
     find_active_idx: usize,
     find_hits: Vec<([f32; 4], FindHitKind)>,
+
+    // 跨脚本切换时的未保存草稿缓存（按 rel_path 索引，防止自动或手动切文件丢失未保存修改与 Undo 栈）
+    draft_buffers: HashMap<String, EditorDraftSnapshot>,
 }
 
 impl Default for RpyCodeEditor {
@@ -505,14 +528,116 @@ impl RpyCodeEditor {
             find_matches: Vec::new(),
             find_active_idx: 0,
             find_hits: Vec::new(),
+            draft_buffers: HashMap::new(),
         }
     }
 
     pub fn open_file(&mut self, disk_path: PathBuf, rel_path: String) -> Result<()> {
         let raw = fs::read_to_string(&disk_path)?;
         let normalized = raw.replace("\r\n", "\n");
+        self.draft_buffers.remove(&rel_path);
         self.load_from_str(Some(disk_path), Some(rel_path), &normalized);
         Ok(())
+    }
+
+    /// 暂存当前未保存修改，并切换到目标脚本（若目标脚本存在未保存草稿则无损恢复其缓冲与 Undo/Redo 栈）。
+    pub fn open_file_or_draft(&mut self, disk_path: PathBuf, rel_path: String) -> Result<()> {
+        if self.rel_path.as_deref() == Some(rel_path.as_str()) {
+            return Ok(());
+        }
+        self.stash_current_if_dirty();
+        if let Some(draft) = self.draft_buffers.remove(&rel_path) {
+            self.rope = draft.rope;
+            self.disk_path = Some(disk_path).or(draft.disk_path);
+            self.rel_path = Some(draft.rel_path);
+            self.cursor = draft.cursor;
+            self.anchor = draft.anchor;
+            self.preferred_col = draft.preferred_col;
+            self.undo_stack = draft.undo_stack;
+            self.redo_stack = draft.redo_stack;
+            self.current_rev = draft.current_rev;
+            self.next_rev = draft.next_rev;
+            self.saved_rev = draft.saved_rev;
+            self.last_coalesce = None;
+            self.scroll_y = draft.scroll_y;
+            self.scroll_x = draft.scroll_x;
+            self.content_max_width = 0.0;
+            self.measured_max_width_rev = u64::MAX;
+            self.need_ensure_cursor_x = false;
+            self.need_ensure_cursor_y = false;
+            self.dragging = false;
+            self.dragging_hscroll = None;
+            self.voice_hits.clear();
+            self.playing_voice = None;
+            self.ime_preedit.clear();
+            self.lang_dropdown_open = false;
+            self.toolbar_notice = None;
+            self.rich_preview = draft.rich_preview;
+            self.lang_view = draft.lang_view;
+            self.rebuild_projected_cache();
+            self.recompute_find_matches();
+            return Ok(());
+        }
+        self.open_file(disk_path, rel_path)
+    }
+
+    fn stash_current_if_dirty(&mut self) {
+        let Some(rel) = self.rel_path.clone() else {
+            return;
+        };
+        if self.is_dirty() {
+            self.draft_buffers.insert(
+                rel.clone(),
+                EditorDraftSnapshot {
+                    rope: self.rope.clone(),
+                    disk_path: self.disk_path.clone(),
+                    rel_path: rel,
+                    cursor: self.cursor,
+                    anchor: self.anchor,
+                    preferred_col: self.preferred_col,
+                    undo_stack: self.undo_stack.clone(),
+                    redo_stack: self.redo_stack.clone(),
+                    current_rev: self.current_rev,
+                    next_rev: self.next_rev,
+                    saved_rev: self.saved_rev,
+                    scroll_y: self.scroll_y,
+                    scroll_x: self.scroll_x,
+                    lang_view: self.lang_view,
+                    rich_preview: self.rich_preview,
+                },
+            );
+        } else {
+            self.draft_buffers.remove(&rel);
+        }
+    }
+
+    pub fn is_rel_path_dirty(&self, rel_path: &str) -> bool {
+        if self.rel_path.as_deref() == Some(rel_path) {
+            self.is_dirty()
+        } else {
+            self.draft_buffers.contains_key(rel_path)
+        }
+    }
+
+    pub fn clear_drafts(&mut self) {
+        self.draft_buffers.clear();
+    }
+
+    pub fn discard_drafts_by_disk_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() || self.draft_buffers.is_empty() {
+            return;
+        }
+        let canon_targets: Vec<Option<PathBuf>> =
+            paths.iter().map(|p| p.canonicalize().ok()).collect();
+        self.draft_buffers.retain(|_, draft| {
+            let Some(ref dpath) = draft.disk_path else {
+                return true;
+            };
+            let d_canon = dpath.canonicalize().ok();
+            !paths.iter().enumerate().any(|(i, p)| {
+                p == dpath || (d_canon.is_some() && canon_targets[i] == d_canon)
+            })
+        });
     }
 
     pub fn load_from_str(
@@ -763,6 +888,9 @@ impl RpyCodeEditor {
         let content = self.text();
         fs::write(path, content)?;
         self.saved_rev = self.current_rev;
+        if let Some(rel) = self.rel_path.as_deref() {
+            self.draft_buffers.remove(rel);
+        }
         Ok(true)
     }
 
@@ -6418,5 +6546,53 @@ mod tests {
         )));
         ed.set_custom_palette(None);
         assert_eq!(ed.custom_palette(), None);
+    }
+
+    #[test]
+    fn open_file_or_draft_preserves_dirty_buffer_and_undo_stack_across_switches() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_code_editor_draft_switch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("a.sks");
+        let file_b = dir.join("b.sks");
+        fs::write(&file_a, "label a\n\"A原句\"\njump b\n").unwrap();
+        fs::write(&file_b, "label b\n\"B原句\"\nreturn\n").unwrap();
+
+        let mut ed = RpyCodeEditor::new();
+        ed.open_file_or_draft(file_a.clone(), "a.sks".into()).unwrap();
+        ed.goto_line(2);
+        ed.insert_text("// 临时改动\n");
+        assert!(ed.is_dirty());
+        assert!(ed.is_rel_path_dirty("a.sks"));
+        let edited_a = ed.text();
+
+        // 切到 b.sks：应自动暂存 a.sks 的未保存草稿
+        ed.open_file_or_draft(file_b.clone(), "b.sks".into()).unwrap();
+        assert_eq!(ed.current_rel_path(), Some("b.sks"));
+        assert!(!ed.is_dirty());
+        assert!(ed.is_rel_path_dirty("a.sks"));
+        assert!(!ed.is_rel_path_dirty("b.sks"));
+        assert!(ed.text().contains("\"B原句\""));
+
+        // 切回 a.sks：完整恢复未保存文本与 Undo 栈
+        ed.open_file_or_draft(file_a.clone(), "a.sks".into()).unwrap();
+        assert_eq!(ed.current_rel_path(), Some("a.sks"));
+        assert!(ed.is_dirty());
+        assert_eq!(ed.text(), edited_a);
+        assert!(ed.can_undo());
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "label a\n\"A原句\"\njump b\n");
+        assert!(ed.redo());
+        assert_eq!(ed.text(), edited_a);
+
+        // 保存后清除脏状态
+        assert!(ed.save().unwrap());
+        assert!(!ed.is_dirty());
+        assert!(!ed.is_rel_path_dirty("a.sks"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

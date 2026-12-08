@@ -1365,6 +1365,44 @@ pub struct Saki1DirScan {
     pub read_state: Option<PathBuf>,
 }
 
+/// 检测文件是否为尚未下载到本地磁盘的云端占位文件（macOS iCloud Drive `SF_DATALESS`）。
+///
+/// 仅调用 `symlink_metadata`（`lstat`），绝不打开或读取文件，避免触发内核同步下载阻塞。
+pub fn is_cloud_dataless_file(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // macOS `<sys/stat.h>`: `#define SF_DATALESS 0x40000000`
+        const SF_DATALESS: u32 = 0x4000_0000;
+        fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|m| (m.st_flags() & SF_DATALESS) != 0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn is_macos_system_container(bundle_name: &str) -> bool {
+    let lower = bundle_name.to_ascii_lowercase();
+    lower.starts_with("com.apple.") || lower.starts_with("systemgroup.com.apple.")
+}
+
+fn bundle_name_might_match_game(bundle_name: &str, target_names: &[String]) -> bool {
+    let lower = bundle_name.to_ascii_lowercase();
+    if lower.contains("saki") {
+        return true;
+    }
+    target_names.iter().any(|target| {
+        let t = target.to_ascii_lowercase();
+        let compact: String = t.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        (!t.is_empty() && lower.contains(&t))
+            || (compact.len() >= 3 && lower.contains(&compact))
+    })
+}
+
 /// 跨平台发现当前系统上与 `identity` 匹配的“同一款游戏”的一代存档目录。
 ///
 /// 结果已按规范化路径去重，并按优先级升序排序：
@@ -1471,43 +1509,70 @@ pub fn discover_saki1_save_dirs_with_roots(
     }
 
     // Priority 1 & 3: macOS Containers
+    // 重要：macOS `~/Library/Containers` 通常有近千个容器（其中 ~85% 为 `com.apple.*` 系统容器），
+    // 对无关第三方受 TCC 保护容器执行 `read_dir(Data/Library/Application Support)` 会触发内核慢路径
+    // 耗时 1.5s+。这里跳过非显式匹配的 Apple 系统容器，并优先直探已知路径（<bundle>/<app_id>/SakiEngine），
+    // 仅在容器名精确命中 `app_ids` 或包含目标游戏名时才做子目录枚举兜底。
     for containers_root in &roots.macos_containers_roots {
         if !containers_root.is_dir() {
             continue;
         }
         for bundle_dir in sorted_child_dirs(containers_root) {
-            let bundle_exact = bundle_dir
+            let bundle_name = bundle_dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|name| app_ids.iter().any(|id| id.eq_ignore_ascii_case(name)));
+                .unwrap_or("");
+            let bundle_exact = app_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(bundle_name));
+            if !bundle_exact && is_macos_system_container(bundle_name) {
+                continue;
+            }
             let data_dir = bundle_dir.join("Data");
             if !data_dir.is_dir() {
                 continue;
             }
 
-            // Priority 1: <bundle>/Data/Library/Application Support/<any_app_dir>/SakiEngine/Saves/<name>
+            // Priority 1: <bundle>/Data/Library/Application Support/.../SakiEngine/Saves/<name>
             let sandbox_support = data_dir.join("Library").join("Application Support");
-            if sandbox_support.is_dir() {
-                // 兼容直接位于 Application Support/SakiEngine/Saves 的情况
+            // 1) 兼容直接位于 Application Support/SakiEngine/Saves
+            collect_under_saves_root(
+                &sandbox_support.join("SakiEngine").join("Saves"),
+                &target_names,
+                1,
+                if bundle_exact { 0 } else { 1 },
+                &mut candidates,
+            );
+            // 2) macOS App Sandbox + Flutter path_provider 标准路径：Application Support/<bundle_id>/SakiEngine/Saves
+            if !bundle_name.is_empty() {
                 collect_under_saves_root(
-                    &sandbox_support.join("SakiEngine").join("Saves"),
+                    &sandbox_support
+                        .join(bundle_name)
+                        .join("SakiEngine")
+                        .join("Saves"),
                     &target_names,
                     1,
                     if bundle_exact { 0 } else { 1 },
                     &mut candidates,
                 );
-                for app_id in &app_ids {
-                    collect_under_saves_root(
-                        &sandbox_support
-                            .join(app_id)
-                            .join("SakiEngine")
-                            .join("Saves"),
-                        &target_names,
-                        1,
-                        0,
-                        &mut candidates,
-                    );
-                }
+            }
+            // 3) 显式配置的 app_ids
+            for app_id in &app_ids {
+                collect_under_saves_root(
+                    &sandbox_support
+                        .join(app_id)
+                        .join("SakiEngine")
+                        .join("Saves"),
+                    &target_names,
+                    1,
+                    0,
+                    &mut candidates,
+                );
+            }
+            // 4) 仅对名称相关或显式匹配的容器做一级子目录兜底，避免对全部第三方沙盒容器 opendir 触发 TCC 慢路径
+            if (bundle_exact || bundle_name_might_match_game(bundle_name, &target_names))
+                && sandbox_support.is_dir()
+            {
                 for app_dir in sorted_child_dirs(&sandbox_support) {
                     let app_exact = bundle_exact
                         || app_dir
@@ -1527,16 +1592,16 @@ pub fn discover_saki1_save_dirs_with_roots(
             }
 
             // Priority 3: <bundle>/Data/Documents/SakiEngine/Saves/<name>
-            let sandbox_docs = data_dir.join("Documents");
-            if sandbox_docs.is_dir() {
-                collect_under_saves_root(
-                    &sandbox_docs.join("SakiEngine").join("Saves"),
-                    &target_names,
-                    3,
-                    if bundle_exact { 0 } else { 1 },
-                    &mut candidates,
-                );
-            }
+            collect_under_saves_root(
+                &data_dir
+                    .join("Documents")
+                    .join("SakiEngine")
+                    .join("Saves"),
+                &target_names,
+                3,
+                if bundle_exact { 0 } else { 1 },
+                &mut candidates,
+            );
         }
     }
 
@@ -1702,8 +1767,15 @@ fn sorted_child_dirs(parent: &Path) -> Vec<PathBuf> {
     };
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter_map(|e| {
+            let is_dir = match e.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => e.path().is_dir(),
+                Ok(_) => false,
+                Err(_) => e.path().is_dir(),
+            };
+            is_dir.then(|| e.path())
+        })
         .collect();
     dirs.sort();
     dirs

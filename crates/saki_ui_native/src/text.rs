@@ -831,21 +831,89 @@ impl TextEngine {
         self.wrap_height_cache.clear();
     }
 
-    fn register_font_blob(&mut self, css_alias: &str, blob: Blob<u8>) -> bool {
-        // 1. 先按字体内部名称注册
-        self.font_cx.collection.register_fonts(blob.clone(), None);
-        // 2. 同时按 CSS 别名注册，确保 CSS font-family 精确命中
-        let clean_alias = css_alias.trim().trim_matches('"').trim_matches('\'');
-        if !clean_alias.is_empty() {
+    fn register_blob_with_aliases(&mut self, blob: Blob<u8>, aliases: &[&str]) {
+        // 1. 先按字体内部名称注册（仅解析一次 OpenType 表）
+        let registered = self.font_cx.collection.register_fonts(blob.clone(), None);
+        let mut native_families: Vec<String> = Vec::with_capacity(registered.len());
+        for (fid, _) in &registered {
+            if let Some(name) = self.font_cx.collection.family_name(*fid) {
+                native_families.push(name.to_ascii_lowercase());
+            }
+        }
+        // 2. 仅对与字体内部家族名不同的 CSS 别名执行一次额外别名注册，避免对 20–30MB CJK 字体重复解析两遍表
+        let mut seen_aliases: HashSet<String> = HashSet::new();
+        for raw_alias in aliases {
+            let clean = raw_alias.trim().trim_matches('"').trim_matches('\'');
+            if clean.is_empty() {
+                continue;
+            }
+            let low = clean.to_ascii_lowercase();
+            self.registered_font_aliases.insert(low.clone());
+            if native_families.iter().any(|n| n == &low) || !seen_aliases.insert(low) {
+                continue;
+            }
             let ov = FontInfoOverride {
-                family_name: Some(clean_alias),
+                family_name: Some(clean),
                 ..Default::default()
             };
-            self.font_cx.collection.register_fonts(blob, Some(ov));
-            self.registered_font_aliases
-                .insert(clean_alias.to_ascii_lowercase());
+            self.font_cx
+                .collection
+                .register_fonts(blob.clone(), Some(ov));
         }
+    }
+
+    fn register_font_blob(&mut self, css_alias: &str, blob: Blob<u8>) -> bool {
+        self.register_blob_with_aliases(blob, &[css_alias]);
         self.invalidate_font_caches(true);
+        true
+    }
+
+    /// 懒注册磁盘上的项目自定义字体：启动期仅登记路径与别名索引（0 次 mmap / 0 次 OpenType 表解析），
+    /// 直到文本排版真正请求到对应 CSS `font-family` 时才按需零拷贝 `mmap` 物化。
+    pub fn register_lazy_font_file(&mut self, css_alias: &str, path: PathBuf) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        let mut clean_aliases: Vec<String> = Vec::new();
+        let mut add_alias = |raw: &str| {
+            let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+            if trimmed.is_empty() || is_generic_css_family(trimmed) {
+                return;
+            }
+            if !clean_aliases
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                clean_aliases.push(trimmed.to_string());
+            }
+        };
+        add_alias(css_alias);
+        add_alias(crate::canonical_font_alias(css_alias));
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            add_alias(stem);
+        }
+        if clean_aliases.is_empty() {
+            return false;
+        }
+
+        let font_idx = self.lazy_project_fonts.len();
+        let mut mapped_keys: Vec<String> = Vec::with_capacity(clean_aliases.len());
+        for alias in &clean_aliases {
+            let low = alias.to_ascii_lowercase();
+            self.registered_font_aliases.insert(low.clone());
+            mapped_keys.push(low);
+        }
+        self.lazy_project_fonts.push(LazyProjectFont {
+            source: Some(LazyFontSource::DiskPath(path)),
+            register_aliases: clean_aliases,
+            loaded: false,
+        });
+        for key in mapped_keys {
+            let bucket = self.lazy_font_by_family.entry(key).or_default();
+            if !bucket.contains(&font_idx) {
+                bucket.push(font_idx);
+            }
+        }
         true
     }
 
@@ -893,17 +961,10 @@ impl TextEngine {
             return false;
         };
 
-        // 同一字体文件仅构造单份 Blob，内部名与全部别名共享同一 Blob ID 与底层映射/缓冲（零拷贝）
-        self.font_cx.collection.register_fonts(blob.clone(), None);
-        for alias in &aliases {
-            let ov = FontInfoOverride {
-                family_name: Some(alias.as_str()),
-                ..Default::default()
-            };
-            self.font_cx
-                .collection
-                .register_fonts(blob.clone(), Some(ov));
-        }
+        // 同一字体文件仅构造单份 Blob，内部名与必要别名共享同一 Blob ID（跳过与内部家族名重复的二次解析）
+        let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+        self.register_blob_with_aliases(blob, &alias_refs);
+        self.font_revision = self.font_revision.wrapping_add(1);
         true
     }
 

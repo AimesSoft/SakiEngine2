@@ -659,14 +659,18 @@ impl GameVm {
 
         let mut catalog = DisplayableCatalog::default();
         catalog.register_builtins();
-        let mut sks_assets = SksAssetIndex::try_build_from_store(assets.as_ref())
+        // 初始化阶段仅枚举一次全量资产文件列表，复用于 SKS 索引、自动背景与鉴赏目录扫描（4 次扫盘 -> 1 次）
+        let all_asset_files = assets.list_files();
+        let mut sks_assets = SksAssetIndex::try_build_from_file_list(&all_asset_files)
             .map_err(|dups| anyhow::anyhow!(format_duplicate_image_errors(&dups)))?;
         sks_assets.pose_overlays = project_config.character_pose_overlays.clone();
         catalog.sks_assets = sks_assets;
 
         // 自动扫描 `assets/images/bg` 与 `images/bg` 背景图（等价于原版 `auto_backgrounds.rpy` 的 `xysize=(1280, 720)`）
         for prefix in ["assets/images/bg", "images/bg"] {
-            for (img_name, rel_path) in assets.discover_auto_backgrounds(prefix) {
+            for (img_name, rel_path) in
+                LocalAssetStore::discover_auto_backgrounds_from_files(&all_asset_files, prefix)
+            {
                 catalog.images.entry(img_name).or_insert(ImageEntry {
                     value: Some(Expr::Str(rel_path)),
                     atl: Vec::new(),
@@ -782,10 +786,11 @@ impl GameVm {
             .filter(|s| !s.is_empty())
             .map(|flag| vm.persistent.data.get(flag).is_some_and(Value::is_truthy))
             .unwrap_or_else(|| vm.project_config.gallery_unlock.unlock_flag.is_none());
-        vm.full_gallery_catalog = GalleryCatalog::load_from_store_with_config(
+        vm.full_gallery_catalog = GalleryCatalog::load_from_store_with_config_and_files(
             vm.assets.as_ref(),
             &vm.project_config,
             hidden_unlocked,
+            Some(&all_asset_files),
         );
         vm.rebuild_flowchart_graph();
         vm.sync_flowchart_unlocks();

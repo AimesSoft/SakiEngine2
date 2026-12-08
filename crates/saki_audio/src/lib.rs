@@ -18,9 +18,11 @@ mod ring_buffer;
 mod streaming;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicUsize;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result};
@@ -550,9 +552,10 @@ impl RawBytesIntern {
 
 /// 跨线程可控的纯 Rust 音频引擎（短音频 16 MB LRU 缓存 + 长音频后台流式解码，切轨零卡顿且内存有界）。
 pub struct AudioEngine {
-    // 放在首位确保 Drop 时先停 cpal 实时回调，再释放 MixerState 与流式解码线程
+    // 后台音频主机线程关闭信号：Drop 时置 true 并唤醒线程立即释放 cpal::Stream，
+    // 既避免主线程构造时被 CoreAudio/WASAPI 硬件唤醒阻塞 150–2000ms，也让 AudioEngine 保持 Send。
     #[cfg(not(target_arch = "wasm32"))]
-    _stream: Option<cpal::Stream>,
+    host_shutdown: Option<Arc<(Mutex<bool>, Condvar)>>,
     state: Arc<Mutex<MixerState>>,
     clip_cache: Arc<Mutex<ClipCache>>,
     raw_bytes_intern: Arc<Mutex<RawBytesIntern>>,
@@ -562,14 +565,18 @@ pub struct AudioEngine {
     music_loading: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     active_stream_threads: Arc<AtomicUsize>,
-    sample_rate: u32,
+    sample_rate: Arc<AtomicU32>,
 }
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self._stream = None;
+        if let Some(signal) = self.host_shutdown.take() {
+            let (lock, cvar) = &*signal;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+                cvar.notify_all();
+            }
         }
         if let Ok(mut guard) = self.state.lock() {
             guard.music.clear();
@@ -582,7 +589,6 @@ impl Drop for AudioEngine {
     }
 }
 
-// `cpal::Stream` 在 macOS/Windows 上非 Send，保持在主线程持有即可。
 impl AudioEngine {
     /// 软件混音模式（用于 Web/WASM 由 Web Audio 回调拉取混合 PCM，或无音频设备环境）。
     pub fn new_software(sample_rate: u32) -> Self {
@@ -591,7 +597,7 @@ impl AudioEngine {
         let active_stream_threads = Arc::new(AtomicUsize::new(0));
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            _stream: None,
+            host_shutdown: None,
             state: Arc::new(Mutex::new(MixerState::new(
                 rate,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -605,7 +611,7 @@ impl AudioEngine {
             music_loading: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
             active_stream_threads,
-            sample_rate: rate,
+            sample_rate: Arc::new(AtomicU32::new(rate)),
         }
     }
 
@@ -627,21 +633,106 @@ impl AudioEngine {
         {
             let clip_cache = Arc::new(Mutex::new(ClipCache::new(CLIP_CACHE_MAX_BYTES)));
             let raw_bytes_intern = Arc::new(Mutex::new(RawBytesIntern::new()));
-            let ui_clips = Arc::new(Mutex::new(HashMap::new()));
+            let ui_clips = Arc::new(Mutex::new(HashMap::<String, DecodedClip>::new()));
             let music_gen = Arc::new(AtomicU64::new(0));
             let voice_gen = Arc::new(AtomicU64::new(0));
             let music_loading = Arc::new(AtomicBool::new(false));
             let active_stream_threads = Arc::new(AtomicUsize::new(0));
-            let host = cpal::default_host();
-            if let Some(device) = host.default_output_device() {
-                if let Ok(config) = device.default_output_config() {
-                    let sample_rate = config.sample_rate().0;
+            let sample_rate = Arc::new(AtomicU32::new(48_000));
+            let state = Arc::new(Mutex::new(MixerState::new(
+                48_000,
+                Arc::clone(&active_stream_threads),
+            )));
+            let host_shutdown = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let state_bg = Arc::clone(&state);
+            let sample_rate_bg = Arc::clone(&sample_rate);
+            let clip_cache_bg = Arc::clone(&clip_cache);
+            let ui_clips_bg = Arc::clone(&ui_clips);
+            let shutdown_bg = Arc::clone(&host_shutdown);
+
+            // 在独立后台线程打开硬件音频输出流，彻底避免 CoreAudio/WASAPI 设备初始化或蓝牙唤醒
+            // 在主线程阻塞启动窗口 150ms–2000ms。
+            let _ = std::thread::Builder::new()
+                .name("saki-audio-host".into())
+                .spawn(move || {
+                    let is_stopped = || {
+                        shutdown_bg
+                            .0
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or(true)
+                    };
+                    if is_stopped() {
+                        return;
+                    }
+                    let host = cpal::default_host();
+                    let Some(device) = host.default_output_device() else {
+                        return;
+                    };
+                    let Ok(config) = device.default_output_config() else {
+                        return;
+                    };
+                    if is_stopped() {
+                        return;
+                    }
+                    let hw_rate = config.sample_rate().0.clamp(8_000, 192_000);
                     let channels = config.channels() as usize;
-                    let state = Arc::new(Mutex::new(MixerState::new(
-                        sample_rate,
-                        Arc::clone(&active_stream_threads),
-                    )));
-                    let state_cb = Arc::clone(&state);
+                    let prev_rate = sample_rate_bg.swap(hw_rate, Ordering::Relaxed);
+                    if prev_rate != hw_rate {
+                        if let Ok(mut guard) = state_bg.lock() {
+                            let mixer = &mut *guard;
+                            mixer.sample_rate = hw_rate;
+                            for track in mixer
+                                .music
+                                .iter_mut()
+                                .chain(mixer.sounds.iter_mut())
+                                .chain(mixer.ui_sounds.iter_mut())
+                                .chain(mixer.voice.iter_mut())
+                            {
+                                if let TrackSource::Clip {
+                                    clip,
+                                    cursor_frame,
+                                    ..
+                                } = &mut track.source
+                                {
+                                    if clip.sample_rate != hw_rate && clip.sample_rate > 0 {
+                                        let ratio = hw_rate as f64 / clip.sample_rate as f64;
+                                        let resampled = resample_to_stereo(
+                                            &clip.samples,
+                                            2,
+                                            clip.sample_rate,
+                                            hw_rate,
+                                        );
+                                        clip.samples = Arc::new(resampled);
+                                        clip.sample_rate = hw_rate;
+                                        *cursor_frame = ((*cursor_frame as f64) * ratio) as usize;
+                                        track.sample_rate = hw_rate;
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(mut cache) = clip_cache_bg.lock() {
+                            cache.entries.clear();
+                            cache.total_bytes = 0;
+                        }
+                        if let Ok(mut ui_map) = ui_clips_bg.lock() {
+                            for clip in ui_map.values_mut() {
+                                if clip.sample_rate != hw_rate && clip.sample_rate > 0 {
+                                    let resampled = resample_to_stereo(
+                                        &clip.samples,
+                                        2,
+                                        clip.sample_rate,
+                                        hw_rate,
+                                    );
+                                    clip.samples = Arc::new(resampled);
+                                    clip.sample_rate = hw_rate;
+                                }
+                            }
+                        }
+                    }
+
+                    let state_cb = Arc::clone(&state_bg);
                     let stream_res = match config.sample_format() {
                         cpal::SampleFormat::F32 => device.build_output_stream(
                             &config.into(),
@@ -673,31 +764,32 @@ impl AudioEngine {
                         _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
                     };
 
-                    if let Ok(stream) = stream_res {
-                        if stream.play().is_ok() {
-                            return Self {
-                                _stream: Some(stream),
-                                state,
-                                clip_cache,
-                                raw_bytes_intern,
-                                ui_clips,
-                                music_gen,
-                                voice_gen,
-                                music_loading,
-                                active_stream_threads,
-                                sample_rate,
-                            };
+                    let Ok(stream) = stream_res else {
+                        return;
+                    };
+                    if is_stopped() {
+                        drop(stream);
+                        return;
+                    }
+                    if stream.play().is_err() {
+                        drop(stream);
+                        return;
+                    }
+                    let (lock, cvar) = &*shutdown_bg;
+                    if let Ok(mut stopped) = lock.lock() {
+                        while !*stopped {
+                            match cvar.wait(stopped) {
+                                Ok(guard) => stopped = guard,
+                                Err(_) => break,
+                            }
                         }
                     }
-                }
-            }
-            // 无音频输出设备时的静默软件模式
+                    drop(stream);
+                });
+
             Self {
-                _stream: None,
-                state: Arc::new(Mutex::new(MixerState::new(
-                    48_000,
-                    Arc::clone(&active_stream_threads),
-                ))),
+                host_shutdown: Some(host_shutdown),
+                state,
                 clip_cache,
                 raw_bytes_intern,
                 ui_clips,
@@ -705,13 +797,13 @@ impl AudioEngine {
                 voice_gen,
                 music_loading,
                 active_stream_threads,
-                sample_rate: 48_000,
+                sample_rate,
             }
         }
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.sample_rate.load(Ordering::Relaxed)
     }
 
     pub fn set_volumes(&self, volumes: AudioVolumes) {
@@ -909,7 +1001,7 @@ impl AudioEngine {
         let music_loading = Arc::clone(&self.music_loading);
         #[cfg(not(target_arch = "wasm32"))]
         let active_stream_threads = Arc::clone(&self.active_stream_threads);
-        let sample_rate = self.sample_rate;
+        let sample_rate = self.sample_rate();
         let effective_looping = if channel == AudioChannel::Voice {
             false
         } else {
@@ -1077,7 +1169,7 @@ impl AudioEngine {
         let state = Arc::clone(&self.state);
         let cache = Arc::clone(&self.clip_cache);
         let music_gen = Arc::clone(&self.music_gen);
-        let sample_rate = self.sample_rate;
+        let sample_rate = self.sample_rate();
         let task = move || {
             let Ok(loaded) = load_audio_dual_path(
                 &raw_path,
@@ -1206,9 +1298,9 @@ impl AudioEngine {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
-        let stereo =
-            resample_to_stereo(interleaved, src_channels as usize, src_rate, self.sample_rate);
-        let max_buf = self.sample_rate as usize * 4;
+        let sr = self.sample_rate();
+        let stereo = resample_to_stereo(interleaved, src_channels as usize, src_rate, sr);
+        let max_buf = sr as usize * 4;
         for s in stereo {
             if guard.video_pcm.len() >= max_buf {
                 guard.video_pcm.pop_front();
@@ -1242,7 +1334,7 @@ impl AudioEngine {
             return;
         };
         let ui_clips = Arc::clone(&self.ui_clips);
-        let sample_rate = self.sample_rate;
+        let sample_rate = self.sample_rate();
         let task = move || {
             if let Ok(LoadedAudio::Short(clip)) =
                 load_audio_dual_path(&key, stream, sample_rate, SHORT_CLIP_MAX_PCM_BYTES)
@@ -1287,7 +1379,7 @@ impl AudioEngine {
         let ui_clips = Arc::clone(&self.ui_clips);
         #[cfg(not(target_arch = "wasm32"))]
         let active_stream_threads = Arc::clone(&self.active_stream_threads);
-        let sample_rate = self.sample_rate;
+        let sample_rate = self.sample_rate();
         let vol = volume_scale.clamp(0.0, 2.0);
         let task = move || {
             let Ok(loaded) =

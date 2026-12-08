@@ -491,12 +491,35 @@ fn resolve_video_disk_path(vm: &GameVm, rel: &str) -> Option<String> {
     None
 }
 
+fn startup_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAKI_STARTUP_TIMING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
+
+fn log_timing(label: &str, start: std::time::Instant) {
+    if startup_timing_enabled() {
+        eprintln!(
+            "[saki_timing] {label}: {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 impl EmbeddedGameSession {
     pub fn load(project: &ProjectMeta, saves_dir_override: Option<PathBuf>) -> Result<Self> {
+        let t_total = std::time::Instant::now();
         let saves_dir = saves_dir_override.unwrap_or_else(|| project.game_dir.join("saves"));
         let save_storage = Box::new(LocalSaveStorage::new(saves_dir)?);
+        let t_vm = std::time::Instant::now();
         let mut vm = GameVm::load_project(project.path.clone(), save_storage)?;
+        log_timing("embedded.vm_load_project", t_vm);
+        let t_saki1 = std::time::Instant::now();
         maybe_auto_migrate_saki1_saves(&mut vm);
+        log_timing("embedded.saki1_migrate", t_saki1);
 
         let mut asset_roots = vec![
             project.ui_src_dir.clone(),
@@ -505,6 +528,7 @@ impl EmbeddedGameSession {
         ];
         asset_roots.extend(project.extra_asset_roots.clone());
 
+        let t_ui = std::time::Instant::now();
         let ui = if vm.project_config.uses_pixel_ui() {
             // 像素画中画原生界面预设（`ui_profile == "pixel_pip"`）：完全绕过声明式 HTML UI 烘焙与加载
             let mut pixel_ui = PixelUiRuntime::new(
@@ -519,6 +543,7 @@ impl EmbeddedGameSession {
             EmbeddedUi::Pixel(Box::new(EmbeddedPixelUiHost::new(pixel_ui)))
         } else {
             // 标准声明式 UI：确保纯数据 UI 清单存在（优先复用已有 ui_baked，避免在无 Chrome 机器上阻塞加载）
+            let t_check = std::time::Instant::now();
             if find_manifest_path_in_dir(&project.ui_baked_dir).is_none()
                 && project.ui_src_dir.is_dir()
             {
@@ -554,7 +579,9 @@ impl EmbeddedGameSession {
                     }
                 }
             }
+            log_timing("embedded.ui_check_or_bake", t_check);
 
+            let t_native = std::time::Instant::now();
             let native = if find_manifest_path_in_dir(&project.ui_baked_dir).is_some() {
                 NativeUiRuntime::load(project.ui_baked_dir.clone(), asset_roots)?
             } else {
@@ -562,9 +589,12 @@ impl EmbeddedGameSession {
                 u.attach_asset_store(vm.assets.clone());
                 u
             };
+            log_timing("embedded.native_ui_load", t_native);
             EmbeddedUi::Native(native)
         };
+        log_timing("embedded.ui_total", t_ui);
 
+        let t_watch = std::time::Instant::now();
         let file_watcher = ProjectFileWatcher::start(
             &project.path,
             &project.game_dir,
@@ -572,6 +602,8 @@ impl EmbeddedGameSession {
             &project.extra_asset_roots,
         )
         .ok();
+        log_timing("embedded.file_watcher", t_watch);
+        log_timing("embedded.session_load_total", t_total);
 
         let (init_w, init_h) = match &ui {
             EmbeddedUi::Native(_) => (VIRTUAL_WIDTH, VIRTUAL_HEIGHT),

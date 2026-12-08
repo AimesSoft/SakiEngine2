@@ -11,8 +11,9 @@ use std::path::PathBuf;
 
 use saki_legacy_save::{
     DiscoveredSaki1SaveDir, Saki1CharacterState, Saki1GameData, Saki1GameIdentity, Saki1SaveSlot,
-    discover_saki1_save_dirs, parse_saki1_flowchart_json, parse_saki1_game_data,
-    parse_saki1_read_state, parse_saki1_save, saki1_content_read_hash, scan_saki1_save_dir,
+    discover_saki1_save_dirs, is_cloud_dataless_file, parse_saki1_flowchart_json,
+    parse_saki1_game_data, parse_saki1_read_state, parse_saki1_save, saki1_content_read_hash,
+    scan_saki1_save_dir,
 };
 use saki_scene::{
     BlendMode, LayerSource, MatrixColor, PosCoord, ResolvedLayer, SceneObject, SceneState,
@@ -31,6 +32,7 @@ use crate::{FlatOp, GameVm, strip_renpy_text_tags};
 
 const ALL_LANGS: &[&str] = &["zhs", "zhc", "en", "jp", "ko"];
 const SAKI1_MIGRATED_SOURCES_KEY: &str = "saki1_migrated_sources";
+const SAKI1_SCAN_SIG_KEY: &str = "__scan_sig_v1";
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Saki1MigrationReport {
@@ -1366,6 +1368,17 @@ impl GameVm {
             .map(|d| (d.priority, scan_saki1_save_dir(&d.path)))
             .collect();
 
+        // 零读取快速路径：仅基于文件元数据（路径/大小/纳秒修改时间/云端占位标记）计算源目录快照签名。
+        // 若与上次成功迁移后持久化的签名完全一致，直接跳过全部 `fs::read()` 与反序列化，避免重复读数十 MB
+        // 旧存档或触发 macOS iCloud Drive `SF_DATALESS` 云端占位文件同步下载阻塞。
+        let scan_sig = compute_scans_metadata_signature(&scans);
+        if fingerprints.get(SAKI1_SCAN_SIG_KEY).map(String::as_str) == Some(scan_sig.as_str()) {
+            return report;
+        }
+
+        let mut had_transient_io_error = false;
+        let mut skipped_dataless_files: usize = 0;
+
         // --------------------------------------------------------------------
         // Step 1: 解析与合并 `game_data.sakidata`（低优先级 -> 高优先级覆盖）
         // --------------------------------------------------------------------
@@ -1374,6 +1387,10 @@ impl GameVm {
             let Some(ref gd_path) = scan.game_data else {
                 continue;
             };
+            if is_cloud_dataless_file(gd_path) {
+                skipped_dataless_files += 1;
+                continue;
+            }
             match fs::read(gd_path) {
                 Ok(bytes) => match parse_saki1_game_data(&bytes) {
                     Ok(gd) => parsed_game_datas.push((*priority, bytes, gd)),
@@ -1381,9 +1398,12 @@ impl GameVm {
                         .warnings
                         .push(format!("解析 {} 失败: {err}", gd_path.display())),
                 },
-                Err(err) => report
-                    .warnings
-                    .push(format!("读取 {} 失败: {err}", gd_path.display())),
+                Err(err) => {
+                    had_transient_io_error = true;
+                    report
+                        .warnings
+                        .push(format!("读取 {} 失败: {err}", gd_path.display()));
+                }
             }
         }
 
@@ -1508,6 +1528,10 @@ impl GameVm {
                 if flat_id == 0 {
                     continue;
                 }
+                if is_cloud_dataless_file(path) {
+                    skipped_dataless_files += 1;
+                    continue;
+                }
                 match read_and_parse_saki1_file(path) {
                     Ok((bytes, slot)) => {
                         let should_replace = best_manual
@@ -1577,6 +1601,10 @@ impl GameVm {
         let mut best_quick: Option<(u8, Vec<u8>, Saki1SaveSlot)> = None;
         for (priority, scan) in &scans {
             for (_, path) in &scan.quicksaves {
+                if is_cloud_dataless_file(path) {
+                    skipped_dataless_files += 1;
+                    continue;
+                }
                 match read_and_parse_saki1_file(path) {
                     Ok((bytes, slot)) => {
                         let should_replace = best_quick.as_ref().is_none_or(|(p, _, existing)| {
@@ -1606,6 +1634,10 @@ impl GameVm {
             for (priority, scan) in &scans {
                 for (idx, path) in &scan.autosaves {
                     if !(1..=18).contains(idx) {
+                        continue;
+                    }
+                    if is_cloud_dataless_file(path) {
+                        skipped_dataless_files += 1;
                         continue;
                     }
                     match read_and_parse_saki1_file(path) {
@@ -1676,6 +1708,10 @@ impl GameVm {
         let mut best_story: BTreeMap<String, (u8, Vec<u8>, Saki1SaveSlot)> = BTreeMap::new();
         for (priority, scan) in &scans {
             for (legacy_id, path) in &scan.story_autosaves {
+                if is_cloud_dataless_file(path) {
+                    skipped_dataless_files += 1;
+                    continue;
+                }
                 match read_and_parse_saki1_file(path) {
                     Ok((bytes, slot)) => {
                         let should_replace = best_story
@@ -1840,6 +1876,10 @@ impl GameVm {
             let Some(ref read_path) = scan.read_state else {
                 continue;
             };
+            if is_cloud_dataless_file(read_path) {
+                skipped_dataless_files += 1;
+                continue;
+            }
             match fs::read(read_path) {
                 Ok(bytes) => match parse_saki1_read_state(&bytes) {
                     Ok(rs) => {
@@ -1850,9 +1890,12 @@ impl GameVm {
                         .warnings
                         .push(format!("解析 {} 失败: {err}", read_path.display())),
                 },
-                Err(err) => report
-                    .warnings
-                    .push(format!("读取 {} 失败: {err}", read_path.display())),
+                Err(err) => {
+                    had_transient_io_error = true;
+                    report
+                        .warnings
+                        .push(format!("读取 {} 失败: {err}", read_path.display()));
+                }
             }
         }
 
@@ -1872,6 +1915,19 @@ impl GameVm {
                 fingerprints.insert("readstate".into(), rs_fp);
                 fingerprints_changed = true;
             }
+        }
+
+        if skipped_dataless_files > 0 {
+            report.warnings.push(format!(
+                "已跳过 {skipped_dataless_files} 个尚未下载到本地的 iCloud 云端占位旧存档文件（避免启动阻塞；在 Finder 下载后再次启动将自动补迁）"
+            ));
+        }
+
+        if !had_transient_io_error
+            && fingerprints.get(SAKI1_SCAN_SIG_KEY).map(String::as_str) != Some(scan_sig.as_str())
+        {
+            fingerprints.insert(SAKI1_SCAN_SIG_KEY.into(), scan_sig);
+            fingerprints_changed = true;
         }
 
         // --------------------------------------------------------------------
@@ -1907,6 +1963,58 @@ fn read_and_parse_saki1_file(path: &std::path::Path) -> Result<(Vec<u8>, Saki1Sa
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let slot = parse_saki1_save(&bytes).map_err(|e| e.to_string())?;
     Ok((bytes, slot))
+}
+
+fn push_file_meta_sig(out: &mut Vec<String>, priority: u8, kind: &str, path: &std::path::Path) {
+    let dataless = u8::from(is_cloud_dataless_file(path));
+    let (len, mtime_nanos) = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (meta.len(), mtime)
+        }
+        Err(_) => (0, 0),
+    };
+    out.push(format!(
+        "{priority}|{kind}|{}|{len}|{mtime_nanos}|{dataless}",
+        path.to_string_lossy()
+    ));
+}
+
+fn compute_scans_metadata_signature(scans: &[(u8, saki_legacy_save::Saki1DirScan)]) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    for (priority, scan) in scans {
+        if let Some(ref p) = scan.game_data {
+            push_file_meta_sig(&mut entries, *priority, "gd", p);
+        }
+        if let Some(ref p) = scan.read_state {
+            push_file_meta_sig(&mut entries, *priority, "rs", p);
+        }
+        for (id, p) in &scan.manual_slots {
+            push_file_meta_sig(&mut entries, *priority, &format!("m:{id}"), p);
+        }
+        for (ns, p) in &scan.quicksaves {
+            let tag = ns.as_deref().unwrap_or("");
+            push_file_meta_sig(&mut entries, *priority, &format!("q:{tag}"), p);
+        }
+        for (idx, p) in &scan.autosaves {
+            push_file_meta_sig(&mut entries, *priority, &format!("a:{idx}"), p);
+        }
+        for (id, p) in &scan.story_autosaves {
+            push_file_meta_sig(&mut entries, *priority, &format!("s:{id}"), p);
+        }
+    }
+    entries.sort();
+    let joined = entries.join("\n");
+    format!(
+        "v1:{}:{:016x}",
+        joined.len(),
+        save::fnv1a_64(joined.as_bytes())
+    )
 }
 
 fn is_saki1_candidate_better(

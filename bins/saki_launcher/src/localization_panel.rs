@@ -418,6 +418,7 @@ pub struct LocalizationPanel {
     page: usize,
     char_page: usize,
     current_exec_loc: Option<(String, usize)>,
+    last_followed_exec_loc: Option<(String, usize)>,
     pending_scroll_to_entry: Option<usize>,
     pending_scroll_to_char_group: Option<usize>,
 
@@ -469,6 +470,7 @@ impl LocalizationPanel {
             page: 0,
             char_page: 0,
             current_exec_loc: None,
+            last_followed_exec_loc: None,
             pending_scroll_to_entry: None,
             pending_scroll_to_char_group: None,
             active_input: None,
@@ -525,6 +527,8 @@ impl LocalizationPanel {
         self.dropdown_scroll_y = 0.0;
         self.pending_scroll_to_entry = None;
         self.pending_scroll_to_char_group = None;
+        self.current_exec_loc = None;
+        self.last_followed_exec_loc = None;
         self.status_error = None;
         self.status_info = None;
 
@@ -652,6 +656,49 @@ impl LocalizationPanel {
         self.current_exec_loc = loc.map(|(p, ln)| (normalize_rel(p), ln.max(1)));
     }
 
+    /// 当剧情推进到新位置（尤其是跨脚本切换）且面板处于空闲剧情视图时，
+    /// 静默自动切换到当前执行脚本与对应页码/卡片；若用户正在输入或展开下拉框则暂缓并在空闲后补同步。
+    pub fn follow_exec_location_if_idle(&mut self) -> bool {
+        if self.current_exec_loc == self.last_followed_exec_loc {
+            return false;
+        }
+        let Some((ref rel, line_1based)) = self.current_exec_loc.clone() else {
+            self.last_followed_exec_loc = None;
+            return false;
+        };
+        if self.view_mode != LocViewMode::Story
+            || self.active_input.is_some()
+            || self.open_dropdown.is_some()
+        {
+            return false;
+        }
+        let Some(file_idx) = self.find_file_index(rel) else {
+            self.last_followed_exec_loc = self.current_exec_loc.clone();
+            return false;
+        };
+        let prev_file_idx = self.current_file_idx;
+        let prev_page = self.page;
+        self.current_file_idx = file_idx;
+        let entries = &self.entries_by_file[file_idx];
+        if entries.is_empty() {
+            self.page = 0;
+            self.scroll_y = 0.0;
+            self.pending_scroll_to_entry = None;
+        } else {
+            let target_idx = entries
+                .iter()
+                .position(|e| e.line_idx + 1 == line_1based)
+                .or_else(|| entries.iter().rposition(|e| e.line_idx + 1 <= line_1based))
+                .unwrap_or(0);
+            self.page = target_idx / PAGE_SIZE;
+            self.pending_scroll_to_entry = Some(target_idx % PAGE_SIZE);
+        }
+        self.last_followed_exec_loc = self.current_exec_loc.clone();
+        prev_file_idx != self.current_file_idx
+            || prev_page != self.page
+            || self.pending_scroll_to_entry.is_some()
+    }
+
     /// 自动切换到当前游戏执行所在文件/页码并滚动卡片列表到对应句子。
     pub fn locate_current(&mut self) {
         let Some((ref rel, line_1based)) = self.current_exec_loc.clone() else {
@@ -668,6 +715,7 @@ impl LocalizationPanel {
         if entries.is_empty() {
             self.page = 0;
             self.scroll_y = 0.0;
+            self.last_followed_exec_loc = self.current_exec_loc.clone();
             return;
         }
         let target_idx = entries
@@ -679,6 +727,7 @@ impl LocalizationPanel {
         self.pending_scroll_to_entry = Some(target_idx % PAGE_SIZE);
         self.active_input = None;
         self.open_dropdown = None;
+        self.last_followed_exec_loc = self.current_exec_loc.clone();
         self.status_info = Some(format!(
             "已定位到 {} 第 {} 行",
             short_script_rel(&self.files[file_idx].rel_path),

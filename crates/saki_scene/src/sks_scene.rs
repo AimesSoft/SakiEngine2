@@ -447,7 +447,13 @@ impl SksAssetIndex {
     }
     /// 构建 SKS 资源索引并校验 `images/` 任意子目录下是否存在重名图片（忽略 `Assets/` 虚拟根别名）。
     pub fn try_build_from_store(assets: &dyn AssetStore) -> Result<Self, Vec<DuplicateImageAsset>> {
-        let (index, duplicates) = Self::build_from_store_internal(assets);
+        let files = assets.list_files();
+        Self::try_build_from_file_list(&files)
+    }
+
+    /// 使用调用方已枚举的文件列表构建 SKS 资源索引，避免初始化期多次全盘递归扫描目录。
+    pub fn try_build_from_file_list(files: &[String]) -> Result<Self, Vec<DuplicateImageAsset>> {
+        let (index, duplicates) = Self::build_from_file_list_internal(files);
         if !duplicates.is_empty() {
             return Err(duplicates);
         }
@@ -456,17 +462,18 @@ impl SksAssetIndex {
 
     /// 构建 SKS 资源索引的兼容包装（存在重名图片时按排序首项兜底，新代码请使用 [`Self::try_build_from_store`]）。
     pub fn build_from_store(assets: &dyn AssetStore) -> Self {
-        Self::build_from_store_internal(assets).0
+        let files = assets.list_files();
+        Self::build_from_file_list_internal(&files).0
     }
 
-    fn build_from_store_internal(assets: &dyn AssetStore) -> (Self, Vec<DuplicateImageAsset>) {
+    fn build_from_file_list_internal(files: &[String]) -> (Self, Vec<DuplicateImageAsset>) {
         let mut index = Self::default();
         let mut best_prio: HashMap<String, u8> = HashMap::new();
         let mut char_layer_sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
         // 去重 `Assets/` 虚拟根别名：`norm_full`（小写、不含 `assets/` 前缀、含扩展名）-> 选定逻辑路径
         let mut unique_images: BTreeMap<String, String> = BTreeMap::new();
 
-        for rel in assets.list_files() {
+        for rel in files {
             let norm = rel.replace('\\', "/").trim_start_matches('/').to_string();
             let lower = norm.to_ascii_lowercase();
             let Some(dot) = lower.rfind('.') else {

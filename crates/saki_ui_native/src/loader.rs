@@ -67,7 +67,9 @@ impl NativeUiRuntime {
         let mut register_unique = |alias: &str, p: &PathBuf| {
             let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
             if registered_font_paths.insert(canon) {
-                text.register_font_file(alias, p);
+                // 使用按需懒加载登记字体路径：启动期 0 次 mmap / 0 次 OpenType 表解析，
+                // 仅在排版实际命中该字体族时零拷贝物化。
+                text.register_lazy_font_file(alias, p.clone());
             }
         };
         for f in &manifest.fonts {

@@ -134,8 +134,14 @@ struct LauncherApp {
     ach_selected: BTreeSet<String>,
 
     // ─── 独立创作工作台内部引擎与编辑组件 ───
+    full_projects_discovered: bool,
     game: Option<EmbeddedGameSession>,
     game_project_idx: Option<usize>,
+    workbench_loader: Option<(
+        usize,
+        String,
+        std::sync::mpsc::Receiver<std::result::Result<(EmbeddedGameSession, LocalizationPanel), String>>,
+    )>,
     wb_exp_tab: String,   // "scripts" | "labels" | "search"
     wb_right_tab: String, // "editor" | "localization" | "assets" | "vars" | "terminal"
     wb_editor_fullscreen: bool,
@@ -160,6 +166,7 @@ struct LauncherApp {
     editor_live_preview_deadline: Option<Instant>,
     editor_live_preview_had_error: bool,
     last_exec_loc: Option<(String, usize)>,
+    last_editor_synced_exec_loc: Option<(String, usize)>,
     last_pixel_scale: [f32; 2],
     pointer: [f32; 2],
     pending_dev_actions: Vec<DevToolsAction>,
@@ -197,31 +204,73 @@ impl LauncherApp {
         auto_start_preview: bool,
         saves_dir_override: Option<PathBuf>,
     ) -> Self {
-        let discovered = discover_projects_with_context(&discovery_ctx);
-        let workspace_root = discovered.effective_workspace_root;
-        let mut projects = discovered.projects;
-        let loaded_config_path = discovered.loaded_config_path;
-        let discovery_warnings = discovered.warnings;
+        let open_wb_immediately = open_workbench_mode
+            || initial_tab
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("workbench"));
+
+        // 快速路径：当 `--workbench --project <本地目录>` 已经给出精确项目路径时，
+        // 直接加载该目标工程元数据，跳过启动阻塞路径上的全仓多项目扫描（切回项目中心时再按需补齐）。
+        let direct_wb_meta = if open_wb_immediately {
+            initial_project
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .and_then(|p| ProjectMeta::load(&p))
+        } else {
+            None
+        };
+
+        let (
+            workspace_root,
+            mut projects,
+            loaded_config_path,
+            discovery_warnings,
+            mut selected_idx,
+            full_projects_discovered,
+        ) = if let Some(meta) = direct_wb_meta {
+            (
+                discovery_ctx.launcher_root.clone(),
+                vec![meta],
+                None,
+                Vec::new(),
+                0usize,
+                false,
+            )
+        } else {
+            let t_discover = Instant::now();
+            let discovered = discover_projects_with_context(&discovery_ctx);
+            log_startup_timing("launcher.discover_projects", t_discover);
+            (
+                discovered.effective_workspace_root,
+                discovered.projects,
+                discovered.loaded_config_path,
+                discovered.warnings,
+                discovered.default_project_idx.unwrap_or(0usize),
+                true,
+            )
+        };
 
         // 若命令行指定了 --project <路径或名称>，精准定位（若不在发现列表则直接加载）；
         // 否则若 saki_launcher.json 配置了 default_project，则初始选中该项目（不强制跳进 workbench）。
-        let mut selected_idx = discovered.default_project_idx.unwrap_or(0usize);
-        if let Some(req) = initial_project.as_deref() {
-            let req_path = PathBuf::from(req);
-            let req_canon = req_path.canonicalize().ok();
-            if let Some(pos) = projects.iter().position(|p| {
-                p.name.eq_ignore_ascii_case(req)
-                    || p.display_name == req
-                    || p.path == req_path
-                    || req_canon
-                        .as_ref()
-                        .is_some_and(|rc| p.path.canonicalize().ok().as_ref() == Some(rc))
-            }) {
-                selected_idx = pos;
-            } else if req_path.is_dir() {
-                if let Some(meta) = ProjectMeta::load(&req_path) {
-                    projects.insert(0, meta);
-                    selected_idx = 0;
+        if full_projects_discovered {
+            if let Some(req) = initial_project.as_deref() {
+                let req_path = PathBuf::from(req);
+                let req_canon = req_path.canonicalize().ok();
+                if let Some(pos) = projects.iter().position(|p| {
+                    p.name.eq_ignore_ascii_case(req)
+                        || p.display_name == req
+                        || p.path == req_path
+                        || req_canon
+                            .as_ref()
+                            .is_some_and(|rc| p.path.canonicalize().ok().as_ref() == Some(rc))
+                }) {
+                    selected_idx = pos;
+                } else if req_path.is_dir() {
+                    if let Some(meta) = ProjectMeta::load(&req_path) {
+                        projects.insert(0, meta);
+                        selected_idx = 0;
+                    }
                 }
             }
         }
@@ -230,10 +279,6 @@ impl LauncherApp {
         ui_state.screen = ActiveScreen::Launcher;
         ui_state.game_title = brand::BRAND_NAME.into();
 
-        let open_wb_immediately = open_workbench_mode
-            || initial_tab
-                .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("workbench"));
         let active_tab = match initial_tab.as_deref() {
             Some("workbench") | Some("overview") | None => "projects".to_string(),
             Some("deps") | Some("release") | Some("export") => "build".to_string(),
@@ -247,7 +292,9 @@ impl LauncherApp {
         export_targets.insert(default_export_target().to_string());
 
         let launcher_prefs = LauncherPrefs::load();
+        let t_dark = Instant::now();
         let system_is_dark = detect_system_dark_mode();
+        log_startup_timing("launcher.detect_dark_mode", t_dark);
         let mut dev_ui = DevToolsPanelUi::new();
         dev_ui.set_allow_config_editing(true);
         let code_editor = RpyCodeEditor::new();
@@ -284,8 +331,10 @@ impl LauncherApp {
             ach_status_msg: "点击「刷新成就」通过 Rust 原生 Steam SDK 读取当前项目成就。".into(),
             ach_rows: Vec::new(),
             ach_selected: BTreeSet::new(),
+            full_projects_discovered,
             game: None,
             game_project_idx: None,
+            workbench_loader: None,
             wb_exp_tab: "scripts".into(),
             wb_right_tab: "editor".into(),
             wb_editor_fullscreen: false,
@@ -310,6 +359,7 @@ impl LauncherApp {
             editor_live_preview_deadline: None,
             editor_live_preview_had_error: false,
             last_exec_loc: None,
+            last_editor_synced_exec_loc: None,
             last_pixel_scale: [1.0, 1.0],
             pointer: [640.0, 360.0],
             pending_dev_actions: Vec::new(),
@@ -335,7 +385,10 @@ impl LauncherApp {
         }
         app.apply_launcher_theme();
         if open_wb_immediately {
+            #[cfg(test)]
             app.enter_workbench();
+            #[cfg(not(test))]
+            app.enter_workbench_async();
         }
         app.sync_ui_state();
         app
@@ -1119,7 +1172,40 @@ impl LauncherApp {
         });
     }
 
+    fn ensure_all_projects_discovered(&mut self) {
+        if self.full_projects_discovered {
+            return;
+        }
+        self.full_projects_discovered = true;
+        let prev_path = self.selected_project().map(|p| p.path.clone());
+        let discovered = discover_projects_with_context(&self.discovery_ctx);
+        self.workspace_root = discovered.effective_workspace_root;
+        let mut projects = discovered.projects;
+        if let Some(prev) = prev_path {
+            let prev_canon = prev.canonicalize().ok();
+            if let Some(pos) = projects.iter().position(|p| {
+                p.path == prev
+                    || prev_canon
+                        .as_ref()
+                        .is_some_and(|pc| p.path.canonicalize().ok().as_ref() == Some(pc))
+            }) {
+                self.selected_idx = pos;
+                if self.game_project_idx.is_some() {
+                    self.game_project_idx = Some(pos);
+                }
+            } else if let Some(cur) = self.projects.get(self.selected_idx).cloned() {
+                projects.insert(0, cur);
+                self.selected_idx = 0;
+                if self.game_project_idx.is_some() {
+                    self.game_project_idx = Some(0);
+                }
+            }
+        }
+        self.projects = projects;
+    }
+
     fn enter_workbench(&mut self) {
+        self.workbench_loader = None;
         if self.game.is_none() || self.game_project_idx != Some(self.selected_idx) {
             self.load_selected_embedded_game();
         }
@@ -1130,11 +1216,96 @@ impl LauncherApp {
         self.sync_ui_state();
     }
 
+    /// 异步进入创作工作台：立即切换至工作台界面并允许窗口瞬间弹出，
+    /// 后台线程并行完成 VM、一代存档迁移、UI 校验/烘焙、首句预演与多语言词条加载，就绪后无缝装入实时舞台。
+    #[cfg(not(test))]
+    fn enter_workbench_async(&mut self) {
+        if self.game.is_some() && self.game_project_idx == Some(self.selected_idx) {
+            if let Some(g) = self.game.as_mut() {
+                g.paused = false;
+            }
+            self.in_workbench = true;
+            self.sync_ui_state();
+            return;
+        }
+        let Some(proj) = self.selected_project().cloned() else {
+            self.in_workbench = true;
+            self.sync_ui_state();
+            return;
+        };
+        let target_idx = self.selected_idx;
+        let display_name = proj.display_name.clone();
+        let saves_override = self.saves_dir_override.clone();
+        self.game = None;
+        self.game_project_idx = None;
+        self.in_workbench = true;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("saki-wb-loader".into())
+            .spawn(move || {
+                let res = EmbeddedGameSession::load(&proj, saves_override).map(|mut session| {
+                    let t_preview = Instant::now();
+                    session.vm.enter_workbench_preview();
+                    session.pump_vm_events();
+                    log_startup_timing("wb.enter_preview", t_preview);
+
+                    let t_loc = Instant::now();
+                    let default_lang = session.vm.ui.settings.default_script_language.clone();
+                    let mut loc_panel = LocalizationPanel::new();
+                    loc_panel.load_project(&proj.path, &default_lang);
+                    log_startup_timing("wb.localization_load", t_loc);
+
+                    (session, loc_panel)
+                });
+                let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+            });
+        self.workbench_loader = Some((target_idx, display_name, rx));
+        self.sync_ui_state();
+    }
+
+    fn poll_async_workbench_load(&mut self) -> bool {
+        let Some((target_idx, _name, rx)) = self.workbench_loader.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                let idx = *target_idx;
+                self.workbench_loader = None;
+                match result {
+                    Ok((session, loc_panel)) => {
+                        self.install_loaded_embedded_game(idx, session, Some(loc_panel));
+                        if startup_timing_enabled() {
+                            if let Some(t0) = PROCESS_START_INSTANT.get() {
+                                eprintln!(
+                                    "[saki_timing] TOTAL_TO_WORKBENCH_READY: {:.1} ms",
+                                    t0.elapsed().as_secs_f64() * 1000.0
+                                );
+                            }
+                        }
+                    }
+                    Err(full_err) => {
+                        self.handle_embedded_load_error(full_err);
+                    }
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.workbench_loader = None;
+                self.handle_embedded_load_error("工作台后台加载线程异常中断".into());
+                true
+            }
+        }
+    }
+
     fn exit_workbench(&mut self, switch_tab: Option<&str>) {
+        self.workbench_loader = None;
         if let Some(g) = self.game.as_mut() {
             g.paused = true;
         }
         self.in_workbench = false;
+        self.ensure_all_projects_discovered();
         self.wb_editor_fullscreen = false;
         self.code_editor.focused = false;
         self.code_editor.find_focused = false;
@@ -1147,6 +1318,78 @@ impl LauncherApp {
         self.sync_ui_state();
     }
 
+    fn install_loaded_embedded_game(
+        &mut self,
+        project_idx: usize,
+        session: EmbeddedGameSession,
+        preloaded_loc: Option<LocalizationPanel>,
+    ) {
+        let proj_display_name = session.project.display_name.clone();
+        let default_lang = session.vm.ui.settings.default_script_language.clone();
+        self.code_editor.set_default_script_language(&default_lang);
+        if let Some(mut loc_panel) = preloaded_loc {
+            loc_panel.set_palette(self.resolved_theme().localization_palette());
+            self.localization_panel = loc_panel;
+        } else {
+            let t_loc = Instant::now();
+            self.localization_panel
+                .load_project(&session.project.path, &default_lang);
+            log_startup_timing("wb.localization_load", t_loc);
+        }
+
+        let t_sync = Instant::now();
+        self.dev_ui.invalidate_texture_cache();
+        self.dev_state.sync_from_vm(&session.vm);
+        self.asset_browser.sync_from_vm(&session.vm);
+        log_startup_timing("wb.sync_panels", t_sync);
+        let exec_loc = session
+            .vm
+            .current_source_location()
+            .map(|(f, l, _)| (f, l));
+        self.localization_panel
+            .set_current_exec_location(exec_loc.as_ref().map(|(f, l)| (f.as_str(), *l)));
+        let first_script = exec_loc
+            .clone()
+            .map(|(f, l)| (f, Some(l)))
+            .or_else(|| {
+                session
+                    .vm
+                    .list_script_files()
+                    .into_iter()
+                    .find(|f| f.contains("story/"))
+                    .or_else(|| session.vm.list_script_files().into_iter().next())
+                    .map(|f| (f, None))
+            });
+        self.push_log(&format!(
+            "已加载创作工作台工程: {} ({} 个脚本, {} 个 label)",
+            proj_display_name,
+            session.vm.list_script_files().len(),
+            session.vm.list_labels().len()
+        ));
+        self.game = Some(session);
+        self.game_project_idx = Some(project_idx);
+        self.code_editor.clear_drafts();
+        self.last_exec_loc = exec_loc.clone();
+        self.last_editor_synced_exec_loc = None;
+        self.localization_panel.follow_exec_location_if_idle();
+        if let Some((rel, line)) = first_script {
+            if self.open_script_in_editor(&rel, line) {
+                self.last_editor_synced_exec_loc = exec_loc;
+            }
+        }
+        self.sync_editor_live_preview_baseline(true);
+        self.sync_ui_state();
+    }
+
+    fn handle_embedded_load_error(&mut self, full_err: String) {
+        eprintln!("[saki_launcher] 加载工作台嵌入式会话失败: {full_err}");
+        self.push_log(&format!("加载工作台嵌入式会话失败: {full_err}"));
+        let summary = embedded_game::summarize_error_for_toast(&full_err, 140);
+        self.show_toast(&format!("加载工作台工程失败：{summary}"));
+        self.game = None;
+        self.game_project_idx = None;
+    }
+
     fn load_selected_embedded_game(&mut self) {
         let Some(proj) = self.selected_project().cloned() else {
             self.game = None;
@@ -1156,56 +1399,14 @@ impl LauncherApp {
         match EmbeddedGameSession::load(&proj, self.saves_dir_override.clone()) {
             Ok(mut session) => {
                 // 进入工作台自动直达首句有效画面（跳过主菜单与开场黑屏等待，立刻看到实时预览）
+                let t_preview = Instant::now();
                 session.vm.enter_workbench_preview();
                 session.pump_vm_events();
-
-                let default_lang = session.vm.ui.settings.default_script_language.clone();
-                self.code_editor.set_default_script_language(&default_lang);
-                self.localization_panel.load_project(&proj.path, &default_lang);
-
-                self.dev_ui.invalidate_texture_cache();
-                self.dev_state.sync_from_vm(&session.vm);
-                self.asset_browser.sync_from_vm(&session.vm);
-                let exec_loc = session
-                    .vm
-                    .current_source_location()
-                    .map(|(f, l, _)| (f, l));
-                self.localization_panel.set_current_exec_location(
-                    exec_loc.as_ref().map(|(f, l)| (f.as_str(), *l)),
-                );
-                let first_script = exec_loc
-                    .map(|(f, l)| (f, Some(l)))
-                    .or_else(|| {
-                        session
-                            .vm
-                            .list_script_files()
-                            .into_iter()
-                            .find(|f| f.contains("story/"))
-                            .or_else(|| session.vm.list_script_files().into_iter().next())
-                            .map(|f| (f, None))
-                    });
-                self.push_log(&format!(
-                    "已加载创作工作台工程: {} ({} 个脚本, {} 个 label)",
-                    proj.display_name,
-                    session.vm.list_script_files().len(),
-                    session.vm.list_labels().len()
-                ));
-                self.game = Some(session);
-                self.game_project_idx = Some(self.selected_idx);
-                self.last_exec_loc = None;
-                if let Some((rel, line)) = first_script {
-                    self.open_script_in_editor(&rel, line);
-                }
-                self.sync_editor_live_preview_baseline(true);
+                log_startup_timing("wb.enter_preview", t_preview);
+                self.install_loaded_embedded_game(self.selected_idx, session, None);
             }
             Err(e) => {
-                let full_err = format!("{e:#}");
-                eprintln!("[saki_launcher] 加载工作台嵌入式会话失败: {full_err}");
-                self.push_log(&format!("加载工作台嵌入式会话失败: {full_err}"));
-                let summary = embedded_game::summarize_error_for_toast(&full_err, 140);
-                self.show_toast(&format!("加载工作台工程失败：{summary}"));
-                self.game = None;
-                self.game_project_idx = None;
+                self.handle_embedded_load_error(format!("{e:#}"));
             }
         }
     }
@@ -1305,15 +1506,50 @@ impl LauncherApp {
         self.sync_workbench_ui_fields();
     }
 
-    fn open_script_in_editor(&mut self, rel: &str, goto_line: Option<usize>) {
+    fn resolve_project_script_disk_path(proj: &ProjectMeta, rel: &str) -> PathBuf {
+        let in_game_dir = proj.game_dir.join(rel);
+        if in_game_dir.is_file() {
+            return in_game_dir;
+        }
+        let in_proj_dir = proj.path.join(rel);
+        if in_proj_dir.is_file() {
+            return in_proj_dir;
+        }
+        let rel_no_gs = rel.strip_prefix("GameScript/").unwrap_or(rel);
+        for extra in &proj.extra_asset_roots {
+            let direct = extra.join(rel);
+            if direct.is_file() {
+                return direct;
+            }
+            if extra
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("assets"))
+            {
+                if let Some(sibling_gs) = extra.parent().map(|p| p.join("GameScript")) {
+                    let cand1 = sibling_gs.join(rel_no_gs);
+                    if cand1.is_file() {
+                        return cand1;
+                    }
+                    let cand2 = sibling_gs.join(rel);
+                    if cand2.is_file() {
+                        return cand2;
+                    }
+                }
+            }
+        }
+        in_game_dir
+    }
+
+    fn open_script_in_editor(&mut self, rel: &str, goto_line: Option<usize>) -> bool {
         let Some(proj) = self.selected_project() else {
-            return;
+            return false;
         };
         if self.code_editor.current_rel_path() != Some(rel) {
-            let full = proj.game_dir.join(rel);
-            if let Err(e) = self.code_editor.open_file(full, rel.to_string()) {
+            let full = Self::resolve_project_script_disk_path(proj, rel);
+            if let Err(e) = self.code_editor.open_file_or_draft(full, rel.to_string()) {
                 self.push_log(&format!("打开剧本文件失败 ({rel}): {e}"));
-                return;
+                return false;
             }
             self.sync_editor_live_preview_baseline(true);
         }
@@ -1321,6 +1557,7 @@ impl LauncherApp {
         if let Some(line) = goto_line {
             self.code_editor.goto_line(line);
         }
+        true
     }
 
     fn reload_open_script_if_clean(&mut self) {
@@ -1465,18 +1702,65 @@ impl LauncherApp {
         if let Some(g) = self.game.as_ref() {
             self.dev_state.sync_stage_from_vm(&g.vm);
         }
-        if loc == self.last_exec_loc {
-            return;
+
+        let exec_changed = loc != self.last_exec_loc;
+        if exec_changed {
+            self.last_exec_loc = loc.clone();
+            self.localization_panel
+                .set_current_exec_location(loc.as_ref().map(|(f, l)| (f.as_str(), *l)));
         }
-        self.last_exec_loc = loc.clone();
-        self.localization_panel
-            .set_current_exec_location(loc.as_ref().map(|(f, l)| (f.as_str(), *l)));
+
+        let mut ui_changed = exec_changed;
+
+        // 右侧「多语言」面板：剧情推进（尤其是跨脚本切换）且未处于输入/下拉态时自动跟随到当前脚本与句子
+        if self.localization_panel.follow_exec_location_if_idle() {
+            ui_changed = true;
+        }
+
+        // 右侧「剧本」编辑器：拆分 VM 执行位置与编辑器已同步位置，避免因聚焦/脏态拦截一次后永久失步
         if let Some((file, line)) = loc {
-            if !self.code_editor.is_dirty() && !self.code_editor.focused {
-                self.open_script_in_editor(&file, Some(line));
+            let already_synced = self
+                .last_editor_synced_exec_loc
+                .as_ref()
+                .is_some_and(|(sf, sl)| sf == &file && *sl == line);
+            if !already_synced {
+                let open_diff_file = self.code_editor.current_rel_path() != Some(file.as_str());
+                let synced_diff_file = self
+                    .last_editor_synced_exec_loc
+                    .as_ref()
+                    .map(|(sf, _)| sf.as_str())
+                    != Some(file.as_str());
+                let editor_ime_or_find =
+                    self.code_editor.find_focused || !self.code_editor.ime_preedit.is_empty();
+                let actively_typing_dirty =
+                    self.code_editor.focused && self.code_editor.is_dirty();
+
+                let should_sync = if editor_ime_or_find || actively_typing_dirty {
+                    false
+                } else if open_diff_file {
+                    synced_diff_file || !self.code_editor.focused
+                } else {
+                    !self.code_editor.focused
+                };
+
+                if should_sync {
+                    if open_diff_file {
+                        self.code_editor.focused = false;
+                        self.code_editor.find_focused = false;
+                    }
+                    if self.open_script_in_editor(&file, Some(line)) {
+                        self.last_editor_synced_exec_loc = Some((file, line));
+                        ui_changed = true;
+                    }
+                }
             }
+        } else {
+            self.last_editor_synced_exec_loc = None;
         }
-        self.sync_workbench_ui_fields();
+
+        if ui_changed {
+            self.sync_workbench_ui_fields();
+        }
     }
 
     fn switch_right_tab(&mut self, tab: &str) {
@@ -1490,6 +1774,7 @@ impl LauncherApp {
                 self.localization_panel
                     .sync_open_editor_buffer(&rel, &self.code_editor.text());
             }
+            self.localization_panel.follow_exec_location_if_idle();
         }
         if tab != "editor" {
             self.wb_editor_fullscreen = false;
@@ -1550,7 +1835,10 @@ impl LauncherApp {
                         self.last_exec_loc = Some((actual_file.clone(), actual_line));
                         self.localization_panel
                             .set_current_exec_location(Some((&actual_file, actual_line)));
-                        self.open_script_in_editor(&actual_file, Some(actual_line));
+                        if self.open_script_in_editor(&actual_file, Some(actual_line)) {
+                            self.last_editor_synced_exec_loc =
+                                Some((actual_file.clone(), actual_line));
+                        }
                         self.show_toast(&format!("已跳转预览 {actual_file}:{actual_line}"));
                         self.sync_workbench_ui_fields();
                     } else {
@@ -1559,12 +1847,13 @@ impl LauncherApp {
                 }
                 LocPanelEvent::OpenInEditor(rel, line) => {
                     self.open_script_in_editor(&rel, Some(line));
-                    self.switch_right_tab("code");
+                    self.switch_right_tab("editor");
                     self.show_toast(&format!("已打开 {rel}:{line}"));
                     self.sync_workbench_ui_fields();
                 }
                 LocPanelEvent::Saved(paths) => {
                     if !paths.is_empty() {
+                        self.code_editor.discard_drafts_by_disk_paths(&paths);
                         if let (Some(disk), Some(rel)) = (
                             self.code_editor.current_disk_path().cloned(),
                             self.code_editor.current_rel_path().map(str::to_string),
@@ -1713,6 +2002,8 @@ impl LauncherApp {
                         });
                         if let Some((actual_file, actual_line)) = jumped {
                             self.last_exec_loc = Some((actual_file.clone(), actual_line));
+                            self.last_editor_synced_exec_loc =
+                                Some((actual_file.clone(), actual_line));
                             self.localization_panel
                                 .set_current_exec_location(Some((&actual_file, actual_line)));
                             self.show_toast(&format!("已跳转执行 {actual_file}:{actual_line}"));
@@ -1869,10 +2160,16 @@ impl LauncherApp {
                 for (f, short) in files.into_iter().zip(display_labels) {
                     let is_open = open_rel == Some(f.as_str());
                     let is_exec = loc_opt.as_ref().is_some_and(|(af, _, _)| af == &f);
-                    let label = if is_exec {
-                        format!("▶ {}", truncate_script_explorer_label(&short, 21))
+                    let is_dirty = self.code_editor.is_rel_path_dirty(&f);
+                    let short_with_dirty = if is_dirty {
+                        format!("{short} *")
                     } else {
-                        truncate_script_explorer_label(&short, 23)
+                        short
+                    };
+                    let label = if is_exec {
+                        format!("▶ {}", truncate_script_explorer_label(&short_with_dirty, 21))
+                    } else {
+                        truncate_script_explorer_label(&short_with_dirty, 23)
                     };
                     let mut fields = BTreeMap::new();
                     fields.insert("label".into(), label);
@@ -3145,6 +3442,9 @@ impl LauncherApp {
             "wb_proj_prev" => self.select_project_delta(-1),
             "wb_proj_next" => self.select_project_delta(1),
             "wb_toggle_play" => {
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.localization_panel.clear_focus();
                 if let Some(g) = self.game.as_mut() {
                     if !g.vm.ui.in_game {
                         g.paused = false;
@@ -3157,6 +3457,9 @@ impl LauncherApp {
                 }
             }
             "wb_step_advance" => {
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.localization_panel.clear_focus();
                 if let Some(g) = self.game.as_mut() {
                     g.paused = false;
                     if !g.vm.ui.in_game {
@@ -3169,6 +3472,9 @@ impl LauncherApp {
                 }
             }
             "wb_step_rollback" => {
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.localization_panel.clear_focus();
                 if let Some(g) = self.game.as_mut() {
                     if g.vm.ui.in_game {
                         g.vm.dispatch(UiCommand::Rollback, None);
@@ -3184,12 +3490,16 @@ impl LauncherApp {
                 self.pending_dev_actions.push(DevToolsAction::HotReload);
             }
             "wb_reset_title" => {
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.localization_panel.clear_focus();
                 if let Some(g) = self.game.as_mut() {
                     self.dev_state.music_preview_original = None;
                     self.dev_state.canvas_preview_original = None;
                     g.vm.dev_return_to_title();
                     g.pump_vm_events();
                     self.last_exec_loc = None;
+                    self.last_editor_synced_exec_loc = None;
                     self.localization_panel.set_current_exec_location(None);
                     self.dev_state.sync_stage_from_vm(&g.vm);
                 }
@@ -3219,10 +3529,14 @@ impl LauncherApp {
                             self.last_exec_loc = Some((rel.to_string(), l));
                             self.localization_panel
                                 .set_current_exec_location(Some((rel, l)));
+                            self.localization_panel.follow_exec_location_if_idle();
                         }
-                        self.open_script_in_editor(rel, jumped_line);
+                        if self.open_script_in_editor(rel, jumped_line) {
+                            self.last_editor_synced_exec_loc = jumped_line
+                                .map(|l| (rel.to_string(), l))
+                                .or_else(|| self.last_exec_loc.clone());
+                        }
                         self.switch_right_tab("editor");
-                        self.code_editor.focused = true;
                     } else if let Some(lbl) = item_id.strip_prefix("label:") {
                         let target_loc = self.game.as_mut().and_then(|g| {
                             g.paused = false;
@@ -3238,7 +3552,10 @@ impl LauncherApp {
                             self.last_exec_loc = Some((f.clone(), l));
                             self.localization_panel
                                 .set_current_exec_location(Some((&f, l)));
-                            self.open_script_in_editor(&f, Some(l));
+                            self.localization_panel.follow_exec_location_if_idle();
+                            if self.open_script_in_editor(&f, Some(l)) {
+                                self.last_editor_synced_exec_loc = Some((f.clone(), l));
+                            }
                             self.switch_right_tab("editor");
                             self.show_toast(&format!("已跳转至 label {lbl}"));
                         }
@@ -3258,7 +3575,11 @@ impl LauncherApp {
                             self.last_exec_loc = Some((hit.file.clone(), hit.line));
                             self.localization_panel
                                 .set_current_exec_location(Some((&hit.file, hit.line)));
-                            self.open_script_in_editor(&hit.file, Some(hit.line));
+                            self.localization_panel.follow_exec_location_if_idle();
+                            if self.open_script_in_editor(&hit.file, Some(hit.line)) {
+                                self.last_editor_synced_exec_loc =
+                                    Some((hit.file.clone(), hit.line));
+                            }
                             self.switch_right_tab("editor");
                             self.show_toast(&format!("已跳转至 {}:{}", hit.file, hit.line));
                         }
@@ -3444,6 +3765,7 @@ impl LauncherApp {
                         }
                     }
                     self.last_exec_loc = None;
+                    self.last_editor_synced_exec_loc = None;
                     self.localization_panel.set_current_exec_location(None);
                 }
                 DevToolsAction::ToggleAutoReload(enabled) => {
@@ -3650,6 +3972,37 @@ impl LauncherApp {
                             pixel_scale,
                         );
                         cmds.extend(gizmo_cmds);
+                    }
+                } else if let Some((_, proj_name, _)) = &self.workbench_loader {
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: vp_rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: pal.surface,
+                        border_color: pal.border_strong,
+                        border_width: 1.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    let msg = format!("正在加载「{proj_name}」…");
+                    let glyphs = self.ui_runtime.text.layout_text(
+                        &msg,
+                        vp_rect,
+                        [0.0; 4],
+                        "PingFang SC",
+                        15.0,
+                        500,
+                        22.0,
+                        0.0,
+                        "center",
+                        pal.text_muted,
+                        None,
+                        None,
+                        true,
+                        true,
+                        pixel_scale,
+                    );
+                    if !glyphs.is_empty() {
+                        cmds.push(UiDrawCommand::GlyphRun { glyphs });
                     }
                 }
 
@@ -3962,6 +4315,15 @@ impl AppController for LauncherApp {
     }
 
     fn on_ready(&mut self, active_backend_name: &str, renderer: &mut SakiRenderer) {
+        if startup_timing_enabled() {
+            if let Some(t0) = PROCESS_START_INSTANT.get() {
+                eprintln!(
+                    "[saki_timing] on_ready.enter (since main): {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        let t_ready = Instant::now();
         self.active_backend_name = active_backend_name.to_string();
         self.apply_launcher_theme();
         renderer.set_clear_color(self.resolved_theme().palette().clear_color_wgpu());
@@ -3977,6 +4339,7 @@ impl AppController for LauncherApp {
         renderer.set_content_top_inset_px(init_inset);
         self.ui_runtime.start_warmup(renderer);
         self.sync_ui_state();
+        log_startup_timing("on_ready.body", t_ready);
     }
 
     fn tick_and_render(
@@ -3986,6 +4349,22 @@ impl AppController for LauncherApp {
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
     ) {
+        let is_first_frame = {
+            static FIRST_FRAME_ENTER: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            startup_timing_enabled()
+                && !FIRST_FRAME_ENTER.swap(true, std::sync::atomic::Ordering::Relaxed)
+        };
+        let t_ff_start = Instant::now();
+        if is_first_frame {
+            if let Some(t0) = PROCESS_START_INSTANT.get() {
+                eprintln!(
+                    "[saki_timing] first_frame.enter (since main): {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+
         if let Some(t) = self.ui_state.toast.as_mut() {
             t.remaining_secs -= dt;
             if t.remaining_secs <= 0.0 {
@@ -4108,6 +4487,9 @@ impl AppController for LauncherApp {
         }
 
         if self.in_workbench {
+            if self.poll_async_workbench_load() {
+                need_sync = true;
+            }
             self.code_editor.tick(dt);
 
             let mut script_reloaded_externally = false;
@@ -4152,12 +4534,16 @@ impl AppController for LauncherApp {
             }
 
             // 60fps 离屏渲染嵌入式游戏到槽位 1 -> TextureKey::Named("editor_game_view")
+            let t_game_vp = Instant::now();
             if let Some(g) = self.game.as_mut() {
                 g.tick_and_render_into_viewport(dt, renderer);
                 if self.stage_config_editor.is_anim_mode() && !g.vm.scene.has_active_atl() {
                     self.stage_config_editor.sync_playback_finished();
                 }
                 self.dev_state.sync_stage_from_vm(&g.vm);
+            }
+            if is_first_frame {
+                log_startup_timing("first_frame.embedded_viewport", t_game_vp);
             }
             self.sync_editor_with_vm_location();
         }
@@ -4167,9 +4553,14 @@ impl AppController for LauncherApp {
         }
 
         renderer.set_clear_color(self.resolved_theme().palette().clear_color_wgpu());
+        let t_cmds = Instant::now();
         let cmds = self.build_full_frame_commands(dt, target_size, renderer);
+        if is_first_frame {
+            log_startup_timing("first_frame.build_cmds", t_cmds);
+        }
         let asset_store: Option<Arc<dyn AssetStore>> =
             self.game.as_ref().map(|g| g.vm.assets.clone());
+        let t_rf = Instant::now();
         renderer.render_frame(
             target_view,
             target_size,
@@ -4178,6 +4569,16 @@ impl AppController for LauncherApp {
             false,
             &cmds,
         );
+        if is_first_frame {
+            log_startup_timing("first_frame.render_frame", t_rf);
+            log_startup_timing("first_frame.total", t_ff_start);
+            if let Some(t0) = PROCESS_START_INSTANT.get() {
+                eprintln!(
+                    "[saki_timing] TOTAL_TO_FIRST_FRAME_END: {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
     }
 
     fn on_pointer_physical(&mut self, _px: f32, py: f32, target_size: (u32, u32)) {
@@ -4410,6 +4811,7 @@ impl AppController for LauncherApp {
                                     .current_source_location()
                                     .map(|(f, l, _)| (f, l))
                                     .or(Some((rel, new_line)));
+                                self.last_editor_synced_exec_loc = self.last_exec_loc.clone();
                                 self.localization_panel.set_current_exec_location(
                                     self.last_exec_loc.as_ref().map(|(f, l)| (f.as_str(), *l)),
                                 );
@@ -4617,6 +5019,10 @@ impl AppController for LauncherApp {
                 return;
             }
             if point_in_rect(mx, my, vp_rect) {
+                self.code_editor.focused = false;
+                self.code_editor.find_focused = false;
+                self.asset_browser.filter_focused = false;
+                self.localization_panel.clear_focus();
                 if let Some(g) = self.game.as_mut() {
                     g.on_viewport_scroll(delta_y);
                 }
@@ -6073,7 +6479,29 @@ fn maybe_reexec_as_studio_app(args: &[String]) {
     );
 }
 
+static PROCESS_START_INSTANT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn startup_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env::var("SAKI_STARTUP_TIMING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
+
+fn log_startup_timing(label: &str, start: Instant) {
+    if startup_timing_enabled() {
+        eprintln!(
+            "[saki_timing] {label}: {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 fn main() -> Result<()> {
+    let t_main = Instant::now();
+    let _ = PROCESS_START_INSTANT.set(t_main);
     let args: Vec<String> = env::args().skip(1).collect();
     #[cfg(unix)]
     maybe_reexec_as_studio_app(&args);
@@ -6095,14 +6523,19 @@ fn main() -> Result<()> {
     let auto_start_preview = args.iter().any(|a| a == "--auto-preview");
     let (cli_config, cli_scan_roots) = parse_discovery_cli_args(&args);
 
+    let t_loc_res = Instant::now();
     let (launcher_root, baked_dir, asset_roots) = locate_workspace_and_resources();
+    log_startup_timing("main.locate_resources", t_loc_res);
     let discovery_ctx = LauncherDiscoveryContext::from_runtime(
         launcher_root,
         cli_config,
         cli_scan_roots,
         current_exe_bundle_resources_dir(),
     );
+    let t_launcher_ui = Instant::now();
     let ui_runtime = NativeUiRuntime::load(baked_dir, asset_roots)?;
+    log_startup_timing("main.launcher_ui_load", t_launcher_ui);
+    let t_app_new = Instant::now();
     let app = LauncherApp::new_with_discovery(
         discovery_ctx,
         ui_runtime,
@@ -6112,6 +6545,8 @@ fn main() -> Result<()> {
         auto_start_preview,
         None,
     );
+    log_startup_timing("main.app_new_total", t_app_new);
+    log_startup_timing("main.before_run_app", t_main);
     run_app(app)
 }
 
@@ -8318,5 +8753,211 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn workbench_syncs_right_editor_and_localization_across_script_jumps() {
+        let real_ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        if find_manifest_path_in_dir(&real_ws.join("launcher_ui_baked")).is_none() {
+            return;
+        }
+        let tmp_ws = std::env::temp_dir().join(format!(
+            "saki_launcher_cross_script_sync_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_ws);
+        let proj_dir = tmp_ws.join("Examples/CrossScriptSync");
+        let labels_dir = proj_dir.join("GameScript/labels");
+        let tmp_ui_src = tmp_ws.join("tmp_ui_src");
+        let ui_baked_dir = proj_dir.join("ui_baked");
+        let saves_dir = tmp_ws.join("saves");
+        fs::create_dir_all(&labels_dir).unwrap();
+        fs::create_dir_all(&tmp_ui_src).unwrap();
+        fs::write(
+            proj_dir.join("project.json"),
+            r#"{"name":"CrossScriptSync","display_name":"跨脚本同步测试","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        fs::write(
+            labels_dir.join("start.sks"),
+            "//label//\nlabel start\n\"第一章唯一句\"\njump chapter2\n",
+        )
+        .unwrap();
+        fs::write(
+            labels_dir.join("chapter2.sks"),
+            "//label//\nlabel chapter2\n\"第二章唯一句\"\njump chapter3\n",
+        )
+        .unwrap();
+        fs::write(
+            labels_dir.join("chapter3.sks"),
+            "//label//\nlabel chapter3\n\"第三章唯一句\"\nreturn\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_ui_src.join("screens.saki.html"),
+            "<section data-saki-screen=\"main_menu\"><button data-saki-action=\"start_game\" data-saki-widget=\"button\">开始</button></section>\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_ui_src.join("style.css"),
+            "section { position:absolute; inset:0; }\n",
+        )
+        .unwrap();
+        bake_ui(&BakeOptions {
+            ui_src_dir: tmp_ui_src,
+            out_baked_dir: ui_baked_dir,
+            out_rs_path: None,
+            extra_asset_roots: vec![proj_dir.clone()],
+            use_chrome: false,
+        })
+        .unwrap();
+
+        let ui_runtime = load_test_fluent_ui(&real_ws);
+        let mut app = LauncherApp::new(
+            tmp_ws.clone(),
+            ui_runtime,
+            None,
+            true,
+            Some("CrossScriptSync".into()),
+            false,
+            Some(saves_dir),
+        );
+        assert!(app.in_workbench && app.game.is_some());
+        assert_eq!(
+            app.code_editor.current_rel_path(),
+            Some("GameScript/labels/start.sks")
+        );
+        // 切到多语言页签触发懒加载，应立即跟随定位到首句所在的 start.sks
+        app.switch_right_tab("localization");
+        assert_eq!(
+            app.localization_panel.current_file_rel_path(),
+            Some("GameScript/labels/start.sks")
+        );
+        app.switch_right_tab("editor");
+
+        // 1. 即使此前编辑器残留 focused=true（如点了某行预览后靠自动推进/pause 跨脚本），
+        //    干净态下剧情推进到 chapter2.sks 时，右侧剧本与多语言面板都必须自动切到 chapter2.sks
+        app.code_editor.focused = true;
+        app.game
+            .as_mut()
+            .unwrap()
+            .vm
+            .dispatch(UiCommand::Advance, None);
+        app.sync_editor_with_vm_location();
+        assert_eq!(
+            app.code_editor.current_rel_path(),
+            Some("GameScript/labels/chapter2.sks"),
+            "跨脚本推进后右侧剧本编辑器必须切换到 chapter2.sks"
+        );
+        assert!(
+            !app.code_editor.focused,
+            "跨脚本自动切换文件后应清除旧文件残留焦点"
+        );
+        assert_eq!(
+            app.localization_panel.current_file_rel_path(),
+            Some("GameScript/labels/chapter2.sks"),
+            "跨脚本推进后右侧多语言面板也应自动同步到 chapter2.sks"
+        );
+
+        // 2. 用户正在 chapter2.sks 中聚焦编辑（focused=true 且 is_dirty=true）期间跨入 chapter3.sks：
+        //    先暂缓不打断正在打字的编辑，且不得提前覆写同步记录导致永久失步；
+        //    一旦用户失焦（例如切回游戏画面推进），必须立刻补同步切到 chapter3.sks 并无损保留 chapter2.sks 草稿
+        app.code_editor.focused = true;
+        app.code_editor.goto_line(3);
+        app.code_editor.insert_text("// 实时未保存草稿\n");
+        let chapter2_draft = app.code_editor.text();
+        assert!(app.code_editor.is_dirty());
+
+        // 首次 Advance 补全打字机，第二次 Advance 执行 jump chapter3 进入第三章
+        {
+            let vm = &mut app.game.as_mut().unwrap().vm;
+            vm.dispatch(UiCommand::Advance, None);
+            if vm
+                .current_source_location()
+                .map(|(f, _, _)| f)
+                .as_deref()
+                != Some("GameScript/labels/chapter3.sks")
+            {
+                vm.dispatch(UiCommand::Advance, None);
+            }
+            assert_eq!(
+                vm.current_source_location().map(|(f, _, _)| f).as_deref(),
+                Some("GameScript/labels/chapter3.sks"),
+                "VM 应已正常推进到 chapter3.sks"
+            );
+        }
+        app.sync_editor_with_vm_location();
+        assert_eq!(
+            app.code_editor.current_rel_path(),
+            Some("GameScript/labels/chapter2.sks"),
+            "聚焦且正在编辑脏文件期间不得强行抽走当前文件"
+        );
+
+        // 失焦后下一帧立刻补同步到 chapter3.sks（不再因为 last_exec_loc 提前覆写而永久失步）
+        app.code_editor.focused = false;
+        app.sync_editor_with_vm_location();
+        assert_eq!(
+            app.code_editor.current_rel_path(),
+            Some("GameScript/labels/chapter3.sks"),
+            "失焦后应立即补同步到已推进的 chapter3.sks"
+        );
+        assert_eq!(
+            app.localization_panel.current_file_rel_path(),
+            Some("GameScript/labels/chapter3.sks")
+        );
+        assert!(
+            app.code_editor
+                .is_rel_path_dirty("GameScript/labels/chapter2.sks"),
+            "切走后 chapter2.sks 的未保存草稿必须安全保留"
+        );
+
+        // 3. 切回 chapter2.sks 后，未保存草稿与 Undo 栈完整无损
+        assert!(app.open_script_in_editor("GameScript/labels/chapter2.sks", Some(3)));
+        assert!(app.code_editor.is_dirty());
+        assert_eq!(app.code_editor.text(), chapter2_draft);
+        assert!(app.code_editor.can_undo());
+
+        // 4. 菜单/工具栏单步推进应自动清焦点并同步跨脚本
+        app.handle_custom_action("wb_exp_click", Some("file:GameScript/labels/start.sks"));
+        assert!(
+            !app.code_editor.focused,
+            "点击左侧脚本列表不应强制锁定代码编辑器焦点"
+        );
+        app.code_editor.focused = true;
+        app.dispatch_menu_action("run.step_advance");
+        if app
+            .game
+            .as_ref()
+            .unwrap()
+            .vm
+            .current_source_location()
+            .map(|(f, _, _)| f)
+            .as_deref()
+            != Some("GameScript/labels/chapter2.sks")
+        {
+            app.code_editor.focused = true;
+            app.dispatch_menu_action("run.step_advance");
+        }
+        assert_eq!(
+            app.game
+                .as_ref()
+                .unwrap()
+                .vm
+                .current_source_location()
+                .map(|(f, _, _)| f)
+                .as_deref(),
+            Some("GameScript/labels/chapter2.sks")
+        );
+        app.sync_editor_with_vm_location();
+        assert_eq!(
+            app.code_editor.current_rel_path(),
+            Some("GameScript/labels/chapter2.sks"),
+            "菜单单步推进跨脚本后右侧必须切换到 chapter2.sks"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_ws);
     }
 }

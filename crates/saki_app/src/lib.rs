@@ -253,13 +253,24 @@ pub fn open_in_os(target: &str) {
 pub fn detect_system_dark_mode() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                return s.trim().eq_ignore_ascii_case("dark");
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2_foundation::NSString;
+
+        // 进程内直接读取 `NSUserDefaults.standardUserDefaults().stringForKey("AppleInterfaceStyle")`，
+        // 避免每次启动同步 fork+exec `defaults` 外部子进程（省去 20–50ms 阻塞）。
+        unsafe {
+            if let Some(cls) = AnyClass::get(c"NSUserDefaults") {
+                let defaults: Option<Retained<AnyObject>> = msg_send![cls, standardUserDefaults];
+                if let Some(defaults) = defaults {
+                    let key = NSString::from_str("AppleInterfaceStyle");
+                    let val: Option<Retained<NSString>> =
+                        msg_send![&defaults, stringForKey: &*key];
+                    if let Some(val) = val {
+                        return val.to_string().trim().eq_ignore_ascii_case("dark");
+                    }
+                }
             }
         }
         false
@@ -435,6 +446,7 @@ pub trait AppController {
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
     );
+    fn on_pointer_physical(&mut self, _px: f32, _py: f32, _target_size: (u32, u32)) {}
     fn on_pointer_move(&mut self, vx: f32, vy: f32);
     fn on_pointer_down(&mut self, vx: f32, vy: f32, button: PointerButton);
     fn on_pointer_up(&mut self, vx: f32, vy: f32, button: PointerButton);
@@ -446,7 +458,6 @@ pub trait AppController {
     fn on_modifiers_changed(&mut self, _modifiers: AppModifiers) {}
     fn on_cursor_in_window_changed(&mut self, _in_window: bool) {}
     fn on_focus_changed(&mut self, _focused: bool) {}
-    fn on_pointer_physical(&mut self, _px: f32, _py: f32, _target_size: (u32, u32)) {}
     fn on_text_commit(&mut self, text: &str);
     fn on_ime_preedit(&mut self, text: &str);
     fn take_app_actions(&mut self) -> Vec<AppAction>;
@@ -3003,6 +3014,13 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                     self.controller.on_cursor_in_window_changed(inside);
                 }
                 self.cursor_physical = (position.x as f32, position.y as f32);
+                if let Some(gpu) = &self.gpu {
+                    self.controller.on_pointer_physical(
+                        position.x as f32,
+                        position.y as f32,
+                        (gpu.config.width, gpu.config.height),
+                    );
+                }
                 if self.active_manual_resize.is_some() {
                     self.update_manual_resize(position.x, position.y);
                     self.sync_cursor_visibility();
@@ -3014,13 +3032,6 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                 self.controller.on_pointer_move(vx, vy);
                 let edge_dir =
                     self.detect_borderless_resize_edge(position.x as f32, position.y as f32, vx, vy);
-                if let Some(gpu) = &self.gpu {
-                    self.controller.on_pointer_physical(
-                        position.x as f32,
-                        position.y as f32,
-                        (gpu.config.width, gpu.config.height),
-                    );
-                }
                 self.notify_resize_edge_cursor(edge_dir);
                 self.sync_cursor_visibility();
                 self.sync_native_cursor(event_loop, None);
@@ -3032,17 +3043,6 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                     MouseButton::Middle => PointerButton::Middle,
                     _ => return,
                 };
-                if btn == PointerButton::Left
-                    && state == ElementState::Released
-                    && self.active_manual_resize.is_some()
-                {
-                    self.left_mouse_pressed = false;
-                    self.active_manual_resize = None;
-                    let (px, py) = self.cursor_physical;
-                    let [vx, vy] = self.cursor_virtual;
-                    let edge_dir = self.detect_borderless_resize_edge(px, py, vx, vy);
-                    self.notify_resize_edge_cursor(edge_dir);
-                    self.sync_cursor_visibility();
                 if let Some(gpu) = &self.gpu {
                     self.controller.on_pointer_physical(
                         self.cursor_physical.0,
@@ -3055,6 +3055,17 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                     self.cursor_physical.1 as f64,
                 );
                 self.cursor_virtual = [vx, vy];
+                if btn == PointerButton::Left
+                    && state == ElementState::Released
+                    && self.active_manual_resize.is_some()
+                {
+                    self.left_mouse_pressed = false;
+                    self.active_manual_resize = None;
+                    let (px, py) = self.cursor_physical;
+                    let [vx, vy] = self.cursor_virtual;
+                    let edge_dir = self.detect_borderless_resize_edge(px, py, vx, vy);
+                    self.notify_resize_edge_cursor(edge_dir);
+                    self.sync_cursor_visibility();
                     self.sync_native_cursor(event_loop, None);
                     return;
                 }
