@@ -446,6 +446,7 @@ pub trait AppController {
     fn on_modifiers_changed(&mut self, _modifiers: AppModifiers) {}
     fn on_cursor_in_window_changed(&mut self, _in_window: bool) {}
     fn on_focus_changed(&mut self, _focused: bool) {}
+    fn on_pointer_physical(&mut self, _px: f32, _py: f32, _target_size: (u32, u32)) {}
     fn on_text_commit(&mut self, text: &str);
     fn on_ime_preedit(&mut self, text: &str);
     fn take_app_actions(&mut self) -> Vec<AppAction>;
@@ -3013,6 +3014,13 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                 self.controller.on_pointer_move(vx, vy);
                 let edge_dir =
                     self.detect_borderless_resize_edge(position.x as f32, position.y as f32, vx, vy);
+                if let Some(gpu) = &self.gpu {
+                    self.controller.on_pointer_physical(
+                        position.x as f32,
+                        position.y as f32,
+                        (gpu.config.width, gpu.config.height),
+                    );
+                }
                 self.notify_resize_edge_cursor(edge_dir);
                 self.sync_cursor_visibility();
                 self.sync_native_cursor(event_loop, None);
@@ -3035,6 +3043,18 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                     let edge_dir = self.detect_borderless_resize_edge(px, py, vx, vy);
                     self.notify_resize_edge_cursor(edge_dir);
                     self.sync_cursor_visibility();
+                if let Some(gpu) = &self.gpu {
+                    self.controller.on_pointer_physical(
+                        self.cursor_physical.0,
+                        self.cursor_physical.1,
+                        (gpu.config.width, gpu.config.height),
+                    );
+                }
+                let (vx, vy) = self.map_physical_to_virtual(
+                    self.cursor_physical.0 as f64,
+                    self.cursor_physical.1 as f64,
+                );
+                self.cursor_virtual = [vx, vy];
                     self.sync_native_cursor(event_loop, None);
                     return;
                 }

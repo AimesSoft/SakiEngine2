@@ -41,7 +41,7 @@ use saki_devtools::{
     DevTab, DevToolsAction, DevToolsPanelUi, DevToolsState, DevToolsTheme, SnippetKind,
     StudioEditOp, apply_devtools_action, generate_script_snippet, render_devtools_panel,
 };
-use saki_renderer::{TextureKey, UiDrawCommand, SakiRenderer, ViewportFit, ViewportTransform};
+use saki_renderer::{SakiRenderer, TextureKey, UiDrawCommand, ViewportFit};
 use saki_scene::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use saki_script::convert::{ConvertOptions, ConvertSeverity, ConvertTarget, convert_script_text};
 use saki_script::{
@@ -150,6 +150,9 @@ struct LauncherApp {
     stage_editor_preview_spawned: bool,
     custom_menu_ui: CustomMenuBarUi,
     force_custom_menu_bar: bool,
+    window_scale_factor: f32,
+    window_fullscreen: bool,
+    pointer_in_top_bar: bool,
     viewport_focused: bool,
     code_editor: RpyCodeEditor,
     editor_live_preview_file: Option<String>,
@@ -297,6 +300,9 @@ impl LauncherApp {
             stage_editor_preview_spawned: false,
             custom_menu_ui: CustomMenuBarUi::new(),
             force_custom_menu_bar: false,
+            window_scale_factor: 1.0,
+            window_fullscreen: false,
+            pointer_in_top_bar: false,
             viewport_focused: false,
             code_editor,
             editor_live_preview_file: None,
@@ -407,6 +413,24 @@ impl LauncherApp {
 
     fn uses_custom_inline_menu_bar(&self) -> bool {
         self.shows_win_caption_buttons()
+    }
+
+    fn compute_top_bar_inset_px(show_bar: bool, target_h: u32, scale_factor: f32) -> f32 {
+        if !show_bar || target_h <= 1 {
+            return 0.0;
+        }
+        let sf = scale_factor.clamp(0.5, 8.0);
+        let desired = (menu_bar_ui::TITLE_BAR_HEIGHT * sf).round();
+        let max_inset = ((target_h.saturating_sub(1)) as f32).min(target_h as f32 * 0.25);
+        desired.clamp(0.0, max_inset.max(0.0))
+    }
+
+    fn active_top_bar_inset_px(&self, target_size: (u32, u32)) -> f32 {
+        Self::compute_top_bar_inset_px(
+            self.shows_win_caption_buttons() && !self.window_fullscreen,
+            target_size.1,
+            self.window_scale_factor,
+        )
     }
 
     fn viewport_rect(&self) -> [f32; 4] {
@@ -3580,12 +3604,11 @@ impl LauncherApp {
         target_size: (u32, u32),
         renderer: &mut SakiRenderer,
     ) -> Vec<UiDrawCommand> {
-        let vt = ViewportTransform::compute(
-            target_size.0.max(1) as f32,
-            target_size.1.max(1) as f32,
-            self.viewport_fit().ui_fit(),
-        );
-        let pixel_scale = [vt.scale_x, vt.scale_y];
+        renderer.set_viewport_fit(self.viewport_fit());
+        let top_inset_px = self.active_top_bar_inset_px(target_size);
+        renderer.set_content_top_inset_px(top_inset_px);
+        let ui_vt = renderer.ui_viewport_transform(target_size.0, target_size.1);
+        let pixel_scale = [ui_vt.scale_x, ui_vt.scale_y];
         self.last_pixel_scale = pixel_scale;
         renderer.set_active_glyph_atlas(0);
 
@@ -3745,23 +3768,55 @@ impl LauncherApp {
             }
         }
 
-        // 4. 跨平台无边框窗口控制（macOS 为沉浸式全幅无独立顶栏返回空命令；Windows/Linux 自绘三大键 + 工作台内嵌菜单）
-        let inline_bar = if self.uses_custom_inline_menu_bar() {
+        // 4. 跨平台无边框窗口控制（macOS 为沉浸式全幅无独立顶栏；Windows/Linux 独占顶部物理区域 Pass + 内容层弹出下拉菜单）
+        let show_win = self.shows_win_caption_buttons() && !self.window_fullscreen && top_inset_px > 0.5;
+        let inline_bar = if show_win && self.uses_custom_inline_menu_bar() {
             Some(self.build_app_menu_bar())
         } else {
             None
         };
         let title = self.window_title();
-        let show_win = self.shows_win_caption_buttons();
-        let bar_cmds = self.custom_menu_ui.render(
-            &title,
-            inline_bar.as_ref(),
-            show_win,
-            VIRTUAL_WIDTH,
-            &mut self.ui_runtime.text,
-            pixel_scale,
-        );
-        cmds.extend(bar_cmds);
+        if show_win {
+            let sf = self.window_scale_factor.clamp(0.5, 8.0);
+            let tw = target_size.0.max(1) as f32;
+            let bar_w = (tw / sf).max(320.0);
+            let bar_h = menu_bar_ui::TITLE_BAR_HEIGHT;
+            let bar_pixel_scale = [tw / bar_w, top_inset_px / bar_h];
+            let min_vx = ui_vt.physical_to_virtual(4.0 * sf, top_inset_px).0;
+            let max_vx = ui_vt
+                .physical_to_virtual((tw - 6.0 * sf).max(4.0 * sf), top_inset_px)
+                .0;
+            let out = self.custom_menu_ui.render(
+                &title,
+                inline_bar.as_ref(),
+                true,
+                bar_w,
+                bar_pixel_scale,
+                |anchor_bar_x| {
+                    let phys_x = anchor_bar_x * bar_pixel_scale[0];
+                    let (vx, vy) = ui_vt.physical_to_virtual(phys_x, top_inset_px);
+                    [vx, vy]
+                },
+                [min_vx, max_vx],
+                pixel_scale,
+                &mut self.ui_runtime.text,
+            );
+            renderer.set_top_bar_commands(out.bar_commands, [bar_w, bar_h]);
+            cmds.extend(out.popup_commands);
+        } else {
+            let _ = self.custom_menu_ui.render(
+                &title,
+                None,
+                false,
+                VIRTUAL_WIDTH,
+                pixel_scale,
+                |x| [x, 0.0],
+                [0.0, VIRTUAL_WIDTH],
+                pixel_scale,
+                &mut self.ui_runtime.text,
+            );
+            renderer.clear_top_bar_commands();
+        }
 
         for up in self.ui_runtime.text.take_uploads() {
             renderer.update_glyph_atlas_region(up.x, up.y, up.w, up.h, &up.rgba);
@@ -3784,12 +3839,55 @@ impl AppController for LauncherApp {
         }
     }
 
+    fn initial_size(&self) -> (u32, u32) {
+        if self.shows_win_caption_buttons() {
+            (1280, 720 + menu_bar_ui::TITLE_BAR_HEIGHT as u32)
+        } else {
+            (1280, 720)
+        }
+    }
+
     fn borderless_chrome(&self) -> bool {
         true
     }
 
+    fn content_top_inset_px_for_size(
+        &self,
+        _inner_w_px: u32,
+        inner_h_px: u32,
+        scale_factor: f64,
+    ) -> Option<f32> {
+        Some(Self::compute_top_bar_inset_px(
+            self.shows_win_caption_buttons() && !self.window_fullscreen,
+            inner_h_px,
+            scale_factor as f32,
+        ))
+    }
+
+    fn borderless_resize_exclusion_rect(&self) -> Option<[f32; 4]> {
+        if self.shows_win_caption_buttons() && !self.window_fullscreen && self.pointer_in_top_bar {
+            let bar_w = self.custom_menu_ui.last_width().max(320.0);
+            Some([
+                (bar_w - 138.0).max(0.0),
+                -menu_bar_ui::TITLE_BAR_HEIGHT,
+                138.0,
+                menu_bar_ui::TITLE_BAR_HEIGHT,
+            ])
+        } else {
+            None
+        }
+    }
+
     fn on_window_maximized_changed(&mut self, maximized: bool) {
         self.custom_menu_ui.is_maximized = maximized;
+    }
+
+    fn on_window_fullscreen_changed(&mut self, fullscreen: bool) {
+        self.window_fullscreen = fullscreen;
+    }
+
+    fn on_scale_factor_changed(&mut self, scale_factor: f64) {
+        self.window_scale_factor = scale_factor.clamp(0.5, 8.0) as f32;
     }
 
     fn on_theme_changed(&mut self, is_dark: bool) {
@@ -3868,6 +3966,15 @@ impl AppController for LauncherApp {
         self.apply_launcher_theme();
         renderer.set_clear_color(self.resolved_theme().palette().clear_color_wgpu());
         renderer.set_active_glyph_atlas(0);
+        renderer.set_viewport_fit(self.viewport_fit());
+        let init_size = self.initial_size();
+        let init_h_px = ((init_size.1 as f32) * self.window_scale_factor.clamp(0.5, 8.0)).round() as u32;
+        let init_inset = Self::compute_top_bar_inset_px(
+            self.shows_win_caption_buttons() && !self.window_fullscreen,
+            init_h_px,
+            self.window_scale_factor,
+        );
+        renderer.set_content_top_inset_px(init_inset);
         self.ui_runtime.start_warmup(renderer);
         self.sync_ui_state();
     }
@@ -4073,9 +4180,25 @@ impl AppController for LauncherApp {
         );
     }
 
+    fn on_pointer_physical(&mut self, _px: f32, py: f32, target_size: (u32, u32)) {
+        let inset = self.active_top_bar_inset_px(target_size);
+        self.pointer_in_top_bar = inset > 0.5 && py >= 0.0 && py < inset;
+    }
+
     fn on_pointer_move(&mut self, vx: f32, vy: f32) {
         self.pointer = [vx, vy];
-        self.custom_menu_ui.on_pointer_move(vx, vy);
+        self.custom_menu_ui
+            .on_pointer_move(vx, vy, self.pointer_in_top_bar);
+        if self.pointer_in_top_bar {
+            self.ui_runtime
+                .on_pointer_move(-10000.0, -10000.0, &mut self.pending_commands);
+            if self.in_workbench {
+                if let Some(g) = self.game.as_mut() {
+                    g.on_viewport_pointer_leave();
+                }
+            }
+            return;
+        }
         self.ui_runtime
             .on_pointer_move(vx, vy, &mut self.pending_commands);
         if self.in_workbench {
@@ -4133,9 +4256,12 @@ impl AppController for LauncherApp {
 
     fn on_pointer_down(&mut self, vx: f32, vy: f32, button: PointerButton) {
         self.pointer = [vx, vy];
-        // 先检查显式窗口控制按键/内嵌菜单/已展开弹窗（Windows/Linux 模式下生效，不截获空白顶栏）
+        // 先检查独立顶栏交互/拖拽（`pointer_in_top_bar == true`）或内容区已展开下拉菜单（`pointer_in_top_bar == false`）
         if button == PointerButton::Left {
-            match self.custom_menu_ui.on_interactive_pointer_down(vx, vy) {
+            match self
+                .custom_menu_ui
+                .on_interactive_pointer_down(vx, vy, self.pointer_in_top_bar)
+            {
                 TitleBarEvent::Minimize => {
                     self.app_actions.push(AppAction::MinimizeWindow);
                     return;
@@ -4148,13 +4274,20 @@ impl AppController for LauncherApp {
                     self.app_actions.push(AppAction::Quit);
                     return;
                 }
+                TitleBarEvent::DragWindow => {
+                    self.app_actions.push(AppAction::DragWindow);
+                    return;
+                }
                 TitleBarEvent::MenuAction(action_id) => {
                     self.dispatch_menu_action(&action_id);
                     return;
                 }
                 TitleBarEvent::Consumed => return,
-                TitleBarEvent::DragWindow | TitleBarEvent::None => {}
+                TitleBarEvent::None => {}
             }
+        }
+        if self.pointer_in_top_bar {
+            return;
         }
         if self.in_workbench {
             let editor_fs = self.is_editor_fullscreen();
@@ -4344,6 +4477,32 @@ impl AppController for LauncherApp {
 
     fn on_pointer_up(&mut self, vx: f32, vy: f32, button: PointerButton) {
         self.pointer = [vx, vy];
+        if self.pointer_in_top_bar {
+            if self.in_workbench {
+                let (stage_up_consumed, stage_up_evs) = self.stage_config_editor.on_pointer_up();
+                if !stage_up_evs.is_empty() {
+                    self.handle_stage_config_editor_events(stage_up_evs);
+                }
+                if !stage_up_consumed {
+                    self.code_editor.on_pointer_up();
+                    self.localization_panel.on_pointer_up();
+                    if !self.is_editor_fullscreen() {
+                        if let Some(g) = self.game.as_mut() {
+                            g.on_viewport_pointer_up(-1.0, -1.0, button);
+                        }
+                    }
+                }
+            }
+            if button == PointerButton::Left {
+                self.ui_runtime.on_pointer_up(
+                    -10000.0,
+                    -10000.0,
+                    &self.ui_state,
+                    &mut self.pending_commands,
+                );
+            }
+            return;
+        }
         if self.in_workbench {
             let (stage_up_consumed, stage_up_evs) = self.stage_config_editor.on_pointer_up();
             if !stage_up_evs.is_empty() {
@@ -4380,6 +4539,9 @@ impl AppController for LauncherApp {
     }
 
     fn on_scroll_xy(&mut self, delta_x: f32, delta_y: f32) {
+        if self.pointer_in_top_bar {
+            return;
+        }
         if self.in_workbench {
             let [mx, my] = self.pointer;
             if self.stage_config_editor.is_open() {
@@ -4409,6 +4571,9 @@ impl AppController for LauncherApp {
     }
 
     fn on_scroll(&mut self, delta_y: f32) {
+        if self.pointer_in_top_bar {
+            return;
+        }
         if self.in_workbench {
             let [mx, my] = self.pointer;
             let vp_rect = self.viewport_rect();
@@ -4485,6 +4650,9 @@ impl AppController for LauncherApp {
 
     fn on_cursor_in_window_changed(&mut self, in_window: bool) {
         if !in_window {
+            self.pointer_in_top_bar = false;
+            self.custom_menu_ui
+                .on_pointer_move(-10000.0, -10000.0, false);
             if let Some(g) = self.game.as_mut() {
                 g.on_viewport_pointer_leave();
             }
@@ -6048,15 +6216,17 @@ mod tests {
         // 截图 2.5：模拟 Windows 无边框窗口右上角紧贴三大键（鼠标悬停在关闭键 × 触发经典红 #E81123）
         app.active_tab = "projects".into();
         app.force_custom_menu_bar = true;
-        app.custom_menu_ui.on_pointer_move(1258.0, 14.0);
+        app.window_scale_factor = 2.0;
+        app.custom_menu_ui.on_pointer_move(1258.0, -18.0, true);
         app.sync_ui_state();
-        let hub_win_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        let hub_win_cmds = app.build_full_frame_commands(0.016, (2560, 1504), &mut renderer);
         let hub_win_png = renderer
-            .render_offscreen_png(2560, 1440, None, None, &hub_win_cmds)
+            .render_offscreen_png(2560, 1504, None, None, &hub_win_cmds)
             .expect("render hub win borderless");
         assert!(hub_win_png.len() > 20_000);
         app.force_custom_menu_bar = false;
-        app.custom_menu_ui.on_pointer_move(640.0, 360.0);
+        app.window_scale_factor = 1.0;
+        app.custom_menu_ui.on_pointer_move(640.0, 360.0, false);
 
         // 截图 2.8：Steam 成就管理页（使用本地模拟成就列表做视觉验证，不修改真实 Steam 数据）
         app.active_tab = "achievements".into();
@@ -6185,15 +6355,18 @@ mod tests {
 
         // 截图 6：模拟非 macOS（Windows/Linux）无边框窗口内嵌菜单栏 + 右上角三大键 + 下拉展开效果
         app.force_custom_menu_bar = true;
+        app.window_scale_factor = 1.0;
         app.custom_menu_ui.open_menu_idx = Some(0);
-        app.custom_menu_ui.on_pointer_move(1258.0, 14.0);
-        let wb_menu_cmds = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        app.custom_menu_ui.on_pointer_move(1258.0, -18.0, true);
+        let wb_menu_cmds = app.build_full_frame_commands(0.016, (1280, 752), &mut renderer);
         let wb_menu_png = renderer
-            .render_offscreen_png(1280, 720, None, None, &wb_menu_cmds)
+            .render_offscreen_png(1280, 752, None, None, &wb_menu_cmds)
             .expect("render workbench custom menu bar");
         assert!(wb_menu_png.len() > 25_000);
         app.force_custom_menu_bar = false;
+        app.window_scale_factor = 1.0;
         app.custom_menu_ui.close();
+        app.custom_menu_ui.on_pointer_move(640.0, 360.0, false);
 
         app.exit_workbench(None);
         assert!(!app.in_workbench);
@@ -6283,43 +6456,126 @@ mod tests {
         assert!(app.ach_selected.contains("A1"));
         assert!(!app.ach_selected.contains("A2"));
 
-        // 3. Windows 右上角紧贴三大键命中与窗口拖拽测试
+        // 3. Windows 独立物理顶栏命中、DPI 预留高度、下拉弹窗与瘦高窗口负虚拟坐标隔离测试
         let mut renderer = SakiRenderer::new(
             GraphicsBackendChoice::Auto,
             wgpu::TextureFormat::Rgba8Unorm,
         )
         .unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(app.initial_size(), (1280, 720));
+            let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+            assert_eq!(renderer.content_top_inset_px(), 0.0);
+        }
+
         app.force_custom_menu_bar = true;
-        let _ = app.build_full_frame_commands(0.016, (1280, 720), &mut renderer);
+        assert_eq!(app.initial_size(), (1280, 752));
+
+        // 1x DPI 下 top_inset_px == 32.0
+        app.window_scale_factor = 1.0;
+        let _ = app.build_full_frame_commands(0.016, (1280, 752), &mut renderer);
+        assert!((renderer.content_top_inset_px() - 32.0).abs() < 1e-4);
+
+        // 2x DPI 下 top_inset_px == 64.0
+        app.window_scale_factor = 2.0;
+        let _ = app.build_full_frame_commands(0.016, (2560, 1504), &mut renderer);
+        assert!((renderer.content_top_inset_px() - 64.0).abs() < 1e-4);
+        app.window_scale_factor = 1.0;
+        let _ = app.build_full_frame_commands(0.016, (1280, 752), &mut renderer);
+
+        // 顶栏物理坐标判定与右上角三大键边缘缩放排除矩形
+        app.on_pointer_physical(1258.0, 16.0, (1280, 752));
+        assert!(app.pointer_in_top_bar);
         assert_eq!(
-            app.custom_menu_ui.on_pointer_down(1160.0, 12.0),
+            app.borderless_resize_exclusion_rect(),
+            Some([1142.0, -32.0, 138.0, 32.0])
+        );
+        app.on_pointer_physical(1258.0, 40.0, (1280, 752));
+        assert!(!app.pointer_in_top_bar);
+        assert_eq!(app.borderless_resize_exclusion_rect(), None);
+
+        // 独立顶栏坐标系 y ∈ [-32, 0) 内三大键与拖拽区命中
+        assert_eq!(
+            app.custom_menu_ui.on_pointer_down(1160.0, -16.0),
             TitleBarEvent::Minimize
         );
         assert_eq!(
-            app.custom_menu_ui.on_pointer_down(1210.0, 12.0),
+            app.custom_menu_ui.on_pointer_down(1210.0, -16.0),
             TitleBarEvent::ToggleMaximize
         );
         assert_eq!(
-            app.custom_menu_ui.on_pointer_down(1279.0, 0.0),
+            app.custom_menu_ui.on_pointer_down(1279.0, -32.0),
             TitleBarEvent::Close
         );
         assert_eq!(
-            app.custom_menu_ui.on_pointer_down(600.0, 14.0),
+            app.custom_menu_ui.on_pointer_down(600.0, -18.0),
             TitleBarEvent::DragWindow
         );
+        // 内容区顶部工具栏坐标（y = 19.0, in_top_bar = false）绝不被标题栏截获
+        assert_eq!(
+            app.custom_menu_ui
+                .on_pointer_down_with_region(600.0, 19.0, false),
+            TitleBarEvent::None
+        );
+
+        // 菜单栏下拉弹窗：点击「文件」展开并写入内容层 commands，且瘦高窗口负 vy（in_top_bar = false）不误触发顶栏拖拽
+        let mut wb_cmds_before = app.build_full_frame_commands(0.016, (1280, 900), &mut renderer);
+        let len_before = wb_cmds_before.len();
+        let _ = &mut wb_cmds_before;
+        assert_eq!(
+            app.custom_menu_ui
+                .on_pointer_down_with_region(28.0, -16.0, true),
+            TitleBarEvent::Consumed
+        );
+        assert_eq!(app.custom_menu_ui.open_menu_idx, Some(0));
+        let wb_cmds_open = app.build_full_frame_commands(0.016, (1280, 900), &mut renderer);
+        assert!(wb_cmds_open.len() > len_before);
+
+        // 瘦高窗口 1280×900 下，物理 y=40.0 位于顶栏下方（py >= 32.0），映射为负虚拟坐标 vy < 0.0
+        app.on_pointer_physical(600.0, 40.0, (1280, 900));
+        assert!(!app.pointer_in_top_bar);
+        let (_, tall_vy) = renderer.physical_to_ui_virtual(1280, 900, 600.0, 40.0);
+        assert!(tall_vy < 0.0);
+        assert_eq!(
+            app.custom_menu_ui
+                .on_pointer_down_with_region(600.0, tall_vy, false),
+            TitleBarEvent::None
+        );
+        assert_eq!(app.custom_menu_ui.open_menu_idx, None);
+
+        // 重新打开「文件」菜单并点击第一项，确认在瘦高窗口负 top_vy 锚点下仍能命中 MenuAction
+        assert_eq!(
+            app.custom_menu_ui
+                .on_pointer_down_with_region(28.0, -16.0, true),
+            TitleBarEvent::Consumed
+        );
+        let _ = app.build_full_frame_commands(0.016, (1280, 900), &mut renderer);
+        let ui_vt_tall = renderer.ui_viewport_transform(1280, 900);
+        let (pop_x, pop_top_y) = ui_vt_tall.physical_to_virtual(28.0, 32.0);
+        assert!(matches!(
+            app.custom_menu_ui
+                .on_pointer_down_with_region(pop_x + 20.0, pop_top_y + 12.0, false),
+            TitleBarEvent::MenuAction(_)
+        ));
+        app.force_custom_menu_bar = false;
 
         // 4. macOS 沉浸式无边框模式（无独立顶栏绘制 + 左上角红黄绿区域不触发拖拽 + 顶部空白可拖拽）
         app.custom_menu_ui = CustomMenuBarUi::new();
         let hub_title = format!("{} — 项目中心", brand::BRAND_NAME);
-        let mac_cmds = app.custom_menu_ui.render(
+        let mac_out = app.custom_menu_ui.render(
             &hub_title,
             None,
             false,
             1280.0,
-            &mut app.ui_runtime.text,
             [1.0, 1.0],
+            |x| [x, 0.0],
+            [0.0, 1280.0],
+            [1.0, 1.0],
+            &mut app.ui_runtime.text,
         );
-        assert!(mac_cmds.is_empty());
+        assert!(mac_out.bar_commands.is_empty());
+        assert!(mac_out.popup_commands.is_empty());
         assert_eq!(
             app.custom_menu_ui.on_drag_area_pointer_down(20.0, 14.0, 56.0),
             TitleBarEvent::None

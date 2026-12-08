@@ -89,11 +89,19 @@ enum MenuHitKind {
     WinClose,
 }
 
+#[derive(Debug, Default)]
+pub struct MenuBarRenderOutput {
+    pub bar_commands: Vec<UiDrawCommand>,
+    pub popup_commands: Vec<UiDrawCommand>,
+}
+
 pub struct CustomMenuBarUi {
     pub open_menu_idx: Option<usize>,
     pub is_maximized: bool,
-    pointer: [f32; 2],
-    hits: Vec<MenuHit>,
+    pointer_bar: Option<[f32; 2]>,
+    pointer_content: Option<[f32; 2]>,
+    bar_hits: Vec<MenuHit>,
+    popup_hits: Vec<MenuHit>,
     popup_rect: Option<[f32; 4]>,
     last_bar_click: Option<Instant>,
     last_width: f32,
@@ -112,14 +120,20 @@ impl CustomMenuBarUi {
         Self {
             open_menu_idx: None,
             is_maximized: false,
-            pointer: [0.0; 2],
-            hits: Vec::new(),
+            pointer_bar: None,
+            pointer_content: None,
+            bar_hits: Vec::new(),
+            popup_hits: Vec::new(),
             popup_rect: None,
             last_bar_click: None,
             last_width: 1280.0,
             last_show_win_controls: !saki_app::USES_NATIVE_SYSTEM_MENU_BAR,
             palette: MenuBarPalette::default(),
         }
+    }
+
+    pub fn last_width(&self) -> f32 {
+        self.last_width
     }
 
     pub fn set_palette(&mut self, palette: MenuBarPalette) {
@@ -136,62 +150,108 @@ impl CustomMenuBarUi {
     }
 
     pub fn is_hovered_interactive(&self) -> bool {
-        self.hits
-            .iter()
-            .any(|h| point_in_rect(self.pointer[0], self.pointer[1], h.rect))
+        let in_bar = self
+            .pointer_bar
+            .is_some_and(|p| self.bar_hits.iter().any(|h| point_in_rect(p[0], p[1], h.rect)));
+        let in_popup = self
+            .pointer_content
+            .is_some_and(|p| self.popup_hits.iter().any(|h| point_in_rect(p[0], p[1], h.rect)));
+        in_bar || in_popup
     }
 
     pub fn close(&mut self) {
         self.open_menu_idx = None;
     }
 
-    pub fn on_pointer_move(&mut self, x: f32, y: f32) {
-        self.pointer = [x, y];
-        // 已展开某菜单时，鼠标横移到另一个顶级菜单自动切换下拉
-        if self.open_menu_idx.is_some() && y <= TITLE_BAR_HEIGHT {
-            for h in &self.hits {
-                if let MenuHitKind::TopMenu(idx) = h.kind {
-                    if point_in_rect(x, y, h.rect) {
-                        self.open_menu_idx = Some(idx);
-                        break;
+    pub fn on_pointer_move(&mut self, x: f32, y: f32, in_top_bar: bool) {
+        if in_top_bar {
+            let by = y + TITLE_BAR_HEIGHT;
+            self.pointer_bar = Some([x, by]);
+            self.pointer_content = None;
+            // 已展开某菜单时，鼠标横移到另一个顶级菜单自动切换下拉
+            if self.open_menu_idx.is_some() && (0.0..=TITLE_BAR_HEIGHT).contains(&by) {
+                for h in &self.bar_hits {
+                    if let MenuHitKind::TopMenu(idx) = h.kind {
+                        if point_in_rect(x, by, h.rect) {
+                            self.open_menu_idx = Some(idx);
+                            break;
+                        }
                     }
                 }
             }
+        } else {
+            self.pointer_bar = None;
+            self.pointer_content = Some([x, y]);
         }
     }
 
-    /// 仅命中显式交互控件（三大键、内嵌顶级菜单、弹出菜单）与已展开下拉菜单的外部收起；
-    /// 绝不抢占空白顶栏区域，确保上层无边框 UI 按钮/搜索框先响应，剩余空白才交给窗口拖拽。
-    pub fn on_interactive_pointer_down(&mut self, x: f32, y: f32) -> TitleBarEvent {
-        self.pointer = [x, y];
-        for h in self.hits.iter().rev() {
-            if point_in_rect(x, y, h.rect) {
-                match &h.kind {
-                    MenuHitKind::WinMinimize => {
-                        self.open_menu_idx = None;
-                        return TitleBarEvent::Minimize;
+    /// 命中独立顶栏交互/拖拽（`in_top_bar == true`）或内容区展开的下拉菜单（`in_top_bar == false`）。
+    /// 当 `in_top_bar == false` 时仅处理已展开弹窗的菜单项与外部点击收起，绝不抢占内容区按钮或输入。
+    pub fn on_interactive_pointer_down(&mut self, x: f32, y: f32, in_top_bar: bool) -> TitleBarEvent {
+        if in_top_bar {
+            let by = y + TITLE_BAR_HEIGHT;
+            self.pointer_bar = Some([x, by]);
+            self.pointer_content = None;
+            for h in self.bar_hits.iter().rev() {
+                if point_in_rect(x, by, h.rect) {
+                    match &h.kind {
+                        MenuHitKind::WinMinimize => {
+                            self.open_menu_idx = None;
+                            return TitleBarEvent::Minimize;
+                        }
+                        MenuHitKind::WinMaximize => {
+                            self.open_menu_idx = None;
+                            return TitleBarEvent::ToggleMaximize;
+                        }
+                        MenuHitKind::WinClose => {
+                            self.open_menu_idx = None;
+                            return TitleBarEvent::Close;
+                        }
+                        MenuHitKind::TopMenu(idx) => {
+                            if self.open_menu_idx == Some(*idx) {
+                                self.open_menu_idx = None;
+                            } else {
+                                self.open_menu_idx = Some(*idx);
+                            }
+                            return TitleBarEvent::Consumed;
+                        }
+                        MenuHitKind::Action(id) => {
+                            let out = id.clone();
+                            self.open_menu_idx = None;
+                            return TitleBarEvent::MenuAction(out);
+                        }
                     }
-                    MenuHitKind::WinMaximize => {
-                        self.open_menu_idx = None;
+                }
+            }
+            if self.open_menu_idx.is_some() {
+                self.open_menu_idx = None;
+                return TitleBarEvent::Consumed;
+            }
+            if self.last_show_win_controls {
+                if x >= self.last_width - WIN_BTN_W * 3.0 {
+                    return TitleBarEvent::Consumed;
+                }
+                let now = Instant::now();
+                if let Some(prev) = self.last_bar_click {
+                    if now.duration_since(prev).as_millis() <= 350 {
+                        self.last_bar_click = None;
                         return TitleBarEvent::ToggleMaximize;
                     }
-                    MenuHitKind::WinClose => {
-                        self.open_menu_idx = None;
-                        return TitleBarEvent::Close;
-                    }
-                    MenuHitKind::TopMenu(idx) => {
-                        if self.open_menu_idx == Some(*idx) {
-                            self.open_menu_idx = None;
-                        } else {
-                            self.open_menu_idx = Some(*idx);
-                        }
-                        return TitleBarEvent::Consumed;
-                    }
-                    MenuHitKind::Action(id) => {
-                        let out = id.clone();
-                        self.open_menu_idx = None;
-                        return TitleBarEvent::MenuAction(out);
-                    }
+                }
+                self.last_bar_click = Some(now);
+                return TitleBarEvent::DragWindow;
+            }
+            return TitleBarEvent::Consumed;
+        }
+
+        self.pointer_bar = None;
+        self.pointer_content = Some([x, y]);
+        for h in self.popup_hits.iter().rev() {
+            if point_in_rect(x, y, h.rect) {
+                if let MenuHitKind::Action(id) = &h.kind {
+                    let out = id.clone();
+                    self.open_menu_idx = None;
+                    return TitleBarEvent::MenuAction(out);
                 }
             }
         }
@@ -201,25 +261,23 @@ impl CustomMenuBarUi {
                 .map(|r| point_in_rect(x, y, r))
                 .unwrap_or(false);
             self.open_menu_idx = None;
-            if in_popup || y <= TITLE_BAR_HEIGHT {
+            if in_popup {
                 return TitleBarEvent::Consumed;
             }
         }
         TitleBarEvent::None
     }
 
-    /// 当页面内按钮/输入框均未消费本次点击时，检查是否落在顶部可拖拽/双击最大化区域。
+    /// 当页面内按钮/输入框均未消费本次点击时，检查是否落在 macOS 顶部可拖拽/双击最大化区域。
+    /// Windows/Linux 使用独立物理顶栏，拖拽完全由 `in_top_bar == true` 路径接管，此处直接返回 `None`。
     pub fn on_drag_area_pointer_down(&mut self, x: f32, y: f32, drag_height: f32) -> TitleBarEvent {
-        self.pointer = [x, y];
+        if self.last_show_win_controls {
+            return TitleBarEvent::None;
+        }
+        self.pointer_content = Some([x, y]);
         if y >= 0.0 && y <= drag_height {
-            if !self.last_show_win_controls && x < MAC_TRAFFIC_LIGHT_INSET {
+            if x < MAC_TRAFFIC_LIGHT_INSET {
                 return TitleBarEvent::None;
-            }
-            if self.last_show_win_controls
-                && y <= TITLE_BAR_HEIGHT
-                && x >= self.last_width - WIN_BTN_W * 3.0
-            {
-                return TitleBarEvent::Consumed;
             }
             let now = Instant::now();
             if let Some(prev) = self.last_bar_click {
@@ -235,47 +293,65 @@ impl CustomMenuBarUi {
     }
 
     #[cfg(test)]
-    pub fn on_pointer_down(&mut self, x: f32, y: f32) -> TitleBarEvent {
-        let interactive = self.on_interactive_pointer_down(x, y);
+    pub fn on_pointer_down_with_region(
+        &mut self,
+        x: f32,
+        y: f32,
+        in_top_bar: bool,
+    ) -> TitleBarEvent {
+        let interactive = self.on_interactive_pointer_down(x, y, in_top_bar);
         if interactive != TitleBarEvent::None {
             return interactive;
         }
         self.on_drag_area_pointer_down(x, y, TITLE_BAR_HEIGHT)
     }
 
+    #[cfg(test)]
+    pub fn on_pointer_down(&mut self, x: f32, y: f32) -> TitleBarEvent {
+        let in_top_bar = self.last_show_win_controls && y < 0.0;
+        self.on_pointer_down_with_region(x, y, in_top_bar)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         title: &str,
         menu_bar: Option<&AppMenuBar>,
         show_win_controls: bool,
-        width: f32,
+        bar_width: f32,
+        bar_pixel_scale: [f32; 2],
+        popup_anchor_to_content: impl Fn(f32) -> [f32; 2],
+        popup_x_bounds: [f32; 2],
+        content_pixel_scale: [f32; 2],
         text: &mut TextEngine,
-        pixel_scale: [f32; 2],
-    ) -> Vec<UiDrawCommand> {
-        self.hits.clear();
+    ) -> MenuBarRenderOutput {
+        self.bar_hits.clear();
+        self.popup_hits.clear();
         self.popup_rect = None;
-        self.last_width = width;
+        self.last_width = bar_width;
         self.last_show_win_controls = show_win_controls;
         // macOS 沉浸式全幅无边框：完全不绘制独立 32px 标题栏底板、分割线与文字，由侧边栏和顶栏直通窗口最顶边
         if !show_win_controls {
             self.open_menu_idx = None;
-            return Vec::new();
+            self.pointer_bar = None;
+            return MenuBarRenderOutput::default();
         }
         let pal = self.palette;
-        let mut cmds = Vec::new();
+        let mut bar_cmds = Vec::new();
+        let mut popup_cmds = Vec::new();
 
         // 1. 统一 32px 顶部无边框标题栏底板 + 底边 1px 分割线
         push_quad(
-            &mut cmds,
-            [0.0, 0.0, width, TITLE_BAR_HEIGHT],
+            &mut bar_cmds,
+            [0.0, 0.0, bar_width, TITLE_BAR_HEIGHT],
             pal.bar,
             [0.0; 4],
             0.0,
             0.0,
         );
         push_quad(
-            &mut cmds,
-            [0.0, TITLE_BAR_HEIGHT - 1.0, width, 1.0],
+            &mut bar_cmds,
+            [0.0, TITLE_BAR_HEIGHT - 1.0, bar_width, 1.0],
             pal.border,
             [0.0; 4],
             0.0,
@@ -283,11 +359,7 @@ impl CustomMenuBarUi {
         );
 
         // 2. 左侧区域：Windows/Linux 工作台内嵌菜单栏；其余模式显示简洁品牌或居中标题
-        let mut menu_end_x = if show_win_controls {
-            12.0
-        } else {
-            MAC_TRAFFIC_LIGHT_INSET + 6.0
-        };
+        let mut menu_end_x = 12.0f32;
         let mut open_anchor_x = menu_end_x;
         if let Some(bar) = menu_bar {
             let mut x = 8.0f32;
@@ -295,12 +367,14 @@ impl CustomMenuBarUi {
                 let w = (m.title.chars().count() as f32 * 12.0 + 18.0).clamp(44.0, 88.0);
                 let r = [x, 4.0, w, TITLE_BAR_HEIGHT - 8.0];
                 let active = self.open_menu_idx == Some(i);
-                let hov = point_in_rect(self.pointer[0], self.pointer[1], r);
+                let hov = self
+                    .pointer_bar
+                    .is_some_and(|p| point_in_rect(p[0], p[1], r));
                 if active || hov {
-                    push_quad(&mut cmds, r, pal.hover, [0.0; 4], 0.0, 0.0);
+                    push_quad(&mut bar_cmds, r, pal.hover, [0.0; 4], 0.0, 0.0);
                 }
                 push_text(
-                    &mut cmds,
+                    &mut bar_cmds,
                     text,
                     &m.title,
                     r,
@@ -308,9 +382,9 @@ impl CustomMenuBarUi {
                     if active { 600 } else { 400 },
                     "center",
                     if active || hov { pal.bright } else { pal.text },
-                    pixel_scale,
+                    bar_pixel_scale,
                 );
-                self.hits.push(MenuHit {
+                self.bar_hits.push(MenuHit {
                     rect: r,
                     kind: MenuHitKind::TopMenu(i),
                 });
@@ -323,24 +397,30 @@ impl CustomMenuBarUi {
         }
 
         // 3. 居中窗口标题（避免与左侧菜单栏或右侧三大键碰撞）
-        let right_reserved = if show_win_controls {
-            WIN_BTN_W * 3.0 + 12.0
-        } else {
-            MAC_TRAFFIC_LIGHT_INSET + 6.0
-        };
+        let right_reserved = WIN_BTN_W * 3.0 + 12.0;
         let title_left = menu_end_x.max(right_reserved);
-        let title_w = (width - title_left * 2.0).max(160.0);
-        let title_rect = if width - right_reserved - menu_end_x >= 180.0 {
+        let title_w = (bar_width - title_left * 2.0).max(160.0);
+        let title_rect = if bar_width - right_reserved - menu_end_x >= 180.0 {
             if menu_bar.is_some() {
-                [menu_end_x + 8.0, 0.0, (width - right_reserved - menu_end_x - 16.0).max(80.0), TITLE_BAR_HEIGHT]
+                [
+                    menu_end_x + 8.0,
+                    0.0,
+                    (bar_width - right_reserved - menu_end_x - 16.0).max(80.0),
+                    TITLE_BAR_HEIGHT,
+                ]
             } else {
                 [title_left, 0.0, title_w, TITLE_BAR_HEIGHT]
             }
         } else {
-            [menu_end_x, 0.0, (width - right_reserved - menu_end_x).max(60.0), TITLE_BAR_HEIGHT]
+            [
+                menu_end_x,
+                0.0,
+                (bar_width - right_reserved - menu_end_x).max(60.0),
+                TITLE_BAR_HEIGHT,
+            ]
         };
         push_text(
-            &mut cmds,
+            &mut bar_cmds,
             text,
             title,
             title_rect,
@@ -348,43 +428,47 @@ impl CustomMenuBarUi {
             500,
             if menu_bar.is_some() { "left" } else { "center" },
             pal.title,
-            pixel_scale,
+            bar_pixel_scale,
         );
 
         // 4. Windows / Linux 右上角紧贴自绘原生风格三大键（最小化 / 最大化 / 关闭）
-        if show_win_controls {
-            let min_rect = [width - WIN_BTN_W * 3.0, 0.0, WIN_BTN_W, TITLE_BAR_HEIGHT];
-            let max_rect = [width - WIN_BTN_W * 2.0, 0.0, WIN_BTN_W, TITLE_BAR_HEIGHT];
-            let close_rect = [width - WIN_BTN_W, 0.0, WIN_BTN_W, TITLE_BAR_HEIGHT];
+        {
+            let min_rect = [bar_width - WIN_BTN_W * 3.0, 0.0, WIN_BTN_W, TITLE_BAR_HEIGHT];
+            let max_rect = [bar_width - WIN_BTN_W * 2.0, 0.0, WIN_BTN_W, TITLE_BAR_HEIGHT];
+            let close_rect = [bar_width - WIN_BTN_W, 0.0, WIN_BTN_W, TITLE_BAR_HEIGHT];
 
             // 最小化按钮（悬停高亮 + 10×1 矢量横线）
-            let min_hov = point_in_rect(self.pointer[0], self.pointer[1], min_rect);
+            let min_hov = self
+                .pointer_bar
+                .is_some_and(|p| point_in_rect(p[0], p[1], min_rect));
             if min_hov {
-                push_quad(&mut cmds, min_rect, pal.hover, [0.0; 4], 0.0, 0.0);
+                push_quad(&mut bar_cmds, min_rect, pal.hover, [0.0; 4], 0.0, 0.0);
             }
             push_quad(
-                &mut cmds,
+                &mut bar_cmds,
                 [min_rect[0] + 18.0, min_rect[1] + 16.0, 10.0, 1.0],
                 if min_hov { pal.bright } else { pal.text },
                 [0.0; 4],
                 0.0,
                 0.0,
             );
-            self.hits.push(MenuHit {
+            self.bar_hits.push(MenuHit {
                 rect: min_rect,
                 kind: MenuHitKind::WinMinimize,
             });
 
             // 最大化 / 还原按钮（悬停高亮 + 矢量方框/双层还原方框）
-            let max_hov = point_in_rect(self.pointer[0], self.pointer[1], max_rect);
+            let max_hov = self
+                .pointer_bar
+                .is_some_and(|p| point_in_rect(p[0], p[1], max_rect));
             if max_hov {
-                push_quad(&mut cmds, max_rect, pal.hover, [0.0; 4], 0.0, 0.0);
+                push_quad(&mut bar_cmds, max_rect, pal.hover, [0.0; 4], 0.0, 0.0);
             }
             let max_stroke = if max_hov { pal.bright } else { pal.text };
             if self.is_maximized {
                 // 后方偏移小框 + 前方前景框（Windows 11 还原图标）
                 push_quad(
-                    &mut cmds,
+                    &mut bar_cmds,
                     [max_rect[0] + 20.0, max_rect[1] + 10.0, 8.0, 8.0],
                     [0.0; 4],
                     max_stroke,
@@ -392,7 +476,7 @@ impl CustomMenuBarUi {
                     0.0,
                 );
                 push_quad(
-                    &mut cmds,
+                    &mut bar_cmds,
                     [max_rect[0] + 18.0, max_rect[1] + 12.0, 8.0, 8.0],
                     if max_hov { pal.hover } else { pal.bar },
                     max_stroke,
@@ -401,7 +485,7 @@ impl CustomMenuBarUi {
                 );
             } else {
                 push_quad(
-                    &mut cmds,
+                    &mut bar_cmds,
                     [max_rect[0] + 18.0, max_rect[1] + 11.0, 10.0, 10.0],
                     [0.0; 4],
                     max_stroke,
@@ -409,34 +493,47 @@ impl CustomMenuBarUi {
                     0.0,
                 );
             }
-            self.hits.push(MenuHit {
+            self.bar_hits.push(MenuHit {
                 rect: max_rect,
                 kind: MenuHitKind::WinMaximize,
             });
 
             // 关闭按钮（紧贴右上角，悬停变危险红且文字保持高对比反色）
-            let close_hov = point_in_rect(self.pointer[0], self.pointer[1], close_rect);
+            let close_hov = self
+                .pointer_bar
+                .is_some_and(|p| point_in_rect(p[0], p[1], close_rect));
             if close_hov {
-                push_quad(&mut cmds, close_rect, pal.close_hover, [0.0; 4], 0.0, 0.0);
+                push_quad(
+                    &mut bar_cmds,
+                    close_rect,
+                    pal.close_hover,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                );
             }
             push_text(
-                &mut cmds,
+                &mut bar_cmds,
                 text,
                 "×",
                 [close_rect[0], close_rect[1] - 1.0, close_rect[2], close_rect[3]],
                 15.0,
                 400,
                 "center",
-                if close_hov { pal.close_hover_fg } else { pal.text },
-                pixel_scale,
+                if close_hov {
+                    pal.close_hover_fg
+                } else {
+                    pal.text
+                },
+                bar_pixel_scale,
             );
-            self.hits.push(MenuHit {
+            self.bar_hits.push(MenuHit {
                 rect: close_rect,
                 kind: MenuHitKind::WinClose,
             });
         }
 
-        // 5. 展开的下拉菜单（仅非 macOS 工作台内嵌菜单）
+        // 5. 展开的下拉菜单（仅非 macOS 内嵌菜单；绘制在内容 Pass 顶层以免被顶栏 Pass 裁剪）
         if let (Some(bar), Some(oi)) = (menu_bar, self.open_menu_idx) {
             if let Some(menu) = bar.menus.get(oi) {
                 let pop_w = 224.0f32;
@@ -449,18 +546,21 @@ impl CustomMenuBarUi {
                         AppMenuEntry::Separator => sep_h,
                     };
                 }
-                let px = open_anchor_x.min((width - pop_w - 6.0).max(4.0));
-                let py = TITLE_BAR_HEIGHT;
+                let [anchor_vx, top_vy] = popup_anchor_to_content(open_anchor_x);
+                let min_vx = popup_x_bounds[0];
+                let max_vx = popup_x_bounds[1].max(min_vx + pop_w);
+                let px = anchor_vx.clamp(min_vx, (max_vx - pop_w).max(min_vx));
+                let py = top_vy;
                 let pop_r = [px, py, pop_w, total_h];
                 self.popup_rect = Some(pop_r);
-                push_quad(&mut cmds, pop_r, pal.popup, pal.popup_border, 1.0, 0.0);
+                push_quad(&mut popup_cmds, pop_r, pal.popup, pal.popup_border, 1.0, 0.0);
 
                 let mut cy = py + 4.0;
                 for e in &menu.entries {
                     match e {
                         AppMenuEntry::Separator => {
                             push_quad(
-                                &mut cmds,
+                                &mut popup_cmds,
                                 [px + 8.0, cy + 4.0, pop_w - 16.0, 1.0],
                                 pal.popup_border,
                                 [0.0; 4],
@@ -475,12 +575,14 @@ impl CustomMenuBarUi {
                             shortcut,
                         } => {
                             let ir = [px + 4.0, cy, pop_w - 8.0, row_h];
-                            let hov = point_in_rect(self.pointer[0], self.pointer[1], ir);
+                            let hov = self
+                                .pointer_content
+                                .is_some_and(|p| point_in_rect(p[0], p[1], ir));
                             if hov {
-                                push_quad(&mut cmds, ir, pal.hover, [0.0; 4], 0.0, 0.0);
+                                push_quad(&mut popup_cmds, ir, pal.hover, [0.0; 4], 0.0, 0.0);
                             }
                             push_text(
-                                &mut cmds,
+                                &mut popup_cmds,
                                 text,
                                 label,
                                 [ir[0] + 10.0, ir[1], ir[2] - 78.0, ir[3]],
@@ -488,11 +590,11 @@ impl CustomMenuBarUi {
                                 400,
                                 "left",
                                 if hov { pal.bright } else { pal.text },
-                                pixel_scale,
+                                content_pixel_scale,
                             );
                             if let Some(sc) = shortcut {
                                 push_text(
-                                    &mut cmds,
+                                    &mut popup_cmds,
                                     text,
                                     &sc.display_label(),
                                     [ir[0] + ir[2] - 72.0, ir[1], 64.0, ir[3]],
@@ -500,10 +602,10 @@ impl CustomMenuBarUi {
                                     400,
                                     "right",
                                     pal.muted,
-                                    pixel_scale,
+                                    content_pixel_scale,
                                 );
                             }
-                            self.hits.push(MenuHit {
+                            self.popup_hits.push(MenuHit {
                                 rect: ir,
                                 kind: MenuHitKind::Action(id.clone()),
                             });
@@ -514,7 +616,10 @@ impl CustomMenuBarUi {
             }
         }
 
-        cmds
+        MenuBarRenderOutput {
+            bar_commands: bar_cmds,
+            popup_commands: popup_cmds,
+        }
     }
 }
 
