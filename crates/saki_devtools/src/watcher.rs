@@ -18,6 +18,16 @@ use saki_script::{
 };
 
 const DEBOUNCE_MS: u64 = 150;
+const SELF_WRITE_SUPPRESS_MS: u64 = 2000;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssetChange {
@@ -35,6 +45,8 @@ pub struct ProjectFileWatcher {
     ui_src_dir: PathBuf,
     extra_roots: Vec<PathBuf>,
     pending: HashMap<PathBuf, Instant>,
+    /// 记录编辑器自身刚写入的脚本路径及其内容哈希，避免自保存触发 150ms 后的冗余热重载与 Toast。
+    suppressed_scripts: HashMap<PathBuf, (u64, Instant)>,
 }
 
 impl ProjectFileWatcher {
@@ -84,7 +96,31 @@ impl ProjectFileWatcher {
                 .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
                 .collect(),
             pending: HashMap::new(),
+            suppressed_scripts: HashMap::new(),
         })
+    }
+
+    /// 登记当前进程主动写盘的脚本文件及其文本内容，在短窗口内若磁盘内容与登记一致则忽略回弹事件。
+    pub fn mark_self_written(&mut self, path: &Path, content: &str) {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let hash = fnv1a_64(content.as_bytes());
+        let expires_at = Instant::now() + Duration::from_millis(SELF_WRITE_SUPPRESS_MS);
+        self.suppressed_scripts.insert(canon, (hash, expires_at));
+    }
+
+    fn is_suppressed_self_write(&mut self, canon: &Path, now: Instant) -> bool {
+        self.suppressed_scripts.retain(|_, (_, exp)| *exp > now);
+        let Some(&(expected_hash, _)) = self.suppressed_scripts.get(canon) else {
+            return false;
+        };
+        if let Ok(disk_bytes) = std::fs::read(canon) {
+            if fnv1a_64(&disk_bytes) == expected_hash {
+                return true;
+            }
+        }
+        // 磁盘内容已与自写入内容不同（例如外部编辑器紧接着做了修改），立刻解除抑制
+        self.suppressed_scripts.remove(canon);
+        false
     }
 
     /// 非阻塞轮询并输出已过 150ms 防抖窗口的资产变更列表（已去重）。
@@ -139,6 +175,9 @@ impl ProjectFileWatcher {
                 .unwrap_or_default();
 
             if ext == "rpy" || ext == "sks" {
+                if self.is_suppressed_self_write(&canon, now) {
+                    continue;
+                }
                 if is_discoverable_script_path_in_root(
                     &self.game_dir,
                     &canon,
@@ -314,6 +353,36 @@ mod tests {
             &root.join("GameScript/drafts/ep1/_assembled.sks"),
             ScriptFormatFilter::All
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watcher_suppresses_self_written_script_only_when_content_matches() {
+        let seq = WATCHER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "saki_watcher_self_write_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let labels_dir = root.join("GameScript/labels");
+        let ui_src = root.join("ui_src");
+        fs::create_dir_all(&labels_dir).unwrap();
+        fs::create_dir_all(&ui_src).unwrap();
+        let sks = labels_dir.join("start.sks");
+        let v1 = "label start\n\"自动保存内容\"\nreturn\n";
+        fs::write(&sks, v1).unwrap();
+
+        let mut watcher = ProjectFileWatcher::start(&root, &root, &ui_src, &[]).unwrap();
+        watcher.mark_self_written(&sks, v1);
+        let canon = sks.canonicalize().unwrap();
+        assert!(watcher.is_suppressed_self_write(&canon, Instant::now()));
+
+        // 外部编辑器改写了不同内容后必须立即解除抑制，正常通知热重载
+        let v2 = "label start\n\"外部修改内容\"\nreturn\n";
+        fs::write(&sks, v2).unwrap();
+        assert!(!watcher.is_suppressed_self_write(&canon, Instant::now()));
 
         let _ = fs::remove_dir_all(&root);
     }

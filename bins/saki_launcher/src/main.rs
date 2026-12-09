@@ -1300,6 +1300,7 @@ impl LauncherApp {
     }
 
     fn exit_workbench(&mut self, switch_tab: Option<&str>) {
+        self.flush_editor_live_preview_and_autosave();
         self.workbench_loader = None;
         if let Some(g) = self.game.as_mut() {
             g.paused = true;
@@ -1542,6 +1543,9 @@ impl LauncherApp {
     }
 
     fn open_script_in_editor(&mut self, rel: &str, goto_line: Option<usize>) -> bool {
+        if self.code_editor.current_rel_path() != Some(rel) {
+            self.flush_editor_live_preview_and_autosave();
+        }
         let Some(proj) = self.selected_project() else {
             return false;
         };
@@ -1591,6 +1595,119 @@ impl LauncherApp {
             self.editor_live_preview_had_error = false;
             self.code_editor.set_toolbar_notice(None);
         }
+    }
+
+    fn mark_script_self_written(&mut self, disk_path: Option<&Path>, content: &str) {
+        let Some(path) = disk_path else {
+            return;
+        };
+        if let Some(watcher) = self
+            .game
+            .as_mut()
+            .and_then(|g| g.file_watcher.as_mut())
+        {
+            watcher.mark_self_written(path, content);
+        }
+    }
+
+    /// 剧本已在游戏内热重载生效后，自动落盘保存并同步清理脏标记（完整保留 Undo/Redo 栈）。
+    fn persist_current_script_after_live_reload(&mut self, rel: &str) {
+        if !self.code_editor.is_dirty() {
+            return;
+        }
+        let disk_path = self.code_editor.current_disk_path().cloned();
+        let content = self.code_editor.text();
+        self.mark_script_self_written(disk_path.as_deref(), &content);
+        match self.code_editor.save() {
+            Ok(true) => {
+                self.mark_script_self_written(disk_path.as_deref(), &content);
+                if !self.localization_panel.is_dirty() {
+                    self.localization_panel.reload_file_from_disk(rel);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let msg = format!("自动保存剧本失败 ({rel}): {e}");
+                self.push_log(&msg);
+                self.code_editor.set_toolbar_notice(Some(msg.clone()));
+                self.show_toast(&msg);
+            }
+        }
+    }
+
+    /// 立刻将当前编辑器中的脚本应用到游戏实时预览；若解析成功并已在游戏内生效，则直接自动保存到磁盘。
+    fn apply_editor_live_preview_now(&mut self, rel: &str) -> bool {
+        self.editor_live_preview_deadline = None;
+        let rev = self.code_editor.revision();
+        let buf = self.code_editor.text();
+        let reload_outcome: std::result::Result<String, String> = {
+            let Some(g) = self.game.as_mut() else {
+                return false;
+            };
+            match g
+                .vm
+                .reload_scripts_preserving_position_with_override(rel, &buf)
+            {
+                Ok(_rep) => {
+                    g.pump_vm_events();
+                    if g.paused {
+                        g.vm.scene.settle_for_snapshot();
+                        g.clear_transient_dialogue_transitions();
+                    }
+                    let default_lang = g.vm.ui.settings.default_script_language.clone();
+                    self.dev_state.sync_from_vm(&g.vm);
+                    self.asset_browser.sync_from_vm(&g.vm);
+                    Ok(default_lang)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        };
+
+        self.editor_live_preview_file = Some(rel.to_string());
+        self.editor_live_preview_rev = rev;
+
+        match reload_outcome {
+            Ok(default_lang) => {
+                self.code_editor.set_default_script_language(&default_lang);
+                if self.editor_live_preview_had_error {
+                    self.editor_live_preview_had_error = false;
+                    self.code_editor.set_toolbar_notice(None);
+                }
+                self.persist_current_script_after_live_reload(rel);
+                self.sync_workbench_ui_fields();
+                true
+            }
+            Err(err_msg) => {
+                // 脚本未写完或有语法错误：保留旧预览与原磁盘文件不更新，仅在编辑器顶部栏静默提示，不弹 Toast
+                self.editor_live_preview_had_error = true;
+                let summary = summarize_live_preview_error(&err_msg);
+                self.code_editor
+                    .set_toolbar_notice(Some(format!("脚本未完成，预览暂不更新：{summary}")));
+                false
+            }
+        }
+    }
+
+    /// 在切脚本、点击舞台推进剧情、单步推进或退出工作台前，立即冲刷尚在防抖窗口内的剧本修改：
+    /// 语法合法并在游戏内生效后直接落盘保存；若语法未完成则不写坏磁盘，交由草稿缓冲暂存。
+    fn flush_editor_live_preview_and_autosave(&mut self) -> bool {
+        if !self.in_workbench || self.game.is_none() || !self.code_editor.is_dirty() {
+            return false;
+        }
+        let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) else {
+            return false;
+        };
+        if detect_script_format(&rel).is_none() {
+            return false;
+        }
+        let rev = self.code_editor.revision();
+        if self.editor_live_preview_had_error
+            && self.editor_live_preview_file.as_deref() == Some(rel.as_str())
+            && self.editor_live_preview_rev == rev
+        {
+            return false;
+        }
+        self.apply_editor_live_preview_now(&rel)
     }
 
     fn poll_editor_live_preview(&mut self) -> bool {
@@ -1647,51 +1764,7 @@ impl LauncherApp {
         if Instant::now() < deadline {
             return false;
         }
-        self.editor_live_preview_deadline = None;
-
-        let buf = self.code_editor.text();
-        let reload_outcome: std::result::Result<String, String> = {
-            let Some(g) = self.game.as_mut() else {
-                return false;
-            };
-            match g
-                .vm
-                .reload_scripts_preserving_position_with_override(&rel, &buf)
-            {
-                Ok(_rep) => {
-                    g.pump_vm_events();
-                    if g.paused {
-                        g.vm.scene.settle_for_snapshot();
-                        g.clear_transient_dialogue_transitions();
-                    }
-                    let default_lang = g.vm.ui.settings.default_script_language.clone();
-                    self.dev_state.sync_from_vm(&g.vm);
-                    self.asset_browser.sync_from_vm(&g.vm);
-                    Ok(default_lang)
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        };
-
-        match reload_outcome {
-            Ok(default_lang) => {
-                self.code_editor.set_default_script_language(&default_lang);
-                if self.editor_live_preview_had_error {
-                    self.editor_live_preview_had_error = false;
-                    self.code_editor.set_toolbar_notice(None);
-                }
-                self.sync_workbench_ui_fields();
-                true
-            }
-            Err(err_msg) => {
-                // 脚本未写完或有语法错误：保留旧预览完全不更新，仅在编辑器顶部栏静默提示，不弹 Toast
-                self.editor_live_preview_had_error = true;
-                let summary = summarize_live_preview_error(&err_msg);
-                self.code_editor
-                    .set_toolbar_notice(Some(format!("脚本未完成，预览暂不更新：{summary}")));
-                false
-            }
-        }
+        self.apply_editor_live_preview_now(&rel)
     }
 
     fn sync_editor_with_vm_location(&mut self) {
@@ -1923,8 +1996,12 @@ impl LauncherApp {
             self.show_toast("当前未打开可保存的脚本");
             return;
         };
+        let disk_path = self.code_editor.current_disk_path().cloned();
+        let content = self.code_editor.text();
+        self.mark_script_self_written(disk_path.as_deref(), &content);
         match self.code_editor.save() {
             Ok(true) => {
+                self.mark_script_self_written(disk_path.as_deref(), &content);
                 self.editor_live_preview_file = Some(rel.clone());
                 self.editor_live_preview_rev = self.code_editor.revision();
                 self.editor_live_preview_deadline = None;
@@ -3150,7 +3227,8 @@ impl LauncherApp {
                         .unwrap_or_else(|| rel.clone())
                 });
             let fname = script_display_filename(&new_rel).to_string();
-            if self.code_editor.open_file(dest, new_rel.clone()).is_ok() {
+            self.flush_editor_live_preview_and_autosave();
+            if self.code_editor.open_file_or_draft(dest, new_rel.clone()).is_ok() {
                 self.code_editor.goto_line(1);
                 self.dev_state.script_syntax_sks = new_rel.to_ascii_lowercase().ends_with(".sks");
                 self.sync_editor_live_preview_baseline(true);
@@ -3461,6 +3539,7 @@ impl LauncherApp {
                 }
             }
             "wb_step_advance" => {
+                self.flush_editor_live_preview_and_autosave();
                 self.code_editor.focused = false;
                 self.code_editor.find_focused = false;
                 self.localization_panel.clear_focus();
@@ -3476,6 +3555,7 @@ impl LauncherApp {
                 }
             }
             "wb_step_rollback" => {
+                self.flush_editor_live_preview_and_autosave();
                 self.code_editor.focused = false;
                 self.code_editor.find_focused = false;
                 self.localization_panel.clear_focus();
@@ -4228,6 +4308,11 @@ impl AppController for LauncherApp {
         true
     }
 
+    fn on_close_requested(&mut self) -> bool {
+        self.flush_editor_live_preview_and_autosave();
+        true
+    }
+
     fn content_top_inset_px_for_size(
         &self,
         _inner_w_px: u32,
@@ -4825,6 +4910,7 @@ impl AppController for LauncherApp {
                 let new_line = self.code_editor.cursor_line_col().0;
                 let mut synced_wb_fields = false;
                 if consumed && !has_explicit_or_voice && new_line != prev_line {
+                    self.flush_editor_live_preview_and_autosave();
                     if let Some(rel) = self.code_editor.current_rel_path().map(str::to_string) {
                         if let Some(g) = self.game.as_mut() {
                             if g.vm.jump_to_file_line(&rel, new_line) {
@@ -4863,6 +4949,7 @@ impl AppController for LauncherApp {
             }
 
             if !editor_fs && point_in_rect(vx, vy, vp_rect) {
+                self.flush_editor_live_preview_and_autosave();
                 self.viewport_focused = true;
                 self.ui_runtime.clear_focus();
                 self.code_editor.focused = false;
@@ -7332,8 +7419,14 @@ mod tests {
             "原始舞台台词",
             "语法错误期间必须完整保留旧预览台词"
         );
+        // 语法错误期间绝对不得写坏磁盘上的合法文件
+        let disk_during_err = fs::read_to_string(&start_sks).unwrap();
+        assert!(
+            disk_during_err.contains("\"原始舞台台词\"") && !disk_during_err.contains("实时已改"),
+            "语法错误期间磁盘文件应保持旧合法版本，实际:\n{disk_during_err}"
+        );
 
-        // 2. 在编辑器中补齐引号并改写台词（仍不保存），防抖到期后立刻更新预览并清除顶部栏提示
+        // 2. 在编辑器中补齐引号并改写台词，防抖到期后游戏内立即生效并直接自动保存到磁盘
         app.code_editor.insert_text("·实时已改\"");
         assert!(!app.poll_editor_live_preview());
         assert!(app.editor_live_preview_deadline.is_some());
@@ -7346,10 +7439,16 @@ mod tests {
             app.game.as_ref().unwrap().vm.ui.dialogue.full_text,
             "原始舞台台词·实时已改"
         );
+        assert!(!app.code_editor.is_dirty(), "游戏内生效后必须自动落盘并清除脏标记");
+        assert!(app.code_editor.can_undo(), "自动保存后必须继续保留 Undo 栈");
+        assert!(app.ui_state.toast.is_none(), "自动保存应静默完成，不弹打扰打字的 Toast");
 
-        // 磁盘文件仍保持未保存前的旧内容
+        // 磁盘文件已同步更新为最新生效内容
         let disk_src = fs::read_to_string(&start_sks).unwrap();
-        assert!(disk_src.contains("原始舞台台词"));
+        assert!(
+            disk_src.contains("原始舞台台词·实时已改"),
+            "游戏内生效后磁盘必须已自动保存最新剧本，实际:\n{disk_src}"
+        );
 
         let _ = fs::remove_dir_all(&tmp_ws);
     }
@@ -8922,13 +9021,13 @@ mod tests {
             "跨脚本推进后右侧多语言面板也应自动同步到 chapter2.sks"
         );
 
-        // 2. 用户正在 chapter2.sks 中聚焦编辑（focused=true 且 is_dirty=true）期间跨入 chapter3.sks：
+        // 2. 用户正在 chapter2.sks 中聚焦编辑合法修改（focused=true 且 is_dirty=true）期间跨入 chapter3.sks：
         //    先暂缓不打断正在打字的编辑，且不得提前覆写同步记录导致永久失步；
-        //    一旦用户失焦（例如切回游戏画面推进），必须立刻补同步切到 chapter3.sks 并无损保留 chapter2.sks 草稿
+        //    一旦用户失焦切到下一节 chapter3.sks，chapter2.sks 合法生效后必须直接自动保存到磁盘，绝不丢上一节修改
         app.code_editor.focused = true;
         app.code_editor.goto_line(3);
-        app.code_editor.insert_text("// 实时未保存草稿\n");
-        let chapter2_draft = app.code_editor.text();
+        app.code_editor.insert_text("// 已生效并应自动保存的修改\n");
+        let chapter2_saved = app.code_editor.text();
         assert!(app.code_editor.is_dirty());
 
         // 首次 Advance 补全打字机，第二次 Advance 执行 jump chapter3 进入第三章
@@ -8956,7 +9055,7 @@ mod tests {
             "聚焦且正在编辑脏文件期间不得强行抽走当前文件"
         );
 
-        // 失焦后下一帧立刻补同步到 chapter3.sks（不再因为 last_exec_loc 提前覆写而永久失步）
+        // 失焦后下一帧立刻补同步到 chapter3.sks，并在切走前自动保存已生效的 chapter2.sks 到磁盘
         app.code_editor.focused = false;
         app.sync_editor_with_vm_location();
         assert_eq!(
@@ -8969,16 +9068,49 @@ mod tests {
             Some("GameScript/labels/chapter3.sks")
         );
         assert!(
-            app.code_editor
+            !app.code_editor
                 .is_rel_path_dirty("GameScript/labels/chapter2.sks"),
-            "切走后 chapter2.sks 的未保存草稿必须安全保留"
+            "切走后合法的 chapter2.sks 修改应已直接落盘保存，不应残留脏标记"
+        );
+        let ch2_disk = fs::read_to_string(labels_dir.join("chapter2.sks")).unwrap();
+        assert_eq!(
+            ch2_disk, chapter2_saved,
+            "跨脚本切到下一节时，上一节 chapter2.sks 的修改必须已自动保存到磁盘"
         );
 
-        // 3. 切回 chapter2.sks 后，未保存草稿与 Undo 栈完整无损
-        assert!(app.open_script_in_editor("GameScript/labels/chapter2.sks", Some(3)));
+        // 3. 若当前脚本存在语法未完成的半成品（游戏内未生效），切走时不得写坏磁盘，应暂存内存草稿与 Undo 栈
+        app.code_editor.focused = true;
+        app.code_editor.goto_line(3);
+        app.code_editor.on_key(AppKey::End, AppModifiers::default());
+        app.code_editor
+            .on_key(AppKey::Backspace, AppModifiers::default());
+        let chapter3_broken_draft = app.code_editor.text();
         assert!(app.code_editor.is_dirty());
-        assert_eq!(app.code_editor.text(), chapter2_draft);
+        assert!(app.open_script_in_editor("GameScript/labels/chapter2.sks", Some(3)));
+        assert!(
+            app.code_editor
+                .is_rel_path_dirty("GameScript/labels/chapter3.sks"),
+            "语法未完成的 chapter3.sks 不得落盘，应保留为内存草稿"
+        );
+        let ch3_disk = fs::read_to_string(labels_dir.join("chapter3.sks")).unwrap();
+        assert!(
+            ch3_disk.contains("\"第三章唯一句\""),
+            "语法未完成时不得写坏 chapter3.sks 磁盘文件，实际:\n{ch3_disk}"
+        );
+        assert!(app.open_script_in_editor("GameScript/labels/chapter3.sks", Some(3)));
+        assert!(app.code_editor.is_dirty());
+        assert_eq!(app.code_editor.text(), chapter3_broken_draft);
         assert!(app.code_editor.can_undo());
+        // 补齐闭合引号并切换离开，生效后自动落盘
+        app.code_editor.goto_line(3);
+        app.code_editor.on_key(AppKey::End, AppModifiers::default());
+        app.code_editor.insert_text("\"");
+        assert!(app.open_script_in_editor("GameScript/labels/chapter2.sks", Some(3)));
+        assert!(
+            !app.code_editor
+                .is_rel_path_dirty("GameScript/labels/chapter3.sks"),
+            "补齐语法后切走应自动生效并保存 chapter3.sks"
+        );
 
         // 4. 菜单/工具栏单步推进应自动清焦点并同步跨脚本
         app.handle_custom_action("wb_exp_click", Some("file:GameScript/labels/start.sks"));
