@@ -2959,6 +2959,9 @@ impl GameVm {
                     0.0,
                     1.0,
                 );
+                if state.loop_sfx {
+                    self.record_active_looping_sound(sfx_path);
+                }
             }
         }
 

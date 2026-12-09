@@ -561,6 +561,7 @@ pub struct AudioEngine {
     raw_bytes_intern: Arc<Mutex<RawBytesIntern>>,
     ui_clips: Arc<Mutex<HashMap<String, DecodedClip>>>,
     music_gen: Arc<AtomicU64>,
+    sound_gen: Arc<AtomicU64>,
     voice_gen: Arc<AtomicU64>,
     music_loading: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -607,6 +608,7 @@ impl AudioEngine {
             raw_bytes_intern: Arc::new(Mutex::new(RawBytesIntern::new())),
             ui_clips: Arc::new(Mutex::new(HashMap::new())),
             music_gen: Arc::new(AtomicU64::new(0)),
+            sound_gen: Arc::new(AtomicU64::new(0)),
             voice_gen: Arc::new(AtomicU64::new(0)),
             music_loading: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -635,6 +637,7 @@ impl AudioEngine {
             let raw_bytes_intern = Arc::new(Mutex::new(RawBytesIntern::new()));
             let ui_clips = Arc::new(Mutex::new(HashMap::<String, DecodedClip>::new()));
             let music_gen = Arc::new(AtomicU64::new(0));
+            let sound_gen = Arc::new(AtomicU64::new(0));
             let voice_gen = Arc::new(AtomicU64::new(0));
             let music_loading = Arc::new(AtomicBool::new(false));
             let active_stream_threads = Arc::new(AtomicUsize::new(0));
@@ -794,6 +797,7 @@ impl AudioEngine {
                 raw_bytes_intern,
                 ui_clips,
                 music_gen,
+                sound_gen,
                 voice_gen,
                 music_loading,
                 active_stream_threads,
@@ -991,12 +995,13 @@ impl AudioEngine {
                 }
                 g
             }
-            AudioChannel::Sound => 0,
+            AudioChannel::Sound => self.sound_gen.load(Ordering::Acquire),
         };
 
         let state = Arc::clone(&self.state);
         let cache = Arc::clone(&self.clip_cache);
         let music_gen = Arc::clone(&self.music_gen);
+        let sound_gen = Arc::clone(&self.sound_gen);
         let voice_gen = Arc::clone(&self.voice_gen);
         let music_loading = Arc::clone(&self.music_loading);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1011,17 +1016,18 @@ impl AudioEngine {
         let is_superseded = |ch: AudioChannel,
                              gen_id: u64,
                              m_gen: &AtomicU64,
+                             s_gen: &AtomicU64,
                              v_gen: &AtomicU64|
          -> bool {
             match ch {
                 AudioChannel::Music => m_gen.load(Ordering::Acquire) != gen_id,
+                AudioChannel::Sound => s_gen.load(Ordering::Acquire) != gen_id,
                 AudioChannel::Voice => v_gen.load(Ordering::Acquire) != gen_id,
-                AudioChannel::Sound => false,
             }
         };
 
         let task = move || {
-            if is_superseded(channel, my_gen, &music_gen, &voice_gen) {
+            if is_superseded(channel, my_gen, &music_gen, &sound_gen, &voice_gen) {
                 return;
             }
             let Ok(loaded) =
@@ -1041,7 +1047,7 @@ impl AudioEngine {
                             c.insert(raw_path.clone(), clip.clone());
                         }
                     }
-                    if is_superseded(channel, my_gen, &music_gen, &voice_gen) {
+                    if is_superseded(channel, my_gen, &music_gen, &sound_gen, &voice_gen) {
                         return;
                     }
                     let track = ActiveTrack::new_clip(
@@ -1052,10 +1058,12 @@ impl AudioEngine {
                         fadein,
                     );
                     if let Ok(mut guard) = state.lock() {
-                        match channel {
-                            AudioChannel::Music => guard.music.push(track),
-                            AudioChannel::Sound => guard.sounds.push(track),
-                            AudioChannel::Voice => guard.voice = Some(track),
+                        if !is_superseded(channel, my_gen, &music_gen, &sound_gen, &voice_gen) {
+                            match channel {
+                                AudioChannel::Music => guard.music.push(track),
+                                AudioChannel::Sound => guard.sounds.push(track),
+                                AudioChannel::Voice => guard.voice = Some(track),
+                            }
                         }
                     }
                     if channel == AudioChannel::Music && music_gen.load(Ordering::Acquire) == my_gen
@@ -1064,7 +1072,7 @@ impl AudioEngine {
                     }
                 }
                 LoadedAudio::Stream(decoder) => {
-                    if is_superseded(channel, my_gen, &music_gen, &voice_gen) {
+                    if is_superseded(channel, my_gen, &music_gen, &sound_gen, &voice_gen) {
                         return;
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1075,14 +1083,14 @@ impl AudioEngine {
                             effective_looping,
                             active_stream_threads,
                         );
-                        if is_superseded(channel, my_gen, &music_gen, &voice_gen) {
+                        if is_superseded(channel, my_gen, &music_gen, &sound_gen, &voice_gen) {
                             producer.abort();
                             drop(stream_track);
                             return;
                         }
                         let track = ActiveTrack::new_stream(stream_track, volume, fadein);
                         let pushed = if let Ok(mut guard) = state.lock() {
-                            if is_superseded(channel, my_gen, &music_gen, &voice_gen) {
+                            if is_superseded(channel, my_gen, &music_gen, &sound_gen, &voice_gen) {
                                 false
                             } else {
                                 match channel {
@@ -1113,7 +1121,7 @@ impl AudioEngine {
                             StreamingTrack::new_inline(decoder, from_secs, effective_looping);
                         let track = ActiveTrack::new_stream(stream_track, volume, fadein);
                         if let Ok(mut guard) = state.lock() {
-                            if !is_superseded(channel, my_gen, &music_gen, &voice_gen) {
+                            if !is_superseded(channel, my_gen, &music_gen, &sound_gen, &voice_gen) {
                                 match channel {
                                     AudioChannel::Music => guard.music.push(track),
                                     AudioChannel::Sound => guard.sounds.push(track),
@@ -1257,6 +1265,8 @@ impl AudioEngine {
         if channel == AudioChannel::Music {
             self.music_gen.fetch_add(1, Ordering::AcqRel);
             self.music_loading.store(false, Ordering::Release);
+        } else if channel == AudioChannel::Sound {
+            self.sound_gen.fetch_add(1, Ordering::AcqRel);
         } else if channel == AudioChannel::Voice {
             self.voice_gen.fetch_add(1, Ordering::AcqRel);
         }
@@ -1464,6 +1474,14 @@ impl AudioEngine {
                 0.0,
             ));
         }
+    }
+
+    pub fn active_sound_count(&self) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .map(|g| g.sounds.iter().filter(|t| !t.stop_when_silent).count())
+            .unwrap_or(0)
     }
 
     pub fn active_ui_sound_count(&self) -> usize {
@@ -2499,5 +2517,65 @@ mod tests {
         ));
         mixer.mix_into(&mut out, 2);
         assert!(out.iter().all(|&s| s == 0.0), "muted should output silence");
+    }
+
+    #[test]
+    fn sound_stop_cancels_looping_and_concurrent_sounds_and_supersedes_inflight_decode() {
+        let mut store = MemStore::new();
+        let rain_wav = make_stepped_wav(48_000, 2, 1, |_| 0.35);
+        let wind_wav = make_stepped_wav(48_000, 2, 1, |_| 0.25);
+        store.insert("sound/rain.wav", rain_wav);
+        store.insert("sound/wind.wav", wind_wav);
+
+        let engine = AudioEngine::new_software(48_000);
+        engine.set_volumes(AudioVolumes::default());
+
+        // 1. 多个并发循环音效不互相取消（sound_gen 仅在 stop 时递增）
+        engine
+            .play_from_store(&store, AudioChannel::Sound, "sound/rain.wav", true, 0.0, 0.0, 1.0)
+            .unwrap();
+        engine
+            .play_from_store(&store, AudioChannel::Sound, "sound/wind.wav", true, 0.0, 0.0, 1.0)
+            .unwrap();
+        assert!(
+            wait_until(1500, || engine.active_sound_count() == 2),
+            "两条并发循环音效均应进入活跃播放列表，实际={}",
+            engine.active_sound_count()
+        );
+
+        let mut buf = vec![0.0f32; 48_000 * 2];
+        engine.render_mixed_stereo(&mut buf);
+        assert!(
+            buf.iter().any(|&s| s.abs() > 0.1),
+            "循环音效混音输出应为非静音"
+        );
+
+        // 2. 带淡出停止：active_sound_count 立即清零，淡出完成后混音彻底静音
+        engine.stop(AudioChannel::Sound, 0.05);
+        assert_eq!(engine.active_sound_count(), 0);
+        let mut fade_buf = vec![0.0f32; 4_800 * 2]; // 0.1s > 0.05s fadeout
+        engine.render_mixed_stereo(&mut fade_buf);
+        let mut silence_buf = vec![0.0f32; 1_024 * 2];
+        engine.render_mixed_stereo(&mut silence_buf);
+        assert!(
+            silence_buf.iter().all(|&s| s == 0.0),
+            "stop(Sound, fadeout) 淡出结束后不应再有残留声音"
+        );
+
+        // 3. 在途异步解码遇立即 stop(Sound, 0.0) 必须被 sound_gen 取消，不得穿透进混音器
+        let mut store2 = MemStore::new();
+        store2.insert("sound/late.wav", make_stepped_wav(48_000, 2, 2, |_| 0.5));
+        engine
+            .play_from_store(&store2, AudioChannel::Sound, "sound/late.wav", true, 0.0, 0.0, 1.0)
+            .unwrap();
+        engine.stop(AudioChannel::Sound, 0.0);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            engine.active_sound_count(),
+            0,
+            "stop 后完成的异步解码音效不得重新写入混音器"
+        );
+        engine.render_mixed_stereo(&mut silence_buf);
+        assert!(silence_buf.iter().all(|&s| s == 0.0));
     }
 }

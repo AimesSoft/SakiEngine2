@@ -427,6 +427,7 @@ impl SksAssetIndex {
                     .then_with(|| natural_token_cmp(a, b))
             });
         }
+        merge_letter_suffix_cg_groups(&mut grouped);
         grouped.into_iter().collect()
     }
 
@@ -1092,6 +1093,60 @@ impl SksAssetIndex {
             return ch;
         }
         layers
+    }
+}
+
+/// 将同族单图字母后缀变体（如 `cg004a` + `cg004b`、或 `cg001a..d` 与 `cg001`）归并到同一 CG 分组。
+/// 仅当 `<stem><digit><single_ascii_letter>` 存在至少 2 个同族条目（含其它字母变体或 `<stem>` 本体）时合并，
+/// 避免把独立单图（如 `cg_intro_01`、`jojo`）误归组。
+pub fn merge_letter_suffix_cg_groups(grouped: &mut BTreeMap<String, Vec<String>>) {
+    fn letter_variant_stem(key: &str) -> Option<&str> {
+        let bytes = key.as_bytes();
+        if bytes.len() < 3 {
+            return None;
+        }
+        let last = bytes[bytes.len() - 1];
+        let prev = bytes[bytes.len() - 2];
+        if last.is_ascii_alphabetic() && prev.is_ascii_digit() {
+            Some(&key[..bytes.len() - 1])
+        } else {
+            None
+        }
+    }
+
+    let mut stem_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for key in grouped.keys() {
+        if let Some(stem) = letter_variant_stem(key) {
+            stem_members
+                .entry(stem.to_string())
+                .or_default()
+                .push(key.clone());
+        }
+    }
+
+    for (stem, members) in stem_members {
+        let has_base_group = grouped.contains_key(&stem);
+        if members.len() + usize::from(has_base_group) < 2 {
+            continue;
+        }
+        let mut merged = grouped.remove(&stem).unwrap_or_default();
+        for member in members {
+            if let Some(items) = grouped.remove(&member) {
+                for item in items {
+                    if !merged.contains(&item) {
+                        merged.push(item);
+                    }
+                }
+            }
+        }
+        merged.sort_by(|a, b| {
+            let a_is_base = a == &stem;
+            let b_is_base = b == &stem;
+            b_is_base
+                .cmp(&a_is_base)
+                .then_with(|| natural_token_cmp(a, b))
+        });
+        grouped.insert(stem, merged);
     }
 }
 

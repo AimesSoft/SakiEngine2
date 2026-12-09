@@ -293,6 +293,8 @@ pub enum SksStudioEdit {
         clear_layer2: bool,
         default_pos: Option<String>,
     },
+    /// 切换当前 CG / CG 差分（向上替换同演出块内 `cg` 行并保留尾部参数，否则在当前对话前插入 `cg`）。
+    SwitchCg { cg_spec: String },
     /// 切换背景（向上替换同演出块内 `scene`/`movie` 并保留尾部参数，否则在当前对话前插入 `scene`）。
     SwitchBackground { bg_name: String },
     /// 切换背景音乐（`None` 表示 `stop music`）。
@@ -1131,6 +1133,54 @@ impl RpyCodeEditor {
                         Some(PlannedSksStudioEdit::InsertBeforeLine {
                             line_idx: anchor,
                             new_line: new_show,
+                            anchor_after: anchor + 1,
+                        })
+                    }
+                }
+            }
+            SksStudioEdit::SwitchCg { cg_spec } => {
+                let spec = cg_spec.trim();
+                if spec.is_empty() {
+                    return false;
+                }
+                let (anchor, is_dialogue_anchor) =
+                    find_stage_edit_anchor(&raw_lines, cur_line_idx);
+                let scan_start = if is_dialogue_anchor {
+                    anchor.checked_sub(1)
+                } else {
+                    Some(anchor)
+                };
+                if let Some(found_idx) = scan_start.and_then(|start| {
+                    scan_upward_in_command_block(&raw_lines, start, true, is_sks_cg_line)
+                }) {
+                    let new_text = rewrite_sks_cg_line(&raw_lines[found_idx], spec);
+                    if new_text == raw_lines[found_idx] {
+                        return false;
+                    }
+                    Some(PlannedSksStudioEdit::ReplaceLine {
+                        line_idx: found_idx,
+                        new_text,
+                        anchor_after: anchor,
+                    })
+                } else {
+                    let indent = leading_whitespace_str(&raw_lines[anchor]);
+                    let new_line = format!("{indent}cg {spec}");
+                    if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
+                        Some(PlannedSksStudioEdit::ReplaceLine {
+                            line_idx: anchor,
+                            new_text: new_line,
+                            anchor_after: anchor,
+                        })
+                    } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
+                        Some(PlannedSksStudioEdit::InsertAfterLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    } else {
+                        Some(PlannedSksStudioEdit::InsertBeforeLine {
+                            line_idx: anchor,
+                            new_line,
                             anchor_after: anchor + 1,
                         })
                     }
@@ -5082,6 +5132,49 @@ fn is_video_asset_name(name: &str) -> bool {
         || lower.ends_with(".avi")
 }
 
+fn is_sks_cg_line(line: &str) -> bool {
+    let (code, _) = split_sks_inline_comment(line);
+    code.trim_start()
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("cg"))
+}
+
+fn is_sks_cg_modifier_kw(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "at" | "with" | "timer" | "an" | "repeat" | "fx"
+    )
+}
+
+fn rewrite_sks_cg_line(line: &str, cg_spec: &str) -> String {
+    let indent = leading_whitespace_str(line);
+    let (code, comment) = split_sks_inline_comment(line);
+    let tokens: Vec<&str> = code.trim_start().split_whitespace().collect();
+    let mut trailing_start = tokens.len();
+    let mut in_bracket = false;
+    for (offset, &tok) in tokens.iter().enumerate().skip(1) {
+        if tok.contains('[') {
+            in_bracket = true;
+        }
+        if !in_bracket && is_sks_cg_modifier_kw(tok) {
+            trailing_start = offset;
+            break;
+        }
+        if tok.contains(']') {
+            in_bracket = false;
+        }
+    }
+    if trailing_start < tokens.len() {
+        format!(
+            "{indent}cg {cg_spec} {}{comment}",
+            tokens[trailing_start..].join(" ")
+        )
+    } else {
+        format!("{indent}cg {cg_spec}{comment}")
+    }
+}
+
 fn is_sks_scene_or_movie_line(line: &str) -> bool {
     let (code, _) = split_sks_inline_comment(line);
     code.trim_start()
@@ -6592,6 +6685,57 @@ mod tests {
         assert!(ed.save().unwrap());
         assert!(!ed.is_dirty());
         assert!(!ed.is_rel_path_dirty("a.sks"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_edit_switch_cg_rewrites_in_block_and_inserts_before_next_dialogue() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_code_editor_switch_cg_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cg_scene.sks");
+        fs::write(
+            &file,
+            "label start\n\
+             cg shincg9 1 with diss // 首张CG\n\
+             aru \"第一句\"\n\
+             aru \"第二句\"\n\
+             cg cg001 pose:pose1 expression:3 an aru_cg_near_hold\n\
+             aru \"第三句\"\n",
+        )
+        .unwrap();
+
+        let mut ed = RpyCodeEditor::new();
+        ed.open_file(file.clone(), "cg_scene.sks".into()).unwrap();
+
+        // 1. 光标在第一句：向上替换同演出块内 cg 行并保留 with diss 与行内注释
+        ed.goto_line(3);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchCg {
+            cg_spec: "shincg9 2".into(),
+        }));
+        assert!(ed.text().contains("cg shincg9 2 with diss // 首张CG"));
+
+        // 2. 光标在第二句：同演出块无 cg 行，前置插入新 cg 行而不覆盖第一句的 cg
+        ed.goto_line(4);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchCg {
+            cg_spec: "shincg9 4".into(),
+        }));
+        let text_after_insert = ed.text();
+        let lines: Vec<&str> = text_after_insert.lines().collect();
+        assert_eq!(lines[1], "cg shincg9 2 with diss // 首张CG");
+        assert_eq!(lines[3], "cg shincg9 4");
+        assert_eq!(lines[4], "aru \"第二句\"");
+
+        // 3. 光标在第三句：替换 pose:/expression: 写法并保留尾部 an 动画修饰符
+        ed.goto_line(7);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchCg {
+            cg_spec: "cg001 4".into(),
+        }));
+        assert!(ed.text().contains("cg cg001 4 an aru_cg_near_hold"));
 
         let _ = fs::remove_dir_all(&dir);
     }

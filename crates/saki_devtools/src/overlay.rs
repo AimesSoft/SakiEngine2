@@ -229,6 +229,7 @@ enum DoubleClickTarget {
     ExprLayer1(String),
     ExprLayer2(String),
     ClearLayer2,
+    ExprCgVariant(String),
     Pose(String),
     Background(usize),
     Music(Option<usize>),
@@ -245,6 +246,10 @@ enum HitAction {
     CycleExprChar(isize),
     ToggleExprCharPicker,
     SelectExprChar(usize),
+    CycleExprCgGroup(isize),
+    ToggleExprCgPicker,
+    SelectExprCgGroup(usize),
+    PickExprCgVariant(usize, usize, String),
     SelectPose(String, usize),
     PagePoses(isize),
     PickExprCharOnly,
@@ -421,7 +426,10 @@ impl DevToolsPanelUi {
         let hit = self.hits[idx].action.clone();
         if !matches!(
             hit,
-            HitAction::ToggleExprCharPicker | HitAction::SelectExprChar(_)
+            HitAction::ToggleExprCharPicker
+                | HitAction::SelectExprChar(_)
+                | HitAction::ToggleExprCgPicker
+                | HitAction::SelectExprCgGroup(_)
         ) {
             self.expr_char_picker_open = false;
         }
@@ -524,6 +532,47 @@ impl DevToolsPanelUi {
                     state.select_expression_character(ci);
                     self.pose_page = 0;
                     self.last_click = None;
+                }
+            }
+            HitAction::CycleExprCgGroup(delta) => {
+                if !state.cgs.is_empty() {
+                    let len = state.cgs.len() as isize;
+                    let next_idx = (state.cg_group_idx as isize + delta).rem_euclid(len) as usize;
+                    state.cg_group_idx = next_idx;
+                    state.cg_variant_idx = 0;
+                    state.snippet_kind = SnippetKind::Cg;
+                    self.last_click = None;
+                }
+            }
+            HitAction::ToggleExprCgPicker => {
+                if !state.cgs.is_empty() {
+                    self.expr_char_picker_open = !self.expr_char_picker_open;
+                    self.expr_char_picker_scroll = 0.0;
+                    self.last_click = None;
+                }
+            }
+            HitAction::SelectExprCgGroup(gi) => {
+                self.expr_char_picker_open = false;
+                if gi < state.cgs.len() {
+                    state.cg_group_idx = gi;
+                    state.cg_variant_idx = 0;
+                    state.snippet_kind = SnippetKind::Cg;
+                    self.last_click = None;
+                }
+            }
+            HitAction::PickExprCgVariant(gi, vi, spec) => {
+                state.cg_group_idx = gi;
+                state.cg_variant_idx = vi;
+                state.snippet_kind = SnippetKind::Cg;
+                if self.check_double_click(DoubleClickTarget::ExprCgVariant(spec.clone())) {
+                    actions.push(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchCg {
+                        cg_spec: spec,
+                    }));
+                } else {
+                    actions.push(DevToolsAction::ApplyCg {
+                        name: spec,
+                        transition: "none".into(),
+                    });
                 }
             }
             HitAction::PagePoses(delta) => {
@@ -1613,18 +1662,28 @@ impl DevToolsPanelUi {
             pixel_scale,
         );
 
-        // 差分 Tab 角色下拉选择浮层（渲染在最顶层并后压命中区，保证点击优先命中列表项）
-        if state.tab == DevTab::Expression
-            && self.expr_char_picker_open
-            && !state.characters.is_empty()
-        {
-            self.render_expr_char_picker_popover(
-                &mut cmds,
-                self.panel_rect,
-                state,
-                text,
-                pixel_scale,
-            );
+        // 差分 Tab 角色 / CG 下拉选择浮层（渲染在最顶层并后压命中区，保证点击优先命中列表项）
+        if state.tab == DevTab::Expression && self.expr_char_picker_open {
+            if state.is_expression_cg_mode() && !state.cgs.is_empty() {
+                self.render_expr_cg_picker_popover(
+                    &mut cmds,
+                    self.panel_rect,
+                    state,
+                    text,
+                    pixel_scale,
+                );
+            } else if !state.is_expression_cg_mode() && !state.characters.is_empty() {
+                self.render_expr_char_picker_popover(
+                    &mut cmds,
+                    self.panel_rect,
+                    state,
+                    text,
+                    pixel_scale,
+                );
+            } else {
+                self.expr_char_picker_rect = [0.0; 4];
+                self.expr_char_picker_max_scroll = 0.0;
+            }
         } else {
             self.expr_char_picker_rect = [0.0; 4];
             self.expr_char_picker_max_scroll = 0.0;
@@ -1832,6 +1891,9 @@ impl DevToolsPanelUi {
         text: &mut TextEngine,
         pixel_scale: [f32; 2],
     ) -> f32 {
+        if state.is_expression_cg_mode() {
+            return self.render_expression_cg_toolbar(cmds, rect, state, text, pixel_scale);
+        }
         let pal = palette(self.theme);
         let [rx, ry, rw, min_rh] = rect;
 
@@ -2093,6 +2155,366 @@ impl DevToolsPanelUi {
         ry + total_h + 4.0
     }
 
+    fn render_expression_cg_toolbar(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        rect: [f32; 4],
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let [rx, ry, rw, min_rh] = rect;
+        let btn_h = 20.0;
+        let by = ry + (min_rh - btn_h) * 0.5 - 1.0;
+        let mut x = rx;
+        let arrow_w = 20.0;
+
+        self.draw_button(
+            cmds,
+            text,
+            [x, by, arrow_w, btn_h],
+            None,
+            "<",
+            11.0,
+            false,
+            false,
+            HitAction::CycleExprCgGroup(-1),
+            pixel_scale,
+        );
+        x += arrow_w + 3.0;
+
+        let cg_group_label = if let Some(group) = state.active_cg_group_name() {
+            format!("CG · {} ▾", truncate_chars(group, 14))
+        } else if let Some(active) = state.active_stage_cg.as_deref() {
+            format!("CG · {}", truncate_chars(active, 14))
+        } else {
+            "CG".into()
+        };
+        let name_w = (rw * 0.42).clamp(112.0, 196.0);
+        let picker_btn_r = [x, by, name_w, btn_h];
+        self.expr_char_picker_anchor = picker_btn_r;
+        self.draw_button(
+            cmds,
+            text,
+            picker_btn_r,
+            None,
+            &cg_group_label,
+            10.4,
+            self.expr_char_picker_open,
+            false,
+            HitAction::ToggleExprCgPicker,
+            pixel_scale,
+        );
+        x += name_w + 3.0;
+
+        self.draw_button(
+            cmds,
+            text,
+            [x, by, arrow_w, btn_h],
+            None,
+            ">",
+            11.0,
+            false,
+            false,
+            HitAction::CycleExprCgGroup(1),
+            pixel_scale,
+        );
+
+        push_quad(
+            cmds,
+            [rx, ry + min_rh - 1.0, rw, 1.0],
+            pal.border,
+            [0.0; 4],
+            0.0,
+            0.0,
+        );
+        ry + min_rh + 4.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_expression_cg_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        start_y: f32,
+        state: &DevToolsState,
+        vm: &GameVm,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let fallback_single: Vec<String>;
+        let (group_id, variants): (&str, &[String]) =
+            if let Some((g, vars)) = state.cgs.get(state.cg_group_idx) {
+                (g.as_str(), vars.as_slice())
+            } else if let Some(active) = state.active_stage_cg.as_deref() {
+                fallback_single = vec![active.to_string()];
+                (active, fallback_single.as_slice())
+            } else {
+                push_text(
+                    cmds,
+                    text,
+                    "未发现 CG 差分资源",
+                    [clip[0], start_y + 12.0, clip[2], 24.0],
+                    11.5,
+                    400,
+                    "center",
+                    pal.muted,
+                    true,
+                    pixel_scale,
+                );
+                return start_y + 44.0;
+            };
+
+        if variants.is_empty() {
+            push_text(
+                cmds,
+                text,
+                "未发现 CG 差分资源",
+                [clip[0], start_y + 12.0, clip[2], 24.0],
+                11.5,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return start_y + 44.0;
+        }
+
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 124.0).floor().clamp(2.0, 5.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let thumb_h = (cw * 9.0 / 16.0).round().clamp(52.0, 86.0);
+        let label_h = 20.0;
+        let card_h = thumb_h + label_h;
+        let y = start_y + 2.0;
+
+        for (vi, spec) in variants.iter().enumerate() {
+            let row = vi / cols;
+            let col = vi % cols;
+            let cx = clip[0] + col as f32 * (cw + gap);
+            let cy = y + row as f32 * (card_h + gap);
+            if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, cw, card_h];
+            let thumb_r = [cx + 1.0, cy + 1.0, cw - 2.0, thumb_h - 1.0];
+            let label_r = [cx + 4.0, cy + thumb_h, cw - 8.0, label_h];
+            let selected = vi == state.cg_variant_idx;
+            let live_active = state
+                .active_stage_cg
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(spec));
+            let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+            let bg = if selected {
+                pal.accent
+            } else if hov {
+                pal.card_hov
+            } else {
+                pal.card
+            };
+            let border = if selected {
+                pal.accent_border
+            } else {
+                pal.border
+            };
+            push_quad(
+                cmds,
+                card_r,
+                bg,
+                border,
+                if selected { 1.5 } else { 1.0 },
+                pal.corner_radius,
+            );
+            push_quad(cmds, thumb_r, pal.thumb_bg, [0.0; 4], 0.0, 0.0);
+
+            let layers = vm.resolve_cg_preview_layers(spec);
+            self.draw_full_layers_thumb(cmds, thumb_r, &layers, vm);
+
+            if live_active {
+                push_quad(
+                    cmds,
+                    [cx + cw - 9.0, cy + 5.0, 5.0, 5.0],
+                    pal.active_dot,
+                    [0.0; 4],
+                    0.0,
+                    2.5,
+                );
+            }
+
+            let display_label = if spec.eq_ignore_ascii_case(group_id) {
+                if variants.len() > 1 {
+                    "默认"
+                } else {
+                    group_id
+                }
+            } else if let Some(rest) = spec
+                .strip_prefix(group_id)
+                .and_then(|s| s.strip_prefix(' '))
+            {
+                rest
+            } else {
+                spec.as_str()
+            };
+
+            push_text(
+                cmds,
+                text,
+                &truncate_chars(display_label, 14),
+                label_r,
+                10.2,
+                if selected { 600 } else { 400 },
+                "center",
+                if selected { pal.accent_text } else { pal.text },
+                true,
+                pixel_scale,
+            );
+            self.hits.push(HitRegion {
+                rect: card_r,
+                clip: Some(clip),
+                action: HitAction::PickExprCgVariant(state.cg_group_idx, vi, spec.clone()),
+            });
+        }
+
+        let rows = (variants.len() + cols - 1) / cols;
+        y + rows as f32 * (card_h + gap) + 4.0
+    }
+
+    fn render_expr_cg_picker_popover(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        panel_rect: [f32; 4],
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) {
+        let pal = palette(self.theme);
+        let [px, py, pw, ph] = panel_rect;
+        let anchor = self.expr_char_picker_anchor;
+        let pop_w = anchor[2].max(176.0).min((pw - 16.0).max(120.0));
+        let pop_x = anchor[0].clamp(px + 8.0, (px + pw - pop_w - 8.0).max(px + 8.0));
+        let pop_y = (anchor[1] + anchor[3] + 3.0).min(py + ph - 60.0);
+
+        let mut ordered: Vec<(usize, bool)> = state
+            .cgs
+            .iter()
+            .enumerate()
+            .map(|(i, (g, _))| (i, state.is_cg_group_on_stage(g)))
+            .collect();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let row_h = 22.0;
+        let pad_v = 4.0;
+        let content_h = ordered.len() as f32 * row_h + pad_v * 2.0;
+        let max_h = (py + ph - pop_y - 8.0).clamp(48.0, 210.0);
+        let pop_h = content_h.min(max_h);
+        let pop_rect = [pop_x, pop_y, pop_w, pop_h];
+        self.expr_char_picker_rect = pop_rect;
+        self.expr_char_picker_max_scroll = (content_h - pop_h).max(0.0);
+        self.expr_char_picker_scroll = self
+            .expr_char_picker_scroll
+            .clamp(0.0, self.expr_char_picker_max_scroll);
+
+        push_quad(
+            cmds,
+            [pop_x + 2.0, pop_y + 2.0, pop_w, pop_h],
+            [0.0, 0.0, 0.0, 0.28],
+            [0.0; 4],
+            0.0,
+            pal.corner_radius + 1.0,
+        );
+        push_quad(
+            cmds,
+            pop_rect,
+            pal.bg_drawer,
+            pal.accent_border,
+            1.0,
+            pal.corner_radius,
+        );
+
+        let list_clip = [pop_x + 2.0, pop_y + 2.0, pop_w - 4.0, (pop_h - 4.0).max(20.0)];
+        cmds.push(UiDrawCommand::PushClip(list_clip));
+        let mut ry = pop_y + pad_v - self.expr_char_picker_scroll;
+        for (orig_idx, on_stage) in ordered {
+            let item_r = [pop_x + 3.0, ry, pop_w - 6.0, row_h - 1.0];
+            if item_r[1] + item_r[3] >= list_clip[1] - 2.0
+                && item_r[1] <= list_clip[1] + list_clip[3] + 2.0
+            {
+                let selected = orig_idx == state.cg_group_idx;
+                let hov = point_in_rect(self.pointer[0], self.pointer[1], item_r)
+                    && point_in_rect(self.pointer[0], self.pointer[1], list_clip);
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    [0.0; 4]
+                };
+                if bg[3] > 0.0 {
+                    push_quad(cmds, item_r, bg, [0.0; 4], 0.0, pal.corner_radius);
+                }
+
+                if on_stage {
+                    push_quad(
+                        cmds,
+                        [item_r[0] + 5.0, item_r[1] + (item_r[3] - 5.0) * 0.5, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+
+                let (group, vars) = &state.cgs[orig_idx];
+                let badge = if on_stage {
+                    "在场".to_string()
+                } else {
+                    format!("{}", vars.len())
+                };
+                let badge_w = if on_stage { 34.0 } else { 24.0 };
+                let text_x = item_r[0] + if on_stage { 14.0 } else { 6.0 };
+                let text_w = (item_r[2] - (text_x - item_r[0]) - badge_w - 4.0).max(40.0);
+                push_text(
+                    cmds,
+                    text,
+                    &truncate_chars(group, 16),
+                    [text_x, item_r[1], text_w, item_r[3]],
+                    10.2,
+                    if selected { 600 } else { 400 },
+                    "left",
+                    if selected { pal.accent_text } else { pal.text_bright },
+                    true,
+                    pixel_scale,
+                );
+                push_text(
+                    cmds,
+                    text,
+                    &badge,
+                    [item_r[0] + item_r[2] - badge_w - 2.0, item_r[1], badge_w, item_r[3]],
+                    9.2,
+                    500,
+                    "right",
+                    if selected { pal.accent_text } else { pal.muted },
+                    true,
+                    pixel_scale,
+                );
+                self.hits.push(HitRegion {
+                    rect: item_r,
+                    clip: Some(list_clip),
+                    action: HitAction::SelectExprCgGroup(orig_idx),
+                });
+            }
+            ry += row_h;
+        }
+        cmds.push(UiDrawCommand::PopClip);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_expression_tab(
         &mut self,
@@ -2104,6 +2526,9 @@ impl DevToolsPanelUi {
         text: &mut TextEngine,
         pixel_scale: [f32; 2],
     ) -> f32 {
+        if state.is_expression_cg_mode() {
+            return self.render_expression_cg_tab(cmds, clip, start_y, state, vm, text, pixel_scale);
+        }
         let pal = palette(self.theme);
         let Some(ch) = state.characters.get(state.char_idx) else {
             push_text(
@@ -6019,6 +6444,206 @@ mod tests {
         assert_eq!(state.tab, DevTab::Expression);
         assert_eq!(state.active_character_tag(), Some("lin"));
         assert!(state.char_manual_override);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expression_tab_switches_to_current_cg_variants_when_stage_is_cg() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_cg_expr_tab_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/backgrounds")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/cg/shincg9")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "pose: scale=1.2 xcenter=0.5 ycenter=0.7 anchor=center\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "aru \"阿露\" aru at pose\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\
+             scene bg_room\n\
+             aru pose1 smile \"普通背景对白\"\n\
+             cg shincg9 1 with diss\n\
+             aru \"正在展示多层 CG 差分\"\n\
+             cg cg004a\n\
+             aru \"正在展示单图族 CG 差分\"\n\
+             scene bg_room\n\
+             aru smile \"回到普通背景\"\n\
+             return\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"CgExprTabTest","display_name":"CG差分测试","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x72, 0xB6, 0x0D, 0x24, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x60, 0xF8, 0xCF, 0xC0, 0x00, 0x03, 0x03, 0x03, 0x00, 0x00, 0x18, 0x08,
+            0x04, 0x01, 0x68, 0x90, 0x7B, 0xD2, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+            0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(dir.join("Assets/images/backgrounds/bg_room.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/characters/aru-pose1.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/characters/aru-smile.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/cg/shincg9/shincg9-pose1.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/cg/shincg9/shincg9-1.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/cg/shincg9/shincg9-2.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/cg/cg004a.png"), tiny_png).unwrap();
+        std::fs::write(dir.join("Assets/images/cg/cg004b.png"), tiny_png).unwrap();
+
+        let save_dir = dir.join("saves");
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(save_dir).unwrap()),
+        )
+        .expect("load project");
+
+        let mut state = DevToolsState::default();
+        state.sync_from_vm(&vm);
+        // images/cg/ 下的 shincg9 不得混入角色立绘列表
+        assert!(
+            state.characters.iter().all(|c| c.name != "shincg9"),
+            "CG 资源 shincg9 不应出现在角色立绘目录中"
+        );
+
+        let mut ui = DevToolsPanelUi::default();
+        let mut text = TextEngine::new();
+        state.set_tab(DevTab::Expression);
+
+        // 1. 普通背景场景：差分面板应显示角色差分，而非 CG
+        assert!(vm.jump_to_file_line("GameScript/labels/start.sks", 3));
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        assert!(!state.is_expression_cg_mode());
+        assert!(ui
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, HitAction::PickExprLayer1(_, _, _))));
+        assert!(!ui
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, HitAction::PickExprCgVariant(_, _, _))));
+
+        // 2. 切到多层 CG 场景（cg shincg9 1）：差分面板必须自动切到当前 CG 的差分挑选
+        assert!(vm.jump_to_file_line("GameScript/labels/start.sks", 5));
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        assert!(state.is_expression_cg_mode());
+        assert_eq!(state.active_cg_group_name(), Some("shincg9"));
+        assert_eq!(state.active_cg_name(), Some("shincg9 1"));
+        assert!(
+            !ui.hits
+                .iter()
+                .any(|h| matches!(h.action, HitAction::PickExprLayer1(_, _, _))),
+            "CG 场景下差分面板不得显示角色表情卡片"
+        );
+        let cg_card_2 = ui
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::PickExprCgVariant(_, _, spec) if spec == "shincg9 2"))
+            .expect("应展示 shincg9 2 差分卡片")
+            .rect;
+
+        // 单击预览 -> ApplyCg；双击 -> ApplyStudioEdit(SwitchCg)
+        let (_, click1) = ui.on_pointer_down(
+            cg_card_2[0] + cg_card_2[2] * 0.5,
+            cg_card_2[1] + cg_card_2[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            click1.first(),
+            Some(DevToolsAction::ApplyCg { name, .. }) if name == "shincg9 2"
+        ));
+        for a in &click1 {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        state.sync_stage_from_vm(&vm);
+        assert_eq!(state.active_stage_cg.as_deref(), Some("shincg9 2"));
+        assert_eq!(
+            state.current_studio_edit_op(),
+            Some(StudioEditOp::SwitchCg {
+                cg_spec: "shincg9 2".into()
+            })
+        );
+        assert!(generate_script_snippet(&state).starts_with("cg shincg9 2"));
+
+        let (_, click2) = ui.on_pointer_down(
+            cg_card_2[0] + cg_card_2[2] * 0.5,
+            cg_card_2[1] + cg_card_2[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            click2.first(),
+            Some(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchCg { cg_spec }))
+                if cg_spec == "shincg9 2"
+        ));
+
+        // 3. 切到单图字母后缀族 CG（cg004a）：应自动归组到 cg004 并列出 cg004a / cg004b
+        assert!(vm.jump_to_file_line("GameScript/labels/start.sks", 7));
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        assert!(state.is_expression_cg_mode());
+        assert_eq!(state.active_cg_group_name(), Some("cg004"));
+        assert_eq!(state.active_cg_name(), Some("cg004a"));
+        assert!(ui
+            .hits
+            .iter()
+            .any(|h| matches!(&h.action, HitAction::PickExprCgVariant(_, _, s) if s == "cg004b")));
+
+        // 4. 离开 CG 回到普通背景：差分面板自动切回角色模式
+        assert!(vm.jump_to_file_line("GameScript/labels/start.sks", 9));
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+        assert!(!state.is_expression_cg_mode());
+        assert!(ui
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, HitAction::PickExprLayer1(_, _, _))));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

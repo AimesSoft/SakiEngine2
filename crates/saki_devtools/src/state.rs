@@ -67,6 +67,8 @@ pub enum StudioEditOp {
         clear_layer2: bool,
         default_pos: Option<String>,
     },
+    /// 切换当前 CG / CG 差分（向上替换同演出块内 `cg` 行并保留尾部参数，否则在当前对话前插入 `cg`）。
+    SwitchCg { cg_spec: String },
     /// 切换背景（向上替换同演出块内 `scene`/`movie` 并保留尾部参数，否则在当前对话前插入 `scene`）。
     SwitchBackground { bg_name: String },
     /// 切换背景音乐（`None` 表示 `stop music`）。
@@ -404,7 +406,13 @@ impl DevToolsState {
         self.tab = tab;
         self.snippet_kind = match tab {
             DevTab::Speaker => SnippetKind::Speaker,
-            DevTab::Expression => SnippetKind::Character,
+            DevTab::Expression => {
+                if self.is_expression_cg_mode() {
+                    SnippetKind::Cg
+                } else {
+                    SnippetKind::Character
+                }
+            }
             DevTab::Pose => SnippetKind::Pose,
             DevTab::Background => SnippetKind::Background,
             DevTab::Music => SnippetKind::Music,
@@ -471,7 +479,10 @@ impl DevToolsState {
             .into_iter()
             .filter(|c| {
                 let low = c.name.to_ascii_lowercase();
-                !(low.starts_with("cg") || low == "hidden_end" || low.starts_with("end"))
+                !(low.starts_with("cg")
+                    || low == "hidden_end"
+                    || low.starts_with("end")
+                    || vm.catalog.sks_assets.has_cg(&c.name))
             })
             .collect();
         if self.char_idx >= self.characters.len() {
@@ -655,20 +666,29 @@ impl DevToolsState {
             let low = tag.to_ascii_lowercase();
             low.starts_with("cg")
                 || low == "hidden_end"
-                || self.cgs.iter().any(|(g, _)| g.eq_ignore_ascii_case(tag))
+                || self.cgs.iter().any(|(g, vars)| {
+                    g.eq_ignore_ascii_case(tag) || vars.iter().any(|v| v.eq_ignore_ascii_case(tag))
+                })
         };
 
-        let cg_obj = master_objs
-            .iter()
-            .rfind(|o| !o.hiding && (o.is_cg || is_cg_tag(&o.tag)));
+        let cg_obj = master_objs.iter().rfind(|o| {
+            !o.hiding && (o.is_cg || saki_vm::is_cg_scene_object(o) || is_cg_tag(&o.tag))
+        });
 
         let bg_obj = master_objs
             .iter()
-            .find(|o| !o.hiding && !o.is_cg && !is_cg_tag(&o.tag) && o.tag == "bg")
+            .find(|o| {
+                !o.hiding
+                    && !o.is_cg
+                    && !saki_vm::is_cg_scene_object(o)
+                    && !is_cg_tag(&o.tag)
+                    && o.tag == "bg"
+            })
             .or_else(|| {
                 master_objs.iter().find(|o| {
                     !o.hiding
                         && !o.is_cg
+                        && !saki_vm::is_cg_scene_object(o)
                         && !is_cg_tag(&o.tag)
                         && (o.is_scene_bg || o.tag.starts_with("bg_"))
                 })
@@ -676,7 +696,13 @@ impl DevToolsState {
 
         let visible_chars: Vec<_> = master_objs
             .iter()
-            .filter(|o| !o.hiding && !o.is_scene_bg && !o.is_cg && !is_cg_tag(&o.tag))
+            .filter(|o| {
+                !o.hiding
+                    && !o.is_scene_bg
+                    && !o.is_cg
+                    && !saki_vm::is_cg_scene_object(o)
+                    && !is_cg_tag(&o.tag)
+            })
             .collect();
 
         let mut sig = String::with_capacity(320);
@@ -914,11 +940,23 @@ impl DevToolsState {
 
         // 3. 同步在场 CG
         if let Some(cg) = cg_obj {
-            let cg_id = cg.sks_resource_id.as_deref().unwrap_or(&cg.tag);
-            if let Some(gi) = self.cgs.iter().position(|(g, _)| {
-                g.eq_ignore_ascii_case(cg_id) || g.eq_ignore_ascii_case(&cg.tag)
+            let cg_id = cg
+                .sks_resource_id
+                .as_deref()
+                .or_else(|| {
+                    (cg.tag == "bg")
+                        .then(|| cg.attributes.first().map(String::as_str))
+                        .flatten()
+                })
+                .unwrap_or(&cg.tag);
+            if let Some(gi) = self.cgs.iter().position(|(g, vars)| {
+                g.eq_ignore_ascii_case(cg_id)
+                    || g.eq_ignore_ascii_case(&cg.tag)
+                    || vars
+                        .iter()
+                        .any(|v| v.eq_ignore_ascii_case(cg_id) || v.eq_ignore_ascii_case(&cg.tag))
             }) {
-                let vars = &self.cgs[gi].1;
+                let (group_name, vars) = &self.cgs[gi];
                 let mut candidates = Vec::new();
                 if let (Some(p), Some(e)) =
                     (cg.sks_pose.as_deref(), cg.sks_expression.as_deref())
@@ -927,14 +965,21 @@ impl DevToolsState {
                 }
                 if let Some(e) = cg.sks_expression.as_deref() {
                     candidates.push(format!("{cg_id} {e}"));
+                    if !group_name.eq_ignore_ascii_case(cg_id) {
+                        candidates.push(format!("{group_name} {e}"));
+                    }
                 }
                 if let Some(p) = cg.sks_pose.as_deref() {
                     candidates.push(format!("{cg_id} {p}"));
                 }
                 if !cg.attributes.is_empty() {
                     candidates.push(format!("{} {}", cg_id, cg.attributes.join(" ")));
+                    if cg.tag == "bg" {
+                        candidates.push(cg.attributes.join(" "));
+                    }
                     for a in &cg.attributes {
                         candidates.push(format!("{cg_id} {a}"));
+                        candidates.push(a.clone());
                     }
                 }
                 candidates.push(cg_id.to_string());
@@ -947,10 +992,22 @@ impl DevToolsState {
                 self.cg_variant_idx = vi;
                 self.active_stage_cg = vars.get(vi).cloned().or_else(|| Some(cg_id.to_string()));
             } else {
-                self.active_stage_cg = Some(cg_id.to_string());
+                let mut fallback = cg_id.to_string();
+                if let Some(e) = cg.sks_expression.as_deref().filter(|s| !s.trim().is_empty()) {
+                    fallback.push(' ');
+                    fallback.push_str(e.trim());
+                }
+                self.active_stage_cg = Some(fallback);
             }
         } else {
             self.active_stage_cg = None;
+        }
+        if self.tab == DevTab::Expression {
+            self.snippet_kind = if self.active_stage_cg.is_some() {
+                SnippetKind::Cg
+            } else {
+                SnippetKind::Character
+            };
         }
 
         // 4. 同步后期滤镜、BGM、Canvas 与运行时变量
@@ -1433,6 +1490,59 @@ impl DevToolsState {
         self.active_music_path().map(|p| path_stem_str(p).to_string())
     }
 
+    /// 当前「差分」面板是否应展示 CG 差分模式（当舞台当前处于 CG 场景时自动启用）。
+    pub fn is_expression_cg_mode(&self) -> bool {
+        self.active_stage_cg.is_some()
+    }
+
+    /// 返回当前选中的 CG 分组名称（如 `"cg_cp1_1"` / `"shincg9"` / `"cg004"`）。
+    pub fn active_cg_group_name(&self) -> Option<&str> {
+        self.cgs.get(self.cg_group_idx).map(|(g, _)| g.as_str())
+    }
+
+    /// 返回当前选中的 CG 分组下的全部差分变体规格列表。
+    pub fn active_cg_variants(&self) -> &[String] {
+        self.cgs
+            .get(self.cg_group_idx)
+            .map(|(_, vars)| vars.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// 判断给定 CG 分组是否为当前舞台正在展示的 CG。
+    pub fn is_cg_group_on_stage(&self, group: &str) -> bool {
+        let Some(active) = self.active_stage_cg.as_deref() else {
+            return false;
+        };
+        if active.eq_ignore_ascii_case(group) {
+            return true;
+        }
+        if active
+            .split_whitespace()
+            .next()
+            .is_some_and(|head| head.eq_ignore_ascii_case(group))
+        {
+            return true;
+        }
+        self.cgs.iter().any(|(g, vars)| {
+            g.eq_ignore_ascii_case(group)
+                && vars.iter().any(|v| v.eq_ignore_ascii_case(active))
+        })
+    }
+
+    /// 构造当前 CG 差分对应的 `StudioEditOp::SwitchCg`。
+    pub fn build_cg_edit_op(&self) -> Option<StudioEditOp> {
+        let spec = self
+            .active_cg_name()
+            .or(self.active_stage_cg.as_deref())?
+            .trim();
+        if spec.is_empty() {
+            return None;
+        }
+        Some(StudioEditOp::SwitchCg {
+            cg_spec: spec.to_string(),
+        })
+    }
+
     /// 构造当前立绘差分对应的 `StudioEditOp::SwitchExpression`。
     pub fn build_expression_edit_op(&self, clear_layer2: bool) -> Option<StudioEditOp> {
         let ch = self.characters.get(self.char_idx)?;
@@ -1539,7 +1649,13 @@ impl DevToolsState {
             DevTab::Speaker => Some(StudioEditOp::SwitchSpeaker {
                 char_id: self.selected_speaker_id.clone(),
             }),
-            DevTab::Expression => self.build_expression_edit_op(false),
+            DevTab::Expression => {
+                if self.is_expression_cg_mode() {
+                    self.build_cg_edit_op()
+                } else {
+                    self.build_expression_edit_op(false)
+                }
+            }
             DevTab::Pose => self
                 .selected_pose
                 .as_deref()
@@ -2099,6 +2215,12 @@ pub fn apply_devtools_action(
                         Some("none"),
                     );
                     let msg = format!("应用差分: {char_id} {}", attrs.join(" "));
+                    state.push_log(msg.clone());
+                    Some(msg)
+                }
+                StudioEditOp::SwitchCg { cg_spec } => {
+                    vm.dev_set_cg(cg_spec, Some("none"));
+                    let msg = format!("应用 CG 差分: {cg_spec}");
                     state.push_log(msg.clone());
                     Some(msg)
                 }

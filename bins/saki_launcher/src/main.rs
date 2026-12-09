@@ -3674,6 +3674,9 @@ impl LauncherApp {
                             clear_layer2: *clear_layer2,
                             default_pos: default_pos.clone(),
                         },
+                        StudioEditOp::SwitchCg { cg_spec } => SksStudioEdit::SwitchCg {
+                            cg_spec: cg_spec.clone(),
+                        },
                         StudioEditOp::SwitchBackground { bg_name } => {
                             SksStudioEdit::SwitchBackground {
                                 bg_name: bg_name.clone(),

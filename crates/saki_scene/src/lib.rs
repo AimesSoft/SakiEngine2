@@ -14,7 +14,8 @@ use saki_script::{
 pub use sks_scene::{
     AnimeOverlayState, DuplicateImageAsset, FilterAnimKind, RelayoutTargetBehavior,
     SceneFilterKind, SceneFilterState, ShakeState, SksAssetIndex, SksCharacterLayerSet,
-    eval_sks_animation_frame_with_canvas, format_duplicate_image_errors, merge_sks_expression,
+    eval_sks_animation_frame_with_canvas, format_duplicate_image_errors,
+    merge_letter_suffix_cg_groups, merge_sks_expression,
     natural_token_cmp, parse_sks_transition, parse_sks_transition_with_aliases,
     relayout_auto_positions, relayout_auto_positions_for_canvas,
     relayout_auto_positions_for_canvas_with_behavior, resolve_sks_char_target,

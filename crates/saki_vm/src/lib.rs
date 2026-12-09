@@ -41,6 +41,7 @@ pub use extended::*;
 pub use gallery::*;
 pub use saki1_migration::{Saki1MigrationReport, convert_saki1_save_to_snapshot};
 pub use save::{LoadedSave, PersistentStore, SaveSnapshot};
+pub use saki_scene::is_cg_scene_object;
 pub use ui_contract::*;
 
 #[derive(Debug, Clone)]
@@ -237,6 +238,7 @@ struct RollbackSnapshot {
     scene: SceneState,
     dialogue: DialogueState,
     current_music: Option<String>,
+    active_looping_sounds: Vec<String>,
     history_len: usize,
 }
 
@@ -322,6 +324,7 @@ pub struct GameVm {
     history_timestamps: Vec<Option<u64>>,
     pending_events: Vec<UiEvent>,
     current_music_spec: Option<String>,
+    active_looping_sounds: Vec<String>,
     save_slot_cache: HashMap<String, (save::SaveSlotFileStamp, SaveSlotInfo)>,
     cinematic_nonce: u64,
     dialogue_shake_armed: bool,
@@ -734,6 +737,7 @@ impl GameVm {
             history_timestamps: Vec::new(),
             pending_events: Vec::new(),
             current_music_spec: None,
+            active_looping_sounds: Vec::new(),
             save_slot_cache: HashMap::new(),
             cinematic_nonce: 0,
             dialogue_shake_armed: false,
@@ -2952,6 +2956,7 @@ impl GameVm {
         self.pending_voice = None;
         self.voice_sustain = false;
         self.current_music_spec = None;
+        self.active_looping_sounds.clear();
         self.audio.set_music_track_gain(1.0);
         self.audio.set_video_gain_scale(1.0);
         self.audio.stop(AudioChannel::Music, 0.3);
@@ -4739,6 +4744,7 @@ impl GameVm {
         self.pending_events.push(UiEvent::StopVideo);
         self.pending_events.push(UiEvent::StopCinematicVideo);
         self.current_music_spec = None;
+        self.active_looping_sounds.clear();
         self.main_menu_bgm_active = false;
         self.gallery_media_started = false;
         if self.project_config.uses_pixel_ui() {
@@ -7438,6 +7444,7 @@ impl GameVm {
         self.set_dialogue_hidden(false);
         self.audio.stop(AudioChannel::Voice, 0.0);
         self.audio.stop(AudioChannel::Sound, 0.0);
+        self.active_looping_sounds.clear();
         self.reveal_all_text();
 
         self.seeking_next_choice = true;
@@ -7605,6 +7612,7 @@ impl GameVm {
             self.audio.stop(AudioChannel::Music, 0.3);
             self.current_music_spec = None;
         }
+        self.sync_looping_sounds(snap.active_looping_sounds, true, 0.2);
     }
 
     fn handle_choice(&mut self, idx: usize) {
@@ -7898,6 +7906,8 @@ impl GameVm {
                         let clean = strip_audio_from_prefix(&spec).to_string();
                         self.record_seen_music_spec(&clean);
                         self.current_music_spec = Some(clean);
+                    } else if ch == AudioChannel::Sound && lp {
+                        self.record_active_looping_sound(&spec);
                     }
                 }
                 false
@@ -7931,6 +7941,8 @@ impl GameVm {
                 self.audio.stop(ch, fo);
                 if ch == AudioChannel::Music {
                     self.current_music_spec = None;
+                } else if ch == AudioChannel::Sound {
+                    self.active_looping_sounds.clear();
                 }
                 false
             }
@@ -8137,6 +8149,7 @@ impl GameVm {
                     scene: self.settled_scene_for_snapshot(),
                     dialogue: cur_dialogue_snap,
                     current_music: self.current_music_spec.clone(),
+                    active_looping_sounds: self.active_looping_sounds.clone(),
                     history_len: hist_idx + 1,
                 };
                 self.current_say_snapshot = Some(cur_snap.clone());
@@ -8895,6 +8908,7 @@ impl GameVm {
                     scene: self.settled_scene_for_snapshot(),
                     dialogue: cur_dialogue_snap,
                     current_music: self.current_music_spec.clone(),
+                    active_looping_sounds: self.active_looping_sounds.clone(),
                     history_len: hist_idx + 1,
                 };
                 self.current_say_snapshot = Some(cur_snap.clone());
@@ -9008,6 +9022,49 @@ impl GameVm {
                                 self.current_music_spec =
                                     Some(strip_audio_from_prefix(&spec).to_string());
                             }
+                            return false;
+                        }
+                        "renpy.music.stop" => {
+                            let fo = eval_kw("fadeout", &mut ctx)
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0) as f32;
+                            self.audio.stop(AudioChannel::Music, fo);
+                            self.current_music_spec = None;
+                            return false;
+                        }
+                        "renpy.sound.play" => {
+                            if let Some(Value::Str(raw_spec)) = eval_arg(0, &mut ctx) {
+                                let spec = self.resolve_audio_spec("sound", &raw_spec);
+                                let fi = eval_kw("fadein", &mut ctx)
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0) as f32;
+                                let fo = eval_kw("fadeout", &mut ctx)
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0) as f32;
+                                let lp = eval_kw("loop", &mut ctx)
+                                    .map(|v| v.is_truthy())
+                                    .unwrap_or(false);
+                                let _ = self.audio.play_from_store(
+                                    self.assets.as_ref(),
+                                    AudioChannel::Sound,
+                                    &spec,
+                                    lp,
+                                    fi,
+                                    fo,
+                                    1.0,
+                                );
+                                if lp {
+                                    self.record_active_looping_sound(&spec);
+                                }
+                            }
+                            return false;
+                        }
+                        "renpy.sound.stop" => {
+                            let fo = eval_kw("fadeout", &mut ctx)
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0) as f32;
+                            self.audio.stop(AudioChannel::Sound, fo);
+                            self.active_looping_sounds.clear();
                             return false;
                         }
                         "opening_film_play" | "renpy.movie_cutscene" => {
@@ -9303,6 +9360,7 @@ impl GameVm {
             scene: self.scene.clone(),
             current_music: self.current_music_spec.clone(),
             current_music_pos: self.audio.music_position_secs(),
+            active_looping_sounds: self.active_looping_sounds.clone(),
             nvl_mode: self.ui.dialogue.nvl_mode.clone(),
             nvl_entries: self.ui.dialogue.nvl_entries.clone(),
             history: self.ui.history.clone(),
@@ -9485,6 +9543,7 @@ impl GameVm {
                     self.audio.stop(AudioChannel::Music, 0.2);
                     self.current_music_spec = None;
                 }
+                self.sync_looping_sounds(snap.active_looping_sounds, true, 0.2);
                 let loaded_label = self.label_for_pc(target_pc);
                 self.mark_chapter_continuation_started_for_target(
                     loaded_label.as_deref(),
@@ -9543,6 +9602,7 @@ impl GameVm {
                 self.toggle_skip_mode = false;
                 self.stop_auto_mode();
                 self.sync_skip_mode();
+                self.sync_looping_sounds(Vec::new(), true, 0.2);
                 self.sync_dialogue_style_context_with_label(legacy_label.clone());
                 self.step_until_wait();
                 if self.pc == start_pc {
@@ -10223,6 +10283,12 @@ impl GameVm {
                 entry.push(cg.id.clone());
             }
             for var in &cg.variants {
+                // 跳过鉴赏目录为单图 CG 自动生成的占位 `"default"` 变体，避免差分面板出现无效重复项
+                if var.id.eq_ignore_ascii_case("default")
+                    && var.path.as_deref() == Some(cg.base.as_str())
+                {
+                    continue;
+                }
                 let name = format!("{} {}", cg.id, var.id);
                 if !entry.contains(&name) {
                     entry.push(name);
@@ -10255,6 +10321,7 @@ impl GameVm {
                 }
             }
         }
+        saki_scene::merge_letter_suffix_cg_groups(&mut grouped);
         for (group, vals) in &mut grouped {
             vals.sort_by(|a, b| {
                 let a_base = a == group;
@@ -10265,6 +10332,86 @@ impl GameVm {
             });
         }
         grouped.into_iter().collect()
+    }
+
+    /// 解析单个 CG 规格（支持 SKS 多层差分、SKS 单图、Ren'Py `image`/`layeredimage` 与鉴赏表回退）的完整预览图层栈。
+    pub fn resolve_cg_preview_layers(&self, cg_spec: &str) -> Vec<String> {
+        let trimmed = cg_spec.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut layers = self.resolve_preview_image_layers(trimmed);
+        if !layers.is_empty() {
+            // 若命中了鉴赏表中的独立差分透明层且未自动叠底图，补齐底图避免预览出现孤立五官
+            if layers.len() == 1 {
+                let only = layers[0].clone();
+                for cg in &self.ui.gallery.catalog.cgs {
+                    if !cg.base.is_empty()
+                        && cg.base != only
+                        && cg
+                            .variants
+                            .iter()
+                            .any(|v| v.path.as_deref() == Some(only.as_str()))
+                    {
+                        layers.insert(0, cg.base.clone());
+                        break;
+                    }
+                }
+            }
+            return layers;
+        }
+
+        let (cg_id, pose, expr) = split_sks_cg_spec(trimmed);
+        if !cg_id.is_empty() {
+            let res_id = self
+                .catalog
+                .sks_characters
+                .get(cg_id)
+                .map(|c| c.resource_id.as_str())
+                .unwrap_or(cg_id);
+            let sks_layers: Vec<String> = self
+                .catalog
+                .sks_assets
+                .resolve_cg_layers(res_id, pose.as_deref(), expr.as_deref())
+                .into_iter()
+                .filter_map(|l| match l.source {
+                    LayerSource::Image(p) if !p.is_empty() => Some(p),
+                    _ => None,
+                })
+                .collect();
+            if !sks_layers.is_empty() {
+                return sks_layers;
+            }
+        }
+
+        for cg in &self.ui.gallery.catalog.cgs {
+            if cg.id.eq_ignore_ascii_case(trimmed) {
+                return if cg.base.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![cg.base.clone()]
+                };
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix(&cg.id)
+                .and_then(|s| s.strip_prefix(' '))
+            {
+                if let Some(var) = cg.variants.iter().find(|v| v.id.eq_ignore_ascii_case(rest)) {
+                    let mut out = Vec::new();
+                    if !cg.base.is_empty() {
+                        out.push(cg.base.clone());
+                    }
+                    if let Some(vp) = &var.path {
+                        if !vp.is_empty() && !out.contains(vp) {
+                            out.push(vp.clone());
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+
+        Vec::new()
     }
 
     fn resolve_preview_image_layers(&self, full_name: &str) -> Vec<String> {
@@ -10582,7 +10729,7 @@ impl GameVm {
                     if first_any_line.map(|m| *line < m).unwrap_or(true) {
                         first_any_line = Some(*line);
                     }
-                    if matches!(stmt, Stmt::Say { .. })
+                    if matches!(stmt, Stmt::Say { .. } | Stmt::SksSay(_))
                         && first_say_line.map(|m| *line < m).unwrap_or(true)
                     {
                         first_say_line = Some(*line);
@@ -10921,6 +11068,50 @@ impl GameVm {
     /// 返回当前正在播放的 BGM 资产路径/规格（供调试面板同步状态）。
     pub fn current_music_spec(&self) -> Option<&str> {
         self.current_music_spec.as_deref()
+    }
+
+    /// 返回当前活跃的循环音效（`play sound ... loop`）资产路径列表。
+    pub fn active_looping_sounds(&self) -> &[String] {
+        &self.active_looping_sounds
+    }
+
+    pub(crate) fn record_active_looping_sound(&mut self, spec: &str) {
+        let clean = strip_audio_from_prefix(spec).to_string();
+        if !clean.is_empty() && !self.active_looping_sounds.contains(&clean) {
+            self.active_looping_sounds.push(clean);
+        }
+    }
+
+    /// 按目标循环音效集合同步 `AudioChannel::Sound`：
+    /// - 集合一致且非空时保持连贯播放不重头打断；
+    /// - 集合变化时停止旧音效（同时推进 `sound_gen` 取消在途异步解码）并播放目标循环音效；
+    /// - 目标为空且 `clear_if_empty` 为真时停止全部活跃音效（含残留循环音或未播完的单次音效）。
+    fn sync_looping_sounds(
+        &mut self,
+        desired: Vec<String>,
+        clear_if_empty: bool,
+        fade_secs: f32,
+    ) {
+        if !desired.is_empty() {
+            if self.active_looping_sounds != desired {
+                self.audio.stop(AudioChannel::Sound, fade_secs);
+                for track in &desired {
+                    let _ = self.audio.play_from_store(
+                        self.assets.as_ref(),
+                        AudioChannel::Sound,
+                        track,
+                        true,
+                        fade_secs,
+                        0.0,
+                        1.0,
+                    );
+                }
+                self.active_looping_sounds = desired;
+            }
+        } else if clear_if_empty {
+            self.audio.stop(AudioChannel::Sound, fade_secs);
+            self.active_looping_sounds.clear();
+        }
     }
 
     /// 计算当前运行时变量的轻量指纹（供调试面板检测变量变化）。
@@ -11604,7 +11795,50 @@ impl GameVm {
                 .any(|s| self.replay_step_is_master_scene(s))
         };
 
-        if has_local_scene_for_anchor || self.label_flow_graph.static_ops_len == 0 {
+        // 若跳转落点在 label 开头或 scene 语句之前（如 jump_to_label / 点击首行），
+        // 且从 target_pc 到该 label 首个对白/选项/跳转之前本身就自带主图层 `scene`，
+        // 则该 label 为自包含场景，不应因 target_pc 之前的 local_steps 为空而误跨文件回溯无关前驱。
+        let has_upcoming_local_scene = if !has_local_scene_for_anchor && local_say_steps.is_empty()
+        {
+            let mut found = false;
+            let mut pc = target_pc;
+            while pc < self.ops.len() {
+                if pc > label_start && self.label_start_pc_for(pc) != label_start {
+                    break;
+                }
+                match self.ops.get(pc) {
+                    Some(FlatOp::Node { stmt, .. }) => {
+                        if self.replay_step_is_master_scene(&ReplayStep::Op(pc)) {
+                            found = true;
+                            break;
+                        }
+                        if matches!(
+                            stmt,
+                            Stmt::Say { .. }
+                                | Stmt::SksSay(_)
+                                | Stmt::Menu { .. }
+                                | Stmt::Jump { .. }
+                                | Stmt::Call { .. }
+                                | Stmt::Return { .. }
+                        ) {
+                            break;
+                        }
+                    }
+                    Some(FlatOp::JumpIfFalse { .. }) | Some(FlatOp::JumpUncond { .. }) | None => {
+                        break;
+                    }
+                }
+                pc += 1;
+            }
+            found
+        } else {
+            false
+        };
+
+        if has_local_scene_for_anchor
+            || has_upcoming_local_scene
+            || self.label_flow_graph.static_ops_len == 0
+        {
             return local_steps;
         }
 
@@ -11722,6 +11956,8 @@ impl GameVm {
 
         let mut desired_music: Option<(String, bool)> = None;
         let mut desired_queue_music: Option<(String, bool)> = None;
+        let mut desired_looping_sounds: Vec<String> = Vec::new();
+        let mut saw_sound_stop = false;
         let mut rebuilt_rollbacks: Vec<RollbackSnapshot> = Vec::new();
 
         for (step_idx, step) in path.into_iter().enumerate() {
@@ -11783,7 +12019,8 @@ impl GameVm {
                     looping,
                     ..
                 } => {
-                    if channel == "music" {
+                    let ch = parse_channel(&channel);
+                    if ch == AudioChannel::Music {
                         let mut ctx = self.eval_ctx();
                         if let Ok(Value::Str(raw_spec)) = eval_expr(&file, &mut ctx) {
                             let spec = self.resolve_audio_spec(&channel, &raw_spec);
@@ -11791,6 +12028,15 @@ impl GameVm {
                             if !clean.is_empty() {
                                 desired_music = Some((clean, looping.unwrap_or(true)));
                                 desired_queue_music = None;
+                            }
+                        }
+                    } else if ch == AudioChannel::Sound && looping.unwrap_or(false) {
+                        let mut ctx = self.eval_ctx();
+                        if let Ok(Value::Str(raw_spec)) = eval_expr(&file, &mut ctx) {
+                            let spec = self.resolve_audio_spec(&channel, &raw_spec);
+                            let clean = strip_audio_from_prefix(&spec).to_string();
+                            if !clean.is_empty() && !desired_looping_sounds.contains(&clean) {
+                                desired_looping_sounds.push(clean);
                             }
                         }
                     }
@@ -11812,9 +12058,13 @@ impl GameVm {
                     }
                 }
                 Stmt::Stop { channel, .. } => {
-                    if channel == "music" {
+                    let ch = parse_channel(&channel);
+                    if ch == AudioChannel::Music {
                         desired_music = None;
                         desired_queue_music = None;
+                    } else if ch == AudioChannel::Sound {
+                        desired_looping_sounds.clear();
+                        saw_sound_stop = true;
                     }
                 }
                 Stmt::Voice { file } => {
@@ -11933,6 +12183,26 @@ impl GameVm {
                                 "renpy.music.stop" => {
                                     desired_music = None;
                                     desired_queue_music = None;
+                                }
+                                "renpy.sound.play" => {
+                                    let lp = eval_kw("loop", &mut ctx)
+                                        .map(|v| v.is_truthy())
+                                        .unwrap_or(false);
+                                    if lp {
+                                        if let Some(Value::Str(raw_spec)) = eval_arg(0, &mut ctx) {
+                                            let spec = self.resolve_audio_spec("sound", &raw_spec);
+                                            let clean = strip_audio_from_prefix(&spec).to_string();
+                                            if !clean.is_empty()
+                                                && !desired_looping_sounds.contains(&clean)
+                                            {
+                                                desired_looping_sounds.push(clean);
+                                            }
+                                        }
+                                    }
+                                }
+                                "renpy.sound.stop" => {
+                                    desired_looping_sounds.clear();
+                                    saw_sound_stop = true;
                                 }
                                 "cinematic_video_show" => {
                                     if let Some(Value::Str(clip_id)) = eval_arg(0, &mut ctx) {
@@ -12155,6 +12425,7 @@ impl GameVm {
                             scene: self.settled_scene_for_snapshot(),
                             dialogue: rb_dialogue,
                             current_music: desired_music.as_ref().map(|(s, _)| s.clone()),
+                            active_looping_sounds: desired_looping_sounds.clone(),
                             history_len: self.ui.history.len(),
                         });
                     }
@@ -12410,6 +12681,7 @@ impl GameVm {
                             scene: self.settled_scene_for_snapshot(),
                             dialogue: rb_dialogue,
                             current_music: desired_music.as_ref().map(|(s, _)| s.clone()),
+                            active_looping_sounds: desired_looping_sounds.clone(),
                             history_len: self.ui.history.len(),
                         });
                     }
@@ -12454,6 +12726,11 @@ impl GameVm {
             self.audio.stop(AudioChannel::Music, 0.25);
             self.current_music_spec = None;
         }
+        self.sync_looping_sounds(
+            desired_looping_sounds,
+            clear_if_no_scene || saw_sound_stop,
+            0.15,
+        );
 
         if rebuild_rollback_history {
             self.rollback_stack = rebuilt_rollbacks;
@@ -20105,5 +20382,163 @@ label start:
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn editor_jump_between_unrelated_scenes_stops_and_syncs_looping_sounds() {
+        fn make_const_wav(sample_rate: u32, duration_ms: u32, amp: f32) -> Vec<u8> {
+            let channels: u16 = 2;
+            let total_frames = (sample_rate as usize * duration_ms as usize) / 1000;
+            let data_bytes = total_frames * channels as usize * 2;
+            let mut buf = Vec::with_capacity(44 + data_bytes);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&((36 + data_bytes) as u32).to_le_bytes());
+            buf.extend_from_slice(b"WAVE");
+            buf.extend_from_slice(b"fmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&channels.to_le_bytes());
+            buf.extend_from_slice(&sample_rate.to_le_bytes());
+            buf.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+            buf.extend_from_slice(&(channels * 2).to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+            let sample = (amp.clamp(-0.95, 0.95) * i16::MAX as f32) as i16;
+            let le = sample.to_le_bytes();
+            for _ in 0..(total_frames * channels as usize) {
+                buf.extend_from_slice(&le);
+            }
+            buf
+        }
+
+        fn wait_sound_count(vm: &GameVm, expected: usize) -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < deadline {
+                if vm.audio.active_sound_count() == expected {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            vm.audio.active_sound_count() == expected
+        }
+
+        let mut store = saki_assets::MemoryAssetStore::default();
+        store
+            .insert_bytes(
+                "project.json",
+                br#"{"name":"LoopSfxJumpTest","display_name":"Loop SFX Jump Test","start_label":"rain_scene","extra_asset_roots":["Assets"]}"#
+                    .to_vec(),
+            )
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/rain.wav", make_const_wav(48_000, 200, 0.4))
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/wind.wav", make_const_wav(48_000, 200, 0.3))
+            .unwrap();
+
+        // a_rain.sks: 末尾故意不写 return/jump，验证自包含场景 b_sunny.sks 不会被误跨文件回溯串入雨声
+        store
+            .insert_bytes(
+                "GameScript/labels/a_rain.sks",
+                b"label rain_scene\nscene #112233\nplay sound rain loop\n\"\xE9\x9B\xA8\xE4\xB8\x80\xE7\x9B\xB4\xE5\x9C\xA8\xE4\xB8\x8B\xE3\x80\x82\"\n\"\xE4\xBB\x8D\xE7\x84\xB6\xE5\x9C\xA8\xE4\xB8\x8B\xE9\x9B\xA8\xE3\x80\x82\"\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        // b_sunny.sks: 毫不相干的晴天场景，没有任何循环音效
+        store
+            .insert_bytes(
+                "GameScript/labels/b_sunny.sks",
+                b"label sunny_scene\nscene #ffeeaa\n\"\xE9\x98\xB3\xE5\x85\x89\xE6\x98\x8E\xE5\xAA\x9A\xEF\xBC\x8C\xE6\xB2\xA1\xE6\x9C\x89\xE9\x9B\xA8\xE5\xA3\xB0\xE3\x80\x82\"\nreturn\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        // c_wind.sks: 另一个带不同循环音效的场景，且后段显式 stop sound
+        store
+            .insert_bytes(
+                "GameScript/labels/c_wind.sks",
+                b"label wind_scene\nscene #99bbcc\nplay sound wind loop\n\"\xE5\xB1\xB1\xE9\xA1\xB6\xE9\xA3\x8E\xE5\xBE\x88\xE5\xA4\xA7\xE3\x80\x82\"\nstop sound\n\"\xE8\xBF\x9B\xE5\xB1\x8B\xE5\x90\x8E\xE9\xA3\x8E\xE5\xA3\xB0\xE5\x81\x9C\xE4\xBA\x86\xE3\x80\x82\"\nreturn\n"
+                    .to_vec(),
+            )
+            .unwrap();
+
+        let mut vm = GameVm::load_from_store(
+            Arc::new(store),
+            Box::new(saki_assets::MemorySaveStorage::default()),
+            AudioEngine::new_software(48_000),
+        )
+        .expect("load loop sfx test project");
+
+        // 1. 进入雨天场景，确认 rain 循环音效已记录且真正在 AudioEngine 中播放
+        assert!(vm.jump_to_file_line("GameScript/labels/a_rain.sks", 4));
+        assert_eq!(vm.active_looping_sounds().len(), 1);
+        assert!(vm.active_looping_sounds()[0].ends_with("rain.wav"));
+        assert!(wait_sound_count(&vm, 1), "进入雨天场景后应有 1 条活跃循环音效");
+
+        // 2. 编辑器按行跳转到毫不相干的晴天场景：循环雨声必须立即停止
+        assert!(vm.jump_to_file_line("GameScript/labels/b_sunny.sks", 3));
+        assert!(vm.ui.dialogue.full_text.contains("阳光明媚"));
+        assert!(vm.active_looping_sounds().is_empty());
+        assert_eq!(vm.audio.active_sound_count(), 0);
+        // 排干 0.15s 淡出缓冲后验证混音彻底静音
+        let mut drain = vec![0.0f32; 48_000 / 4 * 2];
+        vm.audio.render_mixed_stereo(&mut drain);
+        let mut check_silence = vec![0.0f32; 1_024 * 2];
+        vm.audio.render_mixed_stereo(&mut check_silence);
+        assert!(
+            check_silence.iter().all(|&s| s == 0.0),
+            "跳到无音效场景后淡出完毕应彻底静音"
+        );
+
+        // 3. 回到雨天场景后，通过 jump_to_label 跳转到无关场景 sunny_scene：同样必须停止雨声
+        assert!(vm.jump_to_label("rain_scene"));
+        assert!(wait_sound_count(&vm, 1));
+        assert!(vm.jump_to_label("sunny_scene"));
+        assert!(vm.ui.dialogue.full_text.contains("阳光明媚"));
+        assert!(vm.active_looping_sounds().is_empty());
+        assert_eq!(vm.audio.active_sound_count(), 0);
+
+        // 4. 回到雨天场景后，通过左侧脚本树 jump_to_first_dialogue_in_file 跳转到 b_sunny.sks：同样停止雨声
+        assert!(vm.jump_to_label("rain_scene"));
+        assert!(wait_sound_count(&vm, 1));
+        assert!(vm.jump_to_first_dialogue_in_file("GameScript/labels/b_sunny.sks"));
+        assert!(vm.ui.dialogue.full_text.contains("阳光明媚"));
+        assert!(vm.active_looping_sounds().is_empty());
+        assert_eq!(vm.audio.active_sound_count(), 0);
+
+        // 5. 从雨天场景跳转到带不同循环音效的 c_wind.sks：停掉雨声并切换为风声
+        assert!(vm.jump_to_label("rain_scene"));
+        assert!(wait_sound_count(&vm, 1));
+        assert!(vm.jump_to_file_line("GameScript/labels/c_wind.sks", 4));
+        assert_eq!(vm.active_looping_sounds().len(), 1);
+        assert!(vm.active_looping_sounds()[0].ends_with("wind.wav"));
+        assert!(wait_sound_count(&vm, 1));
+
+        // 6. 跳到 c_wind.sks 中 stop sound 之后的对白，风声停止；再 Rollback 回退则风声恢复
+        assert!(vm.jump_to_file_line("GameScript/labels/c_wind.sks", 6));
+        assert!(vm.active_looping_sounds().is_empty());
+        assert_eq!(vm.audio.active_sound_count(), 0);
+        vm.dispatch(UiCommand::Rollback, None);
+        assert!(vm.ui.dialogue.full_text.contains("山顶风很大"));
+        assert_eq!(vm.active_looping_sounds().len(), 1);
+        assert!(vm.active_looping_sounds()[0].ends_with("wind.wav"));
+        assert!(wait_sound_count(&vm, 1));
+
+        // 7. 存档与读档同步循环音效：在晴天存档，跳到雨天后再读晴天档，雨声应停止；反之读雨天档恢复雨声
+        assert!(vm.jump_to_label("sunny_scene"));
+        vm.save_to_slot("sunny", None).unwrap();
+        assert!(vm.jump_to_label("rain_scene"));
+        assert!(wait_sound_count(&vm, 1));
+        vm.save_to_slot("rain", None).unwrap();
+
+        vm.load_from_slot("sunny").unwrap();
+        assert!(vm.active_looping_sounds().is_empty());
+        assert_eq!(vm.audio.active_sound_count(), 0);
+
+        vm.load_from_slot("rain").unwrap();
+        assert_eq!(vm.active_looping_sounds().len(), 1);
+        assert!(vm.active_looping_sounds()[0].ends_with("rain.wav"));
+        assert!(wait_sound_count(&vm, 1));
     }
 }

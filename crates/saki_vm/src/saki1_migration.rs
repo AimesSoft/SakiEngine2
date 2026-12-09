@@ -78,6 +78,20 @@ pub fn convert_saki1_save_to_snapshot(
 
     let scene = build_saki1_scene_state(vm, slot);
     let current_music = resolve_saki1_music(vm, slot, target_pc, &file_path);
+    let mut active_looping_sounds = Vec::new();
+    if let Some(sounds) = slot.snapshot.active_looping_sounds.as_ref() {
+        for raw in sounds {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resolved = vm.resolve_audio_spec("sound", trimmed);
+            let clean = crate::strip_audio_from_prefix(&resolved).to_string();
+            if !clean.is_empty() && !active_looping_sounds.contains(&clean) {
+                active_looping_sounds.push(clean);
+            }
+        }
+    }
 
     let state = &slot.snapshot.current_state;
     let nvl_mode = if slot.snapshot.is_nvl_movie_mode || state.is_nvl_movie_mode {
@@ -273,6 +287,7 @@ pub fn convert_saki1_save_to_snapshot(
         scene,
         current_music,
         current_music_pos: 0.0,
+        active_looping_sounds,
         nvl_mode,
         nvl_entries,
         history,
