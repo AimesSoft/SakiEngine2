@@ -13199,7 +13199,6 @@ fn decode_streaming_animated_first_frame(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn decode_thumbnail_payload(bytes: &[u8], max_dim: u32) -> Option<DecodedImagePayload> {
     if let Some(init) = decode_streaming_animated_first_frame(bytes, max_dim) {
         return Some(DecodedImagePayload::StreamingAnimated(init));
