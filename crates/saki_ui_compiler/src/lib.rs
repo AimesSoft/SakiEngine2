@@ -188,17 +188,18 @@ mod tests {
         let dir = std::env::temp_dir().join("saki_ui_compiler_static_resolve_test");
         let _ = std::fs::remove_dir_all(&dir);
         let ui_root = dir.join("ui");
-        let extra = dir.join("game");
+        let extra_upper = dir.join("game_upper");
+        let extra_lower = dir.join("game_lower");
         std::fs::create_dir_all(&ui_root).unwrap();
-        std::fs::create_dir_all(extra.join("Assets/gui")).unwrap();
-        std::fs::create_dir_all(extra.join("assets/gui")).unwrap();
-        std::fs::create_dir_all(extra.join("Assets/web_overlay/icons")).unwrap();
-        std::fs::create_dir_all(extra.join("web_overlay/icons")).unwrap();
+        std::fs::create_dir_all(extra_upper.join("Assets/gui")).unwrap();
+        std::fs::create_dir_all(extra_lower.join("assets/gui")).unwrap();
+        std::fs::create_dir_all(extra_upper.join("Assets/web_overlay/icons")).unwrap();
+        std::fs::create_dir_all(extra_lower.join("web_overlay/icons")).unwrap();
 
-        let f_upper = extra.join("Assets/gui/upper.png");
-        let f_lower = extra.join("assets/gui/lower.png");
-        let f_web_upper = extra.join("Assets/web_overlay/icons/star.png");
-        let f_web_plain = extra.join("web_overlay/icons/moon.png");
+        let f_upper = extra_upper.join("Assets/gui/upper.png");
+        let f_lower = extra_lower.join("assets/gui/lower.png");
+        let f_web_upper = extra_upper.join("Assets/web_overlay/icons/star.png");
+        let f_web_plain = extra_lower.join("web_overlay/icons/moon.png");
         std::fs::write(&f_upper, b"u").unwrap();
         std::fs::write(&f_lower, b"l").unwrap();
         std::fs::write(&f_web_upper, b"wu").unwrap();
@@ -208,22 +209,26 @@ mod tests {
         assert_eq!(strip_ui_http_asset_prefix("/assets/gui/lower.png"), "gui/lower.png");
         assert_eq!(strip_ui_http_asset_prefix("/ui/style.css"), "style.css");
 
-        let extras = vec![extra.clone()];
+        let extras = vec![extra_upper.clone(), extra_lower.clone()];
         assert_eq!(
-            resolve_ui_static_file(&ui_root, &extras, "gui/upper.png"),
-            Some(f_upper.clone())
+            resolve_ui_static_file(&ui_root, &extras, "gui/upper.png")
+                .and_then(|p| p.canonicalize().ok()),
+            f_upper.canonicalize().ok()
         );
         assert_eq!(
-            resolve_ui_static_file(&ui_root, &extras, "gui/lower.png"),
-            Some(f_lower.clone())
+            resolve_ui_static_file(&ui_root, &extras, "gui/lower.png")
+                .and_then(|p| p.canonicalize().ok()),
+            f_lower.canonicalize().ok()
         );
         assert_eq!(
-            resolve_ui_static_file(&ui_root, &extras, "icons/star.png"),
-            Some(f_web_upper.clone())
+            resolve_ui_static_file(&ui_root, &extras, "icons/star.png")
+                .and_then(|p| p.canonicalize().ok()),
+            f_web_upper.canonicalize().ok()
         );
         assert_eq!(
-            resolve_ui_static_file(&ui_root, &extras, "icons/moon.png"),
-            Some(f_web_plain.clone())
+            resolve_ui_static_file(&ui_root, &extras, "icons/moon.png")
+                .and_then(|p| p.canonicalize().ok()),
+            f_web_plain.canonicalize().ok()
         );
         // 路径穿越必须被拒绝
         assert_eq!(resolve_ui_static_file(&ui_root, &extras, "../secret.txt"), None);

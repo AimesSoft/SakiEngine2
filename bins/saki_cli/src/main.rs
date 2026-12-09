@@ -724,14 +724,14 @@ fn is_solid_or_control_scene_name(name: &str) -> bool {
 }
 
 fn strip_leading_audio_tags(raw: &str) -> &str {
-    let mut cur = raw.trim();
+    let mut cur = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
     while cur.starts_with('<') {
         let Some(end) = cur.find('>') else {
             break;
         };
         cur = cur[end + 1..].trim();
     }
-    cur
+    cur.trim_matches(|c| c == '"' || c == '\'').trim()
 }
 
 fn default_audio_channel_dirs(channel: &str) -> &'static [&'static str] {
@@ -2126,6 +2126,7 @@ mod tests {
         fs::create_dir_all(proj.join("Assets/images/characters")).unwrap();
         fs::create_dir_all(proj.join("Assets/music")).unwrap();
         fs::create_dir_all(proj.join("Assets/sound")).unwrap();
+        fs::create_dir_all(proj.join("Assets/voice")).unwrap();
         fs::create_dir_all(proj.join("Assets/movies")).unwrap();
         fs::create_dir_all(proj.join("Assets/fonts")).unwrap();
 
@@ -2157,6 +2158,7 @@ mod tests {
         fs::write(proj.join("Assets/images/characters/hero1-happy.webp"), b"WEBP").unwrap();
         fs::write(proj.join("Assets/music/bgm_ok.ogg"), b"OGG").unwrap();
         fs::write(proj.join("Assets/sound/se_ok.wav"), b"WAV").unwrap();
+        fs::write(proj.join("Assets/voice/vo_ok.ogg"), b"OGG").unwrap();
         fs::write(proj.join("Assets/movies/op_ok.mp4"), b"MP4").unwrap();
         fs::write(proj.join("Assets/fonts/ValidFont.ttf"), b"TTF").unwrap();
 
@@ -2176,10 +2178,12 @@ cg cg_ok smile
 cg missing_cg_xyz
 show h pose1 happy
 show missing_char_xyz
-play music "bgm_ok"
-play music "missing_bgm_xyz"
-play sound "se_ok"
-play sound "missing_se_xyz"
+play music bgm_ok
+play music missing_bgm_xyz
+play sound se_ok
+play sound missing_se_xyz
+voice vo_ok
+voice missing_vo_xyz
 movie op_ok
 movie missing_movie_xyz
 return
@@ -2201,11 +2205,12 @@ return
         assert!(warned_resources.contains(&("show", "missing_char_xyz")));
         assert!(warned_resources.contains(&("audio", "missing_bgm_xyz")));
         assert!(warned_resources.contains(&("audio", "missing_se_xyz")));
+        assert!(warned_resources.contains(&("voice", "missing_vo_xyz")));
         assert!(warned_resources.contains(&("movie", "missing_movie_xyz")));
         assert!(warned_resources.contains(&("config", "Assets/fonts/MissingFont.ttf")));
         assert_eq!(
             rep.warnings.len(),
-            7,
+            8,
             "合法资源、纯色背景及控制词不应产生任何误报: {:?}",
             rep.warnings
         );

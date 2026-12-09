@@ -368,11 +368,12 @@ fn image_ext_priority(ext: &str) -> u8 {
 
 fn audio_ext_priority(ext: &str) -> u8 {
     match ext {
-        "ogg" => 5,
-        "flac" => 4,
-        "wav" => 3,
-        "mp3" => 2,
-        "m4a" => 1,
+        "ogg" => 6,
+        "flac" => 5,
+        "wav" => 4,
+        "mp3" => 3,
+        "m4a" => 2,
+        "opus" => 1,
         _ => 0,
     }
 }

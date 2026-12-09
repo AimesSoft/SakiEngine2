@@ -8384,6 +8384,7 @@ fn ui_loader_and_pixel_ui_resolve_assets_case_and_web_overlay_consistently() {
     let mut pixel_rt = crate::pixel_ui::PixelUiRuntime::new(
         Vec::new(),
         Some(Arc::clone(&store)),
+        dir.clone(),
         Arc::new(ProjectConfig::default()),
     );
     assert_eq!(
