@@ -737,32 +737,8 @@ fn bake_with_headless_chrome(
                     let _ = req.respond(resp);
                     continue;
                 }
-                let rel = url_path
-                    .strip_prefix("/ui/")
-                    .or_else(|| url_path.strip_prefix("/assets/"))
-                    .unwrap_or(url_path.trim_start_matches('/'));
-                let mut found: Option<PathBuf> = None;
-                let direct = ui_root.join(rel);
-                if direct.is_file() {
-                    found = Some(direct);
-                } else {
-                    for er in &extra_roots {
-                        for cand in [
-                            er.join(rel),
-                            er.join("assets").join(rel),
-                            er.join("assets/web_overlay").join(rel),
-                            er.join("web_overlay").join(rel),
-                        ] {
-                            if cand.is_file() {
-                                found = Some(cand);
-                                break;
-                            }
-                        }
-                        if found.is_some() {
-                            break;
-                        }
-                    }
-                }
+                let rel = crate::strip_ui_http_asset_prefix(url_path);
+                let found = crate::resolve_ui_static_file(&ui_root, &extra_roots, &rel);
                 if let Some(fp) = found {
                     if let Ok(bytes) = fs::read(&fp) {
                         let mime = guess_mime(&fp);
@@ -2144,10 +2120,11 @@ fn extract_body_fragment(raw: &str) -> String {
 }
 
 fn strip_localhost_prefix(raw: &str) -> String {
-    if let Some(idx) = raw.find("/ui/") {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(idx) = lower.find("/ui/") {
         return raw[idx + 4..].to_string();
     }
-    if let Some(idx) = raw.find("/assets/") {
+    if let Some(idx) = lower.find("/assets/") {
         return raw[idx + 8..].to_string();
     }
     raw.trim_start_matches('/').to_string()
@@ -2742,5 +2719,21 @@ mod tests {
         assert!(node.style.out_of_flow);
         assert!(node.style.right_anchored);
         assert!(node.style.center_anchored);
+    }
+
+    #[test]
+    fn strip_localhost_prefix_handles_assets_case_symmetrically() {
+        assert_eq!(
+            strip_localhost_prefix("http://127.0.0.1:4318/ui/skins/btn.png"),
+            "skins/btn.png"
+        );
+        assert_eq!(
+            strip_localhost_prefix("http://127.0.0.1:4318/assets/gui/title.png"),
+            "gui/title.png"
+        );
+        assert_eq!(
+            strip_localhost_prefix("http://127.0.0.1:4318/Assets/gui/Title_CHS.png"),
+            "gui/Title_CHS.png"
+        );
     }
 }

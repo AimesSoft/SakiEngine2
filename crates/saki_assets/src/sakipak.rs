@@ -363,6 +363,8 @@ pub struct SakipakArchive {
     pub path: PathBuf,
     pub xor_key: u64,
     pub entries: HashMap<String, SakipakEntryMeta>,
+    /// ASCII 小写逻辑路径 -> 归档内规范键（用于消除 macOS/Windows 与 `.sakipak`/Linux 大小写分叉）。
+    pub(crate) entries_lower: HashMap<String, String>,
 }
 
 /// 内存驻留只读 `.sakipak` 归档（面向 Web/WASM 分块下载后的零磁盘 IO 访问）。
@@ -371,6 +373,8 @@ pub struct SakipakMemArchive {
     pub data: std::sync::Arc<Vec<u8>>,
     pub xor_key: u64,
     pub entries: HashMap<String, SakipakEntryMeta>,
+    /// ASCII 小写逻辑路径 -> 归档内规范键（用于大小写不敏感回退查询）。
+    pub(crate) entries_lower: HashMap<String, String>,
 }
 
 fn parse_sakipak_header(
@@ -400,7 +404,7 @@ fn decode_sakipak_index(
     xor_key: u64,
     entry_count: usize,
     label: &str,
-) -> Result<HashMap<String, SakipakEntryMeta>> {
+) -> Result<(HashMap<String, SakipakEntryMeta>, HashMap<String, String>)> {
     if (flags & FLAG_XOR) != 0 && xor_key != 0 {
         xor_transform_in_place(&mut index_buf, xor_key, INDEX_XOR_SALT);
     }
@@ -417,6 +421,7 @@ fn decode_sakipak_index(
     };
 
     let mut entries = HashMap::with_capacity(entry_count);
+    let mut entries_lower = HashMap::with_capacity(entry_count);
     let mut pos = 0usize;
     for _ in 0..entry_count {
         if pos + 4 > raw_index.len() {
@@ -440,6 +445,8 @@ fn decode_sakipak_index(
         pos += 4; // 1 + 1 + 2 reserved
 
         if let Ok(norm) = normalize_asset_path(&path_str) {
+            let lower = norm.to_ascii_lowercase();
+            entries_lower.entry(lower).or_insert_with(|| norm.clone());
             entries.insert(
                 norm,
                 SakipakEntryMeta {
@@ -452,7 +459,7 @@ fn decode_sakipak_index(
             );
         }
     }
-    Ok(entries)
+    Ok((entries, entries_lower))
 }
 
 fn decode_sakipak_entry_payload(
@@ -505,7 +512,7 @@ impl SakipakMemArchive {
         if end > bytes.len() {
             return Err(AssetError::Archive("内存 sakipak 索引区截断".into()));
         }
-        let entries = decode_sakipak_index(
+        let (entries, entries_lower) = decode_sakipak_index(
             bytes[start..end].to_vec(),
             flags,
             xor_key,
@@ -516,12 +523,44 @@ impl SakipakMemArchive {
             data: std::sync::Arc::new(bytes),
             xor_key,
             entries,
+            entries_lower,
         })
+    }
+
+    /// 按精确大小写优先、ASCII 小写回退解析归档内真实规范键。
+    pub fn resolve_entry_path(&self, logical_path: &str) -> Option<&str> {
+        let norm = normalize_asset_path(logical_path).ok()?;
+        if let Some((key, _)) = self.entries.get_key_value(&norm) {
+            return Some(key.as_str());
+        }
+        let lower = norm.to_ascii_lowercase();
+        self.entries_lower.get(&lower).map(String::as_str)
+    }
+
+    /// 按精确大小写优先、ASCII 小写回退查询条目元数据。
+    pub fn get_entry_meta(&self, logical_path: &str) -> Option<&SakipakEntryMeta> {
+        let norm = normalize_asset_path(logical_path).ok()?;
+        if let Some(meta) = self.entries.get(&norm) {
+            return Some(meta);
+        }
+        let lower = norm.to_ascii_lowercase();
+        self.entries_lower
+            .get(&lower)
+            .and_then(|canonical| self.entries.get(canonical))
+    }
+
+    pub fn contains(&self, logical_path: &str) -> bool {
+        self.get_entry_meta(logical_path).is_some()
     }
 
     pub fn read_entry(&self, logical_path: &str) -> Result<Vec<u8>> {
         let norm = normalize_asset_path(logical_path)?;
-        let Some(meta) = self.entries.get(&norm) else {
+        let Some(meta) = self.entries.get(&norm).or_else(|| {
+            let lower = norm.to_ascii_lowercase();
+            self.entries_lower
+                .get(&lower)
+                .and_then(|canonical| self.entries.get(canonical))
+        }) else {
             return Err(AssetError::NotFound(norm));
         };
         self.read_entry_meta(meta)
@@ -560,17 +599,50 @@ impl SakipakArchive {
         file.read_exact(&mut index_buf)
             .map_err(|_| AssetError::Archive(format!("sakipak 索引区截断: {label}")))?;
 
-        let entries = decode_sakipak_index(index_buf, flags, xor_key, entry_count, &label)?;
+        let (entries, entries_lower) =
+            decode_sakipak_index(index_buf, flags, xor_key, entry_count, &label)?;
         Ok(Self {
             path: path.to_path_buf(),
             xor_key,
             entries,
+            entries_lower,
         })
+    }
+
+    /// 按精确大小写优先、ASCII 小写回退解析归档内真实规范键。
+    pub fn resolve_entry_path(&self, logical_path: &str) -> Option<&str> {
+        let norm = normalize_asset_path(logical_path).ok()?;
+        if let Some((key, _)) = self.entries.get_key_value(&norm) {
+            return Some(key.as_str());
+        }
+        let lower = norm.to_ascii_lowercase();
+        self.entries_lower.get(&lower).map(String::as_str)
+    }
+
+    /// 按精确大小写优先、ASCII 小写回退查询条目元数据。
+    pub fn get_entry_meta(&self, logical_path: &str) -> Option<&SakipakEntryMeta> {
+        let norm = normalize_asset_path(logical_path).ok()?;
+        if let Some(meta) = self.entries.get(&norm) {
+            return Some(meta);
+        }
+        let lower = norm.to_ascii_lowercase();
+        self.entries_lower
+            .get(&lower)
+            .and_then(|canonical| self.entries.get(canonical))
+    }
+
+    pub fn contains(&self, logical_path: &str) -> bool {
+        self.get_entry_meta(logical_path).is_some()
     }
 
     pub fn read_entry(&self, logical_path: &str) -> Result<Vec<u8>> {
         let norm = normalize_asset_path(logical_path)?;
-        let Some(meta) = self.entries.get(&norm) else {
+        let Some(meta) = self.entries.get(&norm).or_else(|| {
+            let lower = norm.to_ascii_lowercase();
+            self.entries_lower
+                .get(&lower)
+                .and_then(|canonical| self.entries.get(canonical))
+        }) else {
             return Err(AssetError::NotFound(norm));
         };
         read_sakipak_entry_from_disk(&self.path, self.xor_key, meta)
@@ -605,5 +677,85 @@ mod tests {
         assert!(!should_compress_path("ui_baked/UI_MANIFEST.SAKIUI"));
         assert!(!should_compress_path("scripts/main.sakibc"));
         assert!(should_compress_path("ui_baked/ui_manifest.json"));
+    }
+
+    #[test]
+    fn sakipak_archive_and_mem_archive_case_insensitive_fallback_and_exact_priority() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_sakipak_ci_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let pak_path = base.join("ci_test.sakipak");
+
+        {
+            let mut writer = SakipakWriter::create(&pak_path, SakipakOptions::default()).unwrap();
+            writer
+                .add_bytes("Assets/Images/Hero.PNG", b"HERO_BYTES")
+                .unwrap();
+            writer
+                .add_bytes("Assets/Sound/BGM.ogg", b"BGM_BYTES")
+                .unwrap();
+            writer
+                .add_bytes("Assets/Case/Item.txt", b"UPPER_ITEM")
+                .unwrap();
+            writer
+                .add_bytes("Assets/Case/item.txt", b"LOWER_ITEM")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        let disk = SakipakArchive::open(&pak_path).unwrap();
+        let mem = SakipakMemArchive::from_bytes(fs::read(&pak_path).unwrap()).unwrap();
+
+        // 1. 精确大小写命中
+        assert!(disk.contains("Assets/Images/Hero.PNG"));
+        assert!(mem.contains("Assets/Images/Hero.PNG"));
+        assert_eq!(disk.read_entry("Assets/Images/Hero.PNG").unwrap(), b"HERO_BYTES");
+        assert_eq!(mem.read_entry("Assets/Images/Hero.PNG").unwrap(), b"HERO_BYTES");
+        assert_eq!(
+            disk.resolve_entry_path("Assets/Images/Hero.PNG"),
+            Some("Assets/Images/Hero.PNG")
+        );
+
+        // 2. ASCII 大小写不敏感回退
+        for q in [
+            "assets/images/hero.png",
+            "ASSETS/IMAGES/HERO.PNG",
+            "./assets\\images\\Hero.png",
+        ] {
+            assert!(disk.contains(q), "disk contains({q})");
+            assert!(mem.contains(q), "mem contains({q})");
+            assert_eq!(disk.read_entry(q).unwrap(), b"HERO_BYTES");
+            assert_eq!(mem.read_entry(q).unwrap(), b"HERO_BYTES");
+            assert_eq!(disk.resolve_entry_path(q), Some("Assets/Images/Hero.PNG"));
+            assert_eq!(mem.resolve_entry_path(q), Some("Assets/Images/Hero.PNG"));
+        }
+        assert_eq!(disk.read_entry("assets/sound/bgm.OGG").unwrap(), b"BGM_BYTES");
+        assert_eq!(mem.read_entry("assets/sound/bgm.OGG").unwrap(), b"BGM_BYTES");
+
+        // 3. 同路径多大小写共存时，精确大小写优先于小写回退
+        assert_eq!(disk.read_entry("Assets/Case/Item.txt").unwrap(), b"UPPER_ITEM");
+        assert_eq!(disk.read_entry("Assets/Case/item.txt").unwrap(), b"LOWER_ITEM");
+        assert_eq!(mem.read_entry("Assets/Case/Item.txt").unwrap(), b"UPPER_ITEM");
+        assert_eq!(mem.read_entry("Assets/Case/item.txt").unwrap(), b"LOWER_ITEM");
+        // 非精确查询按索引首条目确定性回退
+        assert_eq!(disk.read_entry("assets/case/ITEM.TXT").unwrap(), b"UPPER_ITEM");
+        assert_eq!(mem.read_entry("assets/case/ITEM.TXT").unwrap(), b"UPPER_ITEM");
+
+        // 4. 不存在路径返回 NotFound
+        assert!(!disk.contains("assets/images/missing.png"));
+        assert!(!mem.contains("assets/images/missing.png"));
+        assert!(matches!(
+            disk.read_entry("assets/images/missing.png"),
+            Err(AssetError::NotFound(_))
+        ));
+        assert!(matches!(
+            mem.read_entry("assets/images/missing.png"),
+            Err(AssetError::NotFound(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

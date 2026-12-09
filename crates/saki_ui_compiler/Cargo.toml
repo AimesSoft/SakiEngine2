@@ -20,4 +20,5 @@ scraper.workspace = true
 sha2.workspace = true
 tiny_http.workspace = true
 tungstenite.workspace = true
+saki_assets = { path = "../saki_assets" }
 saki_vm = { path = "../saki_vm" }

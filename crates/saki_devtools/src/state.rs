@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use chrono::Local;
+use saki_assets::{EditorCharacterPoseRule, EditorConfig, EditorCustomTabKind};
 use saki_vm::{
     AnimationCatalogInfo, CanvasCatalogInfo, GameVm, LayeredImageCatalogInfo, PoseCatalogInfo,
 };
 
-/// 舞台调试器顶部分页（七大可视化预览板块 + 日志）。
+/// 舞台调试器顶部分页（八大内置板块 + 项目 JSON 自定义扩展 Tab）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevTab {
     /// 当前角色（切换对白说话人 / 旁白）
@@ -27,6 +28,8 @@ pub enum DevTab {
     Animation,
     /// 日志
     Logs,
+    /// 项目自定义扩展 Tab（索引指向 `DevToolsState::custom_tabs`）
+    Custom(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +52,7 @@ pub enum SnippetKind {
     Canvas,
     Animation,
     Cinematic,
+    CustomTab(usize),
 }
 
 /// 与 `saki_code_editor::SksStudioEdit` 一一对应的结构化剧本编辑指令，
@@ -63,10 +67,20 @@ pub enum StudioEditOp {
         aliases: Vec<String>,
         pose: Option<String>,
         expr_layer1: Option<String>,
+        clear_layer1: bool,
         expr_layer2: Option<String>,
         clear_layer2: bool,
         default_pos: Option<String>,
     },
+    /// 在当前对白/旁白行尾安全追加、替换或清除指定标签组内的标签（如主角对话框头像差分）。
+    SetDialogueTag {
+        tag: Option<String>,
+        managed_tags: Vec<String>,
+        preserve_dense_fast_prefix: bool,
+        midline_switch_tags: Vec<String>,
+    },
+    /// 在当前演出位置前置插入一条 `.sks` 指令（用于项目自定义指令预设 Tab）。
+    InsertCommand { command: String },
     /// 切换当前 CG / CG 差分（向上替换同演出块内 `cg` 行并保留尾部参数，否则在当前对话前插入 `cg`）。
     SwitchCg { cg_spec: String },
     /// 切换背景（向上替换同演出块内 `scene`/`movie` 并保留尾部参数，否则在当前对话前插入 `scene`）。
@@ -138,10 +152,46 @@ pub struct BackgroundCardInfo {
     pub image_path: Option<String>,
 }
 
+/// 项目自定义编辑器扩展 Tab 中的已解析卡片条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCustomTabItem {
+    pub tag: String,
+    pub label: String,
+    pub preview_path: Option<String>,
+    pub split_preview_paths: Option<[String; 2]>,
+    pub command: Option<String>,
+}
+
+/// 项目自定义编辑器扩展 Tab 的已解析运行时状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCustomTab {
+    pub id: String,
+    pub title: String,
+    pub kind: EditorCustomTabKind,
+    pub insert_after: Option<String>,
+    pub allow_clear: bool,
+    pub clear_label: String,
+    pub clear_preview_path: Option<String>,
+    pub items: Vec<ResolvedCustomTabItem>,
+    pub managed_tags: Vec<String>,
+    pub midline_switch_tags: Vec<String>,
+    /// 当前面板选中的条目 tag；`None` 表示选中了「默认 / 清除」卡或尚未选中。
+    pub selected_tag: Option<String>,
+    /// 当前舞台实时激活的条目 tag（用于在卡片右上角标注绿色圆点）。
+    pub active_stage_tag: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum DevToolsAction {
     /// 双击可视化卡片或点击「插入当前行」触发的结构化剧本改写/插入动作。
     ApplyStudioEdit(StudioEditOp),
+    /// 自定义 Tab（主角差分 / 对白标签）单击实时预览当前对话框头像或行尾标签。
+    PreviewDialogueTag {
+        tab_idx: usize,
+        tag: Option<String>,
+        managed_tags: Vec<String>,
+        preserve_dense_fast_prefix: bool,
+    },
     /// 音乐卡片单击实时试听（`None` 为停止音乐）。
     PreviewMusic(Option<String>),
     /// 切换 Tab 或按 Esc 时还原试听前的原 BGM。
@@ -301,7 +351,11 @@ pub struct DevToolsState {
     pub insert_auto_reload: bool,
     pub script_syntax_sks: bool,
     pub last_status: String,
-    pub scroll_offsets: [f32; 8],
+    pub scroll_offsets: Vec<f32>,
+    /// 项目级编辑器 JSON 扩展配置（来自 `saki.config.json` 的 `editor` 字段与/或 `saki.editor.json`）。
+    pub editor_config: EditorConfig,
+    /// 已解析的项目自定义扩展 Tab 列表。
+    pub custom_tabs: Vec<ResolvedCustomTab>,
 
     /// 当前舞台上实际可见的角色（`None` 表示场上当前无立绘，但保留 `characters` 候选目录）。
     pub active_stage_char: Option<String>,
@@ -380,7 +434,9 @@ impl Default for DevToolsState {
             insert_auto_reload: true,
             script_syntax_sks: false,
             last_status: String::new(),
-            scroll_offsets: [0.0; 8],
+            scroll_offsets: vec![0.0; 8],
+            editor_config: EditorConfig::default(),
+            custom_tabs: Vec::new(),
             active_stage_char: None,
             visible_stage_chars: Vec::new(),
             active_stage_cg: None,
@@ -419,7 +475,58 @@ impl DevToolsState {
             DevTab::Canvas => SnippetKind::Canvas,
             DevTab::Animation => SnippetKind::Animation,
             DevTab::Logs => self.snippet_kind,
+            DevTab::Custom(idx) => SnippetKind::CustomTab(idx),
         };
+    }
+
+    /// 返回当前可见的完整有序 Tab 列表（内置 8 个 Tab + 按 `insert_after` 插入的项目自定义 Tab）。
+    pub fn visible_tabs(&self) -> Vec<(DevTab, String)> {
+        let mut list: Vec<(DevTab, String, String)> = vec![
+            (DevTab::Speaker, "当前角色".into(), "speaker".into()),
+            (DevTab::Expression, "差分".into(), "expression".into()),
+            (DevTab::Pose, "站位".into(), "pose".into()),
+            (DevTab::Background, "背景".into(), "background".into()),
+            (DevTab::Music, "音乐".into(), "music".into()),
+            (DevTab::Canvas, "Canvas".into(), "canvas".into()),
+            (DevTab::Animation, "动画".into(), "animation".into()),
+            (DevTab::Logs, "日志".into(), "logs".into()),
+        ];
+        for (idx, ct) in self.custom_tabs.iter().enumerate() {
+            let anchor = ct
+                .insert_after
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let insert_pos = if let Some(anchor_id) = anchor {
+                list.iter()
+                    .position(|(_, _, key)| key.eq_ignore_ascii_case(anchor_id))
+                    .map(|p| p + 1)
+                    .unwrap_or_else(|| list.len().saturating_sub(1))
+            } else {
+                // 默认插入在「日志」之前
+                list.len().saturating_sub(1)
+            };
+            list.insert(insert_pos, (DevTab::Custom(idx), ct.title.clone(), ct.id.clone()));
+        }
+        list.into_iter().map(|(t, label, _)| (t, label)).collect()
+    }
+
+    pub fn ensure_scroll_capacity(&mut self) {
+        let needed = 8 + self.custom_tabs.len();
+        if self.scroll_offsets.len() < needed {
+            self.scroll_offsets.resize(needed, 0.0);
+        }
+    }
+
+    pub fn scroll_offset(&self, idx: usize) -> f32 {
+        self.scroll_offsets.get(idx).copied().unwrap_or(0.0)
+    }
+
+    pub fn scroll_offset_mut(&mut self, idx: usize) -> &mut f32 {
+        if idx >= self.scroll_offsets.len() {
+            self.scroll_offsets.resize(idx + 1, 0.0);
+        }
+        &mut self.scroll_offsets[idx]
     }
 
     pub fn sync_from_vm(&mut self, vm: &GameVm) {
@@ -428,6 +535,20 @@ impl DevToolsState {
             .then(|| self.active_character_tag().map(str::to_string))
             .flatten();
         let prev_speaker_key = self.last_stage_speaker_key.clone();
+
+        self.editor_config = vm.project_config.editor.clone();
+        let prev_custom_selections: BTreeMap<String, Option<String>> = self
+            .custom_tabs
+            .iter()
+            .map(|t| (t.id.clone(), t.selected_tag.clone()))
+            .collect();
+        self.custom_tabs = build_resolved_custom_tabs(vm, &prev_custom_selections);
+        self.ensure_scroll_capacity();
+        if let DevTab::Custom(idx) = self.tab {
+            if idx >= self.custom_tabs.len() {
+                self.set_tab(DevTab::Speaker);
+            }
+        }
 
         let scripts = vm.list_script_files();
         if !scripts.is_empty() {
@@ -550,6 +671,7 @@ impl DevToolsState {
                 .insert(ch.name.clone(), alias_set.into_iter().collect());
         }
         self.normalize_char_group_selections();
+        self.ensure_valid_expr_selection_for_active_pose();
         if self.script_syntax_sks
             && (self.char_position.is_empty() || self.char_position == "default")
         {
@@ -708,7 +830,7 @@ impl DevToolsState {
         let mut sig = String::with_capacity(320);
         let _ = write!(
             sig,
-            "g={};pc={};sp={}:{};l={:?};m={:?};cv={:?};vf={};",
+            "g={};pc={};sp={}:{};l={:?};m={:?};cv={:?};vf={};dt={:?};pe={:?};",
             vm.ui.in_game as u8,
             vm.current_pc(),
             vm.ui.dialogue.speaker_id,
@@ -717,6 +839,8 @@ impl DevToolsState {
             vm.current_music_spec(),
             vm.active_canvas_id(),
             vm.vars_fingerprint(),
+            vm.ui.dialogue.dialogue_tags,
+            vm.ui.dialogue.protagonist_expression.as_deref(),
         );
         if let Some(bg) = bg_obj {
             let _ = write!(
@@ -813,19 +937,18 @@ impl DevToolsState {
                 let joined = bg.attributes.join(" ");
                 candidates.push(joined.clone());
                 candidates.push(format!("bg {joined}"));
-                if let Some(stripped) = joined
-                    .strip_suffix(" dusk")
-                    .or_else(|| joined.strip_suffix(" night"))
-                {
-                    candidates.push(format!("bg {stripped}"));
-                    candidates.push(stripped.to_string());
+                let (base_joined, _) = saki_scene::split_background_time_variant(&joined);
+                if base_joined != joined {
+                    candidates.push(format!("bg {base_joined}"));
+                    candidates.push(base_joined.to_string());
                 }
                 if derived_lighting.is_empty() {
-                    let jl = joined.to_ascii_lowercase();
-                    if jl.ends_with("-yuu") || jl.ends_with(" dusk") {
-                        derived_lighting = "dusk";
-                    } else if jl.ends_with("-yoru") || jl.ends_with(" night") {
-                        derived_lighting = "night";
+                    let preset = saki_scene::infer_background_lighting_preset(
+                        &joined,
+                        vm.project_config.auto_lighting.as_ref(),
+                    );
+                    if preset != "none" {
+                        derived_lighting = preset;
                     }
                 }
             } else {
@@ -842,11 +965,12 @@ impl DevToolsState {
                     candidates.push(stem.to_string());
                     candidates.push(format!("bg {stem}"));
                     if derived_lighting.is_empty() {
-                        let sl = stem.to_ascii_lowercase();
-                        if sl.ends_with("-yuu") || sl.ends_with("_dusk") {
-                            derived_lighting = "dusk";
-                        } else if sl.ends_with("-yoru") || sl.ends_with("_night") {
-                            derived_lighting = "night";
+                        let preset = saki_scene::infer_background_lighting_preset(
+                            stem,
+                            vm.project_config.auto_lighting.as_ref(),
+                        );
+                        if preset != "none" {
+                            derived_lighting = preset;
                         }
                     }
                 }
@@ -1060,6 +1184,11 @@ impl DevToolsState {
                 self.selected_pose = self.poses.first().map(|p| p.id.clone());
             }
         }
+
+        self.ensure_valid_expr_selection_for_active_pose();
+
+        // 4.5 同步项目自定义扩展 Tab（主角差分 / 对白标签）的当前舞台激活状态
+        sync_custom_tabs_from_vm(&mut self.custom_tabs, vm);
 
         self.refresh_vars_from_vm(vm);
     }
@@ -1288,6 +1417,7 @@ impl DevToolsState {
                 self.char_position = self.default_pose_for_active_char().to_string();
             }
         }
+        self.ensure_valid_expr_selection_for_active_pose();
     }
 
     /// 返回当前面板操作（站位/动画/代码生成）的有效目标角色：
@@ -1414,7 +1544,112 @@ impl DevToolsState {
         }
     }
 
+    /// 查找当前选中角色 + 当前姿势命中的 JSON 姿势规则（匹配角色 ID、资源 ID 与全部别名）。
+    pub fn active_character_pose_rule(&self) -> Option<&EditorCharacterPoseRule> {
+        let ch = self.characters.get(self.char_idx)?;
+        let pose = self.selected_char_pose();
+        let mut keys: Vec<&str> = Vec::with_capacity(4);
+        keys.push(ch.name.as_str());
+        if let Some(res) = self.char_resource_ids.get(&ch.name) {
+            keys.push(res.as_str());
+        }
+        if let Some(aliases) = self.char_aliases.get(&ch.name) {
+            for a in aliases {
+                keys.push(a.as_str());
+            }
+        }
+        self.editor_config
+            .match_pose_rule(&keys, pose.as_deref())
+    }
+
+    /// 当前角色与姿势是否配置为「无需选择第一层表情」（如更换头角度自带五官的 pose4）。
+    pub fn active_pose_skips_expression(&self) -> bool {
+        self.active_character_pose_rule()
+            .is_some_and(|r| r.no_expression)
+    }
+
+    /// 当前角色与姿势是否允许第二层叠加差分（`--overlay`）。
+    pub fn active_pose_allows_overlays(&self) -> bool {
+        self.active_character_pose_rule()
+            .is_none_or(|r| !r.no_expression || r.allow_overlays)
+    }
+
+    /// 当 `no_expression == true` 且项目显式配置了占位表情（如 `"empty"`）时返回该表情名。
+    pub fn active_pose_emit_expression(&self) -> Option<&str> {
+        self.active_character_pose_rule()
+            .and_then(|r| r.emit_expression.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 返回当前姿势规则下允许展示的第一层表情列表 `(原始索引, 表情名)`。
+    pub fn visible_expr_layer1_for_active_pose(&self) -> Option<(String, Vec<(usize, String)>)> {
+        if self.active_pose_skips_expression() {
+            return None;
+        }
+        let ch = self.characters.get(self.char_idx)?;
+        let (gname, list) = ch.groups.iter().find(|(g, _)| {
+            matches!(g.as_str(), "expr" | "expression" | "face")
+        })?;
+        let rule = self.active_character_pose_rule();
+        let filtered: Vec<(usize, String)> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| rule.is_none_or(|r| r.allows_expression(name)))
+            .map(|(idx, name)| (idx, name.clone()))
+            .collect();
+        Some((gname.clone(), filtered))
+    }
+
+    /// 切换姿势或同步状态后，确保当前选中的第一层/第二层差分满足 JSON 姿势规则。
+    pub fn ensure_valid_expr_selection_for_active_pose(&mut self) {
+        let Some(rule) = self.active_character_pose_rule().cloned() else {
+            return;
+        };
+        if rule.no_expression {
+            if !rule.allow_overlays {
+                self.char_standalone_selected.clear();
+            }
+            return;
+        }
+        let Some(ch) = self.characters.get(self.char_idx) else {
+            return;
+        };
+        let Some((gname, list)) = ch.groups.iter().find(|(g, _)| {
+            matches!(g.as_str(), "expr" | "expression" | "face")
+        }) else {
+            return;
+        };
+        if list.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .char_group_selections
+            .get(gname)
+            .copied()
+            .unwrap_or(0)
+            .min(list.len() - 1);
+        if !rule.allows_expression(&list[cur_idx]) {
+            let preferred = rule
+                .default_expression
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|def| {
+                    list.iter()
+                        .position(|e| e.eq_ignore_ascii_case(def) && rule.allows_expression(e))
+                })
+                .or_else(|| list.iter().position(|e| rule.allows_expression(e)));
+            if let Some(new_idx) = preferred {
+                self.char_group_selections.insert(gname.clone(), new_idx);
+            }
+        }
+    }
+
     pub fn selected_char_expr_layer1(&self) -> Option<String> {
+        if self.active_pose_skips_expression() {
+            return self.active_pose_emit_expression().map(str::to_string);
+        }
         let ch = self.characters.get(self.char_idx)?;
         let (gname, list) = ch.groups.iter().find(|(g, _)| {
             matches!(g.as_str(), "expr" | "expression" | "face")
@@ -1428,7 +1663,13 @@ impl DevToolsState {
             .copied()
             .unwrap_or(0)
             .min(list.len() - 1);
-        let val = &list[idx];
+        let rule = self.active_character_pose_rule();
+        let val = if rule.is_some_and(|r| !r.allows_expression(&list[idx])) {
+            list.iter()
+                .find(|e| rule.is_none_or(|r| r.allows_expression(e)))?
+        } else {
+            &list[idx]
+        };
         if val.ends_with("_none") || val == "none" {
             None
         } else {
@@ -1437,6 +1678,9 @@ impl DevToolsState {
     }
 
     pub fn selected_char_expr_layer2(&self) -> Option<String> {
+        if !self.active_pose_allows_overlays() {
+            return None;
+        }
         self.char_standalone_selected.iter().next().cloned()
     }
 
@@ -1444,9 +1688,24 @@ impl DevToolsState {
         let Some(ch) = self.characters.get(self.char_idx) else {
             return Vec::new();
         };
+        let rule = self.active_character_pose_rule();
+        let skip_expr = rule.is_some_and(|r| r.no_expression);
+        let allow_overlays = rule.is_none_or(|r| !r.no_expression || r.allow_overlays);
+        let emit_expr = rule
+            .and_then(|r| r.emit_expression.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let mut attrs = Vec::new();
         for (gname, list) in &ch.groups {
             if list.is_empty() {
+                continue;
+            }
+            let is_expr_group = matches!(gname.as_str(), "expr" | "expression" | "face");
+            if is_expr_group && skip_expr {
+                if let Some(emitted) = emit_expr {
+                    attrs.push(emitted.to_string());
+                }
                 continue;
             }
             let idx = self
@@ -1455,13 +1714,25 @@ impl DevToolsState {
                 .copied()
                 .unwrap_or(0)
                 .min(list.len() - 1);
-            let attr = &list[idx];
+            let attr = if is_expr_group && rule.is_some_and(|r| !r.allows_expression(&list[idx])) {
+                match list
+                    .iter()
+                    .find(|e| rule.is_none_or(|r| r.allows_expression(e)))
+                {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                &list[idx]
+            };
             if !attr.ends_with("_none") && attr != "none" {
                 attrs.push(attr.clone());
             }
         }
-        for extra in &self.char_standalone_selected {
-            attrs.push(extra.clone());
+        if allow_overlays {
+            for extra in &self.char_standalone_selected {
+                attrs.push(extra.clone());
+            }
         }
         attrs
     }
@@ -1553,6 +1824,7 @@ impl DevToolsState {
             .cloned()
             .unwrap_or_else(|| vec![char_id.clone()]);
         let pose = self.selected_char_pose();
+        let clear_layer1 = self.active_pose_skips_expression();
         let expr_layer1 = self.selected_char_expr_layer1();
         let expr_layer2 = if clear_layer2 {
             None
@@ -1570,10 +1842,50 @@ impl DevToolsState {
             aliases,
             pose,
             expr_layer1,
+            clear_layer1,
             expr_layer2,
             clear_layer2,
             default_pos,
         })
+    }
+
+    /// 构造指定自定义扩展 Tab 的结构化剧本编辑动作。
+    pub fn build_custom_tab_edit_op(&self, tab_idx: usize) -> Option<StudioEditOp> {
+        let tab = self.custom_tabs.get(tab_idx)?;
+        match tab.kind {
+            EditorCustomTabKind::ProtagonistAvatar => Some(StudioEditOp::SetDialogueTag {
+                tag: tab.selected_tag.clone(),
+                managed_tags: tab.managed_tags.clone(),
+                preserve_dense_fast_prefix: true,
+                midline_switch_tags: tab.midline_switch_tags.clone(),
+            }),
+            EditorCustomTabKind::DialogueTag => Some(StudioEditOp::SetDialogueTag {
+                tag: tab.selected_tag.clone(),
+                managed_tags: tab.managed_tags.clone(),
+                preserve_dense_fast_prefix: false,
+                midline_switch_tags: tab.midline_switch_tags.clone(),
+            }),
+            EditorCustomTabKind::CommandPresets => {
+                let tag = tab.selected_tag.as_deref()?;
+                let item = tab
+                    .items
+                    .iter()
+                    .find(|it| it.tag.eq_ignore_ascii_case(tag))?;
+                let cmd = item
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(item.tag.trim());
+                if cmd.is_empty() {
+                    None
+                } else {
+                    Some(StudioEditOp::InsertCommand {
+                        command: cmd.to_string(),
+                    })
+                }
+            }
+        }
     }
 
     /// 构造站位切换的结构化编辑动作（默认优先挂载到当前说话人差分后面，手动锁非说话人时定向改写该角色）。
@@ -1679,6 +1991,7 @@ impl DevToolsState {
                 .filter(|s| !s.is_empty())
                 .map(|anim_name| self.build_animation_edit_op(anim_name.to_string())),
             DevTab::Logs => None,
+            DevTab::Custom(idx) => self.build_custom_tab_edit_op(idx),
         }
     }
 
@@ -1692,6 +2005,7 @@ impl DevToolsState {
             DevTab::Canvas => 5,
             DevTab::Animation => 6,
             DevTab::Logs => 7,
+            DevTab::Custom(idx) => 8 + idx,
         }
     }
 }
@@ -2054,6 +2368,7 @@ pub fn generate_sks_snippet(state: &DevToolsState) -> String {
                 "fx none".into()
             }
         }
+        SnippetKind::CustomTab(idx) => generate_custom_tab_snippet(state, idx),
     }
 }
 
@@ -2166,6 +2481,312 @@ pub fn generate_rpy_snippet(state: &DevToolsState) -> String {
             } else {
                 "$ cinematic_video_clear()".into()
             }
+        }
+        SnippetKind::CustomTab(idx) => generate_custom_tab_snippet(state, idx),
+    }
+}
+
+fn generate_custom_tab_snippet(state: &DevToolsState, tab_idx: usize) -> String {
+    let Some(tab) = state.custom_tabs.get(tab_idx) else {
+        return "// 自定义扩展 Tab 未加载".into();
+    };
+    match tab.kind {
+        EditorCustomTabKind::ProtagonistAvatar | EditorCustomTabKind::DialogueTag => {
+            match tab
+                .selected_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(tag) => tag.to_string(),
+                None => format!("// {}（清除行尾标签）", tab.clear_label),
+            }
+        }
+        EditorCustomTabKind::CommandPresets => {
+            if let Some(sel) = tab.selected_tag.as_deref() {
+                if let Some(item) = tab.items.iter().find(|it| it.tag.eq_ignore_ascii_case(sel)) {
+                    if let Some(cmd) = item
+                        .command
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return cmd.to_string();
+                    }
+                    return item.tag.clone();
+                }
+            }
+            "// 未选中指令预设".into()
+        }
+    }
+}
+
+fn expand_preview_template(tpl: &str, token: &str) -> String {
+    tpl.replace("{expr}", token).replace("{tag}", token)
+}
+
+fn build_resolved_custom_tabs(
+    vm: &GameVm,
+    prev_selections: &BTreeMap<String, Option<String>>,
+) -> Vec<ResolvedCustomTab> {
+    let dlg_ext = &vm.project_config.dialogue_ext;
+    let midline_tags: Vec<String> = dlg_ext
+        .midline_expression_switches
+        .iter()
+        .map(|s| s.tag.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut out = Vec::new();
+    for cfg in &vm.project_config.editor.custom_tabs {
+        let id = cfg.id.trim().to_string();
+        let title = cfg.title.trim().to_string();
+        if id.is_empty() || title.is_empty() {
+            continue;
+        }
+        let template = cfg
+            .preview_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if matches!(cfg.kind, EditorCustomTabKind::ProtagonistAvatar)
+                    || cfg
+                        .source
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("dialogue_ext.protagonist_expressions"))
+                {
+                    dlg_ext
+                        .protagonist_avatar_template
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            });
+
+        let mut items: Vec<ResolvedCustomTabItem> = Vec::new();
+        if cfg
+            .source
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("dialogue_ext.protagonist_expressions"))
+        {
+            for expr in &dlg_ext.protagonist_expressions {
+                let tag = expr.tag.trim().to_string();
+                if tag.is_empty() {
+                    continue;
+                }
+                let label = if expr.label.trim().is_empty() {
+                    tag.clone()
+                } else {
+                    expr.label.trim().to_string()
+                };
+                let split_preview_paths = expr.split_preview.as_ref().and_then(|[l, r]| {
+                    template.map(|tpl| {
+                        [
+                            expand_preview_template(tpl, l.trim()),
+                            expand_preview_template(tpl, r.trim()),
+                        ]
+                    })
+                });
+                let preview_path = if split_preview_paths.is_none() {
+                    template.map(|tpl| expand_preview_template(tpl, &tag))
+                } else {
+                    None
+                };
+                items.push(ResolvedCustomTabItem {
+                    tag,
+                    label,
+                    preview_path,
+                    split_preview_paths,
+                    command: None,
+                });
+            }
+        }
+
+        // 合并/覆盖显式声明的 items
+        for raw in &cfg.items {
+            let tag = raw.tag.trim().to_string();
+            if tag.is_empty() {
+                continue;
+            }
+            let label = if raw.label.trim().is_empty() {
+                tag.clone()
+            } else {
+                raw.label.trim().to_string()
+            };
+            let split_preview_paths = raw.split_preview.as_ref().and_then(|[l, r]| {
+                if let Some(tpl) = template {
+                    Some([
+                        expand_preview_template(tpl, l.trim()),
+                        expand_preview_template(tpl, r.trim()),
+                    ])
+                } else {
+                    Some([l.trim().to_string(), r.trim().to_string()])
+                }
+            });
+            let preview_path = raw
+                .preview
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if split_preview_paths.is_none() {
+                        template.map(|tpl| expand_preview_template(tpl, &tag))
+                    } else {
+                        None
+                    }
+                });
+            let item = ResolvedCustomTabItem {
+                tag: tag.clone(),
+                label,
+                preview_path,
+                split_preview_paths,
+                command: raw.command.clone(),
+            };
+            if let Some(existing) = items
+                .iter_mut()
+                .find(|it| it.tag.eq_ignore_ascii_case(&tag))
+            {
+                *existing = item;
+            } else {
+                items.push(item);
+            }
+        }
+
+        let managed_tags: Vec<String> = items.iter().map(|it| it.tag.clone()).collect();
+        let clear_label = cfg
+            .clear_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if matches!(cfg.kind, EditorCustomTabKind::ProtagonistAvatar) {
+                    "默认 / 旁白".into()
+                } else {
+                    "默认 / 无".into()
+                }
+            });
+        let clear_preview_path = cfg
+            .clear_preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if matches!(cfg.kind, EditorCustomTabKind::ProtagonistAvatar) {
+                    dlg_ext
+                        .narrator_avatar
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            });
+
+        let selected_tag = prev_selections
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| {
+                if cfg.allow_clear {
+                    None
+                } else {
+                    items.first().map(|it| it.tag.clone())
+                }
+            });
+
+        out.push(ResolvedCustomTab {
+            id,
+            title,
+            kind: cfg.kind.clone(),
+            insert_after: cfg.insert_after.clone(),
+            allow_clear: cfg.allow_clear,
+            clear_label,
+            clear_preview_path,
+            items,
+            managed_tags,
+            midline_switch_tags: if matches!(cfg.kind, EditorCustomTabKind::ProtagonistAvatar) {
+                midline_tags.clone()
+            } else {
+                Vec::new()
+            },
+            selected_tag,
+            active_stage_tag: None,
+        });
+    }
+    out
+}
+
+fn sync_custom_tabs_from_vm(tabs: &mut [ResolvedCustomTab], vm: &GameVm) {
+    let dialogue_tags = &vm.ui.dialogue.dialogue_tags;
+    let protagonist_expr = vm.ui.dialogue.protagonist_expression.as_deref();
+
+    for tab in tabs.iter_mut() {
+        match tab.kind {
+            EditorCustomTabKind::ProtagonistAvatar => {
+                // 1. 优先精确匹配当前行尾标签（含 `fuzu_then_avert` 等复合标签，以及 `dense_fast_<expr>`）
+                let mut matched: Option<String> = None;
+                for raw in dialogue_tags {
+                    let t = raw.trim();
+                    if let Some(found) = tab
+                        .items
+                        .iter()
+                        .find(|it| it.tag.eq_ignore_ascii_case(t))
+                    {
+                        matched = Some(found.tag.clone());
+                        break;
+                    }
+                    let lower = t.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("dense_fast_") {
+                        if let Some(found) = tab
+                            .items
+                            .iter()
+                            .find(|it| it.tag.eq_ignore_ascii_case(rest))
+                        {
+                            matched = Some(found.tag.clone());
+                            break;
+                        }
+                    }
+                }
+                // 2. 无显式标签时，舞台激活绿点反映 VM 实际展示的主角默认表情（如主角默认 `fuzu`）；
+                //    若面板开启了 `allow_clear`，无显式行尾标签时保持 `selected_tag = None`（选中「默认 / 旁白」），
+                //    保证点击「默认 / 旁白」后再点「插入当前行」能干净清除行尾标签而非误写回默认名。
+                let mut active = matched.clone();
+                if active.is_none() {
+                    if let Some(expr) = protagonist_expr.map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some(found) = tab
+                            .items
+                            .iter()
+                            .find(|it| it.tag.eq_ignore_ascii_case(expr))
+                        {
+                            active = Some(found.tag.clone());
+                        }
+                    }
+                }
+                tab.active_stage_tag = active.clone();
+                tab.selected_tag = if matched.is_some() || !tab.allow_clear {
+                    active
+                } else {
+                    None
+                };
+            }
+            EditorCustomTabKind::DialogueTag => {
+                let matched = dialogue_tags.iter().find_map(|raw| {
+                    let t = raw.trim();
+                    tab.items
+                        .iter()
+                        .find(|it| it.tag.eq_ignore_ascii_case(t))
+                        .map(|it| it.tag.clone())
+                });
+                tab.active_stage_tag = matched.clone();
+                tab.selected_tag = matched;
+            }
+            EditorCustomTabKind::CommandPresets => {}
         }
     }
 }
@@ -2288,7 +2909,51 @@ pub fn apply_devtools_action(
                     state.push_log(msg.clone());
                     Some(msg)
                 }
+                StudioEditOp::SetDialogueTag {
+                    tag,
+                    managed_tags,
+                    preserve_dense_fast_prefix,
+                    ..
+                } => {
+                    vm.dev_set_dialogue_tag(
+                        tag.as_deref(),
+                        managed_tags,
+                        *preserve_dense_fast_prefix,
+                    );
+                    let msg = match tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(t) => format!("应用行尾标签: {t}"),
+                        None => "清除行尾标签（恢复默认）".into(),
+                    };
+                    state.push_log(msg.clone());
+                    Some(msg)
+                }
+                StudioEditOp::InsertCommand { command } => {
+                    let msg = format!("插入指令: {command}");
+                    state.push_log(msg.clone());
+                    Some(msg)
+                }
             }
+        }
+        DevToolsAction::PreviewDialogueTag {
+            tab_idx,
+            tag,
+            managed_tags,
+            preserve_dense_fast_prefix,
+        } => {
+            if let Some(tab) = state.custom_tabs.get_mut(*tab_idx) {
+                tab.selected_tag = tag.clone();
+            }
+            vm.dev_set_dialogue_tag(
+                tag.as_deref(),
+                managed_tags,
+                *preserve_dense_fast_prefix,
+            );
+            let msg = match tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(t) => format!("预览对话框头像/标签: {t}"),
+                None => "预览: 默认 / 旁白".into(),
+            };
+            state.push_log(msg.clone());
+            Some(msg)
         }
         DevToolsAction::PreviewMusic(track) => {
             if state.music_preview_original.is_none() {
@@ -2937,6 +3602,248 @@ mod tests {
         assert!(!st.char_manual_override);
         assert_eq!(st.active_stage_speaker_id.as_deref(), Some("lin"));
         assert_eq!(st.active_character_tag(), Some("lin"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_editor_extensions_pose_no_expression_and_protagonist_avatar_tab() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_json_ext_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters/pose")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/images/characters/emoji")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/gui/player")).unwrap();
+
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"JsonExtTest","display_name":"JsonExtTest","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("saki.config.json"),
+            r#"{
+              "version": 1,
+              "ui_profile": "pixel_pip",
+              "dialogue_ext": {
+                "protagonist_speaker_id": "me",
+                "protagonist_display_names": ["我"],
+                "protagonist_default_expression": "fuzu",
+                "protagonist_avatar_template": "Assets/gui/player/{expr}.png",
+                "narrator_avatar": "Assets/gui/player/narrator.png",
+                "protagonist_expressions": [
+                  { "tag": "fuzu", "label": "平常" },
+                  { "tag": "happy", "label": "开心" },
+                  { "tag": "sad", "label": "难过" },
+                  { "tag": "fuzu_then_avert", "label": "平常→移开", "split_preview": ["fuzu", "avert"] }
+                ],
+                "midline_expression_switches": [
+                  { "tag": "fuzu_then_avert", "from_expr": "fuzu", "to_expr": "avert", "trigger_chars": ["啊"] }
+                ]
+              },
+              "editor": {
+                "character_pose_rules": {
+                  "shioke": [
+                    {
+                      "poses": ["pose4"],
+                      "no_expression": true,
+                      "allow_overlays": false,
+                      "note": "pose4 已切换头角度，无需选择表情"
+                    },
+                    {
+                      "poses": ["pose1"],
+                      "excluded_expressions": ["empty"]
+                    }
+                  ]
+                },
+                "custom_tabs": [
+                  {
+                    "id": "protagonist_avatar",
+                    "title": "主角差分",
+                    "kind": "protagonist_avatar",
+                    "insert_after": "expression",
+                    "source": "dialogue_ext.protagonist_expressions",
+                    "allow_clear": true,
+                    "clear_label": "默认 / 旁白",
+                    "clear_preview": "Assets/gui/player/narrator.png"
+                  }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "//chara//\nme : \"我\" : narrator\nxk : \"萧可\" : shioke at cp2center\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/configs/poses.sks"),
+            "//pos//\ncp2center: scale=1.3 xcenter=0.5 ycenter=0.7 anchor=center\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\nshow xk pose1 happy at cp2center\nxk \"你好\"\nme \"（测试主角头像）\" sad\n\"旁白句\"\n",
+        )
+        .unwrap();
+
+        let tiny_png = [
+            0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        for f in [
+            "Assets/images/characters/pose/shioke-pose1.png",
+            "Assets/images/characters/pose/shioke-pose4.png",
+            "Assets/images/characters/pose/shioke-pose4-foreground.png",
+            "Assets/images/characters/emoji/shioke-empty.png",
+            "Assets/images/characters/emoji/shioke-happy.png",
+            "Assets/images/characters/emoji/shioke-unhappy.png",
+            "Assets/gui/player/fuzu.png",
+            "Assets/gui/player/happy.png",
+            "Assets/gui/player/sad.png",
+            "Assets/gui/player/avert.png",
+            "Assets/gui/player/narrator.png",
+        ] {
+            std::fs::write(dir.join(f), &tiny_png).unwrap();
+        }
+
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(dir.join("saves")).unwrap()),
+        )
+        .unwrap();
+        vm.start_new_game();
+        assert!(vm.jump_to_file_line("GameScript/labels/start.sks", 3));
+
+        let mut st = DevToolsState::default();
+        st.sync_from_vm(&vm);
+
+        // 1. pose1 下排除 empty 表情
+        let (_, vis_p1) = st.visible_expr_layer1_for_active_pose().unwrap();
+        assert!(vis_p1.iter().all(|(_, name)| name != "empty"));
+        assert!(vis_p1.iter().any(|(_, name)| name == "happy"));
+
+        // 2. 切到 pose4（no_expression: true）：隐藏表情网格，不发多余表情，运行时图层不叠错脸
+        let p4_idx = st.characters[st.char_idx]
+            .groups
+            .iter()
+            .find(|(g, _)| g == "pose")
+            .unwrap()
+            .1
+            .iter()
+            .position(|p| p == "pose4")
+            .unwrap();
+        st.char_group_selections.insert("pose".into(), p4_idx);
+        st.ensure_valid_expr_selection_for_active_pose();
+        st.set_tab(DevTab::Expression);
+
+        assert!(st.active_pose_skips_expression());
+        assert!(st.visible_expr_layer1_for_active_pose().is_none());
+        assert_eq!(st.active_character_attrs(), vec!["pose4".to_string()]);
+        assert_eq!(generate_sks_snippet(&st), "show xk pose4 at cp2center");
+        let edit_op = st.build_expression_edit_op(false).unwrap();
+        assert!(matches!(
+            edit_op,
+            StudioEditOp::SwitchExpression {
+                ref char_id,
+                pose: Some(ref p),
+                expr_layer1: None,
+                clear_layer1: true,
+                ..
+            } if char_id == "xk" && p == "pose4"
+        ));
+
+        // 验证运行时对 pose4 既不自动回退默认表情，也不叠加历史第一层表情
+        let p4_layers_none = vm
+            .catalog
+            .sks_assets
+            .resolve_character_layers("shioke", Some("pose4"), None);
+        assert_eq!(p4_layers_none.len(), 2);
+        assert!(p4_layers_none.iter().all(|l| {
+            let dbg = format!("{:?}", l.source);
+            !dbg.contains("happy") && !dbg.contains("empty")
+        }));
+        let p4_layers_with_old = vm
+            .catalog
+            .sks_assets
+            .resolve_character_layers("shioke", Some("pose4"), Some("happy"));
+        assert_eq!(p4_layers_with_old.len(), 2);
+
+        // 3. 验证「主角差分」自定义 Tab 插入在「差分」之后并自动加载 4 个表情（含 split_preview）
+        let tabs = st.visible_tabs();
+        let expr_pos = tabs.iter().position(|(t, _)| *t == DevTab::Expression).unwrap();
+        assert_eq!(tabs[expr_pos + 1], (DevTab::Custom(0), "主角差分".to_string()));
+        assert_eq!(st.custom_tabs[0].items.len(), 4);
+        assert_eq!(
+            st.custom_tabs[0].items[3].split_preview_paths,
+            Some([
+                "Assets/gui/player/fuzu.png".to_string(),
+                "Assets/gui/player/avert.png".to_string()
+            ])
+        );
+
+        // 4. 跳到主角对白行 `me "..." sad`，自定义 Tab 自动高亮 sad
+        assert!(vm.jump_to_file_line("GameScript/labels/start.sks", 4));
+        st.sync_stage_from_vm(&vm);
+        assert_eq!(st.custom_tabs[0].active_stage_tag.as_deref(), Some("sad"));
+        assert_eq!(st.custom_tabs[0].selected_tag.as_deref(), Some("sad"));
+
+        // 5. 单击预览 `happy`，实时更新 VM 对话框头像为 Assets/gui/player/happy.png
+        st.set_tab(DevTab::Custom(0));
+        let managed = st.custom_tabs[0].managed_tags.clone();
+        apply_devtools_action(
+            &DevToolsAction::PreviewDialogueTag {
+                tab_idx: 0,
+                tag: Some("happy".into()),
+                managed_tags: managed.clone(),
+                preserve_dense_fast_prefix: true,
+            },
+            &mut vm,
+            &mut st,
+        );
+        st.sync_stage_from_vm(&vm);
+        assert_eq!(
+            vm.ui
+                .extended
+                .as_ref()
+                .and_then(|e| e.active_player_avatar.as_deref()),
+            Some("Assets/gui/player/happy.png")
+        );
+        assert_eq!(generate_sks_snippet(&st), "happy");
+
+        // 6. 单击「默认 / 旁白」清除标签：舞台回落默认头像 fuzu，selected_tag 保持 None 以便写回清除标签
+        apply_devtools_action(
+            &DevToolsAction::PreviewDialogueTag {
+                tab_idx: 0,
+                tag: None,
+                managed_tags: managed,
+                preserve_dense_fast_prefix: true,
+            },
+            &mut vm,
+            &mut st,
+        );
+        st.sync_stage_from_vm(&vm);
+        assert_eq!(
+            vm.ui
+                .extended
+                .as_ref()
+                .and_then(|e| e.active_player_avatar.as_deref()),
+            Some("Assets/gui/player/fuzu.png")
+        );
+        assert_eq!(st.custom_tabs[0].selected_tag, None);
+        assert!(matches!(
+            st.current_studio_edit_op(),
+            Some(StudioEditOp::SetDialogueTag { tag: None, .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

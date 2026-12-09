@@ -908,26 +908,53 @@ impl AudioEngine {
         raw_path: &str,
         share_weak: bool,
     ) -> Result<AssetStream> {
+        let norm = saki_assets::normalize_logical_asset_path(raw_path);
+        let intern_key = if norm.is_empty() {
+            raw_path
+        } else {
+            norm.as_str()
+        };
         if share_weak {
             if let Some(existing) = self
                 .raw_bytes_intern
                 .lock()
                 .ok()
-                .and_then(|mut intern| intern.get(raw_path))
+                .and_then(|mut intern| intern.get(intern_key))
             {
                 return Ok(AssetStream::from_shared_bytes(existing));
             }
         }
-        let stream = store
-            .open_stream(raw_path)
-            .or_else(|_| store.open_stream(&format!("assets/{raw_path}")))
-            .with_context(|| format!("读取音频资源失败: {raw_path}"))?;
+        let candidates = saki_assets::expand_asset_path_candidates(raw_path, &[]);
+        let mut last_err = None;
+        let mut opened = None;
+        for cand in &candidates {
+            match store.open_stream(cand) {
+                Ok(s) => {
+                    opened = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        let stream = match opened {
+            Some(s) => s,
+            None => match last_err {
+                Some(e) => {
+                    return Err(e).with_context(|| format!("读取音频资源失败: {raw_path}"));
+                }
+                None => {
+                    anyhow::bail!("读取音频资源失败（路径为空）: {raw_path}");
+                }
+            },
+        };
         // 仅当底层回退为内存字节（如 WASM/压缩封包条目/内存仓）时登记弱引用去重；
         // 散文件与 `.sakipak` 未压缩音频直接走文件/切片句柄流式直读，零整文件堆占用。
         if share_weak {
             if let Some(arc) = stream.shared_bytes() {
                 if let Ok(mut intern) = self.raw_bytes_intern.lock() {
-                    intern.insert(raw_path.to_string(), &arc);
+                    intern.insert(intern_key.to_string(), &arc);
                 }
             }
         }
@@ -1492,17 +1519,24 @@ impl AudioEngine {
             .unwrap_or(0)
     }
 
-    /// 热重载音频缓存：磁盘音频文件更新后按路径失效 `clip_cache` 与压缩字节弱引用表（支持带或不带 `assets/` 前缀）。
+    /// 热重载音频缓存：磁盘音频文件更新后按路径失效 `clip_cache`、`raw_bytes_intern` 与 `ui_clips`（对称支持 `Assets/` / `assets/` 前缀与无前缀路径）。
     pub fn invalidate_cache(&self, path: &str) {
-        let norm = path.replace('\\', "/").trim_start_matches('/').to_string();
-        let stripped = norm.strip_prefix("assets/").unwrap_or(&norm).to_string();
+        let norm = saki_assets::normalize_logical_asset_path(path);
+        if norm.is_empty() {
+            return;
+        }
+        let stripped = saki_assets::strip_assets_root_prefix(&norm);
+        let norm_suffix = format!("/{norm}");
+        let stripped_suffix = (!stripped.is_empty()).then(|| format!("/{stripped}"));
         let matches_key = |k: &str| {
-            let kn = k.replace('\\', "/").trim_start_matches('/').to_string();
-            let ks = kn.strip_prefix("assets/").unwrap_or(&kn);
+            let kn = saki_assets::normalize_logical_asset_path(k);
+            let ks = saki_assets::strip_assets_root_prefix(&kn);
             kn == norm
-                || ks == stripped
-                || kn.ends_with(&format!("/{norm}"))
-                || kn.ends_with(&format!("/{stripped}"))
+                || (!stripped.is_empty() && ks == stripped)
+                || kn.ends_with(&norm_suffix)
+                || stripped_suffix
+                    .as_deref()
+                    .is_some_and(|sfx| kn.ends_with(sfx))
         };
         if let Ok(mut cache) = self.clip_cache.lock() {
             cache.retain_keys(|k| !matches_key(k));
@@ -2577,5 +2611,94 @@ mod tests {
         );
         engine.render_mixed_stereo(&mut silence_buf);
         assert!(silence_buf.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn open_audio_stream_supports_uppercase_and_lowercase_assets_prefixes() {
+        let mut store = MemStore::new();
+        let wav_upper = make_stepped_wav(48_000, 1, 1, |_| 0.25);
+        let wav_lower = make_stepped_wav(48_000, 1, 1, |_| 0.5);
+        store.insert("Assets/bgm/theme_upper.wav", wav_upper);
+        store.insert("assets/bgm/theme_lower.wav", wav_lower);
+
+        let engine = AudioEngine::new_software(48_000);
+
+        // 1. 不带前缀、带小写前缀、带反斜杠/前导 ./ 均应能命中 Assets/ 下的资源
+        for query in [
+            "bgm/theme_upper.wav",
+            "assets/bgm/theme_upper.wav",
+            "./bgm\\theme_upper.wav",
+            "Assets/bgm/theme_upper.wav",
+        ] {
+            let stream = engine
+                .open_audio_stream(&store, query, true)
+                .unwrap_or_else(|e| panic!("应打开 {query}: {e}"));
+            assert!(stream.byte_len().unwrap_or(0) > 44);
+        }
+
+        // 2. 反向：带大写 Assets/ 或无前缀也应命中 assets/ 下的资源
+        for query in [
+            "bgm/theme_lower.wav",
+            "Assets/bgm/theme_lower.wav",
+            "./assets\\bgm/theme_lower.wav",
+        ] {
+            let stream = engine
+                .open_audio_stream(&store, query, false)
+                .unwrap_or_else(|e| panic!("应打开 {query}: {e}"));
+            assert!(stream.byte_len().unwrap_or(0) > 44);
+        }
+    }
+
+    #[test]
+    fn invalidate_cache_symmetrically_evicts_uppercase_and_lowercase_assets_prefixes() {
+        let engine = AudioEngine::new_software(48_000);
+        let make_const_clip = |name: &str, amp: f32| DecodedClip {
+            samples: Arc::new(vec![amp; 128]),
+            sample_rate: 48_000,
+            path: name.into(),
+        };
+
+        // 1. clip_cache 与 ui_clips 写入 Assets/、assets/、无前缀和无关音频
+        {
+            let mut cache = engine.clip_cache.lock().unwrap();
+            cache.insert("Assets/sound/click.wav".into(), make_const_clip("Assets/sound/click.wav", 0.2));
+            cache.insert("assets/sound/click.wav".into(), make_const_clip("assets/sound/click.wav", 0.2));
+            cache.insert("sound/click.wav".into(), make_const_clip("sound/click.wav", 0.2));
+            cache.insert("Assets/sound/keep.wav".into(), make_const_clip("Assets/sound/keep.wav", 0.2));
+        }
+        {
+            let mut ui_clips = engine.ui_clips.lock().unwrap();
+            ui_clips.insert("Assets/sound/click.wav".into(), make_const_clip("Assets/sound/click.wav", 0.2));
+            ui_clips.insert("assets/sound/click.wav".into(), make_const_clip("assets/sound/click.wav", 0.2));
+            ui_clips.insert("Assets/sound/keep.wav".into(), make_const_clip("Assets/sound/keep.wav", 0.2));
+        }
+        let shared_click = Arc::new(vec![1u8, 2, 3, 4]);
+        let shared_keep = Arc::new(vec![5u8, 6, 7, 8]);
+        {
+            let mut intern = engine.raw_bytes_intern.lock().unwrap();
+            intern.insert("Assets/sound/click.wav".into(), &shared_click);
+            intern.insert("assets/sound/click.wav".into(), &shared_click);
+            intern.insert("Assets/sound/keep.wav".into(), &shared_keep);
+        }
+
+        // 用大写 Assets/ + 反斜杠触发失效：应将 Assets/、assets/、无前缀全部清空，保留 keep.wav
+        engine.invalidate_cache("./Assets\\sound/click.wav");
+        {
+            let cache = engine.clip_cache.lock().unwrap();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.entries.contains_key("Assets/sound/keep.wav"));
+        }
+        {
+            let ui_clips = engine.ui_clips.lock().unwrap();
+            assert_eq!(ui_clips.len(), 1);
+            assert!(ui_clips.contains_key("Assets/sound/keep.wav"));
+        }
+        assert_eq!(engine.raw_bytes_live_count(), 1);
+
+        // 再用无前缀失效剩余的 Assets/sound/keep.wav
+        engine.invalidate_cache("sound/keep.wav");
+        assert_eq!(engine.clip_cache_stats().0, 0);
+        assert!(engine.ui_clips.lock().unwrap().is_empty());
+        assert_eq!(engine.raw_bytes_live_count(), 0);
     }
 }

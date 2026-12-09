@@ -1666,6 +1666,7 @@ impl LauncherApp {
                     }
                     let default_lang = g.vm.ui.settings.default_script_language.clone();
                     self.dev_state.sync_from_vm(&g.vm);
+                    self.asset_browser.sync_from_vm(&g.vm);
                     Ok(default_lang)
                 }
                 Err(e) => Err(e.to_string()),
@@ -1884,6 +1885,7 @@ impl LauncherApp {
                                         g.vm.ui.settings.default_script_language.clone();
                                     self.code_editor.set_default_script_language(&default_lang);
                                     self.dev_state.sync_from_vm(&g.vm);
+                                    self.asset_browser.sync_from_vm(&g.vm);
                                     if self.editor_live_preview_had_error {
                                         self.editor_live_preview_had_error = false;
                                         self.code_editor.set_toolbar_notice(None);
@@ -1938,6 +1940,7 @@ impl LauncherApp {
                             let default_lang = g.vm.ui.settings.default_script_language.clone();
                             self.code_editor.set_default_script_language(&default_lang);
                             self.dev_state.sync_from_vm(&g.vm);
+                            self.asset_browser.sync_from_vm(&g.vm);
                             self.editor_live_preview_had_error = false;
                             self.code_editor.set_toolbar_notice(None);
                             let msg = format!(
@@ -3129,6 +3132,7 @@ impl LauncherApp {
                 Ok(_) => {
                     g.pump_vm_events();
                     self.dev_state.sync_from_vm(&g.vm);
+                    self.asset_browser.sync_from_vm(&g.vm);
                 }
                 Err(e) => {
                     self.push_log(&format!("[convert] 刷新资源树提示: {e}"));
@@ -3662,6 +3666,7 @@ impl LauncherApp {
                             aliases,
                             pose,
                             expr_layer1,
+                            clear_layer1,
                             expr_layer2,
                             clear_layer2,
                             default_pos,
@@ -3670,9 +3675,24 @@ impl LauncherApp {
                             aliases: aliases.clone(),
                             pose: pose.clone(),
                             expr_layer1: expr_layer1.clone(),
+                            clear_layer1: *clear_layer1,
                             expr_layer2: expr_layer2.clone(),
                             clear_layer2: *clear_layer2,
                             default_pos: default_pos.clone(),
+                        },
+                        StudioEditOp::SetDialogueTag {
+                            tag,
+                            managed_tags,
+                            preserve_dense_fast_prefix,
+                            midline_switch_tags,
+                        } => SksStudioEdit::SetDialogueTag {
+                            tag: tag.clone(),
+                            managed_tags: managed_tags.clone(),
+                            preserve_dense_fast_prefix: *preserve_dense_fast_prefix,
+                            midline_switch_tags: midline_switch_tags.clone(),
+                        },
+                        StudioEditOp::InsertCommand { command } => SksStudioEdit::InsertCommand {
+                            command: command.clone(),
                         },
                         StudioEditOp::SwitchCg { cg_spec } => SksStudioEdit::SwitchCg {
                             cg_spec: cg_spec.clone(),
@@ -3816,6 +3836,7 @@ impl LauncherApp {
                     if let Some(g) = self.game.as_mut() {
                         reload_toast =
                             apply_devtools_action(&act, &mut g.vm, &mut self.dev_state);
+                        self.asset_browser.sync_from_vm(&g.vm);
                         new_default_lang =
                             Some(g.vm.ui.settings.default_script_language.clone());
                         applied_vm_action = true;
@@ -4497,11 +4518,17 @@ impl AppController for LauncherApp {
 
             let mut script_reloaded_externally = false;
             if let Some(g) = self.game.as_mut() {
-                let notices = g.poll_file_watcher(renderer, &mut self.dev_state);
-                for n in notices {
-                    if n.contains("剧本") {
-                        script_reloaded_externally = true;
-                    }
+                let poll = g.poll_file_watcher(renderer, &mut self.dev_state);
+                if poll.script_reloaded {
+                    script_reloaded_externally = true;
+                }
+                if poll.image_changed {
+                    self.dev_ui.invalidate_texture_cache();
+                }
+                if poll.script_reloaded || poll.image_changed || poll.audio_changed {
+                    self.asset_browser.sync_from_vm(&g.vm);
+                }
+                for n in poll.notices {
                     self.logs
                         .push(format!("[{}] {n}", Local::now().format("%H:%M:%S")));
                     self.show_toast(&n);
@@ -5586,6 +5613,7 @@ impl LauncherApp {
             }
             g.anim_preview_active = false;
             self.dev_state.sync_from_vm(&g.vm);
+            self.asset_browser.sync_from_vm(&g.vm);
         }
 
         self.stage_editor_preview_tag = None;

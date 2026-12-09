@@ -23,6 +23,15 @@ use crate::types::{
     DialogueVisualMode, GalleryLayerTransition, THEME_ICON_SECS, THEME_TRANSITION_SECS,
 };
 
+const FONT_SUB_PREFIXES: &[&str] = &["fonts", "web_overlay/fonts"];
+
+const FALLBACK_UI_FONTS: &[(&str, &str)] = &[
+    ("FeiHuaSongTi-2.ttf", "FeiHua Song Ti"),
+    ("happy-times-at-the-ikob-2.otf", "Happy Times at the IKOB"),
+    ("SourceHanSansCN-Bold.ttf", "SourceHanSansCN-Bold"),
+    ("ChillJinshuSongPro_Soft.otf", "ChillJinshuSongPro_Soft"),
+];
+
 impl NativeUiRuntime {
     /// 创建一个空清单的占位原生 UI 运行时（供纯自绘定制模块在无 `ui_baked/` 时的优雅回退使用）。
     pub fn empty(asset_roots: Vec<PathBuf>) -> Self {
@@ -81,33 +90,17 @@ impl NativeUiRuntime {
             let p = PathBuf::from(&f.path);
             if p.is_file() {
                 register_unique(alias, &p);
-            } else {
-                for root in &asset_roots {
-                    let cand = root.join(f.path.trim_start_matches('/'));
-                    if cand.is_file() {
-                        register_unique(alias, &cand);
-                        break;
-                    }
-                }
+            } else if let Some(found) = resolve_disk_font_path(&f.path, &asset_roots) {
+                register_unique(alias, &found);
             }
         }
-        for root in &asset_roots {
-            for (rel, alias) in [
-                ("assets/web_overlay/fonts/FeiHuaSongTi-2.ttf", "FeiHua Song Ti"),
-                (
-                    "assets/web_overlay/fonts/happy-times-at-the-ikob-2.otf",
-                    "Happy Times at the IKOB",
-                ),
-                ("fonts/FeiHuaSongTi-2.ttf", "FeiHua Song Ti"),
-                ("fonts/happy-times-at-the-ikob-2.otf", "Happy Times at the IKOB"),
-                ("assets/fonts/SourceHanSansCN-Bold.ttf", "SourceHanSansCN-Bold"),
-                ("fonts/SourceHanSansCN-Bold.ttf", "SourceHanSansCN-Bold"),
-                ("assets/fonts/ChillJinshuSongPro_Soft.otf", "ChillJinshuSongPro_Soft"),
-                ("fonts/ChillJinshuSongPro_Soft.otf", "ChillJinshuSongPro_Soft"),
-            ] {
-                let fp = root.join(rel);
-                if fp.is_file() {
-                    register_unique(alias, &fp);
+        for (font_file, alias) in FALLBACK_UI_FONTS {
+            for cand in saki_assets::expand_asset_path_candidates(font_file, FONT_SUB_PREFIXES) {
+                for root in &asset_roots {
+                    let fp = root.join(&cand);
+                    if fp.is_file() {
+                        register_unique(alias, &fp);
+                    }
                 }
             }
         }
@@ -166,27 +159,18 @@ impl NativeUiRuntime {
                 continue;
             }
             let alias = canonical_font_alias(&f.family);
-            if let Some(logical) = resolve_store_font_path(&f.path, &prefix, &known_store_files) {
+            if let Some(logical) =
+                resolve_store_font_path(&f.path, &prefix, &known_store_files, store)
+            {
                 register_store_font(alias, &logical);
             }
         }
-        for (rel, alias) in [
-            ("assets/web_overlay/fonts/FeiHuaSongTi-2.ttf", "FeiHua Song Ti"),
-            (
-                "assets/web_overlay/fonts/happy-times-at-the-ikob-2.otf",
-                "Happy Times at the IKOB",
-            ),
-            ("assets/fonts/FeiHuaSongTi-2.ttf", "FeiHua Song Ti"),
-            ("assets/fonts/happy-times-at-the-ikob-2.otf", "Happy Times at the IKOB"),
-            ("fonts/FeiHuaSongTi-2.ttf", "FeiHua Song Ti"),
-            ("fonts/happy-times-at-the-ikob-2.otf", "Happy Times at the IKOB"),
-            ("assets/fonts/SourceHanSansCN-Bold.ttf", "SourceHanSansCN-Bold"),
-            ("fonts/SourceHanSansCN-Bold.ttf", "SourceHanSansCN-Bold"),
-            ("assets/fonts/ChillJinshuSongPro_Soft.otf", "ChillJinshuSongPro_Soft"),
-            ("fonts/ChillJinshuSongPro_Soft.otf", "ChillJinshuSongPro_Soft"),
-        ] {
-            if known_store_files.contains(rel) || store.exists(rel) {
-                register_store_font(alias, rel);
+        for (font_file, alias) in FALLBACK_UI_FONTS {
+            for cand in saki_assets::expand_asset_path_candidates(font_file, FONT_SUB_PREFIXES) {
+                if known_store_files.contains(&cand) || store.exists(&cand) {
+                    register_store_font(alias, &cand);
+                    break;
+                }
             }
         }
 
@@ -374,7 +358,7 @@ impl NativeUiRuntime {
     ) -> (Option<TextureKey>, Option<TextureKey>) {
         fn make_key(rel: &str, ui_store_prefix: Option<&str>, baked_dir: &Path) -> TextureKey {
             if let Some(prefix) = ui_store_prefix {
-                TextureKey::Asset(join_ui_rel(prefix, rel))
+                TextureKey::asset(&join_ui_rel(prefix, rel))
             } else {
                 TextureKey::FilePath(baked_dir.join(rel).to_string_lossy().into_owned())
             }
@@ -427,7 +411,7 @@ impl NativeUiRuntime {
 
     pub(crate) fn skin_texture_key(&self, rel: &str) -> TextureKey {
         if let Some(prefix) = &self.ui_store_prefix {
-            TextureKey::Asset(join_ui_rel(prefix, rel))
+            TextureKey::asset(&join_ui_rel(prefix, rel))
         } else {
             TextureKey::FilePath(self.baked_dir.join(rel).to_string_lossy().into_owned())
         }
@@ -441,6 +425,8 @@ impl NativeUiRuntime {
             TextureKey::AssetThumb { path, max_dim } => {
                 if Path::new(path).is_absolute() {
                     renderer.ensure_file_thumbnail(path, *max_dim);
+                } else if let Some(store) = &self.asset_store {
+                    renderer.ensure_asset_thumbnail(store.as_ref(), path, *max_dim);
                 }
             }
             TextureKey::Asset(rel) => {
@@ -975,44 +961,46 @@ impl NativeUiRuntime {
         }
     }
 
+    fn ui_asset_candidates(&self, raw: &str) -> Vec<String> {
+        if let Some(prefix) = self.ui_store_prefix.as_deref().filter(|p| !p.is_empty()) {
+            saki_assets::expand_asset_path_candidates(raw, &[prefix, "web_overlay"])
+        } else {
+            saki_assets::expand_asset_path_candidates(raw, &["web_overlay"])
+        }
+    }
+
     pub(crate) fn find_optional_asset(&self, rel: &str) -> Option<TextureKey> {
-        let clean = rel.trim().trim_start_matches("./").trim_start_matches('/');
-        if let Some(prefix) = &self.ui_store_prefix {
-            for cand in [
-                clean.to_string(),
-                join_ui_rel(prefix, clean),
-                format!("assets/{clean}"),
-                format!("Assets/{clean}"),
-                format!("assets/web_overlay/{clean}"),
-            ] {
-                if self.known_store_files.contains(&cand) {
-                    return Some(TextureKey::Asset(cand));
+        let candidates = self.ui_asset_candidates(rel);
+        if candidates.is_empty() {
+            return None;
+        }
+        if self.ui_store_prefix.is_some() {
+            for cand in &candidates {
+                if self.known_store_files.contains(cand) {
+                    return Some(TextureKey::asset(cand));
                 }
             }
             if let Some(st) = &self.asset_store {
-                for cand in [
-                    clean.to_string(),
-                    join_ui_rel(prefix, clean),
-                    format!("assets/{clean}"),
-                    format!("Assets/{clean}"),
-                    format!("assets/web_overlay/{clean}"),
-                ] {
-                    if st.exists(&cand) {
-                        return Some(TextureKey::Asset(cand));
+                for cand in &candidates {
+                    if st.exists(cand) {
+                        return Some(TextureKey::asset(cand));
                     }
                 }
             }
             return None;
         }
         for root in &self.asset_roots {
-            for cand in [
-                root.join(clean),
-                root.join("assets").join(clean),
-                root.join("Assets").join(clean),
-                root.join("assets/web_overlay").join(clean),
-            ] {
-                if cand.is_file() {
-                    return Some(TextureKey::FilePath(cand.to_string_lossy().into_owned()));
+            for cand in &candidates {
+                let full = root.join(cand);
+                if full.is_file() {
+                    return Some(TextureKey::FilePath(full.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        if let Some(st) = &self.asset_store {
+            for cand in &candidates {
+                if st.exists(cand) {
+                    return Some(TextureKey::asset(cand));
                 }
             }
         }
@@ -1023,20 +1011,10 @@ impl NativeUiRuntime {
         let clean = rel.trim().trim_start_matches("./").trim_start_matches('/');
         let cache_key = format!("opt:{clean}");
         if let Some(cached) = self.image_path_cache.get(&cache_key) {
-            return cached.as_ref().map(|p| {
-                if self.ui_store_prefix.is_some() {
-                    TextureKey::Asset(p.clone())
-                } else {
-                    TextureKey::FilePath(p.clone())
-                }
-            });
+            return cached.clone();
         }
         let resolved = self.find_optional_asset(rel);
-        let val = match &resolved {
-            Some(TextureKey::FilePath(p)) | Some(TextureKey::Asset(p)) => Some(p.clone()),
-            _ => None,
-        };
-        self.image_path_cache.insert(cache_key, val);
+        self.image_path_cache.insert(cache_key, resolved.clone());
         resolved
     }
 
@@ -1045,45 +1023,12 @@ impl NativeUiRuntime {
         if clean.starts_with("save_thumb://") {
             return Some(TextureKey::Named(clean.to_string()));
         }
-        if clean.starts_with("thumb://") {
-            if let Some(cached) = self.image_path_cache.get(clean) {
-                return cached.as_ref().map(|p| TextureKey::AssetThumb {
-                    path: p.clone(),
-                    max_dim: 128,
-                });
-            }
-            let resolved = self.resolve_image_key(rel);
-            let val = match &resolved {
-                Some(TextureKey::AssetThumb { path, .. }) => Some(path.clone()),
-                _ => None,
-            };
-            self.image_path_cache.insert(clean.to_string(), val);
-            return resolved;
-        }
-        if self.ui_store_prefix.is_some() {
-            if let Some(cached) = self.image_path_cache.get(clean) {
-                return cached.as_ref().map(|p| TextureKey::Asset(p.clone()));
-            }
-            let resolved = self.resolve_image_key(rel);
-            let val = match &resolved {
-                Some(TextureKey::Asset(p)) => Some(p.clone()),
-                _ => None,
-            };
-            self.image_path_cache.insert(clean.to_string(), val);
-            return resolved;
-        }
         if let Some(cached) = self.image_path_cache.get(clean) {
-            return Some(match cached {
-                Some(fp) => TextureKey::FilePath(fp.clone()),
-                None => TextureKey::Asset(clean.trim_start_matches('/').to_string()),
-            });
+            return cached.clone();
         }
         let resolved = self.resolve_image_key(rel);
-        let val = match &resolved {
-            Some(TextureKey::FilePath(fp)) => Some(fp.clone()),
-            _ => None,
-        };
-        self.image_path_cache.insert(clean.to_string(), val);
+        self.image_path_cache
+            .insert(clean.to_string(), resolved.clone());
         resolved
     }
 
@@ -1095,63 +1040,93 @@ impl NativeUiRuntime {
         if let Some(thumb_path) = clean.strip_prefix("thumb://") {
             let p = PathBuf::from(thumb_path);
             if p.is_absolute() && p.is_file() {
-                return Some(TextureKey::AssetThumb {
-                    path: p.to_string_lossy().into_owned(),
-                    max_dim: 128,
-                });
+                return Some(saki_renderer::file_thumbnail_key(
+                    &p.to_string_lossy(),
+                    128,
+                ));
             }
-            return None;
-        }
-        if let Some(prefix) = &self.ui_store_prefix {
-            let trimmed = clean.trim_start_matches('/');
-            for cand in [
-                trimmed.to_string(),
-                join_ui_rel(prefix, trimmed),
-                format!("assets/{trimmed}"),
-                format!("Assets/{trimmed}"),
-                format!("assets/web_overlay/{trimmed}"),
-            ] {
-                if self.known_store_files.contains(&cand) {
-                    return Some(TextureKey::Asset(cand));
+            let candidates = self.ui_asset_candidates(thumb_path);
+            if candidates.is_empty() {
+                return None;
+            }
+            if self.ui_store_prefix.is_some() {
+                for cand in &candidates {
+                    if self.known_store_files.contains(cand) {
+                        return Some(saki_renderer::asset_thumbnail_key(cand, 128));
+                    }
                 }
+                if let Some(st) = &self.asset_store {
+                    for cand in &candidates {
+                        if st.exists(cand) {
+                            return Some(saki_renderer::asset_thumbnail_key(cand, 128));
+                        }
+                    }
+                }
+                return None;
             }
-            if let Some(st) = &self.asset_store {
-                for cand in [
-                    trimmed.to_string(),
-                    join_ui_rel(prefix, trimmed),
-                    format!("assets/{trimmed}"),
-                    format!("Assets/{trimmed}"),
-                    format!("assets/web_overlay/{trimmed}"),
-                ] {
-                    if st.exists(&cand) {
-                        return Some(TextureKey::Asset(cand));
+            for root in &self.asset_roots {
+                for cand in &candidates {
+                    let full = root.join(cand);
+                    if full.is_file() {
+                        return Some(saki_renderer::file_thumbnail_key(
+                            &full.to_string_lossy(),
+                            128,
+                        ));
                     }
                 }
             }
-            return Some(TextureKey::Asset(trimmed.to_string()));
+            if let Some(st) = &self.asset_store {
+                for cand in &candidates {
+                    if st.exists(cand) {
+                        return Some(saki_renderer::asset_thumbnail_key(cand, 128));
+                    }
+                }
+            }
+            return None;
+        }
+        let candidates = self.ui_asset_candidates(clean);
+        if self.ui_store_prefix.is_some() {
+            for cand in &candidates {
+                if self.known_store_files.contains(cand) {
+                    return Some(TextureKey::asset(cand));
+                }
+            }
+            if let Some(st) = &self.asset_store {
+                for cand in &candidates {
+                    if st.exists(cand) {
+                        return Some(TextureKey::asset(cand));
+                    }
+                }
+            }
+            return Some(TextureKey::asset(clean));
         }
         let direct = PathBuf::from(clean);
         if direct.is_absolute() && direct.is_file() {
             return Some(TextureKey::FilePath(direct.to_string_lossy().into_owned()));
         }
-        let p_baked = self.baked_dir.join(clean);
-        if p_baked.is_file() {
-            return Some(TextureKey::FilePath(p_baked.to_string_lossy().into_owned()));
+        let norm_clean = saki_assets::normalize_logical_asset_path(clean);
+        if !norm_clean.is_empty() {
+            let p_baked = self.baked_dir.join(&norm_clean);
+            if p_baked.is_file() {
+                return Some(TextureKey::FilePath(p_baked.to_string_lossy().into_owned()));
+            }
         }
-        let trimmed = clean.trim_start_matches('/');
         for root in &self.asset_roots {
-            for cand in [
-                root.join(trimmed),
-                root.join("assets").join(trimmed),
-                root.join("Assets").join(trimmed),
-                root.join("assets/web_overlay").join(trimmed),
-            ] {
-                if cand.is_file() {
-                    return Some(TextureKey::FilePath(cand.to_string_lossy().into_owned()));
+            for cand in &candidates {
+                let full = root.join(cand);
+                if full.is_file() {
+                    return Some(TextureKey::FilePath(full.to_string_lossy().into_owned()));
                 }
             }
         }
-        Some(TextureKey::Asset(trimmed.to_string()))
+        if let Some(st) = &self.asset_store {
+            for cand in &candidates {
+                if st.exists(cand) {
+                    return Some(TextureKey::asset(cand));
+                }
+            }
+        }
+        Some(TextureKey::asset(clean))
     }
 }
 
@@ -1187,35 +1162,76 @@ pub(crate) fn canonical_font_alias(family: &str) -> &str {
     }
 }
 
+fn resolve_disk_font_path(manifest_path: &str, asset_roots: &[PathBuf]) -> Option<PathBuf> {
+    let direct_candidates =
+        saki_assets::expand_asset_path_candidates(manifest_path, FONT_SUB_PREFIXES);
+    for root in asset_roots {
+        for cand in &direct_candidates {
+            let full = root.join(cand);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    let norm = saki_assets::normalize_logical_asset_path(manifest_path);
+    if let Some(fname) = Path::new(&norm).file_name().and_then(|s| s.to_str()) {
+        if fname != norm {
+            let fname_candidates =
+                saki_assets::expand_asset_path_candidates(fname, FONT_SUB_PREFIXES);
+            for root in asset_roots {
+                for cand in &fname_candidates {
+                    let full = root.join(cand);
+                    if full.is_file() {
+                        return Some(full);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_store_font_path(
     manifest_path: &str,
     ui_prefix: &str,
     known_files: &HashSet<String>,
+    store: &dyn AssetStore,
 ) -> Option<String> {
-    let norm = manifest_path.replace('\\', "/");
-    let trimmed = norm.trim_start_matches('/');
-    if known_files.contains(trimmed) {
-        return Some(trimmed.to_string());
+    let exists_in_store = |cand: &str| known_files.contains(cand) || store.exists(cand);
+
+    let mut sub_prefixes: Vec<String> = FONT_SUB_PREFIXES.iter().map(|s| (*s).to_string()).collect();
+    if !ui_prefix.is_empty() {
+        sub_prefixes.push(ui_prefix.to_string());
+        sub_prefixes.push(join_ui_rel(ui_prefix, "fonts"));
     }
-    for anchor in ["assets/web_overlay/fonts/", "assets/fonts/", "fonts/"] {
-        if let Some(pos) = norm.find(anchor) {
-            let sub = &norm[pos..];
-            if known_files.contains(sub) {
-                return Some(sub.to_string());
-            }
-        }
-    }
-    let fname = Path::new(&norm).file_name()?.to_str()?;
-    for cand in [
-        format!("assets/web_overlay/fonts/{fname}"),
-        format!("assets/fonts/{fname}"),
-        format!("fonts/{fname}"),
-        join_ui_rel(ui_prefix, &format!("fonts/{fname}")),
-    ] {
-        if known_files.contains(&cand) {
+    let sub_refs: Vec<&str> = sub_prefixes.iter().map(|s| s.as_str()).collect();
+
+    for cand in saki_assets::expand_asset_path_candidates(manifest_path, &sub_refs) {
+        if exists_in_store(&cand) {
             return Some(cand);
         }
     }
+
+    let norm = manifest_path.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    for anchor in ["assets/web_overlay/fonts/", "web_overlay/fonts/", "assets/fonts/", "fonts/"] {
+        if let Some(pos) = lower.find(anchor) {
+            let sub = &norm[pos..];
+            for cand in saki_assets::expand_asset_path_candidates(sub, &sub_refs) {
+                if exists_in_store(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    let fname = Path::new(&norm).file_name()?.to_str()?;
+    for cand in saki_assets::expand_asset_path_candidates(fname, &sub_refs) {
+        if exists_in_store(&cand) {
+            return Some(cand);
+        }
+    }
+
     let suffix = format!("/{fname}");
     known_files
         .iter()

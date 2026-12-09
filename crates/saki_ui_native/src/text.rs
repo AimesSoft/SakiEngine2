@@ -775,6 +775,12 @@ impl TextEngine {
         self.font_revision
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_registered_font_alias(&self, alias: &str) -> bool {
+        self.registered_font_aliases
+            .contains(&alias.trim().to_ascii_lowercase())
+    }
+
     fn reset_atlas(&mut self) {
         self.shelves.clear();
         self.next_shelf_y = 2;
@@ -2281,25 +2287,13 @@ impl TextEngine {
         let mut registered_paths: HashSet<String> = HashSet::new();
 
         let locate_font = |raw_path: &str| -> Option<LazyFontSource> {
-            let clean = raw_path.trim().replace('\\', "/");
-            let trimmed = clean.trim_start_matches('/');
-            if trimmed.is_empty() {
+            let candidates = saki_assets::expand_asset_path_candidates(
+                raw_path,
+                &["fonts", "web_overlay/fonts"],
+            );
+            if candidates.is_empty() {
                 return None;
             }
-            let stripped = trimmed
-                .strip_prefix("Assets/")
-                .or_else(|| trimmed.strip_prefix("assets/"))
-                .unwrap_or(trimmed);
-
-            let candidates = [
-                trimmed.to_string(),
-                stripped.to_string(),
-                format!("Assets/{stripped}"),
-                format!("assets/{stripped}"),
-                format!("Assets/fonts/{stripped}"),
-                format!("assets/fonts/{stripped}"),
-                format!("fonts/{stripped}"),
-            ];
 
             if let Some(store) = asset_store {
                 for cand in &candidates {
@@ -2332,7 +2326,7 @@ impl TextEngine {
         };
 
         for font in fonts {
-            let path_key = font.path.trim().replace('\\', "/");
+            let path_key = saki_assets::normalize_logical_asset_path(&font.path);
             if path_key.is_empty() || !registered_paths.insert(path_key.clone()) {
                 continue;
             }

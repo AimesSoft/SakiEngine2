@@ -1821,23 +1821,10 @@ fn read_cursor_asset_bytes(
     asset_roots: &[PathBuf],
     rel: &str,
 ) -> Option<Vec<u8>> {
-    let clean = rel.trim().replace('\\', "/");
-    let trimmed = clean.trim_start_matches('/');
-    let stripped = trimmed
-        .strip_prefix("Assets/")
-        .or_else(|| trimmed.strip_prefix("assets/"))
-        .unwrap_or(trimmed);
-    let candidates = [
-        trimmed.to_string(),
-        stripped.to_string(),
-        format!("Assets/{stripped}"),
-        format!("assets/{stripped}"),
-    ];
-    for cand in &candidates {
-        if let Ok(bytes) = store.read_bytes(cand) {
-            return Some(bytes);
-        }
+    if let Some((_, bytes)) = saki_assets::read_asset_bytes_resolved(store, rel, &["web_overlay"]) {
+        return Some(bytes);
     }
+    let candidates = saki_assets::expand_asset_path_candidates(rel, &["web_overlay"]);
     for root in asset_roots {
         for cand in &candidates {
             let full = root.join(cand);
@@ -2074,57 +2061,58 @@ fn play_pixel_ui_sound(vm: &GameVm, sound_key: &str) {
     if played {
         return;
     }
-    let candidates = [
-        key.to_string(),
-        format!("Assets/{}", key.trim_start_matches('/')),
-        format!("Assets/sound/{key}"),
-        format!("Assets/sound/{key}.mp3"),
-        format!("Assets/sound/{key}.wav"),
-    ];
-    for cand in &candidates {
-        if vm.assets.exists(cand) {
-            let _ = vm
-                .audio
-                .play_ui_sound_from_store(vm.assets.as_ref(), cand, 1.0);
-            return;
-        }
+    if let Some(resolved) =
+        saki_assets::resolve_audio_path_in_store(vm.assets.as_ref(), key, &["sound"])
+    {
+        let _ = vm
+            .audio
+            .play_ui_sound_from_store(vm.assets.as_ref(), &resolved, 1.0);
     }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x00000100000001b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
 /// 解析视频资产到可供 `liberika` 打开的本地磁盘路径（支持开发散文件与 `.sakipak` 临时解包缓存）。
 fn resolve_video_disk_path(vm: &GameVm, rel: &str) -> Option<String> {
-    let trimmed = rel.trim().trim_start_matches('/');
-    let stripped = trimmed
-        .strip_prefix("Assets/")
-        .or_else(|| trimmed.strip_prefix("assets/"))
-        .unwrap_or(trimmed);
-    let candidates = [
-        trimmed.to_string(),
-        format!("Assets/{stripped}"),
-        stripped.to_string(),
-    ];
+    let resolved = saki_assets::resolve_video_path_in_store(vm.assets.as_ref(), rel)?;
 
-    for cand in &candidates {
-        if let Some(p) = vm.assets.resolve_disk_path(cand) {
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
-            }
+    if let Some(p) = vm.assets.resolve_disk_path(&resolved) {
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
         }
     }
 
     // Standalone `.sakipak` 封包回退：将视频提取到临时缓存目录供 liberika 流式读取
-    for cand in &candidates {
-        if let Ok(bytes) = vm.assets.read_bytes(cand) {
-            let cache_dir = std::env::temp_dir().join("saki_pixel_ui_video_cache");
-            let _ = fs::create_dir_all(&cache_dir);
-            let safe_name = cand.replace(['/', '\\', ':'], "_");
-            let out_path = cache_dir.join(safe_name);
-            let need_write = fs::metadata(&out_path)
-                .map(|m| m.len() != bytes.len() as u64)
-                .unwrap_or(true);
-            if !need_write || fs::write(&out_path, &bytes).is_ok() {
-                return Some(out_path.to_string_lossy().into_owned());
+    // 使用 FNV-1a 64-bit 内容哈希命名缓存文件，避免同长度不同内容碰撞
+    if let Ok(bytes) = vm.assets.read_bytes(&resolved) {
+        let cache_dir = std::env::temp_dir().join("saki_pixel_ui_video_cache");
+        let _ = fs::create_dir_all(&cache_dir);
+        let content_hash = fnv1a_64(&bytes);
+        let safe_base = resolved.replace(['/', '\\', ':'], "_");
+        let file_name = match Path::new(&resolved).extension().and_then(|e| e.to_str()) {
+            Some(ext) if !ext.is_empty() => {
+                let stem = safe_base
+                    .strip_suffix(&format!(".{ext}"))
+                    .unwrap_or(&safe_base);
+                format!("{stem}_{content_hash:016x}.{ext}")
             }
+            _ => format!("{safe_base}_{content_hash:016x}"),
+        };
+        let out_path = cache_dir.join(file_name);
+        let need_write = fs::metadata(&out_path)
+            .map(|m| m.len() != bytes.len() as u64)
+            .unwrap_or(true);
+        if !need_write || fs::write(&out_path, &bytes).is_ok() {
+            return Some(out_path.to_string_lossy().into_owned());
         }
     }
     None
@@ -3123,5 +3111,42 @@ mod tests {
         assert!(!host.bg_video_paused_by_loading);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pixel_ui_host_fnv1a64_and_cursor_web_overlay_resolution() {
+        struct MemStore(HashMap<String, Vec<u8>>);
+        impl AssetStore for MemStore {
+            fn exists(&self, path: &str) -> bool {
+                self.0.contains_key(path)
+            }
+            fn read_bytes(&self, path: &str) -> saki_assets::Result<Vec<u8>> {
+                self.0
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| saki_assets::AssetError::NotFound(path.to_string()))
+            }
+            fn list_files(&self) -> Vec<String> {
+                self.0.keys().cloned().collect()
+            }
+        }
+
+        // 同长度不同内容必须产生不同 FNV-1a 64-bit 哈希，避免视频解包缓存碰撞
+        assert_ne!(fnv1a_64(b"video_data_a"), fnv1a_64(b"video_data_b"));
+        assert_eq!(fnv1a_64(b"same_video"), fnv1a_64(b"same_video"));
+
+        // read_cursor_asset_bytes 支持 assets/web_overlay/ 与 Assets/web_overlay/
+        let mut files = HashMap::new();
+        files.insert("assets/web_overlay/gui/mouse.png".to_string(), vec![1, 2, 3]);
+        files.insert("Assets/web_overlay/gui/mouse_hover.png".to_string(), vec![4, 5, 6]);
+        let store = MemStore(files);
+        assert_eq!(
+            read_cursor_asset_bytes(&store, &[], "gui/mouse.png"),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(
+            read_cursor_asset_bytes(&store, &[], "./gui\\mouse_hover.png"),
+            Some(vec![4, 5, 6])
+        );
     }
 }

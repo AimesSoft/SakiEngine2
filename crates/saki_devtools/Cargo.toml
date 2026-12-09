@@ -12,6 +12,7 @@ image.workspace = true
 notify.workspace = true
 saki_assets = { path = "../saki_assets" }
 saki_renderer = { path = "../saki_renderer" }
+saki_scene = { path = "../saki_scene" }
 saki_script = { path = "../saki_script" }
 saki_ui_native = { path = "../saki_ui_native" }
 saki_vm = { path = "../saki_vm" }

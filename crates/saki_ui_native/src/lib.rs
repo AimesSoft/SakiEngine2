@@ -54,7 +54,7 @@ pub struct NativeUiRuntime {
     ui_store_prefix: Option<String>,
     known_store_files: HashSet<String>,
     asset_store: Option<Arc<dyn AssetStore>>,
-    image_path_cache: HashMap<String, Option<String>>,
+    image_path_cache: HashMap<String, Option<TextureKey>>,
     #[cfg(not(target_arch = "wasm32"))]
     manifest_file_path: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]

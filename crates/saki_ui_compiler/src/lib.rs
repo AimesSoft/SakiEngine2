@@ -30,6 +30,51 @@ pub use manifest::{find_manifest_path_in_dir, load_manifest_from_dir, write_mani
 #[cfg(not(target_arch = "wasm32"))]
 pub use spec_doc::{build_ai_handoff_prompt, generate_ui_authoring_spec};
 
+/// 从本地 UI 预览/烘焙 HTTP 请求路径剥离 `/ui/`、`/assets/` 或 `/Assets/`（大小写不敏感）前缀，
+/// 返回规范化的逻辑相对路径。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn strip_ui_http_asset_prefix(url_path: &str) -> String {
+    let trimmed = url_path.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rel = if lower.starts_with("/ui/") {
+        &trimmed[4..]
+    } else if lower.starts_with("/assets/") {
+        &trimmed[8..]
+    } else {
+        trimmed.trim_start_matches('/')
+    };
+    saki_assets::normalize_logical_asset_path(rel)
+}
+
+/// 统一静态资源磁盘查找规则（`ui-dev` 与 `bake-ui` 严格共用同一套候选表，补齐 `Assets/` 与 `web_overlay/`）。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_ui_static_file(
+    ui_root: &std::path::Path,
+    extra_roots: &[std::path::PathBuf],
+    rel: &str,
+) -> Option<std::path::PathBuf> {
+    let norm = saki_assets::normalize_logical_asset_path(rel);
+    if norm.is_empty() || norm.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    let candidates = saki_assets::expand_asset_path_candidates(&norm, &["web_overlay"]);
+    for cand in &candidates {
+        let p = ui_root.join(cand);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for er in extra_roots {
+        for cand in &candidates {
+            let p = er.join(cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +180,54 @@ mod tests {
         assert!(body_fixed.contains("PASS · 0 errors"));
 
         handle.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_dev_and_baker_share_identical_static_asset_resolution_across_assets_and_web_overlay() {
+        let dir = std::env::temp_dir().join("saki_ui_compiler_static_resolve_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let ui_root = dir.join("ui");
+        let extra = dir.join("game");
+        std::fs::create_dir_all(&ui_root).unwrap();
+        std::fs::create_dir_all(extra.join("Assets/gui")).unwrap();
+        std::fs::create_dir_all(extra.join("assets/gui")).unwrap();
+        std::fs::create_dir_all(extra.join("Assets/web_overlay/icons")).unwrap();
+        std::fs::create_dir_all(extra.join("web_overlay/icons")).unwrap();
+
+        let f_upper = extra.join("Assets/gui/upper.png");
+        let f_lower = extra.join("assets/gui/lower.png");
+        let f_web_upper = extra.join("Assets/web_overlay/icons/star.png");
+        let f_web_plain = extra.join("web_overlay/icons/moon.png");
+        std::fs::write(&f_upper, b"u").unwrap();
+        std::fs::write(&f_lower, b"l").unwrap();
+        std::fs::write(&f_web_upper, b"wu").unwrap();
+        std::fs::write(&f_web_plain, b"wp").unwrap();
+
+        assert_eq!(strip_ui_http_asset_prefix("/Assets/gui/upper.png"), "gui/upper.png");
+        assert_eq!(strip_ui_http_asset_prefix("/assets/gui/lower.png"), "gui/lower.png");
+        assert_eq!(strip_ui_http_asset_prefix("/ui/style.css"), "style.css");
+
+        let extras = vec![extra.clone()];
+        assert_eq!(
+            resolve_ui_static_file(&ui_root, &extras, "gui/upper.png"),
+            Some(f_upper.clone())
+        );
+        assert_eq!(
+            resolve_ui_static_file(&ui_root, &extras, "gui/lower.png"),
+            Some(f_lower.clone())
+        );
+        assert_eq!(
+            resolve_ui_static_file(&ui_root, &extras, "icons/star.png"),
+            Some(f_web_upper.clone())
+        );
+        assert_eq!(
+            resolve_ui_static_file(&ui_root, &extras, "icons/moon.png"),
+            Some(f_web_plain.clone())
+        );
+        // 路径穿越必须被拒绝
+        assert_eq!(resolve_ui_static_file(&ui_root, &extras, "../secret.txt"), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

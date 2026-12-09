@@ -2646,10 +2646,12 @@ fn run() -> Result<()> {
             } else {
                 // 开发启动时自动完成增量 ui-check + 纯数据 2x 皮肤烘焙
                 ensure_ui_compiled_and_baked(&project_root, &meta)?;
-                Some(NativeUiRuntime::load(
+                let mut rt = NativeUiRuntime::load(
                     meta.ui_baked_dir.clone(),
                     asset_roots.clone(),
-                )?)
+                )?;
+                rt.attach_asset_store(vm.assets.clone());
+                Some(rt)
             };
 
             let devtools_enabled = !explicit_no_devtools;

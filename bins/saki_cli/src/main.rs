@@ -4,6 +4,7 @@
 mod export;
 mod icon_embed;
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,13 +14,20 @@ use anyhow::{Result, anyhow};
 use export::{
     ExportOptions, ExportTarget, export_project, format_verify_template_report, verify_template_path,
 };
-use saki_assets::{LocalAssetStore, LocalSaveStorage, MemorySaveStorage, ProjectMeta, SaveStorage};
+use saki_assets::{
+    AssetStore, LocalAssetStore, LocalSaveStorage, MemorySaveStorage, ProjectConfig, ProjectMeta,
+    SaveStorage, resolve_asset_path_in_store, resolve_audio_path_in_store,
+    resolve_video_path_in_store,
+};
 use saki_legacy_save::{DiscoveredSaki1SaveDir, Saki1GameIdentity, discover_saki1_save_dirs};
-use saki_scene::{DuplicateImageAsset, SksAssetIndex, format_duplicate_image_errors};
+use saki_scene::{
+    DuplicateImageAsset, SksAssetIndex, format_duplicate_image_errors, parse_hex_color,
+    resolve_sks_char_target,
+};
 use saki_script::{
-    ConvertOptions, ConvertOutput, ConvertSeverity, ConvertTarget, ScriptFormat,
-    ScriptFormatFilter, convert_project_dir, convert_project_dir_to_memory, convert_script_text,
-    discover_script_files,
+    ConvertOptions, ConvertOutput, ConvertSeverity, ConvertTarget, Expr, Node, ScriptFile,
+    ScriptFormat, ScriptFormatFilter, SksCharacterDecl, Stmt, convert_project_dir,
+    convert_project_dir_to_memory, convert_script_text, discover_script_files,
 };
 use saki_ui_compiler::{
     BakeOptions, UI_MANIFEST_COMPACT_FILE, UiDevServerHandle, bake_ui, build_ai_handoff_prompt,
@@ -152,18 +160,18 @@ fn run() -> Result<()> {
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("ui"));
             let only_fmt = parse_only_script_format(only_raw.as_deref())?;
             let meta = ProjectMeta::load_or_default(&project_dir);
-            let mut count = 0usize;
-            lint_script_dir(&meta.game_dir, &meta.game_dir, only_fmt, &mut count)?;
-            if !skip_image_check {
-                if let Err(dups) = check_project_duplicate_images(&project_dir, &meta) {
-                    for dup in &dups {
-                        eprintln!(
-                            "[ERROR] images/ 重名图片「{}」: {}",
-                            dup.stem,
-                            dup.paths.join(", ")
-                        );
-                    }
-                    return Err(anyhow!("{}", format_duplicate_image_errors(&dups)));
+            let report = run_project_lint(&project_dir, &meta, only_fmt, skip_image_check)?;
+            for w in &report.warnings {
+                if w.line > 0 {
+                    eprintln!(
+                        "[WARN] {}:{} [{}] {} ({})",
+                        w.file, w.line, w.kind, w.message, w.resource
+                    );
+                } else {
+                    eprintln!(
+                        "[WARN] {} [{}] {} ({})",
+                        w.file, w.kind, w.message, w.resource
+                    );
                 }
             }
             let label = match only_fmt {
@@ -171,9 +179,18 @@ fn run() -> Result<()> {
                 Some(ScriptFormat::Sks) => ".sks",
                 None => ".rpy/.sks",
             };
-            println!(
-                "[lint] 成功静态解析 {count} 个剧本文件（{label}），images/ 图片命名校验通过，零错误。"
-            );
+            if report.warnings.is_empty() {
+                println!(
+                    "[lint] 成功静态解析 {} 个剧本文件（{label}），images/ 图片命名与资源存在性校验通过，零错误，零警告。",
+                    report.script_count
+                );
+            } else {
+                println!(
+                    "[lint] 成功静态解析 {} 个剧本文件（{label}），images/ 图片命名校验通过，零错误，发现 {} 条资源缺失警告。",
+                    report.script_count,
+                    report.warnings.len()
+                );
+            }
         }
         "convert" => {
             let Some(input_raw) = args.get(1).filter(|s| !s.starts_with("--")) else {
@@ -440,6 +457,78 @@ fn format_convert_report(dry_run: bool, output: &ConvertOutput) -> String {
     s
 }
 
+/// 统一发现项目剧本文件（与 `saki_vm` / `saki_launcher` 对齐）：
+/// 1. 优先扫描 `meta.game_dir`；
+/// 2. 若 `meta.game_dir` 下未发现剧本，依次扫描项目根 `GameScript/` 及外部 `extra_asset_roots` 子级/同级 `GameScript/`；
+/// 3. 若仍为空，兜底扫描 `extra_asset_roots` 自身。
+pub(crate) fn discover_project_script_files(
+    meta: &ProjectMeta,
+    filter: ScriptFormatFilter,
+) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_canons: HashSet<PathBuf> = HashSet::new();
+
+    fn collect_from(
+        base: &Path,
+        dir: &Path,
+        filter: ScriptFormatFilter,
+        seen_canons: &mut HashSet<PathBuf>,
+        out: &mut Vec<(String, PathBuf)>,
+    ) {
+        if !dir.is_dir() {
+            return;
+        }
+        for p in discover_script_files(dir, filter) {
+            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if !seen_canons.insert(canon) {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, p));
+        }
+    }
+
+    collect_from(&meta.game_dir, &meta.game_dir, filter, &mut seen_canons, &mut out);
+
+    if out.is_empty() {
+        if meta.path != meta.game_dir {
+            let root_gs = meta.path.join("GameScript");
+            if root_gs.is_dir() {
+                collect_from(&meta.path, &root_gs, filter, &mut seen_canons, &mut out);
+            }
+        }
+        for extra in &meta.extra_asset_roots {
+            if !extra.is_dir() {
+                continue;
+            }
+            let child_gs = extra.join("GameScript");
+            if child_gs.is_dir() {
+                collect_from(extra, &child_gs, filter, &mut seen_canons, &mut out);
+            }
+            if let Some(parent) = extra.parent() {
+                let sibling_gs = parent.join("GameScript");
+                if sibling_gs.is_dir() {
+                    collect_from(parent, &sibling_gs, filter, &mut seen_canons, &mut out);
+                }
+            }
+        }
+        if out.is_empty() {
+            for extra in &meta.extra_asset_roots {
+                if extra.is_dir() {
+                    collect_from(extra, extra, filter, &mut seen_canons, &mut out);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[allow(dead_code)]
 fn lint_script_dir(
     base: &Path,
     dir: &Path,
@@ -460,20 +549,904 @@ fn lint_script_dir(
     Ok(())
 }
 
-/// 扫描项目全部资源根（含 `extra_asset_roots`），校验 `images/` 目录下是否存在重名图片。
-pub(crate) fn check_project_duplicate_images(
-    project_dir: &Path,
-    meta: &ProjectMeta,
-) -> std::result::Result<(), Vec<DuplicateImageAsset>> {
-    let mut roots = vec![meta.game_dir.clone(), project_dir.to_path_buf()];
-    for extra in &meta.extra_asset_roots {
-        if extra.exists() && !roots.contains(extra) {
-            roots.push(extra.clone());
+fn is_non_runtime_lint_dir_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    seg.starts_with('.')
+        || export::is_non_runtime_top_dir(&lower)
+        || matches!(lower.as_str(), "ui_baked" | "codes")
+}
+
+fn strip_prefix_dir_ignore_ascii_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path.len() <= prefix.len() || !path.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if path.as_bytes()[prefix.len()] != b'/' {
+        return None;
+    }
+    if !path[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    Some(&path[prefix.len() + 1..])
+}
+
+/// 过滤掉 `dist/`、`ui_src/`、`ui_baked/`、`saves/`、`backup/`、`target/`、`release/`、`node_modules/`
+/// 等非运行资产目录，避免构建产物污染 `SksAssetIndex` 或引发重名误报。
+fn should_skip_lint_asset_path(rel: &str, virtual_roots: &[String]) -> bool {
+    let norm = rel.replace('\\', "/");
+    let norm = norm.trim_start_matches('/');
+    let Some((first_dir, _)) = norm.split_once('/') else {
+        return false;
+    };
+    if is_non_runtime_lint_dir_segment(first_dir) {
+        return true;
+    }
+    // 任意祖先目录为隐藏目录或 `.app` bundle 目录时也跳过
+    if let Some((parent_part, _)) = norm.rsplit_once('/') {
+        for seg in parent_part.split('/') {
+            if seg.starts_with('.') || seg.to_ascii_lowercase().ends_with(".app") {
+                return true;
+            }
         }
     }
-    let mut store = LocalAssetStore::with_roots(roots);
-    store.load_virtual_roots_from_project_json();
-    SksAssetIndex::try_build_from_store(&store).map(|_| ())
+    // 若位于 `Assets/` / `assets/` 或已登记虚拟根下，继续校验剥离前缀后的顶层目录
+    if first_dir.eq_ignore_ascii_case("assets") {
+        if let Some(sub) = strip_prefix_dir_ignore_ascii_case(norm, "assets") {
+            if let Some((sub_first, _)) = sub.split_once('/') {
+                if is_non_runtime_lint_dir_segment(sub_first) {
+                    return true;
+                }
+            }
+        }
+    }
+    for vr in virtual_roots {
+        if let Some(sub) = strip_prefix_dir_ignore_ascii_case(norm, vr) {
+            if let Some((sub_first, _)) = sub.split_once('/') {
+                if is_non_runtime_lint_dir_segment(sub_first) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn build_runtime_asset_index(
+    meta: &ProjectMeta,
+) -> (
+    LocalAssetStore,
+    std::result::Result<SksAssetIndex, Vec<DuplicateImageAsset>>,
+) {
+    let store = meta.build_asset_store();
+    let virtual_roots = store.virtual_roots().to_vec();
+    let runtime_files: Vec<String> = store
+        .list_files()
+        .into_iter()
+        .filter(|rel| !should_skip_lint_asset_path(rel, &virtual_roots))
+        .collect();
+    let index_res = SksAssetIndex::try_build_from_file_list(&runtime_files);
+    (store, index_res)
+}
+
+/// 扫描项目运行期可见资产根（排除 `dist/`、`ui_src/`、`ui_baked/`、`saves/`、`backup/`、`target/`、`release/`、`node_modules/` 等非运行目录），
+/// 校验 `images/` 目录下是否存在重名图片。
+pub(crate) fn check_project_duplicate_images(
+    _project_dir: &Path,
+    meta: &ProjectMeta,
+) -> std::result::Result<(), Vec<DuplicateImageAsset>> {
+    build_runtime_asset_index(meta).1.map(|_| ())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssetLintWarning {
+    file: String,
+    line: usize,
+    kind: &'static str,
+    resource: String,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
+struct ProjectLintReport {
+    script_count: usize,
+    warnings: Vec<AssetLintWarning>,
+}
+
+fn run_project_lint(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+    only_fmt: Option<ScriptFormat>,
+    skip_image_check: bool,
+) -> Result<ProjectLintReport> {
+    let filter = ScriptFormatFilter::from_optional_format(only_fmt);
+    let script_paths = discover_project_script_files(meta, filter);
+    let mut parsed_scripts = Vec::with_capacity(script_paths.len());
+    for (rel, path) in script_paths {
+        let src = fs::read_to_string(&path)?;
+        let sf = saki_script::parse_script_file(&rel, &src)?;
+        parsed_scripts.push(sf);
+    }
+    let script_count = parsed_scripts.len();
+
+    let mut warnings = Vec::new();
+    if !skip_image_check {
+        let (store, index_res) = build_runtime_asset_index(meta);
+        let mut sks_index = match index_res {
+            Ok(idx) => idx,
+            Err(dups) => {
+                for dup in &dups {
+                    eprintln!(
+                        "[ERROR] images/ 重名图片「{}」: {}",
+                        dup.stem,
+                        dup.paths.join(", ")
+                    );
+                }
+                return Err(anyhow!("{}", format_duplicate_image_errors(&dups)));
+            }
+        };
+        validate_project_assets(
+            project_dir,
+            meta,
+            &store,
+            &mut sks_index,
+            &parsed_scripts,
+            &mut warnings,
+        );
+    }
+
+    Ok(ProjectLintReport {
+        script_count,
+        warnings,
+    })
+}
+
+fn is_dynamic_or_empty_spec(raw: &str) -> bool {
+    let s = raw.trim();
+    s.is_empty()
+        || s.contains('{')
+        || s.contains('}')
+        || s.contains('[')
+        || s.contains(']')
+        || s.contains('$')
+        || s.contains('%')
+        || s.contains('<')
+        || s.contains('>')
+}
+
+fn is_solid_or_control_scene_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || parse_hex_color(trimmed).is_some() {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "black" | "white" | "none" | "clear" | "transparent" | "empty" | "solid" | "color" | "hide" | "null"
+    )
+}
+
+fn strip_leading_audio_tags(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    while cur.starts_with('<') {
+        let Some(end) = cur.find('>') else {
+            break;
+        };
+        cur = cur[end + 1..].trim();
+    }
+    cur
+}
+
+fn default_audio_channel_dirs(channel: &str) -> &'static [&'static str] {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "music" | "bgm" => &[
+            "music",
+            "bgm",
+            "audio/bgm",
+            "audio/music",
+            "web_overlay/audio",
+            "audio",
+        ],
+        "voice" => &["voice", "audio/voice", "audio"],
+        _ => &["sound", "sfx", "audio/sound", "audio/sfx", "audio"],
+    }
+}
+
+fn collect_script_symbols(
+    nodes: &[Node],
+    sks_characters: &mut HashMap<String, SksCharacterDecl>,
+    rpy_images: &mut HashSet<String>,
+) {
+    for node in nodes {
+        match &node.stmt {
+            Stmt::SksCharacterDecl(c) => {
+                sks_characters.insert(c.id.clone(), c.clone());
+            }
+            Stmt::ImageDef { name, .. } => {
+                let full = name.join(" ").trim().to_ascii_lowercase();
+                if !full.is_empty() {
+                    rpy_images.insert(full);
+                }
+                if let Some(first) = name.first() {
+                    let tag = first.trim().to_ascii_lowercase();
+                    if !tag.is_empty() {
+                        rpy_images.insert(tag);
+                    }
+                }
+            }
+            Stmt::LayeredImageDef(decl) => {
+                let name = decl.name.trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    rpy_images.insert(name);
+                }
+            }
+            Stmt::Label { body, .. } | Stmt::While { body, .. } => {
+                collect_script_symbols(body, sks_characters, rpy_images);
+            }
+            Stmt::If { branches } => {
+                for (_, body) in branches {
+                    collect_script_symbols(body, sks_characters, rpy_images);
+                }
+            }
+            Stmt::Menu { items, .. } => {
+                for item in items {
+                    collect_script_symbols(&item.body, sks_characters, rpy_images);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sync_pose_rules_to_index(
+    sks_index: &mut SksAssetIndex,
+    project_config: &ProjectConfig,
+    sks_characters: &HashMap<String, SksCharacterDecl>,
+) {
+    sks_index.pose_overlays = project_config.character_pose_overlays.clone();
+    let mut expanded: BTreeMap<String, Vec<saki_assets::EditorCharacterPoseRule>> = BTreeMap::new();
+    for (raw_key, rules) in &project_config.editor.character_pose_rules {
+        let key_lower = raw_key.trim().to_ascii_lowercase();
+        if key_lower.is_empty() || rules.is_empty() {
+            continue;
+        }
+        expanded
+            .entry(key_lower.clone())
+            .or_default()
+            .extend(rules.iter().cloned());
+        for (char_id, decl) in sks_characters {
+            if char_id.trim().eq_ignore_ascii_case(&key_lower) {
+                let res_lower = decl.resource_id.trim().to_ascii_lowercase();
+                if !res_lower.is_empty() && res_lower != key_lower {
+                    expanded
+                        .entry(res_lower)
+                        .or_default()
+                        .extend(rules.iter().cloned());
+                }
+            }
+        }
+    }
+    sks_index.pose_rules = expanded;
+}
+
+fn load_config_text_for_lint(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+    store: &dyn AssetStore,
+) -> Option<(String, String)> {
+    if store.exists("saki.config.json") {
+        if let Ok(text) = store.read_text("saki.config.json") {
+            return Some(("saki.config.json".to_string(), text));
+        }
+    }
+    for cand in [
+        meta.game_dir.join("saki.config.json"),
+        project_dir.join("saki.config.json"),
+    ] {
+        if cand.is_file() {
+            if let Ok(text) = fs::read_to_string(&cand) {
+                let label = cand
+                    .strip_prefix(project_dir)
+                    .unwrap_or(&cand)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Some((label, text));
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_font_file_path(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains('/')
+        || lower.contains('\\')
+        || lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".ttc")
+        || lower.ends_with(".woff2")
+}
+
+fn validate_project_assets(
+    project_dir: &Path,
+    meta: &ProjectMeta,
+    store: &dyn AssetStore,
+    sks_index: &mut SksAssetIndex,
+    parsed_scripts: &[ScriptFile],
+    warnings: &mut Vec<AssetLintWarning>,
+) {
+    let mut sks_characters: HashMap<String, SksCharacterDecl> = HashMap::new();
+    let mut rpy_images: HashSet<String> = HashSet::new();
+    for sf in parsed_scripts {
+        collect_script_symbols(&sf.statements, &mut sks_characters, &mut rpy_images);
+    }
+
+    let config_raw = load_config_text_for_lint(project_dir, meta, store);
+    let project_config = config_raw
+        .as_ref()
+        .and_then(|(_, text)| serde_json::from_str::<ProjectConfig>(text).ok())
+        .or_else(|| ProjectConfig::load_from_store(store).ok())
+        .unwrap_or_default();
+
+    sync_pose_rules_to_index(sks_index, &project_config, &sks_characters);
+
+    // 1. 校验剧本 AST 中显式引用的背景、CG、立绘、音频、视频资源
+    for sf in parsed_scripts {
+        validate_nodes_assets(
+            &sf.path,
+            &sf.statements,
+            store,
+            sks_index,
+            &sks_characters,
+            &rpy_images,
+            warnings,
+        );
+    }
+
+    // 2. 校验 saki.config.json 中显式配置的非空资源路径
+    if let Some((cfg_label, cfg_text)) = config_raw {
+        validate_saki_config_assets(
+            &cfg_label,
+            &cfg_text,
+            &project_config,
+            store,
+            sks_index,
+            warnings,
+        );
+    }
+}
+
+fn validate_nodes_assets(
+    file_path: &str,
+    nodes: &[Node],
+    store: &dyn AssetStore,
+    sks_index: &SksAssetIndex,
+    sks_characters: &HashMap<String, SksCharacterDecl>,
+    rpy_images: &HashSet<String>,
+    warnings: &mut Vec<AssetLintWarning>,
+) {
+    for node in nodes {
+        let line = node.span.line;
+        match &node.stmt {
+            Stmt::SksScene {
+                background, layers, ..
+            } => {
+                let specs: Vec<&str> = if layers.is_empty() {
+                    vec![background.as_str()]
+                } else {
+                    layers.iter().map(String::as_str).collect()
+                };
+                for raw_spec in specs {
+                    let name_only = raw_spec
+                        .split_once(':')
+                        .map_or(raw_spec, |(n, _)| n)
+                        .trim();
+                    if is_dynamic_or_empty_spec(name_only)
+                        || is_solid_or_control_scene_name(name_only)
+                    {
+                        continue;
+                    }
+                    let lower = name_only.to_ascii_lowercase();
+                    let first_tag = lower.split_whitespace().next().unwrap_or("");
+                    let exists = sks_index.find_background(name_only).is_some()
+                        || resolve_asset_path_in_store(
+                            store,
+                            name_only,
+                            &["images", "images/backgrounds", "images/bg"],
+                        )
+                        .is_some()
+                        || !sks_index
+                            .resolve_cg_spec_with_aliases(name_only, sks_characters)
+                            .is_empty()
+                        || rpy_images.contains(&lower)
+                        || (!first_tag.is_empty() && rpy_images.contains(first_tag));
+                    if !exists {
+                        warnings.push(AssetLintWarning {
+                            file: file_path.to_string(),
+                            line,
+                            kind: "scene",
+                            resource: name_only.to_string(),
+                            message: format!("未找到背景资源「{name_only}」"),
+                        });
+                    }
+                }
+            }
+            Stmt::SksCg {
+                character,
+                pose,
+                expression,
+                ..
+            } => {
+                let ch = character.trim();
+                if is_dynamic_or_empty_spec(ch)
+                    || matches!(ch.to_ascii_lowercase().as_str(), "none" | "clear" | "hide")
+                {
+                    continue;
+                }
+                if pose.as_deref().is_some_and(is_dynamic_or_empty_spec)
+                    || expression.as_deref().is_some_and(is_dynamic_or_empty_spec)
+                {
+                    continue;
+                }
+                let (_, resource_id, _, _, _) = resolve_sks_char_target(ch, sks_characters);
+                let mut resolved = sks_index.resolve_cg_layers(
+                    &resource_id,
+                    pose.as_deref(),
+                    expression.as_deref(),
+                );
+                if resolved.is_empty() {
+                    resolved = sks_index.resolve_cg_spec_with_aliases(ch, sks_characters);
+                }
+                if resolved.is_empty() {
+                    let mut spec_desc = ch.to_string();
+                    if let Some(p) = pose.as_deref().filter(|s| !s.is_empty()) {
+                        spec_desc.push(' ');
+                        spec_desc.push_str(p);
+                    }
+                    if let Some(e) = expression.as_deref().filter(|s| !s.is_empty()) {
+                        spec_desc.push(' ');
+                        spec_desc.push_str(e);
+                    }
+                    warnings.push(AssetLintWarning {
+                        file: file_path.to_string(),
+                        line,
+                        kind: "cg",
+                        resource: spec_desc.clone(),
+                        message: format!("未找到 CG 资源「{spec_desc}」"),
+                    });
+                }
+            }
+            Stmt::SksShow {
+                character,
+                pose,
+                expression,
+                ..
+            } => {
+                let ch = character.trim();
+                if is_dynamic_or_empty_spec(ch) {
+                    continue;
+                }
+                if pose.as_deref().is_some_and(is_dynamic_or_empty_spec)
+                    || expression.as_deref().is_some_and(is_dynamic_or_empty_spec)
+                {
+                    continue;
+                }
+                let (_, resource_id, _, _, _) = resolve_sks_char_target(ch, sks_characters);
+                if resource_id.is_empty()
+                    || resource_id.eq_ignore_ascii_case("narrator")
+                    || is_dynamic_or_empty_spec(&resource_id)
+                {
+                    continue;
+                }
+                let layers = sks_index.resolve_character_layers(
+                    &resource_id,
+                    pose.as_deref(),
+                    expression.as_deref(),
+                );
+                let exists = !layers.is_empty()
+                    || sks_index.find_image(&resource_id).is_some()
+                    || rpy_images.contains(&resource_id.to_ascii_lowercase());
+                if !exists {
+                    let mut spec_desc = ch.to_string();
+                    if resource_id != ch {
+                        spec_desc.push_str(&format!(" -> {resource_id}"));
+                    }
+                    warnings.push(AssetLintWarning {
+                        file: file_path.to_string(),
+                        line,
+                        kind: "show",
+                        resource: spec_desc.clone(),
+                        message: format!("未找到角色/立绘资源「{spec_desc}」"),
+                    });
+                }
+            }
+            Stmt::Play { channel, file, .. } | Stmt::Queue { channel, file, .. } => {
+                if let Expr::Str(raw) = file {
+                    let spec = strip_leading_audio_tags(raw);
+                    if is_dynamic_or_empty_spec(spec)
+                        || matches!(
+                            spec.to_ascii_lowercase().as_str(),
+                            "none" | "stop" | "silence" | "off"
+                        )
+                    {
+                        continue;
+                    }
+                    if channel.eq_ignore_ascii_case("movie") {
+                        let exists = sks_index.find_movie(spec).is_some()
+                            || resolve_video_path_in_store(store, spec).is_some();
+                        if !exists {
+                            warnings.push(AssetLintWarning {
+                                file: file_path.to_string(),
+                                line,
+                                kind: "movie",
+                                resource: spec.to_string(),
+                                message: format!("未找到视频资源「{spec}」"),
+                            });
+                        }
+                    } else {
+                        let dirs = default_audio_channel_dirs(channel);
+                        let exists = sks_index.find_audio(channel, spec).is_some()
+                            || resolve_audio_path_in_store(store, spec, dirs).is_some();
+                        if !exists {
+                            warnings.push(AssetLintWarning {
+                                file: file_path.to_string(),
+                                line,
+                                kind: "audio",
+                                resource: spec.to_string(),
+                                message: format!("未找到 {channel} 音频资源「{spec}」"),
+                            });
+                        }
+                    }
+                }
+            }
+            Stmt::Voice { file } => {
+                if let Expr::Str(raw) = file {
+                    let spec = strip_leading_audio_tags(raw);
+                    if is_dynamic_or_empty_spec(spec)
+                        || matches!(
+                            spec.to_ascii_lowercase().as_str(),
+                            "none" | "stop" | "silence" | "off"
+                        )
+                    {
+                        continue;
+                    }
+                    let dirs = default_audio_channel_dirs("voice");
+                    let exists = sks_index.find_audio("voice", spec).is_some()
+                        || resolve_audio_path_in_store(store, spec, dirs).is_some();
+                    if !exists {
+                        warnings.push(AssetLintWarning {
+                            file: file_path.to_string(),
+                            line,
+                            kind: "voice",
+                            resource: spec.to_string(),
+                            message: format!("未找到语音资源「{spec}」"),
+                        });
+                    }
+                }
+            }
+            Stmt::SksMovie { file, .. } => {
+                let spec = file.trim();
+                if is_dynamic_or_empty_spec(spec) {
+                    continue;
+                }
+                let exists = sks_index.find_movie(spec).is_some()
+                    || resolve_video_path_in_store(store, spec).is_some();
+                if !exists {
+                    warnings.push(AssetLintWarning {
+                        file: file_path.to_string(),
+                        line,
+                        kind: "movie",
+                        resource: spec.to_string(),
+                        message: format!("未找到视频资源「{spec}」"),
+                    });
+                }
+            }
+            Stmt::Label { body, .. } | Stmt::While { body, .. } => {
+                validate_nodes_assets(
+                    file_path,
+                    body,
+                    store,
+                    sks_index,
+                    sks_characters,
+                    rpy_images,
+                    warnings,
+                );
+            }
+            Stmt::If { branches } => {
+                for (_, body) in branches {
+                    validate_nodes_assets(
+                        file_path,
+                        body,
+                        store,
+                        sks_index,
+                        sks_characters,
+                        rpy_images,
+                        warnings,
+                    );
+                }
+            }
+            Stmt::Menu { items, .. } => {
+                for item in items {
+                    validate_nodes_assets(
+                        file_path,
+                        &item.body,
+                        store,
+                        sks_index,
+                        sks_characters,
+                        rpy_images,
+                        warnings,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_saki_config_assets(
+    cfg_file: &str,
+    cfg_text: &str,
+    cfg: &ProjectConfig,
+    store: &dyn AssetStore,
+    sks_index: &SksAssetIndex,
+    warnings: &mut Vec<AssetLintWarning>,
+) {
+    fn check_generic(
+        cfg_file: &str,
+        store: &dyn AssetStore,
+        warnings: &mut Vec<AssetLintWarning>,
+        field: &str,
+        raw: &str,
+        sub_prefixes: &[&str],
+    ) {
+        let p = raw.trim();
+        if is_dynamic_or_empty_spec(p) {
+            return;
+        }
+        if resolve_asset_path_in_store(store, p, sub_prefixes).is_none() {
+            warnings.push(AssetLintWarning {
+                file: cfg_file.to_string(),
+                line: 0,
+                kind: "config",
+                resource: p.to_string(),
+                message: format!("saki.config.json 字段 `{field}` 引用的资源不存在"),
+            });
+        }
+    }
+
+    fn check_video(
+        cfg_file: &str,
+        store: &dyn AssetStore,
+        sks_index: &SksAssetIndex,
+        warnings: &mut Vec<AssetLintWarning>,
+        field: &str,
+        raw: &str,
+    ) {
+        let p = raw.trim();
+        if is_dynamic_or_empty_spec(p) {
+            return;
+        }
+        if sks_index.find_movie(p).is_none() && resolve_video_path_in_store(store, p).is_none() {
+            warnings.push(AssetLintWarning {
+                file: cfg_file.to_string(),
+                line: 0,
+                kind: "config",
+                resource: p.to_string(),
+                message: format!("saki.config.json 字段 `{field}` 引用的视频不存在"),
+            });
+        }
+    }
+
+    fn check_audio(
+        cfg_file: &str,
+        store: &dyn AssetStore,
+        sks_index: &SksAssetIndex,
+        warnings: &mut Vec<AssetLintWarning>,
+        field: &str,
+        channel: &str,
+        raw: &str,
+    ) {
+        let p = raw.trim();
+        if is_dynamic_or_empty_spec(p) {
+            return;
+        }
+        let dirs = default_audio_channel_dirs(channel);
+        if sks_index.find_audio(channel, p).is_none()
+            && resolve_audio_path_in_store(store, p, dirs).is_none()
+        {
+            warnings.push(AssetLintWarning {
+                file: cfg_file.to_string(),
+                line: 0,
+                kind: "config",
+                resource: p.to_string(),
+                message: format!("saki.config.json 字段 `{field}` 引用的音频不存在"),
+            });
+        }
+    }
+
+    // splash.logo / splash.logo_path（兼容两种键名）
+    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(cfg_text) {
+        if let Some(splash_obj) = json_val.get("splash").and_then(|v| v.as_object()) {
+            let enabled = splash_obj
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if enabled {
+                for key in ["logo_path", "logo"] {
+                    if let Some(raw_logo) = splash_obj.get(key).and_then(|v| v.as_str()) {
+                        check_generic(
+                            cfg_file,
+                            store,
+                            warnings,
+                            &format!("splash.{key}"),
+                            raw_logo,
+                            &["images", "web_overlay/images"],
+                        );
+                    }
+                }
+            }
+        }
+    } else if let Some(splash) = &cfg.splash {
+        if splash.enabled {
+            if let Some(logo) = splash.logo.as_deref() {
+                check_generic(
+                    cfg_file,
+                    store,
+                    warnings,
+                    "splash.logo",
+                    logo,
+                    &["images", "web_overlay/images"],
+                );
+            }
+        }
+    }
+
+    // 字体路径（pixel_ui.fonts 与文件路径形式的 font_fallbacks）
+    for (idx, font) in cfg.pixel_ui.fonts.iter().enumerate() {
+        if !font.path.trim().is_empty() {
+            check_generic(
+                cfg_file,
+                store,
+                warnings,
+                &format!("pixel_ui.fonts[{idx}].path"),
+                &font.path,
+                &["fonts", "web_overlay/fonts"],
+            );
+        }
+    }
+    for (idx, fb) in cfg.font_fallbacks.iter().enumerate() {
+        if looks_like_font_file_path(fb) {
+            check_generic(
+                cfg_file,
+                store,
+                warnings,
+                &format!("font_fallbacks[{idx}]"),
+                fb,
+                &["fonts", "web_overlay/fonts"],
+            );
+        }
+    }
+
+    // pixel_ui 图片与视频路径
+    if let Some(p) = cfg.pixel_ui.stage_backdrop.as_deref() {
+        check_generic(
+            cfg_file,
+            store,
+            warnings,
+            "pixel_ui.stage_backdrop",
+            p,
+            &["images", "gui"],
+        );
+    }
+    if let Some(p) = cfg.pixel_ui.main_menu.first_frame_image.as_deref() {
+        check_generic(
+            cfg_file,
+            store,
+            warnings,
+            "pixel_ui.main_menu.first_frame_image",
+            p,
+            &["images", "gui"],
+        );
+    }
+    if let Some(p) = cfg.pixel_ui.main_menu.copyright_image.as_deref() {
+        check_generic(
+            cfg_file,
+            store,
+            warnings,
+            "pixel_ui.main_menu.copyright_image",
+            p,
+            &["images", "gui"],
+        );
+    }
+    if let Some(p) = cfg.pixel_ui.loading.logo_image.as_deref() {
+        check_generic(
+            cfg_file,
+            store,
+            warnings,
+            "pixel_ui.loading.logo_image",
+            p,
+            &["images", "gui"],
+        );
+    }
+    if let Some(p) = cfg.pixel_ui.crt.static_texture.as_deref() {
+        check_generic(
+            cfg_file,
+            store,
+            warnings,
+            "pixel_ui.crt.static_texture",
+            p,
+            &["images", "gui"],
+        );
+    }
+    if let Some(p) = cfg.pixel_ui.main_menu.bg_video.as_deref() {
+        check_video(
+            cfg_file,
+            store,
+            sks_index,
+            warnings,
+            "pixel_ui.main_menu.bg_video",
+            p,
+        );
+    }
+    if let Some(p) = cfg.pixel_ui.crt.dynamic_video.as_deref() {
+        check_video(
+            cfg_file,
+            store,
+            sks_index,
+            warnings,
+            "pixel_ui.crt.dynamic_video",
+            p,
+        );
+    }
+    for (idx, p) in cfg.pixel_ui.glitch_videos.iter().enumerate() {
+        check_video(
+            cfg_file,
+            store,
+            sks_index,
+            warnings,
+            &format!("pixel_ui.glitch_videos[{idx}]"),
+            p,
+        );
+    }
+
+    // videos 配置
+    if let Some(p) = cfg.videos.opening.as_deref() {
+        check_video(cfg_file, store, sks_index, warnings, "videos.opening", p);
+    }
+    if let Some(p) = cfg.videos.ending.as_deref() {
+        check_video(cfg_file, store, sks_index, warnings, "videos.ending", p);
+    }
+    for (name, clip) in &cfg.videos.cinematic_clips {
+        check_video(
+            cfg_file,
+            store,
+            sks_index,
+            warnings,
+            &format!("videos.cinematic_clips.{name}.path"),
+            &clip.path,
+        );
+    }
+
+    // audio 配置
+    if let Some(p) = cfg.audio.main_menu_bgm.as_deref() {
+        check_audio(
+            cfg_file,
+            store,
+            sks_index,
+            warnings,
+            "audio.main_menu_bgm",
+            "music",
+            p,
+        );
+    }
+    for (name, p) in &cfg.audio.ui_sounds {
+        check_audio(
+            cfg_file,
+            store,
+            sks_index,
+            warnings,
+            &format!("audio.ui_sounds.{name}"),
+            "sound",
+            p,
+        );
+    }
 }
 
 fn resolve_project_arg(arg: Option<&String>) -> Result<PathBuf> {
@@ -1087,5 +2060,193 @@ mod tests {
         assert_eq!(after_ico.len(), after_png.len());
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lint_excludes_dist_and_non_runtime_dirs_from_duplicate_image_check() {
+        let tmp_root = env::temp_dir().join(format!(
+            "saki_cli_lint_exclude_dist_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let proj = tmp_root.join("LintProj");
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("Assets/images/backgrounds")).unwrap();
+        // 在各类非运行产物目录放同名图片，绝不应触发重名误报
+        for junk_dir in [
+            "dist/LintProj/Assets/images/backgrounds",
+            "ui_src/images/backgrounds",
+            "ui_baked/images/backgrounds",
+            "saves/images/backgrounds",
+            "backup/images/backgrounds",
+            "target/release/images/backgrounds",
+            "release/images/backgrounds",
+            "node_modules/pkg/images/backgrounds",
+        ] {
+            fs::create_dir_all(proj.join(junk_dir)).unwrap();
+            fs::write(proj.join(junk_dir).join("sky.png"), b"PNG").unwrap();
+        }
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"LintProj","display_name":"Lint测试","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            "label start\nscene sky\n\"ok\"\nreturn\n",
+        )
+        .unwrap();
+        fs::write(proj.join("Assets/images/backgrounds/sky.png"), b"PNG").unwrap();
+
+        let meta = ProjectMeta::load_or_default(&proj);
+        assert!(
+            check_project_duplicate_images(&proj, &meta).is_ok(),
+            "dist/ui_src/ui_baked/saves/backup/target/release/node_modules 下的同名图片不应触发重名误报"
+        );
+
+        let rep = run_project_lint(&proj, &meta, None, false).expect("lint should succeed");
+        assert_eq!(rep.script_count, 1);
+        assert!(rep.warnings.is_empty(), "合法背景不应产出误报: {:?}", rep.warnings);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn lint_detects_missing_assets_and_reports_zero_false_positives_for_valid_assets() {
+        let tmp_root = env::temp_dir().join(format!(
+            "saki_cli_lint_asset_check_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let proj = tmp_root.join("AssetLintProj");
+        fs::create_dir_all(proj.join("GameScript/configs")).unwrap();
+        fs::create_dir_all(proj.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj.join("Assets/images/backgrounds")).unwrap();
+        fs::create_dir_all(proj.join("Assets/images/cg")).unwrap();
+        fs::create_dir_all(proj.join("Assets/images/characters")).unwrap();
+        fs::create_dir_all(proj.join("Assets/music")).unwrap();
+        fs::create_dir_all(proj.join("Assets/sound")).unwrap();
+        fs::create_dir_all(proj.join("Assets/movies")).unwrap();
+        fs::create_dir_all(proj.join("Assets/fonts")).unwrap();
+
+        fs::write(
+            proj.join("project.json"),
+            r#"{"name":"AssetLintProj","display_name":"资源校验","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("saki.config.json"),
+            r#"{
+  "version": 1,
+  "splash": { "logo_path": "images/backgrounds/valid_bg.webp" },
+  "pixel_ui": {
+    "fonts": [
+      { "path": "Assets/fonts/ValidFont.ttf" },
+      { "path": "Assets/fonts/MissingFont.ttf" }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        // 合法资源
+        fs::write(proj.join("Assets/images/backgrounds/valid_bg.webp"), b"WEBP").unwrap();
+        fs::write(proj.join("Assets/images/cg/cg_ok-pose1.webp"), b"WEBP").unwrap();
+        fs::write(proj.join("Assets/images/cg/cg_ok-smile.webp"), b"WEBP").unwrap();
+        fs::write(proj.join("Assets/images/characters/hero1-pose1.webp"), b"WEBP").unwrap();
+        fs::write(proj.join("Assets/images/characters/hero1-happy.webp"), b"WEBP").unwrap();
+        fs::write(proj.join("Assets/music/bgm_ok.ogg"), b"OGG").unwrap();
+        fs::write(proj.join("Assets/sound/se_ok.wav"), b"WAV").unwrap();
+        fs::write(proj.join("Assets/movies/op_ok.mp4"), b"MP4").unwrap();
+        fs::write(proj.join("Assets/fonts/ValidFont.ttf"), b"TTF").unwrap();
+
+        fs::write(
+            proj.join("GameScript/configs/characters.sks"),
+            "//chara//\nh : \"主角\" : hero1 at auto_pose\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("GameScript/labels/start.sks"),
+            r#"label start
+scene black
+scene #112233
+scene valid_bg
+scene missing_bg_xyz
+cg cg_ok smile
+cg missing_cg_xyz
+show h pose1 happy
+show missing_char_xyz
+play music "bgm_ok"
+play music "missing_bgm_xyz"
+play sound "se_ok"
+play sound "missing_se_xyz"
+movie op_ok
+movie missing_movie_xyz
+return
+"#,
+        )
+        .unwrap();
+
+        let meta = ProjectMeta::load_or_default(&proj);
+        let rep = run_project_lint(&proj, &meta, None, false).expect("lint should run");
+        assert_eq!(rep.script_count, 2);
+
+        let warned_resources: Vec<(&str, &str)> = rep
+            .warnings
+            .iter()
+            .map(|w| (w.kind, w.resource.as_str()))
+            .collect();
+        assert!(warned_resources.contains(&("scene", "missing_bg_xyz")));
+        assert!(warned_resources.contains(&("cg", "missing_cg_xyz")));
+        assert!(warned_resources.contains(&("show", "missing_char_xyz")));
+        assert!(warned_resources.contains(&("audio", "missing_bgm_xyz")));
+        assert!(warned_resources.contains(&("audio", "missing_se_xyz")));
+        assert!(warned_resources.contains(&("movie", "missing_movie_xyz")));
+        assert!(warned_resources.contains(&("config", "Assets/fonts/MissingFont.ttf")));
+        assert_eq!(
+            rep.warnings.len(),
+            7,
+            "合法资源、纯色背景及控制词不应产生任何误报: {:?}",
+            rep.warnings
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn lint_discovers_sibling_gamescript_for_external_extra_asset_roots() {
+        let tmp_root = env::temp_dir().join(format!(
+            "saki_cli_lint_sibling_gs_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let wrapper = tmp_root.join("WrapperProj");
+        let legacy = tmp_root.join("LegacyRepo");
+        fs::create_dir_all(&wrapper).unwrap();
+        fs::create_dir_all(legacy.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(legacy.join("Assets/images/backgrounds")).unwrap();
+
+        fs::write(
+            wrapper.join("project.json"),
+            r#"{"name":"WrapperProj","extra_asset_roots":["../LegacyRepo/Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy.join("GameScript/labels/start.sks"),
+            "label start\nscene meadow\n\"hello\"\nreturn\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy.join("Assets/images/backgrounds/meadow.webp"),
+            b"WEBP",
+        )
+        .unwrap();
+
+        let meta = ProjectMeta::load_or_default(&wrapper);
+        let rep = run_project_lint(&wrapper, &meta, None, false).expect("lint sibling GameScript");
+        assert_eq!(rep.script_count, 1);
+        assert!(rep.warnings.is_empty(), "不应有误报: {:?}", rep.warnings);
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

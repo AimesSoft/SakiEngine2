@@ -6,7 +6,7 @@
 //! - 保留原始逻辑路径，按 ~12 MB 切分为多块 `SAKIPAK2` 归档 + 内容哈希 `web_manifest.json`，
 //!   配合浏览器 Cache API 实现「首次加载页全量并发下载 -> 二次秒开」。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::num::{NonZeroU8, NonZeroU32};
@@ -25,7 +25,10 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
-use saki_assets::{SakipakOptions, SakipakWriter, normalize_asset_path};
+use saki_assets::{
+    ProjectConfig, SakipakOptions, SakipakWriter, expand_asset_path_candidates,
+    normalize_asset_path,
+};
 use saki_ui_compiler::{
     CompiledNode, UI_MANIFEST_COMPACT_FILE, UI_MANIFEST_LEGACY_JSON_FILE, decode_manifest_bytes,
 };
@@ -199,35 +202,29 @@ pub fn pack_web_assets(
         }
     }
 
-    // 读取 ui_manifest.sakiui / ui_manifest.json 中实际使用的字体家族，避免打包明显未被引用的大字体（如 SourceHanSansLite / 未引用 OTF）
+    // 读取 ui_manifest.sakiui / ui_manifest.json 与 saki.config.json 中实际使用的字体家族/文件，
+    // 避免打包明显未被引用的大字体（如 SourceHanSansLite / 未引用 OTF），同时绝不误删运行时所需字体
     let referenced_fonts = extract_referenced_font_tokens(&deduped);
 
     // 2. 分离视频、垃圾/未引用文件、需要进入分块 pak 的资产
     let mut video_sources: Vec<WebAssetSource> = Vec::new();
     let mut pak_sources: Vec<WebAssetSource> = Vec::new();
     let mut skipped_unused = 0usize;
-    let mut splash_logo: Option<String> = None;
 
-    for src in deduped {
+    for src in &deduped {
         let rel = src.logical_path();
         if should_skip_web_junk(rel, &referenced_fonts) {
             skipped_unused += 1;
             continue;
         }
-        if splash_logo.is_none()
-            && (rel.eq_ignore_ascii_case("assets/web_overlay/images/studio_logo.jpg")
-                || rel.eq_ignore_ascii_case("assets/web_overlay/images/studio_logo.png")
-                || rel.eq_ignore_ascii_case("assets/images/studio_logo.jpg")
-                || rel.eq_ignore_ascii_case("assets/images/studio_logo.png"))
-        {
-            splash_logo = Some(rel.to_string());
-        }
         if is_video_path(rel) {
-            video_sources.push(src);
+            video_sources.push(src.clone());
         } else {
-            pak_sources.push(src);
+            pak_sources.push(src.clone());
         }
     }
+
+    let splash_logo = detect_splash_logo(&deduped, &pak_sources);
 
     // 3. 原样拷贝视频文件至 media/（用户已确认视频一开始即为高压缩率格式，由 liberika 流式直出）
     let mut videos: Vec<WebVideoMeta> = Vec::with_capacity(video_sources.len());
@@ -271,9 +268,10 @@ pub fn pack_web_assets(
     }
 
     // 确定性排序：核心启动元数据（project.json / scripts.sakibc / ui_manifest.sakiui / ui_manifest.json / config）排在 chunk 0 最前
+    let splash_logo_ref = splash_logo.as_deref();
     entries.sort_by(|a, b| {
-        let pa = boot_priority(&a.logical_path);
-        let pb = boot_priority(&b.logical_path);
+        let pa = boot_priority(&a.logical_path, splash_logo_ref);
+        let pb = boot_priority(&b.logical_path, splash_logo_ref);
         pa.cmp(&pb).then_with(|| a.logical_path.cmp(&b.logical_path))
     });
 
@@ -379,14 +377,27 @@ fn is_ui_manifest_logical_path(path: &str) -> bool {
     path.ends_with(UI_MANIFEST_COMPACT_FILE) || path.ends_with(UI_MANIFEST_LEGACY_JSON_FILE)
 }
 
-fn boot_priority(path: &str) -> u8 {
+fn is_saki_config_logical_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == "saki.config.json" || lower.ends_with("/saki.config.json")
+}
+
+fn read_source_bytes(src: &WebAssetSource) -> Option<Vec<u8>> {
+    match src {
+        WebAssetSource::InMemory { bytes, .. } => Some(bytes.clone()),
+        WebAssetSource::DiskFile { disk_path, .. } => fs::read(disk_path).ok(),
+    }
+}
+
+fn boot_priority(path: &str, splash_logo: Option<&str>) -> u8 {
     if path == "project.json"
         || path == "scripts.sakibc"
         || path == "saki.config.json"
         || is_ui_manifest_logical_path(path)
     {
         0
-    } else if path.starts_with("ui_baked/")
+    } else if splash_logo.is_some_and(|logo| logo.eq_ignore_ascii_case(path))
+        || path.starts_with("ui_baked/")
         || path.contains("/fonts/")
         || path.starts_with("fonts/")
         || path.contains("studio_logo")
@@ -402,6 +413,43 @@ fn boot_priority(path: &str) -> u8 {
     }
 }
 
+/// 引擎原生 UI 运行时（`crates/saki_ui_native/src/loader.rs`）内置兜底注册的字体文件名与别名 token。
+const BUILTIN_FALLBACK_FONT_TOKENS: &[&str] = &[
+    "feihuasongti2",
+    "feihuasongti",
+    "happytimesattheikob2",
+    "happytimesattheikob",
+    "sourcehansanscnbold",
+    "chilljinshusongprosoft",
+];
+
+fn is_builtin_fallback_font_stem(stem_tok: &str) -> bool {
+    if stem_tok.is_empty() {
+        return false;
+    }
+    let stem_trimmed = stem_tok.trim_end_matches(|c: char| c.is_ascii_digit());
+    BUILTIN_FALLBACK_FONT_TOKENS.iter().any(|&tok| {
+        tok == stem_tok
+            || (!stem_trimmed.is_empty()
+                && (tok == stem_trimmed
+                    || tok.trim_end_matches(|c: char| c.is_ascii_digit()) == stem_trimmed))
+    })
+}
+
+fn is_font_file_ext_path(raw: &str) -> bool {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    cleaned.ends_with(".ttf")
+        || cleaned.ends_with(".otf")
+        || cleaned.ends_with(".ttc")
+        || cleaned.ends_with(".woff2")
+}
+
 fn normalize_font_token(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -415,6 +463,75 @@ fn push_font_family_tokens(raw: &str, tokens: &mut HashSet<String>) {
         if !tok.is_empty() {
             tokens.insert(tok);
         }
+    }
+}
+
+fn push_font_path_token(raw: &str, tokens: &mut HashSet<String>) {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .replace('\\', "/");
+    if let Some(stem) = Path::new(&cleaned).file_stem().and_then(|s| s.to_str()) {
+        let tok = normalize_font_token(stem);
+        if !tok.is_empty() {
+            tokens.insert(tok);
+        }
+    }
+}
+
+fn push_font_path_or_family_tokens(raw: &str, tokens: &mut HashSet<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if is_font_file_ext_path(trimmed) || trimmed.contains('/') || trimmed.contains('\\') {
+        push_font_path_token(trimmed, tokens);
+    } else {
+        push_font_family_tokens(trimmed, tokens);
+    }
+}
+
+fn collect_json_font_tokens(
+    val: &serde_json::Value,
+    in_font_field: bool,
+    tokens: &mut HashSet<String>,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            if is_font_file_ext_path(s) {
+                push_font_path_token(s, tokens);
+            } else if in_font_field {
+                push_font_path_or_family_tokens(s, tokens);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_json_font_tokens(item, in_font_field, tokens);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                let child_in_font = in_font_field
+                    || matches!(
+                        kl.as_str(),
+                        "fonts"
+                            | "font_stacks"
+                            | "font_fallbacks"
+                            | "font_family"
+                            | "font"
+                            | "font_path"
+                            | "font_file"
+                            | "aliases"
+                            | "fallback_for"
+                    );
+                collect_json_font_tokens(v, child_in_font, tokens);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -434,12 +551,8 @@ fn extract_referenced_font_tokens(sources: &[WebAssetSource]) -> Option<HashSet<
         .iter()
         .filter(|s| is_ui_manifest_logical_path(s.logical_path()))
     {
-        let raw = match manifest_src {
-            WebAssetSource::InMemory { bytes, .. } => bytes.clone(),
-            WebAssetSource::DiskFile { disk_path, .. } => match fs::read(disk_path) {
-                Ok(b) => b,
-                Err(_) => continue,
-            },
+        let Some(raw) = read_source_bytes(manifest_src) else {
+            continue;
         };
         let Ok(manifest) = decode_manifest_bytes(&raw) else {
             continue;
@@ -450,12 +563,7 @@ fn extract_referenced_font_tokens(sources: &[WebAssetSource]) -> Option<HashSet<
                 push_font_family_tokens(&font.family, &mut tokens);
             }
             if !font.path.is_empty() {
-                if let Some(stem) = Path::new(&font.path).file_stem().and_then(|s| s.to_str()) {
-                    let tok = normalize_font_token(stem);
-                    if !tok.is_empty() {
-                        tokens.insert(tok);
-                    }
-                }
+                push_font_path_token(&font.path, &mut tokens);
             }
         }
 
@@ -466,11 +574,113 @@ fn extract_referenced_font_tokens(sources: &[WebAssetSource]) -> Option<HashSet<
         }
     }
 
+    for cfg_src in sources
+        .iter()
+        .filter(|s| is_saki_config_logical_path(s.logical_path()))
+    {
+        let Some(raw) = read_source_bytes(cfg_src) else {
+            continue;
+        };
+        if let Ok(cfg) = serde_json::from_slice::<ProjectConfig>(&raw) {
+            for fb in &cfg.font_fallbacks {
+                push_font_path_or_family_tokens(fb, &mut tokens);
+            }
+            for font in &cfg.pixel_ui.fonts {
+                if !font.path.is_empty() {
+                    push_font_path_token(&font.path, &mut tokens);
+                }
+                for alias in &font.aliases {
+                    push_font_family_tokens(alias, &mut tokens);
+                }
+                for fb_for in &font.fallback_for {
+                    push_font_family_tokens(fb_for, &mut tokens);
+                }
+            }
+            for stack in cfg.pixel_ui.font_stacks.values() {
+                for item in stack {
+                    push_font_path_or_family_tokens(item, &mut tokens);
+                }
+            }
+        }
+        if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            collect_json_font_tokens(&json_val, false, &mut tokens);
+        }
+    }
+
     if tokens.is_empty() {
         None
     } else {
         Some(tokens)
     }
+}
+
+fn detect_splash_logo(
+    all_sources: &[WebAssetSource],
+    pak_sources: &[WebAssetSource],
+) -> Option<String> {
+    let mut lower_to_actual: HashMap<String, String> = HashMap::with_capacity(pak_sources.len());
+    for src in pak_sources {
+        let lp = src.logical_path();
+        lower_to_actual
+            .entry(lp.to_ascii_lowercase())
+            .or_insert_with(|| lp.to_string());
+    }
+
+    // 1. 优先读取 saki.config.json 中的 splash.logo_path / splash.logo 配置
+    for cfg_src in all_sources
+        .iter()
+        .filter(|s| is_saki_config_logical_path(s.logical_path()))
+    {
+        let Some(raw) = read_source_bytes(cfg_src) else {
+            continue;
+        };
+        let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(splash_obj) = json_val.get("splash").and_then(|v| v.as_object()) {
+            if splash_obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                return None;
+            }
+            for key in ["logo_path", "logo"] {
+                if let Some(raw_logo) = splash_obj
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    for cand in
+                        expand_asset_path_candidates(raw_logo, &["images", "web_overlay/images"])
+                    {
+                        if let Some(hit) = lower_to_actual.get(&cand.to_ascii_lowercase()) {
+                            return Some(hit.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 兜底按确定优先级探测常见开场 Logo 路径（支持 .webp/.png/.jpg 以及带/不带 assets/ 前缀）
+    const FALLBACK_SPLASH_LOGOS: &[&str] = &[
+        "assets/web_overlay/images/studio_logo.webp",
+        "assets/web_overlay/images/studio_logo.png",
+        "assets/web_overlay/images/studio_logo.jpg",
+        "web_overlay/images/studio_logo.webp",
+        "web_overlay/images/studio_logo.png",
+        "web_overlay/images/studio_logo.jpg",
+        "assets/images/studio_logo.webp",
+        "assets/images/studio_logo.png",
+        "assets/images/studio_logo.jpg",
+        "images/studio_logo.webp",
+        "images/studio_logo.png",
+        "images/studio_logo.jpg",
+    ];
+    for &cand in FALLBACK_SPLASH_LOGOS {
+        if let Some(hit) = lower_to_actual.get(cand) {
+            return Some(hit.clone());
+        }
+    }
+    None
 }
 
 fn should_skip_web_junk(logical_path: &str, referenced_fonts: &Option<HashSet<String>>) -> bool {
@@ -494,8 +704,13 @@ fn should_skip_web_junk(logical_path: &str, referenced_fonts: &Option<HashSet<St
         return true;
     }
 
-    // 字体瘦身：始终剔除引擎本身显式跳过的 SourceHanSansLite，且若 ui_manifest 存在明确引用，跳过完全未被引用的大型字体文件
-    if lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc") {
+    // 字体瘦身：始终剔除引擎本身显式跳过的 SourceHanSansLite；
+    // 始终保护引擎内置兜底字体；若 ui_manifest 或 saki.config.json 存在明确引用，跳过完全未被引用的大型字体文件
+    if lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".ttc")
+        || lower.ends_with(".woff2")
+    {
         let stem = Path::new(logical_path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -504,12 +719,16 @@ fn should_skip_web_junk(logical_path: &str, referenced_fonts: &Option<HashSet<St
         if stem_tok.contains("sourcehansanslite") {
             return true;
         }
+        if is_builtin_fallback_font_stem(&stem_tok) {
+            return false;
+        }
         if let Some(ref_tokens) = referenced_fonts {
-            // 始终保留默认运行时注册字体以及任何被 ui_manifest 节点引用的字体
+            // 保留任何被 ui_manifest 或 saki.config.json 引用的字体
             let stem_trimmed = stem_tok.trim_end_matches(|c: char| c.is_ascii_digit());
             let is_referenced = ref_tokens.iter().any(|t| {
                 t == &stem_tok
-                    || (!stem_trimmed.is_empty() && (t.contains(stem_trimmed) || stem_trimmed.contains(t.as_str())))
+                    || (!stem_trimmed.is_empty()
+                        && (t.contains(stem_trimmed) || stem_trimmed.contains(t.as_str())))
             });
             if !is_referenced {
                 return true;
@@ -1026,9 +1245,9 @@ mod tests {
             encode_manifest_compact,
         };
 
-        assert_eq!(boot_priority("ui_baked/ui_manifest.sakiui"), 0);
-        assert_eq!(boot_priority("ui_baked/ui_manifest.json"), 0);
-        assert_eq!(boot_priority("ui_manifest.sakiui"), 0);
+        assert_eq!(boot_priority("ui_baked/ui_manifest.sakiui", None), 0);
+        assert_eq!(boot_priority("ui_baked/ui_manifest.json", None), 0);
+        assert_eq!(boot_priority("ui_manifest.sakiui", None), 0);
         assert_eq!(
             classify_asset("ui_baked/ui_manifest.sakiui"),
             AssetKind::Passthrough
@@ -1188,6 +1407,203 @@ mod tests {
         assert_eq!(
             manifest.splash_logo.as_deref(),
             Some("Assets/images/studio_logo.png")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pack_web_assets_preserves_saki_config_and_builtin_fallback_fonts() {
+        use saki_ui_compiler::{
+            CompiledScreen, NodeBinding, NodeVisualStyle, UiManifest, encode_manifest_compact,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "saki_web_packer_config_fonts_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let out = base.join("web_out");
+
+        // ui_manifest 只引用了 DialogueSans，确保会开启字体瘦身
+        let ui_manifest = UiManifest {
+            version: 1,
+            canvas: [1280, 720],
+            source_hash: "cfg_font_test".into(),
+            baked_with_chrome: false,
+            fonts: vec![],
+            screens: vec![CompiledScreen {
+                id: "dialogue".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "txt".into(),
+                    tag: "div".into(),
+                    classes: vec![],
+                    rect: [0.0, 0.0, 200.0, 40.0],
+                    style: NodeVisualStyle {
+                        font_family: "'DialogueSans'".into(),
+                        ..NodeVisualStyle::default()
+                    },
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding::default(),
+                    children: vec![],
+                }],
+            }],
+        };
+        let ui_bytes = encode_manifest_compact(&ui_manifest).unwrap();
+
+        let saki_cfg = r#"{
+  "version": 1,
+  "font_fallbacks": ["Assets/fonts/FallbackSans.ttf"],
+  "pixel_ui": {
+    "fonts": [
+      { "path": "Assets/fonts/PixelBody.ttf", "aliases": ["PixelMain"] }
+    ],
+    "font_stacks": {
+      "heading": ["PixelDisplay", "sans-serif"]
+    }
+  },
+  "custom": {
+    "extra_font": "Assets/fonts/CustomSpecial.woff2"
+  }
+}"#;
+
+        let sources = vec![
+            WebAssetSource::InMemory {
+                logical_path: "ui_baked/ui_manifest.sakiui".into(),
+                bytes: ui_bytes,
+            },
+            WebAssetSource::InMemory {
+                logical_path: "saki.config.json".into(),
+                bytes: saki_cfg.as_bytes().to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/DialogueSans.ttf".into(),
+                bytes: b"F_DLG".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/PixelBody.ttf".into(),
+                bytes: b"F_PIXEL".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/PixelDisplay.otf".into(),
+                bytes: b"F_DISPLAY".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/FallbackSans.ttf".into(),
+                bytes: b"F_FALLBACK".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/CustomSpecial.woff2".into(),
+                bytes: b"F_CUSTOM".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/web_overlay/fonts/FeiHuaSongTi-2.ttf".into(),
+                bytes: b"F_BUILTIN_1".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/web_overlay/fonts/happy-times-at-the-ikob-2.otf".into(),
+                bytes: b"F_BUILTIN_2".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/SourceHanSansCN-Bold.ttf".into(),
+                bytes: b"F_BUILTIN_3".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/ChillJinshuSongPro_Soft.otf".into(),
+                bytes: b"F_BUILTIN_4".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/SourceHanSansLite.ttf".into(),
+                bytes: b"F_LITE_SKIP".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/fonts/CompletelyUnusedFont.otf".into(),
+                bytes: b"F_UNUSED_SKIP".to_vec(),
+            },
+        ];
+
+        let opts = WebPackOptions {
+            game_name: "FontGuard".into(),
+            display_name: "字体保护测试".into(),
+            ..Default::default()
+        };
+        let manifest = pack_web_assets(sources, &out, &opts).unwrap();
+        assert_eq!(manifest.stats.skipped_unused_files, 2);
+
+        let mut store = MemoryAssetStore::new();
+        for ch in &manifest.chunks {
+            store
+                .add_sakipak_chunk(fs::read(out.join(&ch.file)).unwrap())
+                .unwrap();
+        }
+        for kept in [
+            "Assets/fonts/DialogueSans.ttf",
+            "Assets/fonts/PixelBody.ttf",
+            "Assets/fonts/PixelDisplay.otf",
+            "Assets/fonts/FallbackSans.ttf",
+            "Assets/fonts/CustomSpecial.woff2",
+            "Assets/web_overlay/fonts/FeiHuaSongTi-2.ttf",
+            "Assets/web_overlay/fonts/happy-times-at-the-ikob-2.otf",
+            "Assets/fonts/SourceHanSansCN-Bold.ttf",
+            "Assets/fonts/ChillJinshuSongPro_Soft.otf",
+        ] {
+            assert!(store.exists(kept), "运行时字体不应被误删: {kept}");
+        }
+        assert!(!store.exists("Assets/fonts/SourceHanSansLite.ttf"));
+        assert!(!store.exists("Assets/fonts/CompletelyUnusedFont.otf"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pack_web_assets_detects_custom_webp_splash_logo_and_prefixless_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_web_packer_custom_splash_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. saki.config.json 配置自定义 .webp splash.logo_path（省略 Assets/ 前缀也能通过候选路径命中）
+        let out_custom = base.join("web_custom");
+        let sources_custom = vec![
+            WebAssetSource::InMemory {
+                logical_path: "saki.config.json".into(),
+                bytes: br#"{"version":1,"splash":{"logo_path":"brand/custom_splash.webp"}}"#
+                    .to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/images/brand/custom_splash.webp".into(),
+                bytes: b"RIFF____WEBP".to_vec(),
+            },
+            WebAssetSource::InMemory {
+                logical_path: "Assets/images/studio_logo.png".into(),
+                bytes: b"PNG_FALLBACK".to_vec(),
+            },
+        ];
+        let opts = WebPackOptions {
+            game_name: "SplashCustom".into(),
+            display_name: "自定义开场图".into(),
+            ..Default::default()
+        };
+        let manifest_custom = pack_web_assets(sources_custom, &out_custom, &opts).unwrap();
+        assert_eq!(
+            manifest_custom.splash_logo.as_deref(),
+            Some("Assets/images/brand/custom_splash.webp")
+        );
+
+        // 2. 无 saki.config.json 时，兜底命中无 assets/ 前缀的 .webp 启动图
+        let out_fallback = base.join("web_fallback");
+        let sources_fallback = vec![WebAssetSource::InMemory {
+            logical_path: "images/studio_logo.webp".into(),
+            bytes: b"RIFF____WEBP".to_vec(),
+        }];
+        let manifest_fallback = pack_web_assets(sources_fallback, &out_fallback, &opts).unwrap();
+        assert_eq!(
+            manifest_fallback.splash_logo.as_deref(),
+            Some("images/studio_logo.webp")
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -262,11 +262,73 @@ pub fn format_duplicate_image_errors(dups: &[DuplicateImageAsset]) -> String {
     lines.join("\n")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SksCgGroupInfo {
+    /// CG 分组 ID（小写，已应用字母后缀归并，如 `"shincg4"` / `"cg004"` / `"jojo"`）
+    pub id: String,
+    /// 组底图逻辑路径（来自 `<id>` / `<id>-pose1` / `<id>-base`；纯字母后缀分组无本体时为 `None`）
+    pub base: Option<String>,
+    /// 该分组下全部变体 `(variant_id, rel_path)`，按自然序排序去重
+    pub variants: Vec<(String, String)>,
+}
+
+impl SksCgGroupInfo {
+    /// 判断 `variant_id` 是否是字母后缀归并产生的独立 CG 名（如组 `cg004` 下的 `cg004a` 或 `cg004a 1`）。
+    pub fn is_standalone_variant(&self, variant_id: &str) -> bool {
+        if variant_id == self.id {
+            return true;
+        }
+        let Some(rest) = variant_id.strip_prefix(&self.id) else {
+            return false;
+        };
+        rest.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+    }
+
+    /// 将组内变体 ID 转换为标准 CG 展示/调用规格（如 `"shincg4 8"` 或 `"cg004a"`）。
+    pub fn variant_spec(&self, variant_id: &str) -> String {
+        if self.is_standalone_variant(variant_id) {
+            variant_id.to_string()
+        } else {
+            format!("{} {variant_id}", self.id)
+        }
+    }
+
+    /// 生成与 `list_cg_groups()` 一致的组内全部展示规格列表（底图优先，其余自然序）。
+    pub fn display_specs(&self) -> Vec<String> {
+        let mut specs = Vec::with_capacity(self.variants.len() + usize::from(self.base.is_some()));
+        if self.base.is_some() {
+            specs.push(self.id.clone());
+        }
+        for (vid, _) in &self.variants {
+            let spec = self.variant_spec(vid);
+            if !specs.contains(&spec) {
+                specs.push(spec);
+            }
+        }
+        specs.sort_by(|a, b| {
+            let a_is_base = a == &self.id;
+            let b_is_base = b == &self.id;
+            b_is_base
+                .cmp(&a_is_base)
+                .then_with(|| natural_token_cmp(a, b))
+        });
+        specs
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SksAssetIndex {
     /// 规范化去扩展名后的相对路径（小写） -> 真实 `AssetStore` 逻辑路径
     /// 例如 `"images/backgrounds/bg-school"` -> `"Assets/images/backgrounds/bg-school.webp"`
     by_rel_stem: HashMap<String, String>,
+    /// 仅包含图片扩展名的规范化相对路径（小写去扩展名） -> 真实逻辑路径
+    image_by_rel_stem: HashMap<String, String>,
+    /// 仅包含音频扩展名的规范化相对路径（小写去扩展名） -> 真实逻辑路径
+    audio_by_rel_stem: HashMap<String, String>,
+    /// 仅包含视频扩展名的规范化相对路径（小写去扩展名） -> 真实逻辑路径
+    video_by_rel_stem: HashMap<String, String>,
     /// 所有位于 `images/` 任意子目录下的受支持图片文件：小写无扩展名文件名（stem） -> 逻辑路径
     images_by_stem: HashMap<String, String>,
     /// 按类别（`"backgrounds"`, `"characters"`, `"cg"`, `"items"`, `"anime"`, `"music"`, `"sound"`, `"voice"`, `"movies"`）分组的 `(stem_lower, full_path)`
@@ -275,6 +337,8 @@ pub struct SksAssetIndex {
     character_layers: HashMap<String, Vec<String>>,
     /// 角色特定姿势附加图层规则（由 `ProjectConfig.character_pose_overlays` 注入，key 为角色资源 ID 小写）
     pub pose_overlays: BTreeMap<String, Vec<saki_assets::PoseOverlayConfig>>,
+    /// 角色特定姿势的差分约束规则（由 `ProjectConfig.editor.character_pose_rules` 注入，key 为小写资源 ID 或别名）
+    pub pose_rules: BTreeMap<String, Vec<saki_assets::EditorCharacterPoseRule>>,
 }
 
 fn prefer_logical_path(existing: &str, candidate: &str) -> bool {
@@ -302,24 +366,6 @@ fn image_ext_priority(ext: &str) -> u8 {
     }
 }
 
-fn is_anime_movie_image_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".webp")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".avif")
-}
-
-fn is_video_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".mp4")
-        || lower.ends_with(".webm")
-        || lower.ends_with(".mkv")
-        || lower.ends_with(".mov")
-}
-
 fn audio_ext_priority(ext: &str) -> u8 {
     match ext {
         "ogg" => 5,
@@ -339,6 +385,153 @@ fn video_ext_priority(ext: &str) -> u8 {
         "mov" => 1,
         _ => 0,
     }
+}
+
+fn path_ext_after_slash<'a>(path: &'a str) -> Option<&'a str> {
+    let dot = path.rfind('.')?;
+    if path.rfind('/').is_some_and(|s| dot <= s) {
+        return None;
+    }
+    Some(&path[dot + 1..])
+}
+
+fn strip_ext_after_slash(path: &str) -> &str {
+    match path.rfind('.') {
+        Some(dot) if path.rfind('/').is_none_or(|s| dot > s) => &path[..dot],
+        _ => path,
+    }
+}
+
+fn image_path_ext_priority(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    path_ext_after_slash(&lower)
+        .map(image_ext_priority)
+        .unwrap_or(0)
+}
+
+fn audio_path_ext_priority(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    path_ext_after_slash(&lower)
+        .map(audio_ext_priority)
+        .unwrap_or(0)
+}
+
+fn video_path_ext_priority(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    path_ext_after_slash(&lower)
+        .map(video_ext_priority)
+        .unwrap_or(0)
+}
+
+fn is_anime_movie_image_path(path: &str) -> bool {
+    image_path_ext_priority(path) > 0
+}
+
+fn is_audio_path(path: &str) -> bool {
+    audio_path_ext_priority(path) > 0
+}
+
+fn is_video_path(path: &str) -> bool {
+    video_path_ext_priority(path) > 0
+}
+
+fn upsert_rel_stem_with_prio(
+    map: &mut HashMap<String, String>,
+    best_prio: &mut HashMap<String, u8>,
+    key: &str,
+    path: &str,
+    prio: u8,
+) -> bool {
+    let should_update = match best_prio.get(key) {
+        None => true,
+        Some(&old) if prio > old => true,
+        Some(&old) if prio == old => map
+            .get(key)
+            .is_none_or(|existing| prefer_logical_path(existing, path)),
+        _ => false,
+    };
+    if should_update {
+        best_prio.insert(key.to_string(), prio);
+        map.insert(key.to_string(), path.to_string());
+    }
+    should_update
+}
+
+fn upsert_category_entry(
+    list: &mut Vec<(String, String)>,
+    sub_stem: &str,
+    path: &str,
+    prio: u8,
+    existing_prio_fn: fn(&str) -> u8,
+    same_kind_predicate: fn(&str) -> bool,
+) {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|(k, p)| k == sub_stem && same_kind_predicate(p))
+    {
+        let old_prio = existing_prio_fn(&existing.1);
+        if prio > old_prio || (prio == old_prio && prefer_logical_path(&existing.1, path)) {
+            existing.1 = path.to_string();
+        }
+    } else {
+        list.push((sub_stem.to_string(), path.to_string()));
+    }
+}
+
+fn normalize_image_category(cat: &str) -> Option<&'static str> {
+    match cat.trim().to_ascii_lowercase().as_str() {
+        "backgrounds" | "bg" => Some("backgrounds"),
+        "cg" => Some("cg"),
+        "characters" => Some("characters"),
+        "items" => Some("items"),
+        "anime" => Some("anime"),
+        _ => None,
+    }
+}
+
+fn normalize_audio_channel(channel: &str) -> &'static str {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "music" | "bgm" => "music",
+        "voice" => "voice",
+        _ => "sound",
+    }
+}
+
+fn letter_variant_stem(key: &str) -> Option<&str> {
+    let bytes = key.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let last = bytes[bytes.len() - 1];
+    let prev = bytes[bytes.len() - 2];
+    if last.is_ascii_alphabetic() && prev.is_ascii_digit() {
+        Some(&key[..bytes.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// 拆分 SKS CG 规格字符串（如 `"shincg4 8"` / `"cg1 pose1 happy"` / `"shincg4 --blush"`）为 `(cg_id, pose, expression)`。
+pub fn split_sks_cg_spec(raw: &str) -> (&str, Option<String>, Option<String>) {
+    let mut parts = raw.split_whitespace();
+    let Some(cg_id) = parts.next() else {
+        return ("", None, None);
+    };
+    let mut pose: Option<String> = None;
+    let mut expr_tokens: Vec<String> = Vec::new();
+    for tok in parts {
+        if tok.to_ascii_lowercase().starts_with("pose") && pose.is_none() {
+            pose = Some(tok.to_string());
+        } else {
+            expr_tokens.push(tok.to_string());
+        }
+    }
+    let expr = if expr_tokens.is_empty() {
+        None
+    } else {
+        Some(expr_tokens.join(" "))
+    };
+    (cg_id, pose, expr)
 }
 
 impl SksAssetIndex {
@@ -382,13 +575,38 @@ impl SksAssetIndex {
         out
     }
 
-    /// 汇总 `by_category["cg"]` 下的单图 CG 与 `<cg_id>-pose*`/`<cg_id>-<variant>` 多层差分 CG 分组。
-    pub fn list_cg_groups(&self) -> Vec<(String, Vec<String>)> {
+    /// 列出指定通道已索引的全部音频文件 `(logical_stem, rel_path)`（已去重、按自然序排序）。
+    ///
+    /// 支持通道：`"music"` / `"bgm"`（收录 `music/`、`bgm/`、`audio/bgm/`、`web_overlay/audio/`）、
+    /// `"sound"` / `"se"` / `"sfx"`（收录 `sound/`、`audio/sound/`）与 `"voice"`（收录 `voice/`、`audio/voice/`）。
+    pub fn list_audio_files(&self, channel: &str) -> Vec<(String, String)> {
+        let cat = normalize_audio_channel(channel);
+        let Some(list) = self.by_category.get(cat) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String)> = list
+            .iter()
+            .filter(|(_, p)| is_audio_path(p))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| natural_token_cmp(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
+        out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        out
+    }
+
+    /// 汇总 `by_category["cg"]` 下的结构化 CG 分组（单图 CG、`<cg_id>-pose*`/`<cg_id>-<variant>` 多层差分 CG 及字母后缀同族归并）。
+    ///
+    /// 本方法作为全引擎 SKS CG 目录的单一事实源，供 `list_cg_groups`、`GalleryCatalog` 与 `saki_vm` 共享。
+    pub fn list_cg_group_infos(&self) -> Vec<SksCgGroupInfo> {
         let Some(list) = self.by_category.get("cg") else {
             return Vec::new();
         };
-        let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (sub_stem, _) in list {
+        struct RawGroup {
+            base: Option<String>,
+            variants: Vec<(String, String)>,
+        }
+        let mut grouped: BTreeMap<String, RawGroup> = BTreeMap::new();
+        for (sub_stem, path) in list {
             let fname = sub_stem.rsplit('/').next().unwrap_or(sub_stem);
             if fname.is_empty() {
                 continue;
@@ -399,36 +617,111 @@ impl SksAssetIndex {
                 if cg_id.is_empty() || suffix.is_empty() {
                     continue;
                 }
-                let entry = grouped.entry(cg_id.to_string()).or_default();
-                let item = if suffix == "pose1" || suffix == "base" {
-                    cg_id.to_string()
-                } else if suffix.starts_with('-') {
-                    format!("{cg_id} -{suffix}")
+                let entry = grouped.entry(cg_id.to_string()).or_insert_with(|| RawGroup {
+                    base: None,
+                    variants: Vec::new(),
+                });
+                if suffix.eq_ignore_ascii_case("pose1") || suffix.eq_ignore_ascii_case("base") {
+                    if entry.base.is_none()
+                        || image_path_ext_priority(path)
+                            > image_path_ext_priority(entry.base.as_deref().unwrap_or(""))
+                    {
+                        entry.base = Some(path.clone());
+                    }
                 } else {
-                    format!("{cg_id} {suffix}")
-                };
-                if !entry.contains(&item) {
-                    entry.push(item);
+                    let var_id = if suffix.starts_with('-') {
+                        format!("-{suffix}")
+                    } else {
+                        suffix.to_string()
+                    };
+                    if let Some(existing) = entry.variants.iter_mut().find(|(vid, _)| vid == &var_id)
+                    {
+                        if image_path_ext_priority(path) > image_path_ext_priority(&existing.1) {
+                            existing.1 = path.clone();
+                        }
+                    } else {
+                        entry.variants.push((var_id, path.clone()));
+                    }
                 }
             } else {
-                let entry = grouped.entry(fname.to_string()).or_default();
-                let item = fname.to_string();
-                if !entry.contains(&item) {
-                    entry.push(item);
+                let entry = grouped.entry(fname.to_string()).or_insert_with(|| RawGroup {
+                    base: None,
+                    variants: Vec::new(),
+                });
+                if entry.base.is_none()
+                    || image_path_ext_priority(path)
+                        > image_path_ext_priority(entry.base.as_deref().unwrap_or(""))
+                {
+                    entry.base = Some(path.clone());
                 }
             }
         }
-        for (cg_id, vals) in &mut grouped {
-            vals.sort_by(|a, b| {
-                let a_is_base = a == cg_id;
-                let b_is_base = b == cg_id;
-                b_is_base
-                    .cmp(&a_is_base)
-                    .then_with(|| natural_token_cmp(a, b))
-            });
+
+        // 与 `merge_letter_suffix_cg_groups` 保持完全一致的字母后缀归并规则
+        let mut stem_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for key in grouped.keys() {
+            if let Some(stem) = letter_variant_stem(key) {
+                stem_members
+                    .entry(stem.to_string())
+                    .or_default()
+                    .push(key.clone());
+            }
         }
-        merge_letter_suffix_cg_groups(&mut grouped);
-        grouped.into_iter().collect()
+        for (stem, members) in stem_members {
+            let has_base_group = grouped.contains_key(&stem);
+            if members.len() + usize::from(has_base_group) < 2 {
+                continue;
+            }
+            let mut merged = grouped.remove(&stem).unwrap_or(RawGroup {
+                base: None,
+                variants: Vec::new(),
+            });
+            for member in members {
+                if let Some(sub) = grouped.remove(&member) {
+                    if let Some(base_path) = sub.base {
+                        if !merged.variants.iter().any(|(vid, _)| vid == &member) {
+                            merged.variants.push((member.clone(), base_path));
+                        }
+                    }
+                    for (vid, vpath) in sub.variants {
+                        let qualified = format!("{member} {vid}");
+                        if !merged.variants.iter().any(|(k, _)| k == &qualified) {
+                            merged.variants.push((qualified, vpath));
+                        }
+                    }
+                }
+            }
+            grouped.insert(stem, merged);
+        }
+
+        let mut infos: Vec<SksCgGroupInfo> = grouped
+            .into_iter()
+            .map(|(id, mut raw)| {
+                raw.variants
+                    .sort_by(|a, b| natural_token_cmp(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
+                SksCgGroupInfo {
+                    id,
+                    base: raw.base,
+                    variants: raw.variants,
+                }
+            })
+            .collect();
+        infos.sort_by(|a, b| natural_token_cmp(&a.id, &b.id));
+        infos
+    }
+
+    /// 汇总 `by_category["cg"]` 下的单图 CG 与 `<cg_id>-pose*`/`<cg_id>-<variant>` 多层差分 CG 分组。
+    pub fn list_cg_groups(&self) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = self
+            .list_cg_group_infos()
+            .into_iter()
+            .map(|info| {
+                let specs = info.display_specs();
+                (info.id, specs)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// 判断 `cg_id` 是否命中 `by_category["cg"]` 中的 SKS CG 资源。
@@ -446,6 +739,76 @@ impl SksAssetIndex {
             fname == id || fname.starts_with(&prefix)
         })
     }
+
+    fn cg_has_base_file(&self, cg_id_lower: &str) -> bool {
+        let Some(list) = self.by_category.get("cg") else {
+            return false;
+        };
+        let pose1 = format!("{cg_id_lower}-pose1");
+        let base = format!("{cg_id_lower}-base");
+        list.iter().any(|(sub_stem, _)| {
+            let fname = sub_stem.rsplit('/').next().unwrap_or(sub_stem);
+            fname == cg_id_lower || fname == pose1 || fname == base
+        })
+    }
+
+    fn cg_has_exact_fname(&self, fname_lower: &str) -> bool {
+        self.by_category.get("cg").is_some_and(|list| {
+            list.iter().any(|(sub_stem, _)| {
+                let fname = sub_stem.rsplit('/').next().unwrap_or(sub_stem);
+                fname == fname_lower
+            })
+        })
+    }
+
+    /// 判断某规格字符串（如 `"shincg4 8"` / `"shincg4 --blush"` / `"shincg4 pose1 8"` / `"shincg4-8"`）
+    /// 是否指向 `by_category["cg"]` 中的多层 CG 差分变体（而非普通背景图或独立单图）。
+    pub fn is_cg_variant_spec(&self, spec: &str) -> bool {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+            return false;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 2 {
+            let cg_id = parts[0].to_ascii_lowercase();
+            if !self.has_cg(&cg_id) {
+                return false;
+            }
+            let joined_rest = parts[1..].join("-").to_ascii_lowercase();
+            if self.cg_has_exact_fname(&format!("{cg_id}-{joined_rest}")) {
+                return true;
+            }
+            for tok in &parts[1..] {
+                let tl = tok.to_ascii_lowercase();
+                if tl.starts_with("--") {
+                    if self.cg_has_exact_fname(&format!("{cg_id}{tl}"))
+                        || self.cg_has_exact_fname(&format!("{cg_id}-{}", tl.trim_start_matches('-')))
+                    {
+                        return true;
+                    }
+                } else if self.cg_has_exact_fname(&format!("{cg_id}-{tl}"))
+                    || self.cg_has_exact_fname(&format!("{cg_id}_{tl}"))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let Some((cg_id, suffix)) = lower.split_once('-') else {
+            return false;
+        };
+        if cg_id.is_empty()
+            || suffix.is_empty()
+            || suffix == "pose1"
+            || suffix == "base"
+            || !self.cg_has_exact_fname(&lower)
+        {
+            return false;
+        }
+        self.cg_has_base_file(cg_id)
+    }
+
     /// 构建 SKS 资源索引并校验 `images/` 任意子目录下是否存在重名图片（忽略 `Assets/` 虚拟根别名）。
     pub fn try_build_from_store(assets: &dyn AssetStore) -> Result<Self, Vec<DuplicateImageAsset>> {
         let files = assets.list_files();
@@ -461,7 +824,7 @@ impl SksAssetIndex {
         Ok(index)
     }
 
-    /// 构建 SKS 资源索引的兼容包装（存在重名图片时按排序首项兜底，新代码请使用 [`Self::try_build_from_store`]）。
+    /// 构建 SKS 资源索引的兼容包装（存在重名图片时按扩展名优先级兜底，新代码请使用 [`Self::try_build_from_store`]）。
     pub fn build_from_store(assets: &dyn AssetStore) -> Self {
         let files = assets.list_files();
         Self::build_from_file_list_internal(&files).0
@@ -469,7 +832,11 @@ impl SksAssetIndex {
 
     fn build_from_file_list_internal(files: &[String]) -> (Self, Vec<DuplicateImageAsset>) {
         let mut index = Self::default();
-        let mut best_prio: HashMap<String, u8> = HashMap::new();
+        // 图片 / 音频 / 视频各自独立比较扩展名优先级，彻底杜绝跨类型互相覆盖
+        let mut best_any_prio: HashMap<String, u8> = HashMap::new();
+        let mut best_image_prio: HashMap<String, u8> = HashMap::new();
+        let mut best_audio_prio: HashMap<String, u8> = HashMap::new();
+        let mut best_video_prio: HashMap<String, u8> = HashMap::new();
         let mut char_layer_sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
         // 去重 `Assets/` 虚拟根别名：`norm_full`（小写、不含 `assets/` 前缀、含扩展名）-> 选定逻辑路径
         let mut unique_images: BTreeMap<String, String> = BTreeMap::new();
@@ -485,9 +852,9 @@ impl SksAssetIndex {
             }
             let ext = &lower[dot + 1..];
             let img_prio = image_ext_priority(ext);
-            let prio = img_prio
-                .max(audio_ext_priority(ext))
-                .max(video_ext_priority(ext));
+            let aud_prio = audio_ext_priority(ext);
+            let vid_prio = video_ext_priority(ext);
+            let prio = img_prio.max(aud_prio).max(vid_prio);
             if prio == 0 {
                 continue;
             }
@@ -514,47 +881,98 @@ impl SksAssetIndex {
                 continue;
             }
 
-            // 非 `images/` 资源（`gui/`、`music/`、`sound/`、`voice/`、`movies/` 等）保持原有扩展名优先级逻辑，
-            // 同优先级下优先保留带 `Assets/` 前缀/原始大小写的逻辑路径，避免虚拟根别名覆盖
-            let should_update = match best_prio.get(stripped) {
-                None => true,
-                Some(&old) if prio > old => true,
-                Some(&old) if prio == old => index
-                    .by_rel_stem
-                    .get(stripped)
-                    .is_none_or(|existing| prefer_logical_path(existing, &norm)),
-                _ => false,
-            };
-            if should_update {
-                best_prio.insert(stripped.to_string(), prio);
-                index.by_rel_stem.insert(stripped.to_string(), norm.clone());
-            }
-
-            let (cat, sub_stem) = if let Some(s) = stripped.strip_prefix("music/") {
-                (Some("music"), s)
-            } else if let Some(s) = stripped.strip_prefix("sound/") {
-                (Some("sound"), s)
-            } else if let Some(s) = stripped.strip_prefix("voice/") {
-                (Some("voice"), s)
-            } else if let Some(s) = stripped.strip_prefix("movies/") {
-                (Some("movies"), s)
-            } else if let Some(s) = stripped.strip_prefix("videos/") {
-                (Some("movies"), s)
-            } else {
-                (None, "")
-            };
-
-            if let Some(c) = cat {
-                let is_vid = video_ext_priority(ext) > 0;
-                let list = index.by_category.entry(c.to_string()).or_default();
-                if let Some(existing) = list.iter_mut().find(|(k, p)| {
-                    k == sub_stem && (c != "movies" || is_video_path(p) == is_vid)
-                }) {
-                    if should_update {
-                        existing.1 = norm.clone();
-                    }
+            // 非 `images/` 资源按图片 / 音频 / 视频分命名空间更新，互不挤占优先级
+            upsert_rel_stem_with_prio(
+                &mut index.by_rel_stem,
+                &mut best_any_prio,
+                stripped,
+                &norm,
+                prio,
+            );
+            if img_prio > 0 {
+                upsert_rel_stem_with_prio(
+                    &mut index.image_by_rel_stem,
+                    &mut best_image_prio,
+                    stripped,
+                    &norm,
+                    img_prio,
+                );
+                if let Some(sub_stem) = stripped
+                    .strip_prefix("movies/")
+                    .or_else(|| stripped.strip_prefix("videos/"))
+                {
+                    let list = index.by_category.entry("movies".to_string()).or_default();
+                    upsert_category_entry(
+                        list,
+                        sub_stem,
+                        &norm,
+                        img_prio,
+                        image_path_ext_priority,
+                        is_anime_movie_image_path,
+                    );
+                }
+            } else if vid_prio > 0 {
+                upsert_rel_stem_with_prio(
+                    &mut index.video_by_rel_stem,
+                    &mut best_video_prio,
+                    stripped,
+                    &norm,
+                    vid_prio,
+                );
+                if let Some(sub_stem) = stripped
+                    .strip_prefix("movies/")
+                    .or_else(|| stripped.strip_prefix("videos/"))
+                {
+                    let list = index.by_category.entry("movies".to_string()).or_default();
+                    upsert_category_entry(
+                        list,
+                        sub_stem,
+                        &norm,
+                        vid_prio,
+                        video_path_ext_priority,
+                        is_video_path,
+                    );
+                }
+            } else if aud_prio > 0 {
+                upsert_rel_stem_with_prio(
+                    &mut index.audio_by_rel_stem,
+                    &mut best_audio_prio,
+                    stripped,
+                    &norm,
+                    aud_prio,
+                );
+                let audio_cat = if let Some(s) = stripped
+                    .strip_prefix("music/")
+                    .or_else(|| stripped.strip_prefix("bgm/"))
+                    .or_else(|| stripped.strip_prefix("audio/bgm/"))
+                    .or_else(|| stripped.strip_prefix("web_overlay/audio/"))
+                {
+                    Some(("music", s))
+                } else if let Some(s) = stripped
+                    .strip_prefix("sound/")
+                    .or_else(|| stripped.strip_prefix("audio/sound/"))
+                {
+                    Some(("sound", s))
+                } else if let Some(s) = stripped
+                    .strip_prefix("voice/")
+                    .or_else(|| stripped.strip_prefix("audio/voice/"))
+                {
+                    Some(("voice", s))
                 } else {
-                    list.push((sub_stem.to_string(), norm.clone()));
+                    None
+                };
+                if let Some((c, sub_stem)) = audio_cat {
+                    if !sub_stem.is_empty() {
+                        let list = index.by_category.entry(c.to_string()).or_default();
+                        upsert_category_entry(
+                            list,
+                            sub_stem,
+                            &norm,
+                            aud_prio,
+                            audio_path_ext_priority,
+                            is_audio_path,
+                        );
+                    }
                 }
             }
         }
@@ -578,13 +996,20 @@ impl SksAssetIndex {
                 .or_default()
                 .push(norm_path.clone());
 
-            let should_update = best_prio.get(stripped).is_none_or(|&old| prio >= old);
-            if should_update {
-                best_prio.insert(stripped.to_string(), prio);
-                index
-                    .by_rel_stem
-                    .insert(stripped.to_string(), norm_path.clone());
-            }
+            upsert_rel_stem_with_prio(
+                &mut index.image_by_rel_stem,
+                &mut best_image_prio,
+                stripped,
+                norm_path,
+                prio,
+            );
+            upsert_rel_stem_with_prio(
+                &mut index.by_rel_stem,
+                &mut best_any_prio,
+                stripped,
+                norm_path,
+                prio,
+            );
 
             // 保留子目录分类元数据（画廊 / CG 鉴赏 / Studio 素材库）
             let (cat, sub_stem) = if let Some(s) = stripped.strip_prefix("images/backgrounds/") {
@@ -605,28 +1030,36 @@ impl SksAssetIndex {
 
             if let Some(c) = cat {
                 let list = index.by_category.entry(c.to_string()).or_default();
-                if let Some(existing) = list.iter_mut().find(|(k, _)| k == sub_stem) {
-                    if should_update {
-                        existing.1 = norm_path.clone();
-                    }
-                } else {
-                    list.push((sub_stem.to_string(), norm_path.clone()));
-                }
+                upsert_category_entry(
+                    list,
+                    sub_stem,
+                    norm_path,
+                    prio,
+                    image_path_ext_priority,
+                    is_anime_movie_image_path,
+                );
             }
 
-            // 全 `images/` 自动发现多层立绘（文件名含 `-`，不限于 `images/characters/`）
-            if let Some(dash) = fname_stem.find('-') {
-                let res_id = &fname_stem[..dash];
-                let layer_part = &fname_stem[dash + 1..];
-                if !res_id.is_empty() && !layer_part.is_empty() {
-                    let entry = char_layer_sets.entry(res_id.to_string()).or_default();
-                    let token = if layer_part.starts_with('-') {
-                        format!("-{layer_part}")
-                    } else {
-                        layer_part.to_string()
-                    };
-                    if !entry.contains(&token) {
-                        entry.push(token);
+            // 仅从 `images/characters/` 或不属于已知非立绘分类（backgrounds/bg/cg/items/anime）的立绘目录自动发现多层立绘，
+            // 彻底阻止背景/CG/道具/动图中的 `-` 后缀污染 `character_layers`
+            let is_non_character_category = matches!(
+                cat,
+                Some("backgrounds" | "cg" | "items" | "anime")
+            );
+            if !is_non_character_category {
+                if let Some(dash) = fname_stem.find('-') {
+                    let res_id = &fname_stem[..dash];
+                    let layer_part = &fname_stem[dash + 1..];
+                    if !res_id.is_empty() && !layer_part.is_empty() {
+                        let entry = char_layer_sets.entry(res_id.to_string()).or_default();
+                        let token = if layer_part.starts_with('-') {
+                            format!("-{layer_part}")
+                        } else {
+                            layer_part.to_string()
+                        };
+                        if !entry.contains(&token) {
+                            entry.push(token);
+                        }
                     }
                 }
             }
@@ -636,8 +1069,13 @@ impl SksAssetIndex {
         for (stem, mut paths) in stem_paths {
             paths.sort();
             paths.dedup();
-            if let Some(first) = paths.first() {
-                index.images_by_stem.insert(stem.clone(), first.clone());
+            // `images_by_stem` 严格按扩展名优先级（webp > gif > png > jpg/jpeg > avif）择优，同优先级按路径字典序稳定排序
+            if let Some(best) = paths.iter().min_by(|a, b| {
+                image_path_ext_priority(b)
+                    .cmp(&image_path_ext_priority(a))
+                    .then_with(|| a.cmp(b))
+            }) {
+                index.images_by_stem.insert(stem.clone(), best.clone());
             }
             if paths.len() >= 2 {
                 duplicates.push(DuplicateImageAsset { stem, paths });
@@ -645,7 +1083,7 @@ impl SksAssetIndex {
         }
 
         for list in index.by_category.values_mut() {
-            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         }
         for (k, mut v) in char_layer_sets {
             v.sort();
@@ -665,6 +1103,93 @@ impl SksAssetIndex {
         }
         let with_images = format!("images/{stripped}");
         self.by_rel_stem.get(&with_images).map(String::as_str)
+    }
+
+    fn find_in_single_category<'a>(
+        &'a self,
+        cat: &str,
+        candidates: &[&str],
+    ) -> Option<&'a str> {
+        let list = self.by_category.get(cat)?;
+        for &cand in candidates {
+            if cand.is_empty() {
+                continue;
+            }
+            let suffix = format!("/{cand}");
+            let best = list
+                .iter()
+                .filter(|(sub_stem, p)| {
+                    is_anime_movie_image_path(p)
+                        && (sub_stem == cand || sub_stem.ends_with(&suffix))
+                })
+                .min_by(|(_, pa), (_, pb)| {
+                    image_path_ext_priority(pb)
+                        .cmp(&image_path_ext_priority(pa))
+                        .then_with(|| pa.cmp(pb))
+                })
+                .map(|(_, p)| p.as_str());
+            if best.is_some() {
+                return best;
+            }
+        }
+        None
+    }
+
+    /// 按分类优先级查找 `images/` 中的图片 stem（支持空格转 `-`/`_`；查询 `backgrounds`/`bg` 时同时支持 `bg-`/`bg_` 前缀变体）。
+    ///
+    /// - 先按 `preferred_cats` 顺序在对应 `by_category` 桶中精确/变体匹配；
+    /// - 仅当 `allow_fallback_all == true` 时才回退至全 `images/` 索引 `images_by_stem`。
+    pub fn lookup_image_stem_in_categories(
+        &self,
+        stem: &str,
+        preferred_cats: &[&str],
+        allow_fallback_all: bool,
+    ) -> Option<&str> {
+        let lower = stem.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        let dash = lower.replace(' ', "-");
+        let under = lower.replace(' ', "_");
+        let no_bg_dash = dash.strip_prefix("bg-").unwrap_or(&dash);
+        let no_bg_under = under.strip_prefix("bg_").unwrap_or(&under);
+        let bg_dash = format!("bg-{no_bg_dash}");
+        let bg_under = format!("bg_{no_bg_under}");
+
+        let basic_cands = [lower.as_str(), dash.as_str(), under.as_str()];
+        let bg_cands = [
+            lower.as_str(),
+            dash.as_str(),
+            under.as_str(),
+            no_bg_dash,
+            no_bg_under,
+            bg_dash.as_str(),
+            bg_under.as_str(),
+        ];
+
+        let mut include_bg_variants = false;
+        for &raw_cat in preferred_cats {
+            let Some(norm_cat) = normalize_image_category(raw_cat) else {
+                continue;
+            };
+            let cands: &[&str] = if norm_cat == "backgrounds" {
+                include_bg_variants = true;
+                &bg_cands
+            } else {
+                &basic_cands
+            };
+            if let Some(p) = self.find_in_single_category(norm_cat, cands) {
+                return Some(p);
+            }
+        }
+
+        if allow_fallback_all {
+            if include_bg_variants {
+                return self.lookup_images_by_stem_variants(&lower);
+            }
+            return self.lookup_image_stem(&lower);
+        }
+        None
     }
 
     fn lookup_image_stem(&self, stem: &str) -> Option<&str> {
@@ -719,7 +1244,67 @@ impl SksAssetIndex {
         None
     }
 
+    fn lookup_image_with_slash(&self, rel: &str) -> Option<&str> {
+        if rel.is_empty() || rel.ends_with('/') {
+            return None;
+        }
+        let rel_dash = rel.replace(' ', "-");
+        let rel_under = rel.replace(' ', "_");
+        // 1. 精确相对路径命中（仅图片）
+        for cand in [rel_dash.as_str(), rel_under.as_str(), rel] {
+            let key = format!("images/{cand}");
+            if let Some(p) = self.image_by_rel_stem.get(&key) {
+                return Some(p.as_str());
+            }
+        }
+
+        // 2. 若首段是已知顶层分类（backgrounds/bg/cg/characters/items/anime），严格限定在该分类内查找，严禁跨类串台
+        if let Some((first_seg, rest)) = rel.split_once('/') {
+            if let Some(norm_cat) = normalize_image_category(first_seg) {
+                if rest.is_empty() || rest.ends_with('/') {
+                    return None;
+                }
+                let rest_dash = rest.replace(' ', "-");
+                let rest_under = rest.replace(' ', "_");
+                if norm_cat == "backgrounds" {
+                    for dir in ["backgrounds", "bg"] {
+                        for cand in [rest_dash.as_str(), rest_under.as_str(), rest] {
+                            let key = format!("images/{dir}/{cand}");
+                            if let Some(p) = self.image_by_rel_stem.get(&key) {
+                                return Some(p.as_str());
+                            }
+                        }
+                    }
+                }
+                if !rest.contains('/') {
+                    return self.lookup_image_stem_in_categories(rest, &[norm_cat], false);
+                }
+                let cands = [rest_dash.as_str(), rest_under.as_str(), rest];
+                return self.find_in_single_category(norm_cat, &cands);
+            }
+        }
+
+        // 3. 首段非已知分类（如 `chapter1/cgchan`）：按完整子路径后缀在 `images/` 中匹配，不盲目剥离目录串台
+        for cand in [rel_dash.as_str(), rel_under.as_str(), rel] {
+            let suffix = format!("/{cand}");
+            if let Some((_, p)) = self
+                .image_by_rel_stem
+                .iter()
+                .filter(|(k, _)| k.starts_with("images/") && k.ends_with(&suffix))
+                .min_by(|(ka, pa), (kb, pb)| {
+                    image_path_ext_priority(pb)
+                        .cmp(&image_path_ext_priority(pa))
+                        .then_with(|| ka.cmp(kb))
+                })
+            {
+                return Some(p.as_str());
+            }
+        }
+        None
+    }
+
     /// 统一在 `images/` 任意子目录中查找图片（兼容显式子路径、`bg-`/`bg_` 前缀变体与空格转连字符/下划线）。
+    /// 当显式指定了已知分类目录前缀（如 `backgrounds/foo`、`cg/bar`、`items/baz`）时严格限定在该分类内，防止跨分类串台。
     pub fn find_image(&self, raw_name: &str) -> Option<&str> {
         let name = raw_name
             .trim()
@@ -729,37 +1314,21 @@ impl SksAssetIndex {
         if name.is_empty() {
             return None;
         }
-
-        if name.contains('/') {
-            let rel = name.strip_prefix("assets/").unwrap_or(&name);
-            let rel = rel.strip_prefix("images/").unwrap_or(rel);
-            if rel.is_empty() || rel.ends_with('/') {
-                return None;
-            }
-            let rel_dash = rel.replace(' ', "-");
-            let rel_under = rel.replace(' ', "_");
-            for cand in [rel_dash.as_str(), rel_under.as_str(), rel] {
-                let key = format!("images/{cand}");
-                if let Some(p) = self.by_rel_stem.get(&key) {
-                    return Some(p.as_str());
-                }
-            }
-            if let Some(last) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
-                if let Some(p) = self.lookup_images_by_stem_variants(last) {
-                    return Some(p);
-                }
-            }
+        let no_ext = strip_ext_after_slash(&name);
+        if no_ext.is_empty() {
             return None;
         }
 
-        self.lookup_images_by_stem_variants(&name)
+        if no_ext.contains('/') {
+            let rel = no_ext.strip_prefix("assets/").unwrap_or(no_ext);
+            let rel = rel.strip_prefix("images/").unwrap_or(rel);
+            return self.lookup_image_with_slash(rel);
+        }
+
+        self.lookup_images_by_stem_variants(no_ext)
     }
 
-    pub fn find_background(&self, raw_name: &str) -> Option<&str> {
-        if let Some(p) = self.find_image(raw_name) {
-            return Some(p);
-        }
-        // 未命中 `images/` 时回退至 `gui/` 目录（例如 `title` 命中 `Assets/gui/title.webp`）
+    fn find_gui_fallback(&self, raw_name: &str) -> Option<&str> {
         let name = raw_name
             .trim()
             .replace('\\', "/")
@@ -768,7 +1337,8 @@ impl SksAssetIndex {
         if name.is_empty() {
             return None;
         }
-        let name = name.strip_prefix("assets/").unwrap_or(&name);
+        let name = strip_ext_after_slash(&name);
+        let name = name.strip_prefix("assets/").unwrap_or(name);
         let name = name.strip_prefix("gui/").unwrap_or(name);
         if name.is_empty() {
             return None;
@@ -780,11 +1350,63 @@ impl SksAssetIndex {
             format!("gui/{under}"),
             format!("gui/{name}"),
         ] {
-            if let Some(p) = self.by_rel_stem.get(&cand) {
+            if let Some(p) = self.image_by_rel_stem.get(&cand) {
                 return Some(p.as_str());
             }
         }
         None
+    }
+
+    /// 查找背景图：
+    /// - 带目录前缀时严格按目录查找（不跨已知分类串台）；
+    /// - 无目录前缀时优先在 `backgrounds`/`bg` 中匹配，其次拒绝孤立多层 CG 差分透明层，再向后兼容回退到其它 `images/` 与 `gui/`。
+    pub fn find_background(&self, raw_name: &str) -> Option<&str> {
+        self.find_background_strict_or_non_cg_variant(raw_name)
+    }
+
+    /// 分类感知的背景查找：背景目录（`backgrounds`/`bg`）永远优先于 CG/道具/立绘目录，
+    /// 且绝不把多层 CG 的单层透明差分（如 `shincg4 8` / `shincg4-8`）误当作独立背景返回。
+    pub fn find_background_strict_or_non_cg_variant(&self, raw_name: &str) -> Option<&str> {
+        let name = raw_name
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        let no_ext = strip_ext_after_slash(&name);
+        if no_ext.is_empty() {
+            return None;
+        }
+
+        if no_ext.contains('/') {
+            let rel = no_ext.strip_prefix("assets/").unwrap_or(no_ext);
+            if let Some(after_images) = rel.strip_prefix("images/") {
+                if let Some(p) = self.lookup_image_with_slash(after_images) {
+                    return Some(p);
+                }
+            } else if let Some(p) = self.lookup_image_with_slash(rel) {
+                return Some(p);
+            }
+            return self.find_gui_fallback(raw_name);
+        }
+
+        // 1. 永远优先在 `backgrounds`/`bg` 分类中查找
+        if let Some(p) = self.lookup_image_stem_in_categories(no_ext, &["backgrounds"], false) {
+            return Some(p);
+        }
+
+        // 2. 若规格明确指向多层 CG 的差分透明层，绝不误当作独立背景返回
+        if self.is_cg_variant_spec(raw_name) {
+            return None;
+        }
+
+        // 3. 向后兼容回退至其他 `images/`（如单图 CG `jojo`、道具 `xiayo water`、自定义子目录）与 `gui/`
+        if let Some(p) = self.lookup_images_by_stem_variants(no_ext) {
+            return Some(p);
+        }
+        self.find_gui_fallback(raw_name)
     }
 
     pub fn find_anime(&self, raw_name: &str) -> Option<&str> {
@@ -796,9 +1418,10 @@ impl SksAssetIndex {
         if name.is_empty() {
             return None;
         }
+        let no_ext = strip_ext_after_slash(&name);
         // 1. 优先查 `movies/` 目录下的动图资源（保留 `Assets/movies/smoke.webp`，排除视频）
         if let Some(list) = self.by_category.get("movies") {
-            let stripped = name.strip_prefix("assets/").unwrap_or(&name);
+            let stripped = no_ext.strip_prefix("assets/").unwrap_or(no_ext);
             let stripped = stripped
                 .strip_prefix("movies/")
                 .or_else(|| stripped.strip_prefix("videos/"))
@@ -809,55 +1432,89 @@ impl SksAssetIndex {
                 if cand.is_empty() {
                     continue;
                 }
+                let suffix = format!("/{cand}");
                 if let Some((_, p)) = list.iter().find(|(k, p)| {
-                    (k == cand || k.ends_with(&format!("/{cand}")))
-                        && is_anime_movie_image_path(p)
+                    (k == cand || k.ends_with(&suffix)) && is_anime_movie_image_path(p)
                 }) {
                     return Some(p.as_str());
                 }
             }
         }
-        // 2. 通过 `find_image` 覆盖整个 `images/` 任意子目录
-        if let Some(p) = self.find_image(raw_name).filter(|p| !is_video_path(p)) {
+        // 2. 优先 `images/anime/`，再通过 `find_image` 覆盖整个 `images/` 任意子目录
+        if !no_ext.contains('/') {
+            if let Some(p) = self.lookup_image_stem_in_categories(no_ext, &["anime"], false) {
+                return Some(p);
+            }
+        }
+        if let Some(p) = self.find_image(raw_name).filter(|p| is_anime_movie_image_path(p)) {
             return Some(p);
         }
-        // 3. 兜底查其他非视频逻辑路径
-        let dash = name.replace(' ', "-");
-        let under = name.replace(' ', "_");
-        self.find_by_rel_stem(&name)
-            .or_else(|| self.find_by_rel_stem(&dash))
-            .or_else(|| self.find_by_rel_stem(&under))
-            .filter(|p| !is_video_path(p))
+        // 3. 兜底查其他图片逻辑路径（严禁返回视频/音频）
+        let stripped = no_ext.strip_prefix("assets/").unwrap_or(no_ext);
+        let dash = stripped.replace(' ', "-");
+        let under = stripped.replace(' ', "_");
+        for cand in [stripped, dash.as_str(), under.as_str()] {
+            if let Some(p) = self.image_by_rel_stem.get(cand) {
+                return Some(p.as_str());
+            }
+        }
+        None
     }
 
+    /// 查找视频资源（严格仅返回视频扩展名 `.mp4`/`.webm`/`.mkv`/`.mov`，绝不退回 `.webp` 等图片）。
     pub fn find_movie(&self, raw_name: &str) -> Option<&str> {
-        let cleaned = raw_name.trim().replace('\\', "/").to_ascii_lowercase();
-        let no_ext = match cleaned.rfind('.') {
-            Some(i) => &cleaned[..i],
-            None => cleaned.as_str(),
-        };
+        let cleaned = raw_name
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let no_ext = strip_ext_after_slash(&cleaned);
+        let stripped_assets = no_ext.strip_prefix("assets/").unwrap_or(no_ext);
+        if stripped_assets.is_empty() {
+            return None;
+        }
+
+        // 1. 精确相对路径命中（仅视频命名空间）
+        if let Some(p) = self.video_by_rel_stem.get(stripped_assets) {
+            return Some(p.as_str());
+        }
+
+        // 2. 剥离 `movies/` / `videos/` 前缀后在 `by_category["movies"]` 仅匹配视频文件
+        let sub_key = stripped_assets
+            .strip_prefix("movies/")
+            .or_else(|| stripped_assets.strip_prefix("videos/"))
+            .unwrap_or(stripped_assets);
+        if sub_key.is_empty() {
+            return None;
+        }
+        let suffix = format!("/{sub_key}");
         if let Some(list) = self.by_category.get("movies") {
             if let Some((_, p)) = list
                 .iter()
-                .find(|(k, p)| {
-                    (k == no_ext || k.ends_with(&format!("/{no_ext}"))) && is_video_path(p)
+                .filter(|(k, p)| (k == sub_key || k.ends_with(&suffix)) && is_video_path(p))
+                .min_by(|(_, pa), (_, pb)| {
+                    video_path_ext_priority(pb)
+                        .cmp(&video_path_ext_priority(pa))
+                        .then_with(|| pa.cmp(pb))
                 })
             {
                 return Some(p.as_str());
             }
         }
-        if let Some(p) = self.find_by_rel_stem(no_ext) {
-            return Some(p);
-        }
-        if let Some(list) = self.by_category.get("movies") {
-            if let Some((_, p)) = list
-                .iter()
-                .find(|(k, _)| k == no_ext || k.ends_with(&format!("/{no_ext}")))
-            {
-                return Some(p.as_str());
-            }
-        }
-        None
+
+        // 3. 兜底匹配任意目录的视频文件（仍严格限定在 `video_by_rel_stem`）
+        self.video_by_rel_stem
+            .iter()
+            .filter(|(k, _)| k.as_str() == sub_key || k.ends_with(&suffix))
+            .min_by(|(ka, pa), (kb, pb)| {
+                video_path_ext_priority(pb)
+                    .cmp(&video_path_ext_priority(pa))
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(_, p)| p.as_str())
     }
 
     /// 判断 `resource_id` 是否命中 `images/items/` 物件特写目录。
@@ -867,8 +1524,8 @@ impl SksAssetIndex {
             return false;
         }
         if self
-            .find_by_rel_stem(&format!("images/items/{res_lower}"))
-            .is_some()
+            .image_by_rel_stem
+            .contains_key(&format!("images/items/{res_lower}"))
         {
             return true;
         }
@@ -879,32 +1536,99 @@ impl SksAssetIndex {
         })
     }
 
+    /// 查找音频资源：优先查目标通道分类，再查其他音频分类与音频相对路径表，严禁返回任何图片或视频文件。
     pub fn find_audio(&self, channel: &str, raw_name: &str) -> Option<&str> {
-        let cleaned = raw_name.trim().replace('\\', "/").to_ascii_lowercase();
-        let no_ext = match cleaned.rfind('.') {
-            Some(i) => &cleaned[..i],
-            None => cleaned.as_str(),
-        };
-        if let Some(p) = self.find_by_rel_stem(no_ext) {
-            return Some(p);
+        let cleaned = raw_name
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            return None;
         }
-        let cat = match channel {
-            "music" => "music",
-            "voice" => "voice",
-            _ => "sound",
+        let no_ext = strip_ext_after_slash(&cleaned);
+        let stripped_assets = no_ext.strip_prefix("assets/").unwrap_or(no_ext);
+        if stripped_assets.is_empty() {
+            return None;
+        }
+
+        // 1. 若带路径且精确命中音频相对路径表，直接返回（保证为音频扩展名）
+        if let Some(p) = self
+            .audio_by_rel_stem
+            .get(stripped_assets)
+            .filter(|p| is_audio_path(p))
+        {
+            return Some(p.as_str());
+        }
+
+        let sub_key = stripped_assets
+            .strip_prefix("music/")
+            .or_else(|| stripped_assets.strip_prefix("bgm/"))
+            .or_else(|| stripped_assets.strip_prefix("audio/bgm/"))
+            .or_else(|| stripped_assets.strip_prefix("web_overlay/audio/"))
+            .or_else(|| stripped_assets.strip_prefix("sound/"))
+            .or_else(|| stripped_assets.strip_prefix("audio/sound/"))
+            .or_else(|| stripped_assets.strip_prefix("voice/"))
+            .or_else(|| stripped_assets.strip_prefix("audio/voice/"))
+            .unwrap_or(stripped_assets);
+        if sub_key.is_empty() {
+            return None;
+        }
+        let suffix = format!("/{sub_key}");
+
+        // 2. 先查目标通道，再查其余音频通道
+        let primary = normalize_audio_channel(channel);
+        let order = match primary {
+            "music" => ["music", "sound", "voice"],
+            "voice" => ["voice", "sound", "music"],
+            _ => ["sound", "music", "voice"],
         };
-        if let Some(list) = self.by_category.get(cat) {
-            if let Some((_, p)) = list
-                .iter()
-                .find(|(k, _)| k == no_ext || k.ends_with(&format!("/{no_ext}")))
-            {
-                return Some(p.as_str());
+        for cat in order {
+            if let Some(list) = self.by_category.get(cat) {
+                if let Some((_, p)) = list
+                    .iter()
+                    .filter(|(k, p)| (k == sub_key || k.ends_with(&suffix)) && is_audio_path(p))
+                    .min_by(|(_, pa), (_, pb)| {
+                        audio_path_ext_priority(pb)
+                            .cmp(&audio_path_ext_priority(pa))
+                            .then_with(|| pa.cmp(pb))
+                    })
+                {
+                    return Some(p.as_str());
+                }
             }
         }
-        None
+
+        // 3. 兜底匹配任意目录下的音频文件（仅限 `audio_by_rel_stem`，绝不返回图片/视频）
+        self.audio_by_rel_stem
+            .iter()
+            .filter(|(k, p)| {
+                is_audio_path(p) && (k.as_str() == sub_key || k.ends_with(&suffix))
+            })
+            .min_by(|(ka, pa), (kb, pb)| {
+                audio_path_ext_priority(pb)
+                    .cmp(&audio_path_ext_priority(pa))
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(_, p)| p.as_str())
     }
 
-    /// 按 SKS 规则解析角色多图层（统一在 `images/` 任意子目录查找 `<res>-<pose>`、两层差分 `--`、前景层、配置附加层与单图兜底）。
+    /// 按资源 ID 与姿势名查找首条匹配的姿势规则（大小写不敏感）。
+    pub fn pose_rule_for(
+        &self,
+        resource_id: &str,
+        pose: &str,
+    ) -> Option<&saki_assets::EditorCharacterPoseRule> {
+        let res_lower = resource_id.trim().to_ascii_lowercase();
+        let pose_clean = pose.trim();
+        if res_lower.is_empty() || pose_clean.is_empty() {
+            return None;
+        }
+        let rules = self.pose_rules.get(&res_lower)?;
+        rules.iter().find(|r| r.matches_pose(Some(pose_clean)))
+    }
+
+    /// 按 SKS 规则解析角色多图层（优先 `images/characters/`，兼容任意非背景/CG/道具子目录的 `<res>-<pose>`、两层差分 `--`、前景层、配置附加层与单图兜底）。
     pub fn resolve_character_layers(
         &self,
         resource_id: &str,
@@ -916,12 +1640,16 @@ impl SksAssetIndex {
             return Vec::new();
         }
 
-        // 1. 无 pose/expression 且未发现多层立绘时，直接匹配 `images/` 任意子目录中的单图道具/角色
+        let lookup_char = |stem: &str| {
+            self.lookup_image_stem_in_categories(stem, &["characters"], true)
+        };
+
+        // 1. 无 pose/expression 且未发现多层立绘时，直接匹配单图道具/角色
         if pose.is_none()
             && expression.is_none()
             && !self.character_layers.contains_key(&res_lower)
         {
-            if let Some(single_path) = self.lookup_image_stem(&res_lower) {
+            if let Some(single_path) = lookup_char(&res_lower) {
                 return vec![make_plain_layer(single_path, false)];
             }
         }
@@ -933,33 +1661,73 @@ impl SksAssetIndex {
             .unwrap_or(&[]);
 
         let mut layers: Vec<(usize, ResolvedLayer)> = Vec::new();
+        let mut pushed_paths: Vec<String> = Vec::new();
+        let push_unique = |layers: &mut Vec<(usize, ResolvedLayer)>,
+                           pushed_paths: &mut Vec<String>,
+                           lvl: usize,
+                           path: &str| {
+            if !pushed_paths.iter().any(|p| p == path) {
+                pushed_paths.push(path.to_string());
+                layers.push((lvl, make_plain_layer(path, false)));
+            }
+        };
 
-        // 2. 底层 pose
+        // 2. 底层 pose：先精确匹配 `<res>-<pose>`；未命中时严格优先找 `pose*`（按自然序），
+        // 仅当完全不存在任何 `pose*` token 且没有显式指定表情时，才退回非 pose 单图并标记避免第 3 步重复叠放
+        let parsed_expr = CharacterExpressionLayers::parse(expression.unwrap_or(""));
         let mut actual_pose = pose.unwrap_or("pose1").to_ascii_lowercase();
-        let mut pose_path = self.lookup_image_stem(&format!("{res_lower}-{actual_pose}"));
+        let mut pose_path = lookup_char(&format!("{res_lower}-{actual_pose}"));
+        let mut used_non_pose_fallback = false;
         if pose_path.is_none() {
-            if let Some(fallback_pose) = avail.iter().find(|t| {
-                !t.starts_with('-')
-                    && (t.starts_with("pose") || !t.contains('-'))
-                    && !t.ends_with("-foreground")
-                    && *t != "hat"
-            }) {
-                actual_pose = fallback_pose.clone();
-                pose_path = self.lookup_image_stem(&format!("{res_lower}-{actual_pose}"));
+            // 第一优先级：找可用 `pose*` token（自然序最小，例如 pose2 优先于 pose10，绝不先抓 angry）
+            let fallback_pose_tok = avail
+                .iter()
+                .filter(|t| t.starts_with("pose") && !t.ends_with("-foreground"))
+                .min_by(|a, b| natural_token_cmp(a, b));
+            if let Some(tok) = fallback_pose_tok {
+                actual_pose = tok.clone();
+                pose_path = lookup_char(&format!("{res_lower}-{actual_pose}"));
+            } else if parsed_expr.layers.is_empty() {
+                // 第二优先级（无任何 `pose*` 且未显式指定表情）：回退首个非差分/非帽子/非前景图作为唯一底图
+                let fallback_non_pose = avail
+                    .iter()
+                    .filter(|t| {
+                        !t.starts_with('-')
+                            && !t.ends_with("-foreground")
+                            && t.as_str() != "hat"
+                    })
+                    .min_by(|a, b| {
+                        a.contains('-')
+                            .cmp(&b.contains('-'))
+                            .then_with(|| natural_token_cmp(a, b))
+                    });
+                if let Some(tok) = fallback_non_pose {
+                    actual_pose = tok.clone();
+                    pose_path = lookup_char(&format!("{res_lower}-{actual_pose}"));
+                    used_non_pose_fallback = pose_path.is_some();
+                }
             }
         }
         if let Some(p) = pose_path {
-            layers.push((0, make_plain_layer(p, false)));
+            push_unique(&mut layers, &mut pushed_paths, 0, p);
         }
 
         // 3. 多层差分（第一层 `-expr`，第二层 `--overlay` 并兼容回退 `-overlay`）
-        let parsed_expr = CharacterExpressionLayers::parse(expression.unwrap_or(""));
+        let active_pose_rule = self.pose_rule_for(&res_lower, &actual_pose);
+        let skip_layer1 = active_pose_rule.is_some_and(|r| r.no_expression);
+        let skip_layer2 = active_pose_rule.is_some_and(|r| r.no_expression && !r.allow_overlays);
         if !parsed_expr.layers.is_empty() {
             for layer in &parsed_expr.layers {
+                if layer.level <= 1 && skip_layer1 {
+                    continue;
+                }
+                if layer.level >= 2 && skip_layer2 {
+                    continue;
+                }
                 let expr_name = layer.name.to_ascii_lowercase();
                 let found: Option<&str>;
                 if layer.level <= 1 {
-                    let mut f = self.lookup_image_stem(&format!("{res_lower}-{expr_name}"));
+                    let mut f = lookup_char(&format!("{res_lower}-{expr_name}"));
                     // 第一层缺图时回退首个可用非 pose 差分
                     if f.is_none() {
                         if let Some(def_tok) = avail.iter().find(|t| {
@@ -968,7 +1736,7 @@ impl SksAssetIndex {
                                 && *t != "hat"
                                 && !t.ends_with("-foreground")
                         }) {
-                            f = self.lookup_image_stem(&format!("{res_lower}-{def_tok}"));
+                            f = lookup_char(&format!("{res_lower}-{def_tok}"));
                         }
                     }
                     found = f;
@@ -976,31 +1744,29 @@ impl SksAssetIndex {
                     let dashes = "-".repeat(layer.level);
                     let canonical = format!("{res_lower}{dashes}{expr_name}");
                     let legacy = format!("{res_lower}-{expr_name}");
-                    found = self
-                        .lookup_image_stem(&canonical)
-                        .or_else(|| self.lookup_image_stem(&legacy));
+                    found = lookup_char(&canonical).or_else(|| lookup_char(&legacy));
                 }
                 if let Some(p) = found {
-                    layers.push((layer.level, make_plain_layer(p, false)));
+                    push_unique(&mut layers, &mut pushed_paths, layer.level, p);
                 }
             }
-        } else if pose_path.is_some() {
-            // 未指定表情且有立绘 pose，尝试找默认第一层差分（若存在且非唯一单图）
+        } else if pose_path.is_some() && !used_non_pose_fallback && !skip_layer1 {
+            // 未指定表情且命中真实 pose 底图，尝试找默认第一层差分（若存在且与底图不重复）
             if let Some(def_tok) = avail.iter().find(|t| {
                 !t.starts_with('-')
                     && !t.starts_with("pose")
                     && *t != "hat"
                     && !t.ends_with("-foreground")
             }) {
-                if let Some(p) = self.lookup_image_stem(&format!("{res_lower}-{def_tok}")) {
-                    layers.push((1, make_plain_layer(p, false)));
+                if let Some(p) = lookup_char(&format!("{res_lower}-{def_tok}")) {
+                    push_unique(&mut layers, &mut pushed_paths, 1, p);
                 }
             }
         }
 
         // 4. 姿势前景层（`<res>-<pose>-foreground`）
-        if let Some(p) = self.lookup_image_stem(&format!("{res_lower}-{actual_pose}-foreground")) {
-            layers.push((98, make_plain_layer(p, false)));
+        if let Some(p) = lookup_char(&format!("{res_lower}-{actual_pose}-foreground")) {
+            push_unique(&mut layers, &mut pushed_paths, 98, p);
         }
 
         // 5. 可配置的特定姿势附加图层（如帽子/饰品等）
@@ -1015,20 +1781,20 @@ impl SksAssetIndex {
                     continue;
                 }
                 if let Some(path) = rule.overlay_path.as_deref().filter(|s| !s.is_empty()) {
-                    layers.push((99 + idx, make_plain_layer(path, false)));
+                    push_unique(&mut layers, &mut pushed_paths, 99 + idx, path);
                 } else if !rule.overlay_suffix.is_empty() {
                     let suffix = rule.overlay_suffix.trim().to_ascii_lowercase();
-                    if let Some(p) = self.lookup_image_stem(&format!("{res_lower}-{suffix}")) {
-                        layers.push((99 + idx, make_plain_layer(p, false)));
+                    if let Some(p) = lookup_char(&format!("{res_lower}-{suffix}")) {
+                        push_unique(&mut layers, &mut pushed_paths, 99 + idx, p);
                     }
                 }
             }
         }
 
-        // 若以上均未命中，兜底查找整个 `images/` 下直接匹配的单图 `<res>`
+        // 若以上均未命中，兜底查找直接匹配的单图 `<res>`
         if layers.is_empty() {
-            if let Some(p) = self.lookup_image_stem(&res_lower) {
-                layers.push((0, make_plain_layer(p, false)));
+            if let Some(p) = lookup_char(&res_lower) {
+                push_unique(&mut layers, &mut pushed_paths, 0, p);
             }
         }
 
@@ -1036,57 +1802,163 @@ impl SksAssetIndex {
         layers.into_iter().map(|(_, l)| l).collect()
     }
 
-    /// 解析 SKS `cg` 命令的全屏插画图层（统一在 `images/` 任意子目录查找，支持差分叠加与回退）。
+    fn find_first_cg_pose_fallback(&self, res_lower: &str) -> Option<&str> {
+        let list = self.by_category.get("cg")?;
+        let prefix = format!("{res_lower}-pose");
+        list.iter()
+            .filter_map(|(sub_stem, path)| {
+                let fname = sub_stem.rsplit('/').next().unwrap_or(sub_stem);
+                if fname.starts_with(&prefix) && !fname.ends_with("-foreground") {
+                    let tok = &fname[res_lower.len() + 1..];
+                    if !tok.contains('-') {
+                        return Some((tok, path.as_str()));
+                    }
+                }
+                None
+            })
+            .min_by(|(ta, pa), (tb, pb)| {
+                natural_token_cmp(ta, tb)
+                    .then_with(|| image_path_ext_priority(pb).cmp(&image_path_ext_priority(pa)))
+                    .then_with(|| pa.cmp(pb))
+            })
+            .map(|(_, p)| p)
+    }
+
+    /// 解析 SKS `cg` 命令的全屏插画图层（优先 `images/cg/`，兼容任意 `images/` 子目录、多段 `-` 与单层透明差分自动补底图）。
     pub fn resolve_cg_layers(
         &self,
         resource_id: &str,
         pose: Option<&str>,
         expression: Option<&str>,
     ) -> Vec<ResolvedLayer> {
-        let res_lower = resource_id.trim().to_ascii_lowercase();
-        if res_lower.is_empty() {
+        self.resolve_cg_spec_layers(resource_id, pose, expression)
+    }
+
+    /// 统一的 SKS CG 规格图层栈解析入口：
+    /// - 支持分离参数 `("shincg4", None, Some("8"))` 与组合规格 `("shincg4 8", None, None)` / `("shincg4-8", None, None)`；
+    /// - 支持多段 `-` 组合（如 `cg1-pose1-happy` 或 `("cg1", Some("pose1"), Some("happy"))`）；
+    /// - 确保单层透明差分（如 `shincg4 8`）自动拼出 `[shincg4-pose1.webp, shincg4-8.webp]` 并去重。
+    pub fn resolve_cg_spec_layers(
+        &self,
+        cg_id: &str,
+        pose: Option<&str>,
+        expression: Option<&str>,
+    ) -> Vec<ResolvedLayer> {
+        let trimmed = cg_id.trim();
+        if trimmed.is_empty() {
             return Vec::new();
         }
 
+        // 若调用方直接把完整规格字符串（如 `"shincg4 8"` / `"cg1 pose1 happy"`）作为 `cg_id` 传入，自动拆解
+        if pose.is_none() && expression.is_none() && trimmed.contains(char::is_whitespace) {
+            let (split_id, split_pose, split_expr) = split_sks_cg_spec(trimmed);
+            if !split_id.is_empty() && (split_pose.is_some() || split_expr.is_some()) {
+                return self.resolve_cg_spec_layers(
+                    split_id,
+                    split_pose.as_deref(),
+                    split_expr.as_deref(),
+                );
+            }
+        }
+
+        let res_lower = trimmed.to_ascii_lowercase();
+        let lookup_cg = |stem: &str| self.lookup_image_stem_in_categories(stem, &["cg"], true);
+
+        // 若传入无空格的连字符变体名（如 `"shincg4-8"` 或 `"cg1-pose1-happy"`）且其对应 CG 组存在底图，自动补齐底图再叠该差分
+        if pose.is_none() && expression.is_none() {
+            if let Some((base_id, suffix)) = res_lower.split_once('-') {
+                if !base_id.is_empty()
+                    && !suffix.is_empty()
+                    && suffix != "pose1"
+                    && suffix != "base"
+                {
+                    // 多段 `<id>-pose*-<expr>` 优先以 `<id>-pose*` 作底图，其次 `<id>` / `<id>-pose1` / `<id>-base`
+                    let multi_pose_base = suffix.split_once('-').and_then(|(p_seg, _)| {
+                        if p_seg.starts_with("pose") {
+                            lookup_cg(&format!("{base_id}-{p_seg}"))
+                        } else {
+                            None
+                        }
+                    });
+                    let group_base = multi_pose_base
+                        .or_else(|| lookup_cg(base_id))
+                        .or_else(|| lookup_cg(&format!("{base_id}-pose1")))
+                        .or_else(|| lookup_cg(&format!("{base_id}-base")))
+                        .or_else(|| self.find_first_cg_pose_fallback(base_id));
+                    if let (Some(base_p), Some(var_p)) = (group_base, lookup_cg(&res_lower)) {
+                        let mut out = vec![make_plain_layer(base_p, true)];
+                        if var_p != base_p {
+                            out.push(make_plain_layer(var_p, true));
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+
         let mut layers = Vec::new();
-        // 1. 尝试在全 `images/` 匹配单张 CG 或 pose 底图
-        if let Some(p_tok) = pose {
-            let candidate = format!("{res_lower}-{}", p_tok.trim().to_ascii_lowercase());
-            if let Some(p) = self.lookup_image_stem(&candidate) {
+        let mut pushed_paths: Vec<String> = Vec::new();
+        let push_unique = |layers: &mut Vec<ResolvedLayer>,
+                           pushed_paths: &mut Vec<String>,
+                           p: &str| {
+            if !pushed_paths.iter().any(|existing| existing == p) {
+                pushed_paths.push(p.to_string());
                 layers.push(make_plain_layer(p, true));
+            }
+        };
+
+        // 1. 尝试匹配 pose 底图或单张 CG（兼容多段 `pose1-happy` 写法）
+        let pose_lower = pose.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty());
+        if let Some(p_tok) = pose_lower.as_deref() {
+            if let Some((p_head, _)) = p_tok.split_once('-') {
+                if p_head.starts_with("pose") {
+                    if let Some(base_p) = lookup_cg(&format!("{res_lower}-{p_head}")) {
+                        push_unique(&mut layers, &mut pushed_paths, base_p);
+                    }
+                }
+            }
+            let candidate = format!("{res_lower}-{p_tok}");
+            if let Some(p) = lookup_cg(&candidate) {
+                push_unique(&mut layers, &mut pushed_paths, p);
             }
         }
         if layers.is_empty() {
-            if let Some(p) = self
-                .lookup_image_stem(&res_lower)
-                .or_else(|| self.lookup_image_stem(&format!("{res_lower}-pose1")))
-                .or_else(|| self.lookup_image_stem(&format!("{res_lower}-base")))
+            if let Some(p) = lookup_cg(&res_lower)
+                .or_else(|| lookup_cg(&format!("{res_lower}-pose1")))
+                .or_else(|| lookup_cg(&format!("{res_lower}-base")))
+                .or_else(|| self.find_first_cg_pose_fallback(&res_lower))
             {
-                layers.push(make_plain_layer(p, true));
+                push_unique(&mut layers, &mut pushed_paths, p);
             }
         }
-        // 2. 尝试匹配 CG 差分图层
+
+        // 2. 尝试匹配 CG 差分图层（支持多段 `<res>-<pose>-<expr>`、标准 `<res>--<expr>`、`<res>-<expr>` 与 `<res>_<expr>`）
         if let Some(expr_str) = expression {
             let parsed = CharacterExpressionLayers::parse(expr_str);
             for l in &parsed.layers {
                 let en = l.name.to_ascii_lowercase();
                 let dashes = "-".repeat(l.level);
+                let cand_pose_expr = pose_lower
+                    .as_deref()
+                    .map(|p_tok| format!("{res_lower}-{p_tok}{dashes}{en}"));
                 let cand_canonical = format!("{res_lower}{dashes}{en}");
                 let cand_single = format!("{res_lower}-{en}");
                 let cand_under = format!("{res_lower}_{en}");
-                if let Some(p) = self
-                    .lookup_image_stem(&cand_canonical)
-                    .or_else(|| self.lookup_image_stem(&cand_single))
-                    .or_else(|| self.lookup_image_stem(&cand_under))
+                if let Some(p) = cand_pose_expr
+                    .as_deref()
+                    .and_then(&lookup_cg)
+                    .or_else(|| lookup_cg(&cand_canonical))
+                    .or_else(|| lookup_cg(&cand_single))
+                    .or_else(|| lookup_cg(&cand_under))
                 {
-                    layers.push(make_plain_layer(p, true));
+                    push_unique(&mut layers, &mut pushed_paths, p);
                 }
             }
         }
 
         // 3. 若未直接命中，回退到角色多层解析并设为铺满视口
         if layers.is_empty() {
-            let mut ch = self.resolve_character_layers(resource_id, pose, expression);
+            let mut ch = self.resolve_character_layers(trimmed, pose, expression);
             for l in &mut ch {
                 l.fit_to_viewport = true;
             }
@@ -1094,26 +1966,53 @@ impl SksAssetIndex {
         }
         layers
     }
+
+    /// 结合 `sks_characters` 角色/CG 别名表解析完整 CG 规格字符串（如 `"cg_alias 8"` / `"shincg4 pose1 happy"` / `"cg1-pose1-happy"`）。
+    pub fn resolve_cg_spec_with_aliases(
+        &self,
+        cg_spec: &str,
+        sks_characters: &HashMap<String, SksCharacterDecl>,
+    ) -> Vec<ResolvedLayer> {
+        let trimmed = cg_spec.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let resolve_alias = |key: &str| -> Option<&str> {
+            sks_characters
+                .get(key)
+                .or_else(|| {
+                    sks_characters
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .map(|(_, v)| v)
+                })
+                .map(|c| c.resource_id.as_str())
+        };
+
+        let (raw_id, pose, expr) = split_sks_cg_spec(trimmed);
+        if raw_id.is_empty() {
+            return Vec::new();
+        }
+        if let Some(mapped) = resolve_alias(raw_id) {
+            return self.resolve_cg_spec_layers(mapped, pose.as_deref(), expr.as_deref());
+        }
+        // 支持单 token 连字符写法中的别名，如 `"alias-pose1-happy"` / `"alias-8"`
+        if pose.is_none() && expr.is_none() {
+            if let Some((prefix, rest)) = raw_id.split_once('-') {
+                if let Some(mapped) = resolve_alias(prefix) {
+                    let rewritten = format!("{mapped}-{rest}");
+                    return self.resolve_cg_spec_layers(&rewritten, None, None);
+                }
+            }
+        }
+        self.resolve_cg_spec_layers(raw_id, pose.as_deref(), expr.as_deref())
+    }
 }
 
 /// 将同族单图字母后缀变体（如 `cg004a` + `cg004b`、或 `cg001a..d` 与 `cg001`）归并到同一 CG 分组。
 /// 仅当 `<stem><digit><single_ascii_letter>` 存在至少 2 个同族条目（含其它字母变体或 `<stem>` 本体）时合并，
 /// 避免把独立单图（如 `cg_intro_01`、`jojo`）误归组。
 pub fn merge_letter_suffix_cg_groups(grouped: &mut BTreeMap<String, Vec<String>>) {
-    fn letter_variant_stem(key: &str) -> Option<&str> {
-        let bytes = key.as_bytes();
-        if bytes.len() < 3 {
-            return None;
-        }
-        let last = bytes[bytes.len() - 1];
-        let prev = bytes[bytes.len() - 2];
-        if last.is_ascii_alphabetic() && prev.is_ascii_digit() {
-            Some(&key[..bytes.len() - 1])
-        } else {
-            None
-        }
-    }
-
     let mut stem_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for key in grouped.keys() {
         if let Some(stem) = letter_variant_stem(key) {
@@ -2239,5 +3138,382 @@ mod tests {
         assert_eq!(index.find_anime("dual"), Some("Assets/movies/dual.webp"));
         assert_eq!(index.find_movie("OP"), Some("Assets/movies/OP.mp4"));
         assert_eq!(index.find_movie("dual"), Some("Assets/movies/dual.mp4"));
+    }
+
+    #[test]
+    fn images_by_stem_respects_extension_priority_over_lexicographic_order() {
+        let store = MemAssetStore {
+            files: vec![
+                "Assets/images/backgrounds/sky.avif".into(),
+                "Assets/images/backgrounds/sky.jpg".into(),
+                "Assets/images/backgrounds/sky.png".into(),
+                "Assets/images/backgrounds/sky.webp".into(),
+                "Assets/images/backgrounds/anim.png".into(),
+                "Assets/images/backgrounds/anim.gif".into(),
+                "Assets/images/backgrounds/photo.avif".into(),
+                "Assets/images/backgrounds/photo.jpg".into(),
+            ],
+        };
+        let index = SksAssetIndex::build_from_store(&store);
+        assert_eq!(
+            index.find_image("sky"),
+            Some("Assets/images/backgrounds/sky.webp")
+        );
+        assert_eq!(
+            index.find_background("sky"),
+            Some("Assets/images/backgrounds/sky.webp")
+        );
+        assert_eq!(
+            index.find_image("anim"),
+            Some("Assets/images/backgrounds/anim.gif")
+        );
+        assert_eq!(
+            index.find_image("photo"),
+            Some("Assets/images/backgrounds/photo.jpg")
+        );
+    }
+
+    #[test]
+    fn find_movie_never_returns_images_and_strips_prefixes_across_media_namespaces() {
+        let store = MemAssetStore {
+            files: vec![
+                // .webp 先于 .webm/.mp4 出现，绝不能把视频优先级挤掉
+                "Assets/movies/dual.webp".into(),
+                "Assets/movies/dual.webm".into(),
+                "Assets/movies/dual.mp4".into(),
+                "Assets/movies/smoke.webp".into(),
+                "Assets/videos/ending_cut.webm".into(),
+                "Assets/movies/ch1/opening.mkv".into(),
+            ],
+        };
+        let index = SksAssetIndex::build_from_store(&store);
+
+        assert_eq!(index.find_movie("dual"), Some("Assets/movies/dual.mp4"));
+        assert_eq!(
+            index.find_movie("movies/dual"),
+            Some("Assets/movies/dual.mp4")
+        );
+        assert_eq!(
+            index.find_movie("Assets/movies/dual.mp4"),
+            Some("Assets/movies/dual.mp4")
+        );
+        assert_eq!(
+            index.find_movie("assets/videos/dual"),
+            Some("Assets/movies/dual.mp4")
+        );
+        assert_eq!(
+            index.find_movie("videos/ending_cut.webm"),
+            Some("Assets/videos/ending_cut.webm")
+        );
+        assert_eq!(
+            index.find_movie("ch1/opening"),
+            Some("Assets/movies/ch1/opening.mkv")
+        );
+        // 仅有 .webp 动图时 find_movie 必须返回 None，而 find_anime 正常返回 .webp
+        assert_eq!(index.find_movie("smoke"), None);
+        assert_eq!(index.find_movie("movies/smoke"), None);
+        assert_eq!(index.find_movie("Assets/movies/smoke.webp"), None);
+        assert_eq!(index.find_anime("smoke"), Some("Assets/movies/smoke.webp"));
+        assert_eq!(index.find_anime("dual"), Some("Assets/movies/dual.webp"));
+    }
+
+    #[test]
+    fn find_audio_and_list_audio_files_cover_all_bgm_dirs_and_never_return_non_audio() {
+        let store = MemAssetStore {
+            files: vec![
+                "Assets/music/main_theme.mp3".into(),
+                "Assets/bgm/main_theme.ogg".into(),
+                "Assets/audio/bgm/night_walk.ogg".into(),
+                "assets/web_overlay/audio/title_loop.wav".into(),
+                "Assets/sound/click.wav".into(),
+                "Assets/voice/hero_01.ogg".into(),
+                // 同名或同目录的非音频文件绝不能被当作音频返回
+                "Assets/music/cover.png".into(),
+                "Assets/images/backgrounds/theme_img.webp".into(),
+                "Assets/movies/op_vid.mp4".into(),
+            ],
+        };
+        let index = SksAssetIndex::build_from_store(&store);
+
+        // music 通道自动优先高优先级扩展名（ogg > mp3）并涵盖 bgm/audio/bgm/web_overlay/audio
+        assert_eq!(
+            index.find_audio("music", "main_theme"),
+            Some("Assets/bgm/main_theme.ogg")
+        );
+        assert_eq!(
+            index.find_audio("music", "night_walk"),
+            Some("Assets/audio/bgm/night_walk.ogg")
+        );
+        assert_eq!(
+            index.find_audio("music", "title_loop"),
+            Some("assets/web_overlay/audio/title_loop.wav")
+        );
+        assert_eq!(
+            index.find_audio("music", "Assets/audio/bgm/night_walk.ogg"),
+            Some("Assets/audio/bgm/night_walk.ogg")
+        );
+        // 跨音频通道回退（用 sound 通道查 music 文件仍能命中音频）
+        assert_eq!(
+            index.find_audio("sound", "night_walk"),
+            Some("Assets/audio/bgm/night_walk.ogg")
+        );
+        assert_eq!(
+            index.find_audio("voice", "hero_01"),
+            Some("Assets/voice/hero_01.ogg")
+        );
+
+        // 严禁返回图片或视频
+        assert_eq!(index.find_audio("music", "cover"), None);
+        assert_eq!(index.find_audio("music", "music/cover.png"), None);
+        assert_eq!(index.find_audio("music", "theme_img"), None);
+        assert_eq!(
+            index.find_audio("music", "images/backgrounds/theme_img"),
+            None
+        );
+        assert_eq!(index.find_audio("music", "op_vid"), None);
+        assert_eq!(index.find_audio("music", "movies/op_vid.mp4"), None);
+
+        // list_audio_files 去重、排序且不包含非音频文件
+        let music_list = index.list_audio_files("music");
+        assert_eq!(
+            music_list,
+            vec![
+                ("main_theme".into(), "Assets/bgm/main_theme.ogg".into()),
+                ("night_walk".into(), "Assets/audio/bgm/night_walk.ogg".into()),
+                (
+                    "title_loop".into(),
+                    "assets/web_overlay/audio/title_loop.wav".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            index.list_audio_files("sound"),
+            vec![("click".into(), "Assets/sound/click.wav".into())]
+        );
+        assert_eq!(
+            index.list_audio_files("voice"),
+            vec![("hero_01".into(), "Assets/voice/hero_01.ogg".into())]
+        );
+    }
+
+    #[test]
+    fn category_aware_lookup_prevents_cross_category_bleed_and_cg_variant_misrouting() {
+        let store = MemAssetStore {
+            files: vec![
+                "Assets/images/backgrounds/room.png".into(),
+                "Assets/images/cg/room.webp".into(),
+                "Assets/images/backgrounds/school.webp".into(),
+                "Assets/images/cg/jojo.webp".into(),
+                "Assets/images/cg/shincg4/shincg4-pose1.webp".into(),
+                "Assets/images/cg/shincg4/shincg4-8.webp".into(),
+                "Assets/images/cg/shincg4/shincg4--blush.webp".into(),
+            ],
+        };
+        let index = SksAssetIndex::build_from_store(&store);
+
+        // 背景目录永远优先于 CG 目录（即使 CG 是更高优先级的 .webp）
+        assert_eq!(
+            index.find_background("room"),
+            Some("Assets/images/backgrounds/room.png")
+        );
+        assert_eq!(
+            index.lookup_image_stem_in_categories("room", &["cg"], false),
+            Some("Assets/images/cg/room.webp")
+        );
+
+        // 显式指定已知分类前缀时绝不跨类串台
+        assert_eq!(index.find_background("backgrounds/jojo"), None);
+        assert_eq!(index.find_background("cg/school"), None);
+        assert_eq!(index.find_image("backgrounds/jojo"), None);
+        assert_eq!(index.find_image("cg/school"), None);
+
+        // 多层 CG 差分规格识别准确，且绝不会被 find_background 当作单层背景误返回
+        assert!(index.has_cg("shincg4"));
+        assert!(index.is_cg_variant_spec("shincg4 8"));
+        assert!(index.is_cg_variant_spec("shincg4-8"));
+        assert!(index.is_cg_variant_spec("shincg4 --blush"));
+        assert!(!index.is_cg_variant_spec("jojo"));
+        assert!(!index.is_cg_variant_spec("school"));
+        assert_eq!(index.find_background("shincg4 8"), None);
+        assert_eq!(index.find_background("shincg4-8"), None);
+        assert_eq!(index.find_background("shincg4 --blush"), None);
+        // 独立单图 CG 仍向后兼容
+        assert_eq!(
+            index.find_background("jojo"),
+            Some("Assets/images/cg/jojo.webp")
+        );
+    }
+
+    #[test]
+    fn character_layers_ignore_non_character_categories_and_missing_pose1_never_duplicates_expr() {
+        let store = MemAssetStore {
+            files: vec![
+                // 非立绘目录中的含 `-` 资源不得污染 character_layers
+                "Assets/images/backgrounds/home-yuu.webp".into(),
+                "Assets/images/bg/park-yoru.webp".into(),
+                "Assets/images/cg/shincg4/shincg4-pose1.webp".into(),
+                "Assets/images/cg/shincg4/shincg4-8.webp".into(),
+                "Assets/images/items/xiayo-water.webp".into(),
+                "Assets/images/anime/rain-loop.webp".into(),
+                // 角色 A：缺少 pose1，有 pose2 / pose10 / angry / happy
+                "Assets/images/characters/hero/hero-pose2.webp".into(),
+                "Assets/images/characters/hero/hero-pose10.webp".into(),
+                "Assets/images/characters/hero/hero-angry.webp".into(),
+                "Assets/images/characters/hero/hero-happy.webp".into(),
+                // 角色 B：完全没有任何 pose*，仅有 angry / happy
+                "Assets/images/characters/npc/npc-angry.webp".into(),
+                "Assets/images/characters/npc/npc-happy.webp".into(),
+            ],
+        };
+        let index = SksAssetIndex::try_build_from_store(&store).expect("no duplicates");
+        let char_map = index.list_character_layers();
+
+        assert!(!char_map.contains_key("home"));
+        assert!(!char_map.contains_key("park"));
+        assert!(!char_map.contains_key("shincg4"));
+        assert!(!char_map.contains_key("xiayo"));
+        assert!(!char_map.contains_key("rain"));
+        assert!(char_map.contains_key("hero"));
+        assert!(char_map.contains_key("npc"));
+
+        // 缺 pose1 时必须优先选 pose2（自然序最小），再叠默认表情，绝不把 angry 当底图叠两遍
+        let hero_default = index.resolve_character_layers("hero", None, None);
+        assert_eq!(
+            layer_paths(&hero_default),
+            vec![
+                "Assets/images/characters/hero/hero-pose2.webp",
+                "Assets/images/characters/hero/hero-angry.webp",
+            ]
+        );
+
+        let hero_happy = index.resolve_character_layers("hero", Some("pose1"), Some("happy"));
+        assert_eq!(
+            layer_paths(&hero_happy),
+            vec![
+                "Assets/images/characters/hero/hero-pose2.webp",
+                "Assets/images/characters/hero/hero-happy.webp",
+            ]
+        );
+
+        // 完全无 pose* 时，绝不把同一张表情图叠放两遍
+        let npc_default = index.resolve_character_layers("npc", None, None);
+        assert_eq!(
+            layer_paths(&npc_default),
+            vec!["Assets/images/characters/npc/npc-angry.webp"]
+        );
+        let npc_happy = index.resolve_character_layers("npc", None, Some("happy"));
+        assert_eq!(
+            layer_paths(&npc_happy),
+            vec!["Assets/images/characters/npc/npc-happy.webp"]
+        );
+    }
+
+    #[test]
+    fn list_cg_group_infos_and_resolve_cg_layers_handle_variants_multi_dash_and_aliases() {
+        let store = MemAssetStore {
+            files: vec![
+                "Assets/images/cg/shincg4/shincg4-pose1.webp".into(),
+                "Assets/images/cg/shincg4/shincg4-8.webp".into(),
+                "Assets/images/cg/shincg4/shincg4--blush.webp".into(),
+                "Assets/images/cg/cg1/cg1-pose1.webp".into(),
+                "Assets/images/cg/cg1/cg1-pose1-happy.webp".into(),
+                "Assets/images/cg/cg004a.webp".into(),
+                "Assets/images/cg/cg004b.webp".into(),
+                "Assets/images/cg/cg001.webp".into(),
+                "Assets/images/cg/cg001a.webp".into(),
+                "Assets/images/cg/cg001b.webp".into(),
+                "Assets/images/cg/jojo.webp".into(),
+            ],
+        };
+        let index = SksAssetIndex::try_build_from_store(&store).expect("no duplicates");
+
+        let infos = index.list_cg_group_infos();
+        let shincg4 = infos.iter().find(|g| g.id == "shincg4").expect("shincg4");
+        assert_eq!(
+            shincg4.base.as_deref(),
+            Some("Assets/images/cg/shincg4/shincg4-pose1.webp")
+        );
+        assert_eq!(
+            shincg4.variants,
+            vec![
+                (
+                    "--blush".into(),
+                    "Assets/images/cg/shincg4/shincg4--blush.webp".into()
+                ),
+                ("8".into(), "Assets/images/cg/shincg4/shincg4-8.webp".into()),
+            ]
+        );
+        assert_eq!(
+            shincg4.display_specs(),
+            vec!["shincg4", "shincg4 --blush", "shincg4 8"]
+        );
+
+        // 字母后缀归并与 list_cg_groups 保持完全一致
+        let cg004 = infos.iter().find(|g| g.id == "cg004").expect("cg004");
+        assert_eq!(cg004.base, None);
+        assert_eq!(cg004.display_specs(), vec!["cg004a", "cg004b"]);
+
+        let cg001 = infos.iter().find(|g| g.id == "cg001").expect("cg001");
+        assert_eq!(cg001.base.as_deref(), Some("Assets/images/cg/cg001.webp"));
+        assert_eq!(cg001.display_specs(), vec!["cg001", "cg001a", "cg001b"]);
+
+        // shincg4 8 无论哪种传参形式都拼出 [底图, 差分] 两层
+        let expected_shincg4_8 = vec![
+            "Assets/images/cg/shincg4/shincg4-pose1.webp",
+            "Assets/images/cg/shincg4/shincg4-8.webp",
+        ];
+        assert_eq!(
+            layer_paths(&index.resolve_cg_layers("shincg4", None, Some("8"))),
+            expected_shincg4_8
+        );
+        assert_eq!(
+            layer_paths(&index.resolve_cg_spec_layers("shincg4 8", None, None)),
+            expected_shincg4_8
+        );
+        assert_eq!(
+            layer_paths(&index.resolve_cg_spec_layers("shincg4-8", None, None)),
+            expected_shincg4_8
+        );
+
+        // 多段 `-`（cg1-pose1-happy）
+        let expected_cg1_happy = vec![
+            "Assets/images/cg/cg1/cg1-pose1.webp",
+            "Assets/images/cg/cg1/cg1-pose1-happy.webp",
+        ];
+        assert_eq!(
+            layer_paths(&index.resolve_cg_layers("cg1", Some("pose1"), Some("happy"))),
+            expected_cg1_happy
+        );
+        assert_eq!(
+            layer_paths(&index.resolve_cg_spec_layers("cg1-pose1-happy", None, None)),
+            expected_cg1_happy
+        );
+        assert_eq!(
+            layer_paths(&index.resolve_cg_spec_layers("cg1 pose1-happy", None, None)),
+            expected_cg1_happy
+        );
+
+        // sks_characters 别名解析
+        let mut sks_chars = HashMap::new();
+        sks_chars.insert(
+            "shin_alias".to_string(),
+            SksCharacterDecl {
+                id: "shin_alias".into(),
+                display_name: String::new(),
+                resource_id: "shincg4".into(),
+                default_pose_id: None,
+                slot_id: None,
+                default_animation: None,
+                default_animation_repeat: None,
+            },
+        );
+        assert_eq!(
+            layer_paths(&index.resolve_cg_spec_with_aliases("shin_alias 8", &sks_chars)),
+            expected_shincg4_8
+        );
+        assert_eq!(
+            layer_paths(&index.resolve_cg_spec_with_aliases("shin_alias-8", &sks_chars)),
+            expected_shincg4_8
+        );
     }
 }

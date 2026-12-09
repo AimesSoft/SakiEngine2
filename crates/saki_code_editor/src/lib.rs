@@ -289,10 +289,20 @@ pub enum SksStudioEdit {
         aliases: Vec<String>,
         pose: Option<String>,
         expr_layer1: Option<String>,
+        clear_layer1: bool,
         expr_layer2: Option<String>,
         clear_layer2: bool,
         default_pos: Option<String>,
     },
+    /// 在当前对白/旁白行尾安全追加、替换或清除指定标签组内的标签（如主角对话框头像差分标签）。
+    SetDialogueTag {
+        tag: Option<String>,
+        managed_tags: Vec<String>,
+        preserve_dense_fast_prefix: bool,
+        midline_switch_tags: Vec<String>,
+    },
+    /// 在当前演出位置前置插入一条通用 `.sks` 指令（用于项目自定义指令预设 Tab）。
+    InsertCommand { command: String },
     /// 切换当前 CG / CG 差分（向上替换同演出块内 `cg` 行并保留尾部参数，否则在当前对话前插入 `cg`）。
     SwitchCg { cg_spec: String },
     /// 切换背景（向上替换同演出块内 `scene`/`movie` 并保留尾部参数，否则在当前对话前插入 `scene`）。
@@ -1040,6 +1050,7 @@ impl RpyCodeEditor {
                 aliases,
                 pose,
                 expr_layer1,
+                clear_layer1,
                 expr_layer2,
                 clear_layer2,
                 default_pos,
@@ -1059,6 +1070,7 @@ impl RpyCodeEditor {
                                 &raw_lines[anchor],
                                 pose.as_deref(),
                                 expr_layer1.as_deref(),
+                                clear_layer1,
                                 expr_layer2.as_deref(),
                                 clear_layer2,
                             ) else {
@@ -1093,6 +1105,7 @@ impl RpyCodeEditor {
                         &raw_lines[found_idx],
                         pose.as_deref(),
                         expr_layer1.as_deref(),
+                        clear_layer1,
                         expr_layer2.as_deref(),
                         clear_layer2,
                     ) else {
@@ -1113,6 +1126,7 @@ impl RpyCodeEditor {
                         char_id_clean,
                         pose.as_deref(),
                         expr_layer1.as_deref(),
+                        clear_layer1,
                         expr_layer2.as_deref(),
                         clear_layer2,
                         default_pos.as_deref(),
@@ -1136,6 +1150,63 @@ impl RpyCodeEditor {
                             anchor_after: anchor + 1,
                         })
                     }
+                }
+            }
+            SksStudioEdit::SetDialogueTag {
+                tag,
+                managed_tags,
+                preserve_dense_fast_prefix,
+                midline_switch_tags,
+            } => {
+                let Some(anchor) = find_dialogue_anchor_nearest(&raw_lines, cur_line_idx) else {
+                    return false;
+                };
+                let line = &raw_lines[anchor];
+                let Some(new_text) = rewrite_sks_dialogue_trailing_tag(
+                    line,
+                    tag.as_deref(),
+                    &managed_tags,
+                    preserve_dense_fast_prefix,
+                    &midline_switch_tags,
+                ) else {
+                    return false;
+                };
+                if new_text == *line {
+                    return false;
+                }
+                Some(PlannedSksStudioEdit::ReplaceLine {
+                    line_idx: anchor,
+                    new_text,
+                    anchor_after: anchor,
+                })
+            }
+            SksStudioEdit::InsertCommand { command } => {
+                let stmt = command.trim();
+                if stmt.is_empty() {
+                    return false;
+                }
+                let (anchor, is_dialogue_anchor) =
+                    find_stage_edit_anchor(&raw_lines, cur_line_idx);
+                let indent = leading_whitespace_str(&raw_lines[anchor]);
+                let new_line = format!("{indent}{stmt}");
+                if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
+                    Some(PlannedSksStudioEdit::ReplaceLine {
+                        line_idx: anchor,
+                        new_text: new_line,
+                        anchor_after: anchor,
+                    })
+                } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
+                    Some(PlannedSksStudioEdit::InsertAfterLine {
+                        line_idx: anchor,
+                        new_line,
+                        anchor_after: anchor + 1,
+                    })
+                } else {
+                    Some(PlannedSksStudioEdit::InsertBeforeLine {
+                        line_idx: anchor,
+                        new_line,
+                        anchor_after: anchor + 1,
+                    })
                 }
             }
             SksStudioEdit::SwitchCg { cg_spec } => {
@@ -4578,6 +4649,7 @@ fn merge_sks_pose_and_expr_attrs(
     existing_attrs: &[&str],
     pose: Option<&str>,
     expr_layer1: Option<&str>,
+    clear_layer1: bool,
     expr_layer2: Option<&str>,
     clear_layer2: bool,
 ) -> Vec<String> {
@@ -4591,7 +4663,7 @@ fn merge_sks_pose_and_expr_attrs(
     let req_pose = pose.map(str::trim).filter(|s| !s.is_empty());
     let req_l1 = expr_layer1.map(str::trim).filter(|s| !s.is_empty());
     let req_l2 = expr_layer2.map(str::trim).filter(|s| !s.is_empty());
-    let overrides_expr = req_l1.is_some() || req_l2.is_some() || clear_layer2;
+    let overrides_expr = req_l1.is_some() || clear_layer1 || req_l2.is_some() || clear_layer2;
 
     let mut existing_pose: Option<String> = None;
     let mut existing_l1: Option<String> = None;
@@ -4652,10 +4724,16 @@ fn merge_sks_pose_and_expr_attrs(
     }
 
     let final_pose = req_pose.map(str::to_string).or(existing_pose);
-    let final_l1 = req_l1
-        .map(|s| s.trim_start_matches('-').to_string())
-        .filter(|s| !s.is_empty())
-        .or(existing_l1);
+    let final_l1 = if clear_layer1 {
+        req_l1
+            .map(|s| s.trim_start_matches('-').to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        req_l1
+            .map(|s| s.trim_start_matches('-').to_string())
+            .filter(|s| !s.is_empty())
+            .or(existing_l1)
+    };
     let (final_l2, emit_clear_l2) = if clear_layer2 {
         (None, true)
     } else if let Some(e2) = req_l2 {
@@ -4695,6 +4773,7 @@ fn rewrite_sks_dialogue_expression(
     line: &str,
     pose: Option<&str>,
     expr_layer1: Option<&str>,
+    clear_layer1: bool,
     expr_layer2: Option<&str>,
     clear_layer2: bool,
 ) -> Option<String> {
@@ -4709,6 +4788,7 @@ fn rewrite_sks_dialogue_expression(
         &tokens[1..],
         pose,
         expr_layer1,
+        clear_layer1,
         expr_layer2,
         clear_layer2,
     );
@@ -4719,6 +4799,103 @@ fn rewrite_sks_dialogue_expression(
             "{indent}{speaker} {} {quoted_and_after}",
             merged.join(" ")
         ))
+    }
+}
+
+/// 在 SKS 对白/旁白行尾安全追加、替换或清除指定标签组内的标签，保留多语言文本、`if` 条件、非冲突标签及行尾 `//` 注释。
+fn rewrite_sks_dialogue_trailing_tag(
+    line: &str,
+    new_tag: Option<&str>,
+    managed_tags: &[String],
+    preserve_dense_fast_prefix: bool,
+    midline_switch_tags: &[String],
+) -> Option<String> {
+    let (code, comment) = split_sks_inline_comment(line);
+    let (_, close_q) = find_primary_quote_span(code)?;
+    let before_and_quote = &code[..=close_q];
+    let after_quote = code[close_q + 1..].trim();
+
+    let clean_new = new_tag.map(str::trim).filter(|s| !s.is_empty());
+    let is_managed = |tok: &str| {
+        managed_tags
+            .iter()
+            .any(|m| !m.trim().is_empty() && m.trim().eq_ignore_ascii_case(tok.trim()))
+    };
+    let is_midline = |tok: &str| {
+        midline_switch_tags
+            .iter()
+            .any(|m| !m.trim().is_empty() && m.trim().eq_ignore_ascii_case(tok.trim()))
+    };
+
+    let all_after: Vec<&str> = after_quote.split_whitespace().collect();
+    // 保护行尾 `if ...` 条件子句，仅在条件子句之前操作标签
+    let cond_idx = all_after
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("if"))
+        .unwrap_or(all_after.len());
+    let mut tag_tokens: Vec<String> = all_after[..cond_idx]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let cond_tokens = &all_after[cond_idx..];
+
+    let mut replaced = false;
+    let mut i = 0usize;
+    while i < tag_tokens.len() {
+        let tok = tag_tokens[i].clone();
+        let lower = tok.to_ascii_lowercase();
+        if preserve_dense_fast_prefix {
+            if let Some(rest) = lower.strip_prefix("dense_fast_") {
+                if is_managed(rest) {
+                    if let Some(nt) = clean_new {
+                        let nt_lower = nt.to_ascii_lowercase();
+                        if nt_lower.starts_with("dense_fast") {
+                            tag_tokens[i] = nt.to_string();
+                        } else if is_midline(nt) {
+                            tag_tokens[i] = "dense_fast".to_string();
+                            tag_tokens.insert(i + 1, nt.to_string());
+                            i += 1;
+                        } else {
+                            tag_tokens[i] = format!("dense_fast_{nt}");
+                        }
+                    } else {
+                        tag_tokens[i] = "dense_fast".to_string();
+                    }
+                    replaced = true;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if is_managed(&tok) {
+            if let Some(nt) = clean_new {
+                if !replaced {
+                    tag_tokens[i] = nt.to_string();
+                    replaced = true;
+                    i += 1;
+                } else {
+                    tag_tokens.remove(i);
+                }
+            } else {
+                tag_tokens.remove(i);
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if !replaced {
+        if let Some(nt) = clean_new {
+            tag_tokens.push(nt.to_string());
+        }
+    }
+
+    let mut tail: Vec<String> = tag_tokens;
+    tail.extend(cond_tokens.iter().map(|s| (*s).to_string()));
+    if tail.is_empty() {
+        Some(format!("{before_and_quote}{comment}"))
+    } else {
+        Some(format!("{before_and_quote} {}{comment}", tail.join(" ")))
     }
 }
 
@@ -4740,6 +4917,7 @@ fn rewrite_sks_show_expression(
     line: &str,
     pose: Option<&str>,
     expr_layer1: Option<&str>,
+    clear_layer1: bool,
     expr_layer2: Option<&str>,
     clear_layer2: bool,
 ) -> Option<String> {
@@ -4754,6 +4932,7 @@ fn rewrite_sks_show_expression(
         &tokens[2..],
         pose,
         expr_layer1,
+        clear_layer1,
         expr_layer2,
         clear_layer2,
     );
@@ -4769,6 +4948,7 @@ fn build_sks_new_show_line(
     char_id: &str,
     pose: Option<&str>,
     expr_layer1: Option<&str>,
+    clear_layer1: bool,
     expr_layer2: Option<&str>,
     clear_layer2: bool,
     default_pos: Option<&str>,
@@ -4776,7 +4956,14 @@ fn build_sks_new_show_line(
     let mut parts = Vec::new();
     parts.push("show".to_string());
     parts.push(char_id.to_string());
-    let attrs = merge_sks_pose_and_expr_attrs(&[], pose, expr_layer1, expr_layer2, clear_layer2);
+    let attrs = merge_sks_pose_and_expr_attrs(
+        &[],
+        pose,
+        expr_layer1,
+        clear_layer1,
+        expr_layer2,
+        clear_layer2,
+    );
     parts.extend(attrs);
     if let Some(pos) = default_pos.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push("at".to_string());
@@ -6249,6 +6436,7 @@ mod tests {
             aliases: vec!["yuki".into()],
             pose: Some("pose2".into()),
             expr_layer1: Some("smile".into()),
+            clear_layer1: false,
             expr_layer2: Some("blush".into()),
             clear_layer2: false,
             default_pos: Some("pose".into()),
@@ -6267,6 +6455,7 @@ mod tests {
             aliases: vec![],
             pose: Some("pose1".into()),
             expr_layer1: Some("happy".into()),
+            clear_layer1: false,
             expr_layer2: None,
             clear_layer2: false,
             default_pos: Some("pose".into()),
@@ -6278,6 +6467,7 @@ mod tests {
             aliases: vec![],
             pose: None,
             expr_layer1: Some("wink".into()),
+            clear_layer1: false,
             expr_layer2: None,
             clear_layer2: true,
             default_pos: Some("pose".into()),
@@ -6292,6 +6482,7 @@ mod tests {
             aliases: vec![],
             pose: Some("pose2".into()),
             expr_layer1: Some("smile".into()),
+            clear_layer1: false,
             expr_layer2: Some("sweat".into()),
             clear_layer2: false,
             default_pos: Some("pose".into()),
@@ -6359,6 +6550,7 @@ mod tests {
             aliases: vec![],
             pose: Some("pose2".into()),
             expr_layer1: Some("angry".into()),
+            clear_layer1: false,
             expr_layer2: None,
             clear_layer2: false,
             default_pos: None,
@@ -6736,6 +6928,136 @@ mod tests {
             cg_spec: "cg001 4".into(),
         }));
         assert!(ed.text().contains("cg cg001 4 an aru_cg_near_hold"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sks_studio_edit_clear_layer1_for_no_expression_pose_and_set_dialogue_tag() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_code_editor_json_ext_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("scene.sks");
+        fs::write(
+            &file,
+            "label start\n\
+             show xk pose1 unhappy at cp2center\n\
+             \"旁白句\"\n\
+             xk pose1 unhappy \"第一句\"\n\
+             me \"（身体好重……）/jp /\" sad // 情绪注释\n\
+             \"为了不要走向灭亡……\" if flag true\n\
+             me pose1 surprised \"那个，我的意思是……\" dense_fast_happy\n",
+        )
+        .unwrap();
+
+        let mut ed = RpyCodeEditor::new();
+        ed.open_file(file.clone(), "scene.sks".into()).unwrap();
+
+        // 1a. 锚定旁白行且上方同块有 `show xk pose1 unhappy at cp2center`，切到无表情 pose4（clear_layer1 = true）应剥离旧 unhappy
+        ed.goto_line(3);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchExpression {
+            char_id: "xk".into(),
+            aliases: vec!["shioke".into()],
+            pose: Some("pose4".into()),
+            expr_layer1: None,
+            clear_layer1: true,
+            expr_layer2: None,
+            clear_layer2: false,
+            default_pos: Some("cp2center".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(1), "show xk pose4 at cp2center");
+
+        // 1b. 锚定 `xk pose1 unhappy "第一句"` 原地切到无表情 pose4（clear_layer1 = true）应剥离旧 unhappy
+        ed.goto_line(4);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchExpression {
+            char_id: "xk".into(),
+            aliases: vec!["shioke".into()],
+            pose: Some("pose4".into()),
+            expr_layer1: None,
+            clear_layer1: true,
+            expr_layer2: None,
+            clear_layer2: false,
+            default_pos: Some("cp2center".into()),
+        }));
+        assert_eq!(ed.line_text_no_newline(3), "xk pose4 \"第一句\"");
+
+        let managed: Vec<String> = vec![
+            "fuzu",
+            "happy",
+            "sad",
+            "anxious",
+            "fuzu_then_avert",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let midline = vec!["fuzu_then_avert".to_string()];
+
+        // 2. 替换主角行尾标签并保留多语言文本与行内注释
+        ed.goto_line(5);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SetDialogueTag {
+            tag: Some("happy".into()),
+            managed_tags: managed.clone(),
+            preserve_dense_fast_prefix: true,
+            midline_switch_tags: midline.clone(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(4),
+            "me \"（身体好重……）/jp /\" happy // 情绪注释"
+        );
+
+        // 3. 清除主角行尾标签
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SetDialogueTag {
+            tag: None,
+            managed_tags: managed.clone(),
+            preserve_dense_fast_prefix: true,
+            midline_switch_tags: midline.clone(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(4),
+            "me \"（身体好重……）/jp /\" // 情绪注释"
+        );
+
+        // 4. 旁白行追加主角标签且保留末尾 `if flag true` 条件
+        ed.goto_line(6);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SetDialogueTag {
+            tag: Some("anxious".into()),
+            managed_tags: managed.clone(),
+            preserve_dense_fast_prefix: true,
+            midline_switch_tags: midline.clone(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(5),
+            "\"为了不要走向灭亡……\" anxious if flag true"
+        );
+
+        // 5. 复合 `dense_fast_happy` 保留 `dense_fast_` 前缀切为 `dense_fast_sad`
+        ed.goto_line(7);
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SetDialogueTag {
+            tag: Some("sad".into()),
+            managed_tags: managed.clone(),
+            preserve_dense_fast_prefix: true,
+            midline_switch_tags: midline.clone(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(6),
+            "me pose1 surprised \"那个，我的意思是……\" dense_fast_sad"
+        );
+
+        // 6. 复合 `dense_fast_sad` 切为行中变脸 `fuzu_then_avert` 时自动拆为 `dense_fast fuzu_then_avert`
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SetDialogueTag {
+            tag: Some("fuzu_then_avert".into()),
+            managed_tags: managed.clone(),
+            preserve_dense_fast_prefix: true,
+            midline_switch_tags: midline.clone(),
+        }));
+        assert_eq!(
+            ed.line_text_no_newline(6),
+            "me pose1 surprised \"那个，我的意思是……\" dense_fast fuzu_then_avert"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

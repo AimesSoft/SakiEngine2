@@ -580,12 +580,8 @@ impl GameVm {
                 let _ = LocalAssetStore::join_media_parts(extra);
             }
         }
-        let cfg_path = game_dir.join("saki.config.json");
-        let project_config = if cfg_path.is_file() {
-            ProjectConfig::load_from_file(&cfg_path).unwrap_or_default()
-        } else {
-            ProjectConfig::default()
-        };
+        let project_config =
+            ProjectConfig::load_for_game_dir(&game_dir).unwrap_or_default();
 
         let mut roots = vec![game_dir.clone(), project_root.clone()];
         for extra in &project_meta.extra_asset_roots {
@@ -774,6 +770,7 @@ impl GameVm {
         }
         vm.ui.game_title = project_meta.display_name.clone();
         vm.compile_scripts(&parsed_files);
+        vm.sync_sks_pose_rules();
         vm.restore_persisted_settings();
         vm.init_extended_module();
         vm.init_ui_sounds();
@@ -10257,7 +10254,7 @@ impl GameVm {
         out
     }
 
-    /// 列出全部 CG（合并 `catalog.images`、`gallery.catalog.cgs`、`layered_images` 与 `sks_assets.list_cg_groups()`）。
+    /// 列出全部 CG（合并 `catalog.images`、`full_gallery_catalog.cgs`、`layered_images` 与 `sks_assets.list_cg_groups()`，不受 `only_seen` 过滤影响）。
     pub fn list_catalog_cgs(&self) -> Vec<(String, Vec<String>)> {
         let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for key in self.catalog.images.keys() {
@@ -10277,9 +10274,13 @@ impl GameVm {
                 }
             }
         }
-        for cg in &self.ui.gallery.catalog.cgs {
+        for cg in &self.full_gallery_catalog.cgs {
             let entry = grouped.entry(cg.id.clone()).or_default();
-            if !cg.base.is_empty() && !entry.contains(&cg.id) {
+            let base_is_standalone_variant = cg.variants.iter().any(|v| {
+                v.path.as_deref() == Some(cg.base.as_str())
+                    && is_standalone_gallery_cg_variant(&cg.id, &v.id)
+            });
+            if !cg.base.is_empty() && !base_is_standalone_variant && !entry.contains(&cg.id) {
                 entry.push(cg.id.clone());
             }
             for var in &cg.variants {
@@ -10289,7 +10290,11 @@ impl GameVm {
                 {
                     continue;
                 }
-                let name = format!("{} {}", cg.id, var.id);
+                let name = if is_standalone_gallery_cg_variant(&cg.id, &var.id) {
+                    var.id.clone()
+                } else {
+                    format!("{} {}", cg.id, var.id)
+                };
                 if !entry.contains(&name) {
                     entry.push(name);
                 }
@@ -10334,57 +10339,64 @@ impl GameVm {
         grouped.into_iter().collect()
     }
 
-    /// 解析单个 CG 规格（支持 SKS 多层差分、SKS 单图、Ren'Py `image`/`layeredimage` 与鉴赏表回退）的完整预览图层栈。
+    /// 解析单个 CG 规格（支持显式 Ren'Py `image`/`layeredimage`、SKS 多层差分/单图与完整鉴赏表回退）的完整预览图层栈。
     pub fn resolve_cg_preview_layers(&self, cg_spec: &str) -> Vec<String> {
         let trimmed = cg_spec.trim();
         if trimmed.is_empty() {
             return Vec::new();
         }
-        let mut layers = self.resolve_preview_image_layers(trimmed);
-        if !layers.is_empty() {
-            // 若命中了鉴赏表中的独立差分透明层且未自动叠底图，补齐底图避免预览出现孤立五官
+        let prepend_gallery_base_if_needed = |mut layers: Vec<String>| -> Vec<String> {
+            // 若命中了鉴赏表中的独立差分透明层且未自动叠底图，从完整未过滤鉴赏表补齐底图避免预览出现孤立五官
             if layers.len() == 1 {
                 let only = layers[0].clone();
-                for cg in &self.ui.gallery.catalog.cgs {
+                for cg in &self.full_gallery_catalog.cgs {
                     if !cg.base.is_empty()
                         && cg.base != only
-                        && cg
-                            .variants
-                            .iter()
-                            .any(|v| v.path.as_deref() == Some(only.as_str()))
+                        && cg.variants.iter().any(|v| {
+                            v.path.as_deref() == Some(only.as_str())
+                                && !is_standalone_gallery_cg_variant(&cg.id, &v.id)
+                        })
                     {
                         layers.insert(0, cg.base.clone());
                         break;
                     }
                 }
             }
-            return layers;
-        }
+            layers
+        };
 
-        let (cg_id, pose, expr) = split_sks_cg_spec(trimmed);
-        if !cg_id.is_empty() {
-            let res_id = self
-                .catalog
-                .sks_characters
-                .get(cg_id)
-                .map(|c| c.resource_id.as_str())
-                .unwrap_or(cg_id);
-            let sks_layers: Vec<String> = self
-                .catalog
-                .sks_assets
-                .resolve_cg_layers(res_id, pose.as_deref(), expr.as_deref())
-                .into_iter()
-                .filter_map(|l| match l.source {
-                    LayerSource::Image(p) if !p.is_empty() => Some(p),
-                    _ => None,
-                })
-                .collect();
-            if !sks_layers.is_empty() {
-                return sks_layers;
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        let is_explicit_rpy = self.catalog.images.contains_key(trimmed)
+            || self.catalog.layered_images.contains_key(first_tok);
+        if is_explicit_rpy {
+            let layers = self.resolve_preview_image_layers(trimmed);
+            if !layers.is_empty() {
+                return prepend_gallery_base_if_needed(layers);
             }
         }
 
-        for cg in &self.ui.gallery.catalog.cgs {
+        // 非显式 Ren'Py 定义优先走 SKS 完整图层栈（底图 + 差分），与运行时 `apply_sks_cg` 完全对齐
+        let sks_layers: Vec<String> = self
+            .catalog
+            .resolve_sks_cg_spec(trimmed)
+            .into_iter()
+            .filter_map(|l| match l.source {
+                LayerSource::Image(p) if !p.is_empty() => Some(p),
+                _ => None,
+            })
+            .collect();
+        if !sks_layers.is_empty() {
+            return sks_layers;
+        }
+
+        if !is_explicit_rpy {
+            let layers = self.resolve_preview_image_layers(trimmed);
+            if !layers.is_empty() {
+                return prepend_gallery_base_if_needed(layers);
+            }
+        }
+
+        for cg in &self.full_gallery_catalog.cgs {
             if cg.id.eq_ignore_ascii_case(trimmed) {
                 return if cg.base.is_empty() {
                     Vec::new()
@@ -10392,21 +10404,33 @@ impl GameVm {
                     vec![cg.base.clone()]
                 };
             }
-            if let Some(rest) = trimmed
-                .strip_prefix(&cg.id)
-                .and_then(|s| s.strip_prefix(' '))
-            {
-                if let Some(var) = cg.variants.iter().find(|v| v.id.eq_ignore_ascii_case(rest)) {
-                    let mut out = Vec::new();
-                    if !cg.base.is_empty() {
-                        out.push(cg.base.clone());
-                    }
-                    if let Some(vp) = &var.path {
-                        if !vp.is_empty() && !out.contains(vp) {
-                            out.push(vp.clone());
+            if let Some((head, rest)) = trimmed.split_once(' ') {
+                if head.eq_ignore_ascii_case(&cg.id) {
+                    let rest = rest.trim();
+                    if let Some(var) = cg.variants.iter().find(|v| v.id.eq_ignore_ascii_case(rest))
+                    {
+                        let mut out = Vec::new();
+                        if !cg.base.is_empty() && !is_standalone_gallery_cg_variant(&cg.id, &var.id)
+                        {
+                            out.push(cg.base.clone());
                         }
+                        if let Some(vp) = &var.path {
+                            if !vp.is_empty() && !out.contains(vp) {
+                                out.push(vp.clone());
+                            }
+                        }
+                        return out;
                     }
-                    return out;
+                }
+            } else if let Some(var) = cg
+                .variants
+                .iter()
+                .find(|v| v.id.eq_ignore_ascii_case(trimmed))
+            {
+                if let Some(vp) = &var.path {
+                    if !vp.is_empty() {
+                        return vec![vp.clone()];
+                    }
                 }
             }
         }
@@ -10449,18 +10473,19 @@ impl GameVm {
         out
     }
 
-    /// 列出全部 CG 美术素材及其完整图层栈（底图 + 差分叠加层，彻底避免 CG 差分只显示孤立零件）。
+    /// 列出全部 CG 美术素材及其完整图层栈（底图 + 差分叠加层，统一复用 `resolve_cg_preview_layers` 且不受 `only_seen` 过滤影响）。
     pub fn list_catalog_cg_previews(&self) -> Vec<AssetPreviewItem> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
-        // 优先从鉴赏目录读取 CG，每张主图与差分都自动补全完整图层栈（底图 + 差分叠加层）
-        for cg in &self.ui.gallery.catalog.cgs {
-            if seen.insert(cg.id.clone()) {
-                let mut layers = self.resolve_preview_image_layers(&cg.id);
-                if layers.is_empty() && !cg.base.is_empty() {
-                    layers.push(cg.base.clone());
-                }
+        // 优先从完整未过滤鉴赏目录读取 CG，统一走 `resolve_cg_preview_layers` 解析完整图层栈
+        for cg in &self.full_gallery_catalog.cgs {
+            let base_is_standalone_variant = cg.variants.iter().any(|v| {
+                v.path.as_deref() == Some(cg.base.as_str())
+                    && is_standalone_gallery_cg_variant(&cg.id, &v.id)
+            });
+            if !base_is_standalone_variant && seen.insert(cg.id.clone()) {
+                let layers = self.resolve_cg_preview_layers(&cg.id);
                 if !layers.is_empty() {
                     out.push(AssetPreviewItem {
                         id: cg.id.clone(),
@@ -10475,34 +10500,31 @@ impl GameVm {
                 }
             }
             for var in &cg.variants {
-                let full_id = format!("{} {}", cg.id, var.id);
+                if var.id.eq_ignore_ascii_case("default")
+                    && var.path.as_deref() == Some(cg.base.as_str())
+                {
+                    continue;
+                }
+                let standalone = is_standalone_gallery_cg_variant(&cg.id, &var.id);
+                let full_id = if standalone {
+                    var.id.clone()
+                } else {
+                    format!("{} {}", cg.id, var.id)
+                };
                 if !seen.insert(full_id.clone()) {
                     continue;
                 }
-                // 优先走 layeredimage/image 解析完整底图+差分栈；若未在脚本定义则手动先叠 cg.base 再叠差分透明层
-                let mut layers = self.resolve_preview_image_layers(&full_id);
-                if layers.is_empty() {
-                    if !cg.base.is_empty() {
-                        layers.push(cg.base.clone());
-                    }
-                    if let Some(vpath) = &var.path {
-                        if !vpath.is_empty() && !layers.contains(vpath) {
-                            layers.push(vpath.clone());
-                        }
-                    }
-                } else if !cg.base.is_empty()
-                    && layers.len() == 1
-                    && layers[0] != cg.base
-                    && var.path.as_deref() == Some(layers[0].as_str())
-                {
-                    layers.insert(0, cg.base.clone());
-                }
+                let layers = self.resolve_cg_preview_layers(&full_id);
                 if layers.is_empty() {
                     continue;
                 }
                 out.push(AssetPreviewItem {
                     id: full_id,
-                    label: format!("{} · {}", cg.id, var.id),
+                    label: if standalone {
+                        var.id.clone()
+                    } else {
+                        format!("{} · {}", cg.id, var.id)
+                    },
                     group: cg.id.clone(),
                     layers,
                 });
@@ -10515,28 +10537,7 @@ impl GameVm {
                 if seen.contains(&name) {
                     continue;
                 }
-                let mut layers = self.resolve_preview_image_layers(&name);
-                if layers.is_empty() {
-                    let (cg_id, pose, expr) = split_sks_cg_spec(&name);
-                    if !cg_id.is_empty() && self.catalog.sks_assets.has_cg(cg_id) {
-                        let res_id = self
-                            .catalog
-                            .sks_characters
-                            .get(cg_id)
-                            .map(|c| c.resource_id.as_str())
-                            .unwrap_or(cg_id);
-                        layers = self
-                            .catalog
-                            .sks_assets
-                            .resolve_cg_layers(res_id, pose.as_deref(), expr.as_deref())
-                            .into_iter()
-                            .filter_map(|l| match l.source {
-                                LayerSource::Image(p) if !p.is_empty() => Some(p),
-                                _ => None,
-                            })
-                            .collect();
-                    }
-                }
+                let layers = self.resolve_cg_preview_layers(&name);
                 if layers.is_empty() {
                     continue;
                 }
@@ -10779,10 +10780,10 @@ impl GameVm {
         ]
     }
 
-    /// 列出全部可用 BGM 曲目 `(asset_path, 显示标题)`。
+    /// 列出全部可用 BGM 曲目 `(asset_path, 显示标题)`（读取完整未过滤鉴赏目录并复用 `SksAssetIndex::list_audio_files("music")`）。
     pub fn list_music_tracks(&self) -> Vec<(String, String)> {
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
-        for tr in &self.ui.gallery.catalog.music {
+        for tr in &self.full_gallery_catalog.music {
             if !tr.path.is_empty() {
                 seen.entry(tr.path.clone()).or_insert_with(|| tr.title.clone());
             }
@@ -10802,26 +10803,14 @@ impl GameVm {
                 }
             });
         }
-        for rel in self.assets.list_files() {
-            let low = rel.to_ascii_lowercase();
-            let is_music_dir = low.starts_with("assets/music/")
-                || low.starts_with("music/")
-                || low.starts_with("audio/bgm/")
-                || low.starts_with("bgm/")
-                || low.starts_with("assets/web_overlay/audio/");
-            let is_audio = low.ends_with(".ogg")
-                || low.ends_with(".mp3")
-                || low.ends_with(".wav")
-                || low.ends_with(".flac")
-                || low.ends_with(".m4a");
-            if is_music_dir && is_audio {
-                let stem = std::path::Path::new(&rel)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&rel)
-                    .to_string();
-                seen.entry(rel).or_insert(stem);
-            }
+        for (stem, rel) in self.catalog.sks_assets.list_audio_files("music") {
+            let title = std::path::Path::new(&rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&stem)
+                .to_string();
+            seen.entry(rel).or_insert(title);
         }
         seen.into_iter().collect()
     }
@@ -11277,12 +11266,69 @@ impl GameVm {
         self.reload_scripts_preserving_position_inner(Some((override_rel_path, override_src)))
     }
 
+    /// 将 `project_config.editor.character_pose_rules` 规范化并同步至 `catalog.sks_assets.pose_rules`
+    /// （同时兼容按角色资源 ID 或 `characters.sks` 角色别名配置）。
+    pub fn sync_sks_pose_rules(&mut self) {
+        let mut expanded: BTreeMap<String, Vec<saki_assets::EditorCharacterPoseRule>> =
+            BTreeMap::new();
+        for (raw_key, rules) in &self.project_config.editor.character_pose_rules {
+            let key_lower = raw_key.trim().to_ascii_lowercase();
+            if key_lower.is_empty() || rules.is_empty() {
+                continue;
+            }
+            expanded
+                .entry(key_lower.clone())
+                .or_default()
+                .extend(rules.iter().cloned());
+            for (char_id, decl) in &self.catalog.sks_characters {
+                if char_id.trim().eq_ignore_ascii_case(&key_lower) {
+                    let res_lower = decl.resource_id.trim().to_ascii_lowercase();
+                    if !res_lower.is_empty() && res_lower != key_lower {
+                        expanded
+                            .entry(res_lower)
+                            .or_default()
+                            .extend(rules.iter().cloned());
+                    }
+                }
+            }
+        }
+        self.catalog.sks_assets.pose_rules = expanded;
+    }
+
+    fn rebuild_gallery_catalog_from_assets(&mut self) {
+        let hidden_unlocked = self
+            .project_config
+            .gallery_unlock
+            .hidden_flag
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|flag| self.persistent.data.get(flag).is_some_and(Value::is_truthy))
+            .unwrap_or_else(|| self.project_config.gallery_unlock.unlock_flag.is_none());
+        let all_files = self.assets.list_files();
+        self.full_gallery_catalog = GalleryCatalog::load_from_store_with_config_and_files(
+            self.assets.as_ref(),
+            &self.project_config,
+            hidden_unlocked,
+            Some(&all_files),
+        );
+        self.refresh_gallery_catalog();
+    }
+
+    fn clear_image_dim_cache(&self) {
+        if let Ok(mut cache) = self.image_dim_cache.lock() {
+            cache.clear();
+        }
+    }
+
     /// 重新扫描资源索引并校验 `images/` 重名冲突（用于工作台图片增删改热重载）。
     pub fn refresh_sks_asset_index(&mut self) -> Result<()> {
         let mut sks_assets = SksAssetIndex::try_build_from_store(self.assets.as_ref())
             .map_err(|dups| anyhow::anyhow!(format_duplicate_image_errors(&dups)))?;
         sks_assets.pose_overlays = self.project_config.character_pose_overlays.clone();
         self.catalog.sks_assets = sks_assets;
+        self.sync_sks_pose_rules();
+        self.rebuild_gallery_catalog_from_assets();
+        self.clear_image_dim_cache();
         Ok(())
     }
 
@@ -11352,7 +11398,14 @@ impl GameVm {
             parsed_files.push(parse_script_file(rel, &src)?);
         }
 
-        // 原子切换编译结果与索引
+        // 原子切换编译结果与索引（磁盘热重载时顺便重读 `saki.config.json` / `saki.editor.json`）
+        if override_file.is_none() {
+            if let Ok(reloaded_cfg) = ProjectConfig::load_for_game_dir(&game_dir) {
+                self.project_config = reloaded_cfg;
+                self.scene.transition_aliases = self.project_config.transition_aliases.clone();
+                self.ui.speaker_styles = self.project_config.dialogue_speaker_styles.clone();
+            }
+        }
         let mut new_catalog = DisplayableCatalog::default();
         new_catalog.register_builtins();
         let mut sks_assets = SksAssetIndex::try_build_from_store(self.assets.as_ref())
@@ -11386,6 +11439,9 @@ impl GameVm {
                 .or_insert_with(|| save::json_to_value(v));
         }
         self.compile_scripts(&parsed_files);
+        self.sync_sks_pose_rules();
+        self.rebuild_gallery_catalog_from_assets();
+        self.clear_image_dim_cache();
         self.sync_flowchart_unlocks();
 
         if !was_in_game {
@@ -12797,7 +12853,15 @@ impl GameVm {
         let eff_lighting = match lighting {
             Some("dusk") => Some("dusk"),
             Some("night") => Some("night"),
-            _ => None,
+            Some(_) => None,
+            None => match saki_scene::infer_background_lighting_preset(
+                trimmed,
+                self.project_config.auto_lighting.as_ref(),
+            ) {
+                "dusk" => Some("dusk"),
+                "night" => Some("night"),
+                _ => None,
+            },
         };
         self.scene.current_scene_lighting = eff_lighting.map(str::to_string);
 
@@ -12805,11 +12869,7 @@ impl GameVm {
         let mut ctx = self.eval_ctx();
 
         let is_rpy_bg = self.catalog.images.contains_key(trimmed)
-            || parts.first().map(String::as_str) == Some("bg")
-            || self
-                .catalog
-                .auto_backgrounds
-                .contains_key(&trimmed.replace(' ', "_"));
+            || parts.first().map(String::as_str) == Some("bg");
 
         let (bg_tag, bg_attrs, bg_layers, has_variant_img) = if is_rpy_bg {
             if eff_lighting.is_none()
@@ -12817,12 +12877,7 @@ impl GameVm {
                 && matches!(parts.last().map(String::as_str), Some("dusk" | "night"))
             {
                 let stripped = parts[..parts.len() - 1].join(" ");
-                if self.catalog.images.contains_key(&stripped)
-                    || self
-                        .catalog
-                        .auto_backgrounds
-                        .contains_key(&stripped.replace(' ', "_"))
-                {
+                if self.catalog.images.contains_key(&stripped) {
                     parts.pop();
                 }
             }
@@ -12832,12 +12887,7 @@ impl GameVm {
                     has_var = true;
                 } else {
                     let candidate = format!("{} {l}", parts.join(" "));
-                    if self.catalog.images.contains_key(&candidate)
-                        || self
-                            .catalog
-                            .auto_backgrounds
-                            .contains_key(&candidate.replace(' ', "_"))
-                    {
+                    if self.catalog.images.contains_key(&candidate) {
                         parts.push(l.to_string());
                         has_var = true;
                     }
@@ -12862,59 +12912,51 @@ impl GameVm {
                 false,
             )
         } else {
-            // SKS 背景：剥离已知时段后缀后按需匹配 `<base>-yuu` / `<base>-dusk` / `<base>-yoru` / `<base>-night` / `<base>` / `<base>-asa`
+            // SKS 背景：统一复用 `split_background_time_variant` 与 `infer_background_lighting_preset` 解析时段变体
             let lower = trimmed.to_ascii_lowercase();
-            let base = lower
-                .strip_suffix("-yuu")
-                .or_else(|| lower.strip_suffix("-yoru"))
-                .or_else(|| lower.strip_suffix("-asa"))
-                .unwrap_or(&lower);
+            let (base, raw_period) = saki_scene::split_background_time_variant(&lower);
+            let inferred = saki_scene::infer_background_lighting_preset(
+                &lower,
+                self.project_config.auto_lighting.as_ref(),
+            );
             let (resolved_name, has_var) = match eff_lighting {
                 Some("dusk") => {
-                    if (lower.ends_with("-dusk")
-                        || lower.ends_with("_dusk")
-                        || lower.ends_with("-yuu")
-                        || lower.ends_with("-sunset")
-                        || lower.ends_with("-evening"))
+                    if (raw_period == Some("dusk") || inferred == "dusk")
                         && self.catalog.sks_assets.find_background(&lower).is_some()
                     {
                         (lower.clone(), true)
                     } else {
-                        let base_stripped = base
-                            .strip_suffix("-night")
-                            .or_else(|| base.strip_suffix("-day"))
-                            .unwrap_or(base);
-                        let cand_yuu = format!("{base_stripped}-yuu");
-                        let cand_dusk = format!("{base_stripped}-dusk");
-                        if self.catalog.sks_assets.find_background(&cand_yuu).is_some() {
-                            (cand_yuu, true)
-                        } else if self.catalog.sks_assets.find_background(&cand_dusk).is_some() {
-                            (cand_dusk, true)
-                        } else {
-                            (trimmed.to_string(), false)
+                        let mut hit = None;
+                        for suffix in ["-yuu", "-dusk", "_dusk", "-sunset", "-evening", "-yuu2"] {
+                            let cand = format!("{base}{suffix}");
+                            if self.catalog.sks_assets.find_background(&cand).is_some() {
+                                hit = Some(cand);
+                                break;
+                            }
+                        }
+                        match hit {
+                            Some(cand) => (cand, true),
+                            None => (trimmed.to_string(), false),
                         }
                     }
                 }
                 Some("night") => {
-                    if (lower.ends_with("-night")
-                        || lower.ends_with("_night")
-                        || lower.ends_with("-yoru"))
+                    if (raw_period == Some("night") || inferred == "night")
                         && self.catalog.sks_assets.find_background(&lower).is_some()
                     {
                         (lower.clone(), true)
                     } else {
-                        let base_stripped = base
-                            .strip_suffix("-dusk")
-                            .or_else(|| base.strip_suffix("-day"))
-                            .unwrap_or(base);
-                        let cand_yoru = format!("{base_stripped}-yoru");
-                        let cand_night = format!("{base_stripped}-night");
-                        if self.catalog.sks_assets.find_background(&cand_yoru).is_some() {
-                            (cand_yoru, true)
-                        } else if self.catalog.sks_assets.find_background(&cand_night).is_some() {
-                            (cand_night, true)
-                        } else {
-                            (trimmed.to_string(), false)
+                        let mut hit = None;
+                        for suffix in ["-yoru", "-night", "_night"] {
+                            let cand = format!("{base}{suffix}");
+                            if self.catalog.sks_assets.find_background(&cand).is_some() {
+                                hit = Some(cand);
+                                break;
+                            }
+                        }
+                        match hit {
+                            Some(cand) => (cand, true),
+                            None => (trimmed.to_string(), false),
                         }
                     }
                 }
@@ -12922,11 +12964,17 @@ impl GameVm {
                     if self.catalog.sks_assets.find_background(base).is_some() {
                         (base.to_string(), false)
                     } else {
-                        let asa = format!("{base}-asa");
-                        if self.catalog.sks_assets.find_background(&asa).is_some() {
-                            (asa, false)
-                        } else {
-                            (trimmed.to_string(), false)
+                        let mut hit = None;
+                        for suffix in ["-asa", "-morning", "-day"] {
+                            let cand = format!("{base}{suffix}");
+                            if self.catalog.sks_assets.find_background(&cand).is_some() {
+                                hit = Some(cand);
+                                break;
+                            }
+                        }
+                        match hit {
+                            Some(cand) => (cand, false),
+                            None => (trimmed.to_string(), false),
                         }
                     }
                 }
@@ -13206,6 +13254,92 @@ impl GameVm {
         self.apply_dev_transition(transition);
     }
 
+    /// 舞台实时注入：预览/切换当前对白行的行尾标签（如主角对话框头像差分或演出标签），不改写磁盘剧本。
+    pub fn dev_set_dialogue_tag(
+        &mut self,
+        tag: Option<&str>,
+        managed_tags: &[String],
+        preserve_dense_fast_prefix: bool,
+    ) {
+        self.ensure_in_game_stage();
+        let clean_new = tag.map(str::trim).filter(|s| !s.is_empty());
+        let is_managed = |tok: &str| {
+            managed_tags
+                .iter()
+                .any(|m| !m.trim().is_empty() && m.trim().eq_ignore_ascii_case(tok.trim()))
+        };
+
+        let mut tags = self.ui.dialogue.dialogue_tags.clone();
+        let mut replaced = false;
+        let mut i = 0usize;
+        while i < tags.len() {
+            let tok = tags[i].trim().to_string();
+            let lower = tok.to_ascii_lowercase();
+            if preserve_dense_fast_prefix {
+                if let Some(rest) = lower.strip_prefix("dense_fast_") {
+                    if is_managed(rest) {
+                        if let Some(nt) = clean_new {
+                            let nt_lower = nt.to_ascii_lowercase();
+                            let is_midline = self
+                                .project_config
+                                .dialogue_ext
+                                .midline_expression_switches
+                                .iter()
+                                .any(|s| s.tag.trim().eq_ignore_ascii_case(nt));
+                            if nt_lower.starts_with("dense_fast") {
+                                tags[i] = nt.to_string();
+                            } else if is_midline {
+                                tags[i] = "dense_fast".to_string();
+                                tags.insert(i + 1, nt.to_string());
+                                i += 1;
+                            } else {
+                                tags[i] = format!("dense_fast_{nt}");
+                            }
+                        } else {
+                            tags[i] = "dense_fast".to_string();
+                        }
+                        replaced = true;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            if is_managed(&tok) {
+                if let Some(nt) = clean_new {
+                    if !replaced {
+                        tags[i] = nt.to_string();
+                        replaced = true;
+                        i += 1;
+                    } else {
+                        tags.remove(i);
+                    }
+                } else {
+                    tags.remove(i);
+                }
+                continue;
+            }
+            i += 1;
+        }
+        if !replaced {
+            if let Some(nt) = clean_new {
+                tags.push(nt.to_string());
+            }
+        }
+
+        let (playback_mode, primary, secondary) = extended::resolve_dialogue_playback_and_expression(
+            &self.project_config.dialogue_ext,
+            &self.ui.dialogue.speaker_id,
+            &tags,
+        );
+        self.ui.dialogue.dialogue_tags = tags;
+        self.ui.dialogue.playback_mode = playback_mode;
+        self.ui.dialogue.protagonist_expression = primary;
+        self.ui.dialogue.protagonist_secondary_expression = secondary;
+        self.update_extended_mid_line_expression();
+        self.sync_extended_ui_state();
+        self.scene.settle_for_snapshot();
+    }
+
     /// 舞台实时注入：隐藏单个角色立绘或清空所有角色立绘（保留 SKS 多图层与普通背景）。
     pub fn dev_clear_character(&mut self, tag: Option<&str>) {
         if let Some(t) = tag {
@@ -13238,14 +13372,37 @@ impl GameVm {
         let is_rpy_cg = self.catalog.images.contains_key(trimmed)
             || self.catalog.layered_images.contains_key(first);
         if !is_rpy_cg {
-            let (cg_id, pose, expr) = split_sks_cg_spec(trimmed);
-            let res_id = self
-                .catalog
-                .sks_characters
-                .get(cg_id)
-                .map(|c| c.resource_id.as_str())
-                .unwrap_or(cg_id);
-            if self.catalog.sks_assets.has_cg(res_id) {
+            let (cg_id, pose, expr) = saki_scene::split_sks_cg_spec(trimmed);
+            let resolve_alias = |key: &str| -> Option<(&str, &str)> {
+                if let Some((k, v)) = self.catalog.sks_characters.get_key_value(key) {
+                    return Some((k.as_str(), v.resource_id.as_str()));
+                }
+                self.catalog
+                    .sks_characters
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(k, v)| (k.as_str(), v.resource_id.as_str()))
+            };
+            let (canonical_cg_target, res_id_owned): (String, String) =
+                if let Some((canon_key, mapped)) = resolve_alias(cg_id) {
+                    (canon_key.to_string(), mapped.to_string())
+                } else if pose.is_none() && expr.is_none() {
+                    if let Some((prefix, rest)) = cg_id.split_once('-') {
+                        if let Some((_, mapped)) = resolve_alias(prefix) {
+                            let rewritten = format!("{mapped}-{rest}");
+                            (rewritten.clone(), rewritten)
+                        } else {
+                            (cg_id.to_string(), cg_id.to_string())
+                        }
+                    } else {
+                        (cg_id.to_string(), cg_id.to_string())
+                    }
+                } else {
+                    (cg_id.to_string(), cg_id.to_string())
+                };
+            if self.catalog.sks_assets.has_cg(&res_id_owned)
+                || self.catalog.sks_assets.is_cg_variant_spec(&res_id_owned)
+            {
                 if let Some(objs) = self.scene.layers.get_mut("master") {
                     for o in objs.iter_mut() {
                         if o.is_cg {
@@ -13256,7 +13413,7 @@ impl GameVm {
                 }
                 let mut ctx = self.eval_ctx();
                 self.scene.apply_sks_cg(
-                    cg_id,
+                    &canonical_cg_target,
                     pose.as_deref(),
                     expr.as_deref(),
                     None,
@@ -13346,6 +13503,7 @@ impl GameVm {
             self.persistent.data.insert(pkey.to_string(), val);
             let _ = self.persistent.save(self.save_storage.as_ref());
             self.sync_unlock_and_theme_state();
+            self.refresh_gallery_catalog();
         } else {
             self.vars.insert(key.to_string(), val);
         }
@@ -14050,26 +14208,16 @@ fn split_sks_char_attrs(
     (pose, expr)
 }
 
-fn split_sks_cg_spec(raw: &str) -> (&str, Option<String>, Option<String>) {
-    let mut parts = raw.split_whitespace();
-    let Some(cg_id) = parts.next() else {
-        return ("", None, None);
-    };
-    let mut pose: Option<String> = None;
-    let mut expr_tokens: Vec<String> = Vec::new();
-    for tok in parts {
-        if tok.to_ascii_lowercase().starts_with("pose") && pose.is_none() {
-            pose = Some(tok.to_string());
-        } else {
-            expr_tokens.push(tok.to_string());
-        }
+fn is_standalone_gallery_cg_variant(cg_id: &str, var_id: &str) -> bool {
+    if var_id.eq_ignore_ascii_case(cg_id) {
+        return true;
     }
-    let expr = if expr_tokens.is_empty() {
-        None
-    } else {
-        Some(expr_tokens.join(" "))
-    };
-    (cg_id, pose, expr)
+    let id_l = cg_id.to_ascii_lowercase();
+    let var_l = var_id.to_ascii_lowercase();
+    var_l
+        .strip_prefix(&id_l)
+        .and_then(|rest| rest.as_bytes().first())
+        .is_some_and(|b| b.is_ascii_alphabetic())
 }
 
 fn format_value_compact(v: &Value) -> String {
@@ -20540,5 +20688,130 @@ label start:
         assert_eq!(vm.active_looping_sounds().len(), 1);
         assert!(vm.active_looping_sounds()[0].ends_with("rain.wav"));
         assert!(wait_sound_count(&vm, 1));
+    }
+
+    #[test]
+    fn only_seen_preserves_full_cg_preview_layers_music_list_and_hot_reload_sync() {
+        let tmp = std::env::temp_dir().join(format!(
+            "saki_vm_only_seen_cg_preview_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets_cg = tmp.join("Assets/images/cg");
+        let assets_bgm = tmp.join("Assets/bgm");
+        let assets_audio_bgm = tmp.join("Assets/audio/bgm");
+        let configs_dir = tmp.join("GameScript/configs");
+        let labels_dir = tmp.join("GameScript/labels");
+        std::fs::create_dir_all(&assets_cg).unwrap();
+        std::fs::create_dir_all(&assets_bgm).unwrap();
+        std::fs::create_dir_all(&assets_audio_bgm).unwrap();
+        std::fs::create_dir_all(&configs_dir).unwrap();
+        std::fs::create_dir_all(&labels_dir).unwrap();
+
+        std::fs::write(
+            tmp.join("saki.config.json"),
+            r#"{
+                "title": "OnlySeenCgPreviewTest",
+                "gallery": { "only_seen": true },
+                "gallery_unlock": { "hidden_flag": "hidden_unlocked" }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            configs_dir.join("characters.sks"),
+            "cg4_alias : \"CG4\" : shincg4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            labels_dir.join("start.sks"),
+            "label start\n    \"hello\"\n",
+        )
+        .unwrap();
+
+        std::fs::write(assets_cg.join("shincg4-pose1.webp"), b"RIFF0000WEBP").unwrap();
+        std::fs::write(assets_cg.join("shincg4-8.webp"), b"RIFF0000WEBP").unwrap();
+        std::fs::write(assets_cg.join("cg004a.webp"), b"RIFF0000WEBP").unwrap();
+        std::fs::write(assets_cg.join("cg004b.webp"), b"RIFF0000WEBP").unwrap();
+        std::fs::write(assets_bgm.join("night_theme.m4a"), b"M4A0").unwrap();
+        std::fs::write(assets_audio_bgm.join("rain_loop.ogg"), b"OggS").unwrap();
+
+        let save_dir = tmp.join("saves");
+        let mut vm = GameVm::load_project(
+            tmp.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(save_dir).unwrap()),
+        )
+        .expect("load project");
+
+        // 1. gallery.only_seen = true 且未解锁时，可见鉴赏目录为空，但编辑器预览与目录不受污染
+        assert!(vm.ui.gallery.catalog.cgs.is_empty());
+        assert!(vm.ui.gallery.catalog.music.is_empty());
+
+        let expected_shincg4_8 = vec![
+            "Assets/images/cg/shincg4-pose1.webp".to_string(),
+            "Assets/images/cg/shincg4-8.webp".to_string(),
+        ];
+        assert_eq!(vm.resolve_cg_preview_layers("shincg4 8"), expected_shincg4_8);
+        assert_eq!(
+            vm.resolve_cg_preview_layers("CG4_ALIAS 8"),
+            expected_shincg4_8
+        );
+
+        let previews = vm.list_catalog_cg_previews();
+        let shincg4_8_item = previews
+            .iter()
+            .find(|item| item.id == "shincg4 8")
+            .expect("list_catalog_cg_previews 必须包含未解锁的 shincg4 8");
+        assert_eq!(shincg4_8_item.layers, expected_shincg4_8);
+
+        let cg004a_item = previews
+            .iter()
+            .find(|item| item.id == "cg004a")
+            .expect("list_catalog_cg_previews 应包含字母后缀独立变体 cg004a");
+        assert_eq!(cg004a_item.layers, vec!["Assets/images/cg/cg004a.webp"]);
+        let cg004b_item = previews
+            .iter()
+            .find(|item| item.id == "cg004b")
+            .expect("list_catalog_cg_previews 应包含字母后缀独立变体 cg004b");
+        assert_eq!(cg004b_item.layers, vec!["Assets/images/cg/cg004b.webp"]);
+
+        // list_catalog_cgs 与 list_music_tracks 同样读 full_gallery_catalog 与 SksAssetIndex，不受 only_seen 过滤影响
+        let cgs = vm.list_catalog_cgs();
+        assert!(cgs.iter().any(|(g, specs)| g == "shincg4" && specs.iter().any(|s| s == "shincg4 8")));
+        let tracks = vm.list_music_tracks();
+        assert!(tracks.iter().any(|(p, _)| p.ends_with("night_theme.m4a")));
+        assert!(tracks.iter().any(|(p, _)| p.ends_with("rain_loop.ogg")));
+
+        // 2. dev_set_cg 支持大小写不敏感的 sks_characters 别名，且在舞台合成完整双层
+        vm.dev_set_cg("CG4_ALIAS 8", Some("none"));
+        let cg_obj = vm
+            .scene
+            .layers
+            .get("master")
+            .and_then(|objs| objs.iter().find(|o| o.is_cg))
+            .expect("dev_set_cg 应上场 CG");
+        let stage_layers: Vec<String> = cg_obj
+            .layers
+            .iter()
+            .filter_map(|l| match &l.source {
+                LayerSource::Image(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stage_layers, expected_shincg4_8);
+
+        // 3. 新增 CG 图片并触发 refresh_sks_asset_index：同步刷新 full_gallery_catalog 与预览列表
+        std::fs::write(assets_cg.join("shincg5.webp"), b"RIFF0000WEBP").unwrap();
+        vm.refresh_sks_asset_index().expect("refresh index");
+        assert!(vm.full_gallery_catalog.cgs.iter().any(|c| c.id == "shincg5"));
+        assert!(
+            vm.list_catalog_cg_previews()
+                .iter()
+                .any(|item| item.id == "shincg5")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

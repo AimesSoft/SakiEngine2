@@ -237,12 +237,9 @@ impl UiDevServerHandle {
                     continue;
                 }
 
-                // 静态资源路由：/ui/* 与 /assets/*
-                let rel = path
-                    .strip_prefix("/ui/")
-                    .or_else(|| path.strip_prefix("/assets/"))
-                    .unwrap_or(path.trim_start_matches('/'));
-                if let Some(fp) = resolve_preview_file(&ui_root, &extra_asset_roots, rel) {
+                // 静态资源路由：/ui/*、/assets/* 与 /Assets/*
+                let rel = crate::strip_ui_http_asset_prefix(path);
+                if let Some(fp) = resolve_preview_file(&ui_root, &extra_asset_roots, &rel) {
                     if let Ok(bytes) = fs::read(&fp) {
                         let mime = guess_mime(&fp);
                         let resp = tiny_http::Response::from_data(bytes).with_header(
@@ -344,21 +341,7 @@ fn resolve_preview_file(
     extra_roots: &[PathBuf],
     rel: &str,
 ) -> Option<PathBuf> {
-    if rel.contains("..") {
-        return None;
-    }
-    let p = ui_root.join(rel);
-    if p.is_file() {
-        return Some(p);
-    }
-    for er in extra_roots {
-        for cand in [er.join(rel), er.join("assets").join(rel), er.join("assets/web_overlay").join(rel)] {
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
+    crate::resolve_ui_static_file(ui_root, extra_roots, rel)
 }
 
 fn build_preview_page(

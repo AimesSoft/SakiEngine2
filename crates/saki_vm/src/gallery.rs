@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use saki_assets::{AssetStore, ProjectConfig};
+use saki_scene::{SksAssetIndex, split_background_time_variant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GalleryCgVariant {
@@ -219,10 +220,6 @@ fn is_image_ext(ext: &str) -> bool {
     matches!(ext, "webp" | "png" | "jpg" | "jpeg" | "gif" | "avif")
 }
 
-fn is_audio_ext(ext: &str) -> bool {
-    matches!(ext, "mp3" | "ogg" | "wav" | "flac" | "m4a")
-}
-
 fn is_video_ext(ext: &str) -> bool {
     matches!(ext, "mp4" | "webm" | "mkv" | "mov")
 }
@@ -275,29 +272,24 @@ fn detect_animated_asset(store: &dyn AssetStore, path: &str, ext: &str) -> bool 
 }
 
 pub(crate) fn split_bg_time_suffix(stem: &str) -> (&str, &'static str, &'static str) {
-    let lower = stem.to_ascii_lowercase();
-    for (suffix, cn_time, scene_time) in [
-        ("-asa", "朝", "day"),
-        ("_asa", "朝", "day"),
-        ("-morning", "朝", "day"),
-        ("_morning", "朝", "day"),
-        ("-yuu2", "暮", "dusk"),
-        ("-yuu", "夕", "dusk"),
-        ("_yuu", "夕", "dusk"),
-        ("-dusk", "夕", "dusk"),
-        ("_dusk", "夕", "dusk"),
-        ("-sunset", "夕", "dusk"),
-        ("_sunset", "夕", "dusk"),
-        ("-yoru", "夜", "night"),
-        ("_yoru", "夜", "night"),
-        ("-night", "夜", "night"),
-        ("_night", "夜", "night"),
-    ] {
-        if lower.ends_with(suffix) && stem.len() > suffix.len() {
-            return (&stem[..stem.len() - suffix.len()], cn_time, scene_time);
+    let (base, period) = split_background_time_variant(stem);
+    match period {
+        Some("morning") => (base, "朝", "day"),
+        Some("dusk") => {
+            let lower = stem.to_ascii_lowercase();
+            let cn = if lower.ends_with("-yuu2")
+                || lower.ends_with("_yuu2")
+                || lower.ends_with(" yuu2")
+            {
+                "暮"
+            } else {
+                "夕"
+            };
+            (base, cn, "dusk")
         }
+        Some("night") => (base, "夜", "night"),
+        _ => (base, "昼", "day"),
     }
-    (stem, "昼", "day")
 }
 
 impl GalleryCatalog {
@@ -397,11 +389,14 @@ impl GalleryCatalog {
         config: &ProjectConfig,
     ) -> Self {
         let mut catalog = Self::default();
+        let sks_index = SksAssetIndex::try_build_from_file_list(all_files)
+            .unwrap_or_else(|_| SksAssetIndex::build_from_store(store));
 
-        // 1. 角色立绘（按 `images/characters/` 下的 `<char_id>-<token>.<ext>` 自动分组）
+        // 1. 角色立绘（按 `images/characters/` 下的 `<char_id>-<token>.<ext>` 与 `<char_id>--<overlay>.<ext>` 自动分组）
         struct CharBucket {
             outfits: Vec<(String, String)>,
             expressions: Vec<(String, String)>,
+            extras: Vec<(String, String)>,
             all_by_stem: BTreeMap<String, String>,
         }
         let mut char_buckets: BTreeMap<String, CharBucket> = BTreeMap::new();
@@ -429,13 +424,25 @@ impl GalleryCatalog {
             let bucket = char_buckets.entry(char_id.to_string()).or_insert_with(|| CharBucket {
                 outfits: Vec::new(),
                 expressions: Vec::new(),
+                extras: Vec::new(),
                 all_by_stem: BTreeMap::new(),
             });
             bucket
                 .all_by_stem
                 .entry(lower_fname.clone())
                 .or_insert_with(|| f.clone());
-            if token.starts_with('-') || token.ends_with("-foreground") || token == "hat" {
+            if token.ends_with("-foreground") || token == "hat" {
+                continue;
+            }
+            if let Some(extra_raw) = token.strip_prefix('-') {
+                let extra_id = extra_raw.trim_start_matches('-');
+                if !extra_id.is_empty()
+                    && !extra_id.ends_with("-foreground")
+                    && extra_id != "hat"
+                    && !bucket.extras.iter().any(|(id, _)| id == extra_id)
+                {
+                    bucket.extras.push((extra_id.to_string(), f.clone()));
+                }
                 continue;
             }
             if token.starts_with("pose") {
@@ -449,6 +456,7 @@ impl GalleryCatalog {
         for (char_id, mut bucket) in char_buckets {
             bucket.outfits.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
             bucket.expressions.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
+            bucket.extras.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
             let overlay_rules = config.character_pose_overlays.get(&char_id);
             let outfits: Vec<GalleryOutfit> = bucket
                 .outfits
@@ -509,6 +517,15 @@ impl GalleryCatalog {
                     path,
                 })
                 .collect();
+            let extras: Vec<GalleryNamedAsset> = bucket
+                .extras
+                .into_iter()
+                .map(|(extra_id, path)| GalleryNamedAsset {
+                    title: extra_id.clone(),
+                    id: extra_id,
+                    path,
+                })
+                .collect();
             if !outfits.is_empty() || !expressions.is_empty() {
                 catalog.characters.push(GalleryCharacterEntry {
                     id: char_id.clone(),
@@ -517,7 +534,7 @@ impl GalleryCatalog {
                     default_expression,
                     outfits,
                     expressions,
-                    extras: Vec::new(),
+                    extras,
                     details: Vec::new(),
                 });
             }
@@ -554,68 +571,25 @@ impl GalleryCatalog {
         stickers.sort_by(|(oa, ea), (ob, eb)| oa.cmp(ob).then_with(|| natural_cmp(&ea.id, &eb.id)));
         catalog.stickers = stickers.into_iter().map(|(_, e)| e).collect();
 
-        // 3. CG（`images/cg/` 自动归组单图与 `<id>-pose1` / `<id>-<variant>` 多差分 CG）
-        struct CgBucket {
-            base: Option<(String, String)>,
-            variants: Vec<(String, String)>,
-            animated: bool,
-        }
-        let mut cg_buckets: BTreeMap<String, CgBucket> = BTreeMap::new();
-        for f in all_files {
-            let norm = strip_assets_prefix(f);
-            let Some(rest) = norm.strip_prefix("images/cg/") else {
-                continue;
-            };
-            let Some((stem_path, ext)) = split_ext(rest) else {
-                continue;
-            };
-            if !is_image_ext(&ext) {
-                continue;
+        // 3. CG（复用 `SksAssetIndex::list_cg_group_infos()` 作为单一事实源，自动对齐底图识别与字母后缀同族归并）
+        let is_animated_path = |path: &str| {
+            split_ext(path)
+                .map(|(_, ext)| detect_animated_asset(store, path, &ext))
+                .unwrap_or(false)
+        };
+        for info in sks_index.list_cg_group_infos() {
+            let mut animated = info.base.as_deref().is_some_and(&is_animated_path);
+            for (_, vpath) in &info.variants {
+                animated |= is_animated_path(vpath);
             }
-            let fname = stem_path.rsplit('/').next().unwrap_or(stem_path);
-            let animated = detect_animated_asset(store, f, &ext);
-            if let Some((prefix, var_tok)) = fname.split_once('-') {
-                if !prefix.is_empty() && !var_tok.is_empty() {
-                    let bucket = cg_buckets.entry(prefix.to_string()).or_insert_with(|| CgBucket {
-                        base: None,
-                        variants: Vec::new(),
-                        animated: false,
-                    });
-                    bucket.animated |= animated;
-                    if var_tok.eq_ignore_ascii_case("pose1") || var_tok.eq_ignore_ascii_case("base")
-                    {
-                        bucket.base = Some((f.clone(), ext));
-                    } else if !bucket.variants.iter().any(|(vid, _)| vid == var_tok) {
-                        bucket.variants.push((var_tok.to_string(), f.clone()));
-                    }
-                    continue;
-                }
-            }
-            let bucket = cg_buckets.entry(fname.to_string()).or_insert_with(|| CgBucket {
-                base: None,
-                variants: Vec::new(),
-                animated: false,
-            });
-            bucket.animated |= animated;
-            if bucket.base.is_none() {
-                bucket.base = Some((f.clone(), ext));
-            }
-        }
-        let mut cg_ids: Vec<String> = cg_buckets.keys().cloned().collect();
-        cg_ids.sort_by(|a, b| natural_cmp(a, b));
-        for id in cg_ids {
-            let Some(mut bucket) = cg_buckets.remove(&id) else {
-                continue;
-            };
-            bucket.variants.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
-            let base = match bucket.base {
-                Some((p, _)) => p,
-                None => match bucket.variants.first() {
+            let base = match info.base {
+                Some(p) => p,
+                None => match info.variants.first() {
                     Some((_, p)) => p.clone(),
                     None => continue,
                 },
             };
-            let mut variants: Vec<GalleryCgVariant> = bucket
+            let mut variants: Vec<GalleryCgVariant> = info
                 .variants
                 .into_iter()
                 .map(|(vid, path)| GalleryCgVariant {
@@ -630,13 +604,13 @@ impl GalleryCatalog {
                 });
             }
             catalog.cgs.push(GalleryCgEntry {
-                id: id.clone(),
-                title: id,
+                id: info.id.clone(),
+                title: info.id,
                 thumbnail: base.clone(),
                 base,
                 variants,
-                animated: bucket.animated,
-                is_animated: bucket.animated,
+                animated,
+                is_animated: animated,
                 hidden: false,
                 locked: false,
             });
@@ -714,25 +688,12 @@ impl GalleryCatalog {
             }
         }
 
-        // 5. 音乐（`music/` 或 `bgm/` 目录）
+        // 5. 音乐（复用 `SksAssetIndex::list_audio_files("music")`，同步覆盖 `music/`、`bgm/`、`audio/bgm/`、`web_overlay/audio/`）
         let mut music_files: Vec<(String, String)> = Vec::new();
-        for f in all_files {
-            let norm = strip_assets_prefix(f);
-            let Some(rest) = norm
-                .strip_prefix("music/")
-                .or_else(|| norm.strip_prefix("bgm/"))
-            else {
-                continue;
-            };
-            let Some((stem_path, ext)) = split_ext(rest) else {
-                continue;
-            };
-            if !is_audio_ext(&ext) {
-                continue;
-            }
-            let id = stem_path.rsplit('/').next().unwrap_or(stem_path);
-            if !id.is_empty() && !music_files.iter().any(|(k, _)| k == id) {
-                music_files.push((id.to_string(), f.clone()));
+        for (stem_path, path) in sks_index.list_audio_files("music") {
+            let id = stem_path.rsplit('/').next().unwrap_or(&stem_path);
+            if !id.is_empty() && !music_files.iter().any(|(k, _)| k.eq_ignore_ascii_case(id)) {
+                music_files.push((id.to_string(), path));
             }
         }
         music_files.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
@@ -1348,6 +1309,36 @@ impl GalleryState {
         if cg.locked || cg.base.is_empty() {
             return Vec::new();
         }
+        if let Some(v) = cg.variants.get(self.viewer_variant) {
+            let id_l = cg.id.to_ascii_lowercase();
+            let var_l = v.id.to_ascii_lowercase();
+            let is_standalone = var_l == id_l
+                || var_l
+                    .strip_prefix(&id_l)
+                    .and_then(|rest| rest.as_bytes().first())
+                    .is_some_and(|b| b.is_ascii_alphabetic());
+            if is_standalone {
+                if let Some(vp) = v.path.as_deref().filter(|p| !p.is_empty()) {
+                    if let Some((member, _)) = v.id.split_once(' ') {
+                        let mut layers = Vec::new();
+                        if let Some(member_base) = cg
+                            .variants
+                            .iter()
+                            .find(|mv| mv.id.eq_ignore_ascii_case(member))
+                            .and_then(|mv| mv.path.as_deref())
+                            .filter(|p| !p.is_empty())
+                        {
+                            layers.push((member_base.to_string(), false));
+                        }
+                        if !layers.iter().any(|(p, _)| p == vp) {
+                            layers.push((vp.to_string(), false));
+                        }
+                        return layers;
+                    }
+                    return vec![(vp.to_string(), false)];
+                }
+            }
+        }
         let mut layers = vec![(cg.base.clone(), false)];
         if let Some(v) = cg.variants.get(self.viewer_variant) {
             if let Some(vp) = v.path.as_deref().filter(|p| !p.is_empty() && *p != cg.base) {
@@ -1601,5 +1592,79 @@ mod tests {
         assert!(catalog.cgs.is_empty());
         assert!(catalog.characters.is_empty());
         assert!(catalog.music.is_empty());
+    }
+
+    #[test]
+    fn gallery_scan_aligns_with_sks_index_for_letter_suffix_cgs_bgm_and_overlays() {
+        let mut mem = MemoryAssetStore::new();
+        let files = vec![
+            "Assets/images/cg/shincg4-pose1.webp".to_string(),
+            "Assets/images/cg/shincg4-8.webp".to_string(),
+            "Assets/images/cg/cg004a.webp".to_string(),
+            "Assets/images/cg/cg004b.webp".to_string(),
+            "Assets/images/backgrounds/school-morning.webp".to_string(),
+            "Assets/images/backgrounds/school-evening.webp".to_string(),
+            "Assets/images/backgrounds/school-yuu2.webp".to_string(),
+            "Assets/images/backgrounds/school-yoru.webp".to_string(),
+            "Assets/images/characters/heroine-pose1.webp".to_string(),
+            "Assets/images/characters/heroine-smile.webp".to_string(),
+            "Assets/images/characters/heroine--blush.webp".to_string(),
+            "Assets/bgm/night_walk.m4a".to_string(),
+            "Assets/audio/bgm/rain_loop.ogg".to_string(),
+            "assets/web_overlay/audio/title_loop.wav".to_string(),
+        ];
+        for f in &files {
+            mem.insert_bytes(f, vec![0u8; 4]).unwrap();
+        }
+
+        let catalog = GalleryCatalog::scan_from_file_list(&mem, &files, &ProjectConfig::default());
+        let sks_index = SksAssetIndex::try_build_from_file_list(&files).unwrap();
+        let sks_groups = sks_index.list_cg_group_infos();
+
+        // CG 分组与 SksAssetIndex::list_cg_group_infos 一致（包含字母后缀归并 cg004 与多层 shincg4）
+        let gallery_cg_ids: Vec<&str> = catalog.cgs.iter().map(|c| c.id.as_str()).collect();
+        let sks_cg_ids: Vec<&str> = sks_groups.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(gallery_cg_ids, sks_cg_ids);
+
+        let cg004 = catalog.cgs.iter().find(|c| c.id == "cg004").unwrap();
+        let cg004_vars: Vec<&str> = cg004.variants.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(cg004_vars, vec!["cg004a", "cg004b"]);
+
+        let shincg4 = catalog.cgs.iter().find(|c| c.id == "shincg4").unwrap();
+        assert_eq!(shincg4.base, "Assets/images/cg/shincg4-pose1.webp");
+        assert_eq!(shincg4.variants.len(), 1);
+        assert_eq!(shincg4.variants[0].id, "8");
+
+        // 背景时段拆分复用 saki_scene::split_background_time_variant
+        assert_eq!(catalog.backgrounds.len(), 1);
+        assert_eq!(catalog.backgrounds[0].id, "school");
+        assert_eq!(catalog.backgrounds[0].variants.len(), 4);
+        assert_eq!(
+            catalog.backgrounds[0]
+                .variants
+                .iter()
+                .find(|v| v.id == "school-evening")
+                .map(|v| v.time.as_str()),
+            Some("夕")
+        );
+        assert_eq!(
+            catalog.backgrounds[0]
+                .variants
+                .iter()
+                .find(|v| v.id == "school-yuu2")
+                .map(|v| v.time.as_str()),
+            Some("暮")
+        );
+
+        // 音乐扫描复用 SksAssetIndex::list_audio_files("music")，涵盖 bgm/、audio/bgm/、web_overlay/audio/ 及 m4a/opus
+        let track_ids: Vec<&str> = catalog.music.iter().map(|m| m.id.as_str()).collect();
+        assert!(track_ids.contains(&"night_walk"));
+        assert!(track_ids.contains(&"rain_loop"));
+        assert!(track_ids.contains(&"title_loop"));
+
+        // 立绘 `--blush` 二层叠加差分收录至 extras 而不再被硬跳过
+        assert_eq!(catalog.characters.len(), 1);
+        assert_eq!(catalog.characters[0].extras.len(), 1);
+        assert_eq!(catalog.characters[0].extras[0].id, "blush");
     }
 }

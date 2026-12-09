@@ -40,6 +40,15 @@ pub enum EmbeddedUi {
     Pixel(Box<EmbeddedPixelUiHost>),
 }
 
+/// 文件监听器轮询结果，供工作台同步资源面板、缓存失效与日志提示。
+#[derive(Debug, Default)]
+pub struct FileWatcherPollResult {
+    pub notices: Vec<String>,
+    pub script_reloaded: bool,
+    pub image_changed: bool,
+    pub audio_changed: bool,
+}
+
 /// 工作台专用的轻量像素画中画 UI 宿主（复用 `PixelUiRuntime`，不耦合独立无边框窗口壳）。
 pub struct EmbeddedPixelUiHost {
     pub ui: PixelUiRuntime,
@@ -437,55 +446,51 @@ fn play_pixel_ui_sound(vm: &GameVm, sound_key: &str) {
     if played {
         return;
     }
-    let candidates = [
-        key.to_string(),
-        format!("Assets/{}", key.trim_start_matches('/')),
-        format!("Assets/sound/{key}"),
-        format!("Assets/sound/{key}.mp3"),
-        format!("Assets/sound/{key}.wav"),
-    ];
-    for cand in &candidates {
-        if vm.assets.exists(cand) {
-            let _ = vm
-                .audio
-                .play_ui_sound_from_store(vm.assets.as_ref(), cand, 1.0);
-            return;
-        }
+    if let Some(resolved) =
+        saki_assets::resolve_audio_path_in_store(vm.assets.as_ref(), key, &["sound"])
+    {
+        let _ = vm
+            .audio
+            .play_ui_sound_from_store(vm.assets.as_ref(), &resolved, 1.0);
     }
 }
 
-fn resolve_video_disk_path(vm: &GameVm, rel: &str) -> Option<String> {
-    let trimmed = rel.trim().trim_start_matches('/');
-    let stripped = trimmed
-        .strip_prefix("Assets/")
-        .or_else(|| trimmed.strip_prefix("assets/"))
-        .unwrap_or(trimmed);
-    let candidates = [
-        trimmed.to_string(),
-        format!("Assets/{stripped}"),
-        stripped.to_string(),
-    ];
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
 
-    for cand in &candidates {
-        if let Some(p) = vm.assets.resolve_disk_path(cand) {
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
-            }
+fn resolve_video_disk_path(vm: &GameVm, rel: &str) -> Option<String> {
+    let resolved = saki_assets::resolve_video_path_in_store(vm.assets.as_ref(), rel)?;
+    if let Some(p) = vm.assets.resolve_disk_path(&resolved) {
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
         }
     }
-
-    for cand in &candidates {
-        if let Ok(bytes) = vm.assets.read_bytes(cand) {
-            let cache_dir = std::env::temp_dir().join("saki_pixel_ui_video_cache");
-            let _ = fs::create_dir_all(&cache_dir);
-            let safe_name = cand.replace(['/', '\\', ':'], "_");
-            let out_path = cache_dir.join(safe_name);
-            let need_write = fs::metadata(&out_path)
-                .map(|m| m.len() != bytes.len() as u64)
-                .unwrap_or(true);
-            if !need_write || fs::write(&out_path, &bytes).is_ok() {
-                return Some(out_path.to_string_lossy().into_owned());
-            }
+    if let Ok(bytes) = vm.assets.read_bytes(&resolved) {
+        let cache_dir = std::env::temp_dir().join("saki_pixel_ui_video_cache");
+        let _ = fs::create_dir_all(&cache_dir);
+        let hash = fnv1a_64(&bytes);
+        let ext = std::path::Path::new(&resolved)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("bin");
+        let stem = std::path::Path::new(&resolved)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video")
+            .replace(['/', '\\', ':', ' '], "_");
+        let out_path = cache_dir.join(format!("{stem}_{hash:016x}.{ext}"));
+        let need_write = fs::metadata(&out_path)
+            .map(|m| m.len() != bytes.len() as u64)
+            .unwrap_or(true);
+        if !need_write || fs::write(&out_path, &bytes).is_ok() {
+            return Some(out_path.to_string_lossy().into_owned());
         }
     }
     None
@@ -582,13 +587,12 @@ impl EmbeddedGameSession {
             log_timing("embedded.ui_check_or_bake", t_check);
 
             let t_native = std::time::Instant::now();
-            let native = if find_manifest_path_in_dir(&project.ui_baked_dir).is_some() {
+            let mut native = if find_manifest_path_in_dir(&project.ui_baked_dir).is_some() {
                 NativeUiRuntime::load(project.ui_baked_dir.clone(), asset_roots)?
             } else {
-                let mut u = NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked")?;
-                u.attach_asset_store(vm.assets.clone());
-                u
+                NativeUiRuntime::load_from_store(vm.assets.as_ref(), "ui_baked")?
             };
+            native.attach_asset_store(vm.assets.clone());
             log_timing("embedded.native_ui_load", t_native);
             EmbeddedUi::Native(native)
         };
@@ -697,8 +701,8 @@ impl EmbeddedGameSession {
         &mut self,
         renderer: &mut SakiRenderer,
         dev_state: &mut DevToolsState,
-    ) -> Vec<String> {
-        let mut notices = Vec::new();
+    ) -> FileWatcherPollResult {
+        let mut result = FileWatcherPollResult::default();
         let changes = self
             .file_watcher
             .as_mut()
@@ -710,17 +714,18 @@ impl EmbeddedGameSession {
                     match self.vm.reload_scripts_preserving_position() {
                         Ok(rep) => {
                             dev_state.sync_from_vm(&self.vm);
+                            result.script_reloaded = true;
                             let msg = format!(
                                 "热重载剧本成功（{} 个文件，{}）",
                                 rep.reloaded_files, rep.matched_by
                             );
                             dev_state.push_log(msg.clone());
-                            notices.push(msg);
+                            result.notices.push(msg);
                         }
                         Err(e) => {
                             let msg = format!("剧本语法错误: {e}");
                             dev_state.push_log(msg.clone());
-                            notices.push(msg);
+                            result.notices.push(msg);
                         }
                     }
                 }
@@ -728,33 +733,40 @@ impl EmbeddedGameSession {
                     match self.vm.refresh_sks_asset_index() {
                         Ok(()) => {
                             renderer.invalidate_asset_texture(&rel);
+                            dev_state.sync_from_vm(&self.vm);
+                            result.image_changed = true;
                             let msg = format!("图片已热重载: {rel}");
                             dev_state.push_log(msg.clone());
-                            notices.push(msg);
+                            result.notices.push(msg);
                         }
                         Err(e) => {
                             let full_err = format!("{e:#}");
                             eprintln!("[saki_launcher] 图片热重载校验失败 ({rel}): {full_err}");
                             dev_state.push_log(format!("图片热重载校验失败 ({rel}): {full_err}"));
                             let brief = summarize_error_for_toast(&full_err, 140);
-                            notices.push(format!("图片资源冲突（{rel}）：{brief}"));
+                            result.notices.push(format!("图片资源冲突（{rel}）：{brief}"));
                         }
                     }
                 }
                 AssetChange::AudioChanged(rel) => {
                     self.vm.audio.invalidate_cache(&rel);
+                    let _ = self.vm.refresh_sks_asset_index();
+                    dev_state.sync_from_vm(&self.vm);
+                    result.audio_changed = true;
                     let msg = format!("音频缓存已热重载: {rel}");
                     dev_state.push_log(msg.clone());
-                    notices.push(msg);
+                    result.notices.push(msg);
                 }
                 AssetChange::UiSrcChanged(_) => {
                     if !self.uses_pixel_ui() {
-                        notices.push("检测到 ui_src/ 变更（可在「依赖与发布」点击重新烘焙）".into());
+                        result
+                            .notices
+                            .push("检测到 ui_src/ 变更（可在「依赖与发布」点击重新烘焙）".into());
                     }
                 }
             }
         }
-        notices
+        result
     }
 
     pub fn pump_vm_events(&mut self) {

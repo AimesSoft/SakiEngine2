@@ -3,7 +3,7 @@
 //! 自动区分：
 //! - `.rpy` 剧本变更（热重载脚本并保持当前位置）
 //! - 图片变更（`.png`/`.jpg`/`.jpeg`/`.webp`，失效渲染器纹理与预合成缓存）
-//! - 音频变更（`.ogg`/`.mp3`/`.wav`/`.flac`，失效音频解码缓存）
+//! - 音频变更（`.ogg`/`.mp3`/`.wav`/`.flac`/`.m4a`/`.opus`，失效音频解码缓存）
 //! - `ui_src/` 变更（触发纯数据 UI 增量重烘焙）
 
 use std::collections::{HashMap, HashSet};
@@ -158,7 +158,7 @@ impl ProjectFileWatcher {
                             out.push(AssetChange::ImageChanged(rel));
                         }
                     }
-                } else if matches!(ext.as_str(), "ogg" | "mp3" | "wav" | "flac") {
+                } else if matches!(ext.as_str(), "ogg" | "mp3" | "wav" | "flac" | "m4a" | "opus") {
                     if seen_audio.insert(rel.clone()) {
                         out.push(AssetChange::AudioChanged(rel));
                     }

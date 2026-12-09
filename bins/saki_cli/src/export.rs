@@ -21,7 +21,7 @@ use saki_assets::{
 use saki_scene::format_duplicate_image_errors;
 use saki_script::{
     BytecodeOptions, COMPILED_SCRIPTS_ASSET_PATH, ScriptFile, ScriptFormatFilter,
-    discover_script_files, encode_script_bundle,
+    encode_script_bundle,
 };
 use saki_ui_compiler::{
     BakeOptions, UI_MANIFEST_COMPACT_FILE, bake_ui, find_chrome_binary, find_manifest_path_in_dir,
@@ -153,12 +153,23 @@ pub fn export_project(opts: &ExportOptions) -> Result<ExportReport> {
         .project_dir
         .canonicalize()
         .unwrap_or_else(|_| opts.project_dir.clone());
-    let meta = ProjectMeta::load(&project_dir).ok_or_else(|| {
-        anyhow!(
-            "无效的项目目录（未找到 game/ 或 GameScript/ 子目录）: {}",
-            project_dir.display()
-        )
-    })?;
+    let meta = match ProjectMeta::load(&project_dir) {
+        Some(m) => m,
+        None => {
+            let fallback = ProjectMeta::load_or_default(&project_dir);
+            if project_dir.join("project.json").is_file()
+                && !crate::discover_project_script_files(&fallback, ScriptFormatFilter::All)
+                    .is_empty()
+            {
+                fallback
+            } else {
+                return Err(anyhow!(
+                    "无效的项目目录（未找到 game/ 或 GameScript/ 子目录）: {}",
+                    project_dir.display()
+                ));
+            }
+        }
+    };
 
     println!(
         "[export] 开始导出「{}」-> 目标平台: {} ({})",
@@ -176,7 +187,7 @@ pub fn export_project(opts: &ExportOptions) -> Result<ExportReport> {
     // 1. 静态校验并预编译全部 .rpy / .sks 剧本为二进制 `scripts.sakibc`（剔除原始明文源码）
     println!("[export] 1/5 静态校验并预编译 .rpy/.sks -> {COMPILED_SCRIPTS_ASSET_PATH}...");
     let mut parsed_scripts: Vec<ScriptFile> = Vec::new();
-    compile_script_dir(&meta.game_dir, &meta.game_dir, &mut parsed_scripts)?;
+    compile_project_scripts(&meta, &mut parsed_scripts)?;
     let script_count = parsed_scripts.len();
     if script_count == 0 {
         return Err(anyhow!(
@@ -344,13 +355,8 @@ pub fn export_project(opts: &ExportOptions) -> Result<ExportReport> {
     })
 }
 
-fn compile_script_dir(base: &Path, dir: &Path, out: &mut Vec<ScriptFile>) -> Result<()> {
-    for p in discover_script_files(dir, ScriptFormatFilter::All) {
-        let rel = p
-            .strip_prefix(base)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .replace('\\', "/");
+fn compile_project_scripts(meta: &ProjectMeta, out: &mut Vec<ScriptFile>) -> Result<()> {
+    for (rel, p) in crate::discover_project_script_files(meta, ScriptFormatFilter::All) {
         let src = fs::read_to_string(&p)
             .with_context(|| format!("读取剧本失败: {}", p.display()))?;
         let sf = saki_script::parse_script_file(&rel, &src)
@@ -870,36 +876,64 @@ fn is_video_extension(path: &Path) -> bool {
     matches!(ext.as_str(), "webm" | "mp4" | "mkv" | "mov" | "avi" | "m4v")
 }
 
+/// 判断目录名（小写或原始大小写）是否属于构建产物、工具或非运行时目录（供 `export` 与 `lint` 共享）。
+pub(crate) fn is_non_runtime_top_dir(dir_name: &str) -> bool {
+    let lower = dir_name.to_ascii_lowercase();
+    lower.ends_with(".app")
+        || matches!(
+            lower.as_str(),
+            "saves"
+                | "ui_src"
+                | "ui_generated"
+                | "build"
+                | "cache"
+                | "python-packages"
+                | "steamworks"
+                | ".git"
+                | "dist"
+                | "target"
+                | "release"
+                | "node_modules"
+                | "backup"
+                | "backups"
+                | "archive"
+                | "archives"
+                | "tmp"
+                | "temp"
+                | "docs"
+                | "drafts"
+                | "engine"
+                | "runtime_templates"
+                | "launcher_ui_baked"
+                | "windows"
+                | "macos"
+                | "linux"
+                | "web"
+                | "android"
+                | "ios"
+                | "lib"
+                | "test"
+                | "tools"
+        )
+}
+
+fn strip_prefix_dir_ignore_ascii_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path.len() <= prefix.len() || !path.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if path.as_bytes()[prefix.len()] != b'/' {
+        return None;
+    }
+    if !path[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    Some(&path[prefix.len() + 1..])
+}
+
 fn should_skip_game_dir_entry(rel: &str, path: &Path, is_extra_root: bool) -> bool {
     let first_seg = rel.split('/').next().unwrap_or("");
     let first_lower = first_seg.to_ascii_lowercase();
-    if matches!(
-        first_lower.as_str(),
-        "saves"
-            | "ui_src"
-            | "ui_generated"
-            | "build"
-            | "cache"
-            | "python-packages"
-            | "steamworks"
-            | ".git"
-            | "dist"
-            | "engine"
-            | "runtime_templates"
-            | "launcher_ui_baked"
-            | "windows"
-            | "macos"
-            | "linux"
-            | "web"
-            | "android"
-            | "ios"
-            | "lib"
-            | "test"
-            | "tools"
-    ) {
-        return true;
-    }
-    if first_lower.ends_with(".app") {
+    if is_non_runtime_top_dir(&first_lower) {
         return true;
     }
     if rel.eq_ignore_ascii_case("saki_launcher.json") {
@@ -915,7 +949,7 @@ fn should_skip_game_dir_entry(rel: &str, path: &Path, is_extra_root: bool) -> bo
             return true;
         }
     }
-    if is_extra_root && matches!(first_seg, "codes" | "ui_baked") {
+    if is_extra_root && matches!(first_lower.as_str(), "codes" | "ui_baked") {
         return true;
     }
     let ext = path
@@ -935,10 +969,26 @@ fn should_skip_game_dir_entry(rel: &str, path: &Path, is_extra_root: bool) -> bo
     false
 }
 
+fn should_skip_for_internal_extra_prefixes(
+    rel: &str,
+    path: &Path,
+    internal_extra_prefixes: &[String],
+) -> bool {
+    for prefix in internal_extra_prefixes {
+        if let Some(sub_rel) = strip_prefix_dir_ignore_ascii_case(rel, prefix) {
+            if should_skip_game_dir_entry(sub_rel, path, true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn walk_collect_export_files(
     root: &Path,
     dir: &Path,
     is_extra_root: bool,
+    internal_extra_prefixes: &[String],
     out: &mut Vec<(String, PathBuf)>,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -957,15 +1007,15 @@ fn walk_collect_export_files(
             continue;
         };
         let rel = rel_p.to_string_lossy().replace('\\', "/");
+        if should_skip_game_dir_entry(&rel, &path, is_extra_root)
+            || (!is_extra_root
+                && should_skip_for_internal_extra_prefixes(&rel, &path, internal_extra_prefixes))
+        {
+            continue;
+        }
         if path.is_dir() {
-            if should_skip_game_dir_entry(&rel, &path, is_extra_root) {
-                continue;
-            }
-            walk_collect_export_files(root, &path, is_extra_root, out);
+            walk_collect_export_files(root, &path, is_extra_root, internal_extra_prefixes, out);
         } else if path.is_file() {
-            if should_skip_game_dir_entry(&rel, &path, is_extra_root) {
-                continue;
-            }
             out.push((rel, path));
         }
     }
@@ -1008,11 +1058,23 @@ fn push_unique_virtual_root(out: &mut Vec<String>, rel: &Path) {
     }
 }
 
+fn push_unique_virtual_root_ignore_ascii_case(out: &mut Vec<String>, raw: &str) {
+    if let Ok(norm) = normalize_asset_path(raw) {
+        if !norm.is_empty()
+            && !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&norm))
+        {
+            out.push(norm);
+        }
+    }
+}
+
 fn collect_export_assets(meta: &ProjectMeta) -> CollectedExportAssets {
     // 按优先级收集全部源文件（项目自身 game/ 优先于外部 extra_asset_roots）
     let mut ordered_files: Vec<(String, PathBuf)> = Vec::new();
     let mut bundled_virtual_roots: Vec<String> = Vec::new();
-    walk_collect_export_files(&meta.game_dir, &meta.game_dir, false, &mut ordered_files);
+    let mut internal_extra_prefixes: Vec<String> = Vec::new();
 
     let game_dir_lex = lexical_normalize_path(&meta.game_dir);
     let game_dir_canon = fs::canonicalize(&meta.game_dir).ok();
@@ -1021,8 +1083,10 @@ fn collect_export_assets(meta: &ProjectMeta) -> CollectedExportAssets {
     if let Some(ref canon) = game_dir_canon {
         seen_canons.insert(canon.clone());
     }
-    let mut external_canons: Vec<PathBuf> = Vec::new();
+    let mut external_roots: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
 
+    // 第一阶段：先区分位于 game_dir 内部与外部的 extra_asset_roots，
+    // 使内部 extra_asset_roots 在遍历 game_dir 时同样应用统一的 extra_root 垃圾过滤规则。
     for extra in &meta.extra_asset_roots {
         if !extra.is_dir() {
             continue;
@@ -1034,6 +1098,7 @@ fn collect_export_assets(meta: &ProjectMeta) -> CollectedExportAssets {
         if let Ok(rel_lex) = extra_lex.strip_prefix(&game_dir_lex) {
             if !rel_lex.as_os_str().is_empty() {
                 push_unique_virtual_root(&mut bundled_virtual_roots, rel_lex);
+                push_unique_virtual_root(&mut internal_extra_prefixes, rel_lex);
             }
             if let Some(canon) = extra_canon {
                 seen_canons.insert(canon);
@@ -1046,13 +1111,28 @@ fn collect_export_assets(meta: &ProjectMeta) -> CollectedExportAssets {
             if let Ok(rel_canon) = e_canon.strip_prefix(g_canon) {
                 if !rel_canon.as_os_str().is_empty() {
                     push_unique_virtual_root(&mut bundled_virtual_roots, rel_canon);
+                    push_unique_virtual_root(&mut internal_extra_prefixes, rel_canon);
                 }
                 seen_canons.insert(e_canon.clone());
                 continue;
             }
         }
 
-        // 3. 位于 game_dir 外部：按 canonical 路径去重；若嵌套在已遍历的外部根内则登记其相对前缀跳过重复遍历
+        external_roots.push((extra.clone(), extra_canon));
+    }
+
+    // 遍历主 game_dir（对其中的内部 extra_asset_roots 子树统一套用 extra_root 过滤）
+    walk_collect_export_files(
+        &meta.game_dir,
+        &meta.game_dir,
+        false,
+        &internal_extra_prefixes,
+        &mut ordered_files,
+    );
+
+    // 第二阶段：遍历外部 extra_asset_roots，并同步其展平后的逻辑虚拟根，保证导出后与开发期路径解析一致
+    let mut external_canons: Vec<PathBuf> = Vec::new();
+    for (extra, extra_canon) in external_roots {
         if let Some(ref e_canon) = extra_canon {
             if seen_canons.contains(e_canon) {
                 continue;
@@ -1075,7 +1155,30 @@ fn collect_export_assets(meta: &ProjectMeta) -> CollectedExportAssets {
             external_canons.push(e_canon.clone());
         }
 
-        walk_collect_export_files(extra, extra, true, &mut ordered_files);
+        let mut ext_files: Vec<(String, PathBuf)> = Vec::new();
+        walk_collect_export_files(&extra, &extra, true, &[], &mut ext_files);
+
+        // 若外部根内含 `Assets/`/`assets/` 子目录被打包至包根，或外部根自身名为 `Assets`/`assets` 被展平至包根，
+        // 在 `bundled_virtual_roots` 中登记对应 `Assets`/`assets` 前缀，使独立包内 `LocalAssetStore` / `MemoryAssetStore`
+        // 同时兼容带前缀与无前缀（`strip_assets_root_prefix`）逻辑路径。
+        let mut saw_assets_top_dir: Option<String> = None;
+        for (rel, _) in &ext_files {
+            if let Some((first, _)) = rel.split_once('/') {
+                if first.eq_ignore_ascii_case("assets") {
+                    saw_assets_top_dir = Some(first.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(assets_dir_name) = saw_assets_top_dir {
+            push_unique_virtual_root_ignore_ascii_case(&mut bundled_virtual_roots, &assets_dir_name);
+        } else if let Some(dir_name) = extra.file_name().and_then(|n| n.to_str()) {
+            if dir_name.eq_ignore_ascii_case("assets") && !ext_files.is_empty() {
+                push_unique_virtual_root_ignore_ascii_case(&mut bundled_virtual_roots, dir_name);
+            }
+        }
+
+        ordered_files.extend(ext_files);
     }
 
     CollectedExportAssets {
@@ -3043,6 +3146,144 @@ mod tests {
             );
             let sel = select_runtime_template_from_candidates(&cands, target, false).unwrap();
             assert_eq!(sel.path, expected.canonicalize().unwrap());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_export_unifies_internal_and_external_extra_root_filtering_and_virtual_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_cli_export_extra_unified_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. 内部 extra_asset_roots（Assets/）下混入 codes/ui_baked/dist/js 等垃圾应与外部一致被过滤，
+        //    而项目自身的 ui_baked/ 和 Assets/images/ 正常保留。
+        let proj_int = base.join("InternalExtra");
+        let fake_rt = base.join("fake_runtime");
+        fs::create_dir_all(proj_int.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(proj_int.join("ui_baked/skins")).unwrap();
+        fs::create_dir_all(proj_int.join("Assets/images/backgrounds")).unwrap();
+        fs::create_dir_all(proj_int.join("Assets/codes")).unwrap();
+        fs::create_dir_all(proj_int.join("Assets/ui_baked")).unwrap();
+        fs::create_dir_all(proj_int.join("Assets/dist")).unwrap();
+        fs::create_dir_all(proj_int.join("Assets/web_overlay")).unwrap();
+        fs::write(&fake_rt, b"FAKE_RUNTIME").unwrap();
+        fs::write(
+            proj_int.join("project.json"),
+            r#"{"name":"InternalExtra","display_name":"内部过滤","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj_int.join("GameScript/labels/start.sks"),
+            "label start\n\"ok\"\nreturn\n",
+        )
+        .unwrap();
+        let bg_png = make_test_png_bytes([10, 40, 90, 255]);
+        fs::write(proj_int.join("Assets/images/backgrounds/room.png"), &bg_png).unwrap();
+        fs::write(proj_int.join("Assets/codes/legacy.txt"), b"JUNK_CODE").unwrap();
+        fs::write(proj_int.join("Assets/ui_baked/stale.png"), &bg_png).unwrap();
+        fs::write(proj_int.join("Assets/dist/old_pkg.bin"), b"JUNK_DIST").unwrap();
+        fs::write(proj_int.join("Assets/web_overlay/app.js"), b"console.log(1)").unwrap();
+        fs::write(proj_int.join("ui_baked/skins/panel.png"), &bg_png).unwrap();
+        write_manifest_to_dir(
+            &proj_int.join("ui_baked"),
+            &UiManifest {
+                version: 1,
+                canvas: [1280, 720],
+                source_hash: "int_extra".into(),
+                baked_with_chrome: false,
+                fonts: vec![],
+                screens: vec![],
+            },
+        )
+        .unwrap();
+
+        let rep_int = export_project(&ExportOptions {
+            project_dir: proj_int.clone(),
+            target: ExportTarget::host_default(),
+            out_dir: base.join("out_int"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_rt.clone()),
+            allow_stale_template: true,
+        })
+        .expect("export internal extra root");
+        let pak_int =
+            saki_assets::SakipakArchive::open(&rep_int.resources_dir.join("game.sakipak")).unwrap();
+        assert!(pak_int.entries.contains_key("Assets/images/backgrounds/room.png"));
+        assert!(pak_int.entries.contains_key("ui_baked/skins/panel.png"));
+        assert!(!pak_int.entries.contains_key("Assets/codes/legacy.txt"));
+        assert!(!pak_int.entries.contains_key("Assets/ui_baked/stale.png"));
+        assert!(!pak_int.entries.contains_key("Assets/dist/old_pkg.bin"));
+        assert!(!pak_int.entries.contains_key("Assets/web_overlay/app.js"));
+
+        // 2. 外部 extra_asset_roots（../ExternalLegacy/Assets）+ 同级 GameScript/：
+        //    不仅能自动发现并编译同级 GameScript/，且展平至包根后带/不带 Assets/ 前缀均可加载。
+        let proj_ext = base.join("ExternalWrapper");
+        let ext_repo = base.join("ExternalLegacy");
+        fs::create_dir_all(proj_ext.join("game/ui_baked")).unwrap();
+        fs::create_dir_all(ext_repo.join("GameScript/labels")).unwrap();
+        fs::create_dir_all(ext_repo.join("Assets/images/backgrounds")).unwrap();
+        fs::create_dir_all(ext_repo.join("Assets/dist")).unwrap();
+        fs::write(
+            proj_ext.join("project.json"),
+            r#"{"name":"ExternalWrapper","display_name":"外部根测试","start_label":"start","extra_asset_roots":["../ExternalLegacy/Assets"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            ext_repo.join("GameScript/labels/start.sks"),
+            "label start\nscene sky\n\"来自外部同级 GameScript\"\nreturn\n",
+        )
+        .unwrap();
+        fs::write(ext_repo.join("Assets/images/backgrounds/sky.png"), &bg_png).unwrap();
+        fs::write(ext_repo.join("Assets/dist/ignored.png"), &bg_png).unwrap();
+        write_manifest_to_dir(
+            &proj_ext.join("game/ui_baked"),
+            &UiManifest {
+                version: 1,
+                canvas: [1280, 720],
+                source_hash: "ext_extra".into(),
+                baked_with_chrome: false,
+                fonts: vec![],
+                screens: vec![],
+            },
+        )
+        .unwrap();
+
+        let rep_ext = export_project(&ExportOptions {
+            project_dir: proj_ext.clone(),
+            target: ExportTarget::host_default(),
+            out_dir: base.join("out_ext"),
+            pack_sakipak: true,
+            no_bake: true,
+            runtime_override: Some(fake_rt),
+            allow_stale_template: true,
+        })
+        .expect("export external extra root with sibling GameScript");
+        assert_eq!(rep_ext.script_count, 1);
+
+        let pak_ext =
+            saki_assets::SakipakArchive::open(&rep_ext.resources_dir.join("game.sakipak")).unwrap();
+        assert!(!pak_ext.entries.contains_key("dist/ignored.png"));
+
+        let vm_ext = GameVm::load_standalone(
+            rep_ext.resources_dir.clone(),
+            Box::new(LocalSaveStorage::new(base.join("saves_ext")).unwrap()),
+        )
+        .expect("boot standalone external extra");
+        for q in [
+            "images/backgrounds/sky.png",
+            "Assets/images/backgrounds/sky.png",
+            "assets/images/backgrounds/sky.png",
+        ] {
+            assert!(
+                vm_ext.assets.exists(q),
+                "外部 Assets 展平导出后应兼容路径: {q}"
+            );
+            assert_eq!(vm_ext.assets.read_bytes(q).unwrap(), bg_png);
         }
 
         let _ = fs::remove_dir_all(&base);

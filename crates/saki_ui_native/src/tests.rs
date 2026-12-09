@@ -8267,3 +8267,133 @@ fn styled_text_measure_ellipsize_and_tight_horizontal_flow_siblings_push_right()
         tag2_quad[0] + tag2_quad[2]
     );
 }
+
+#[test]
+fn ui_loader_and_pixel_ui_resolve_assets_case_and_web_overlay_consistently() {
+    use saki_assets::{AssetError, AssetStore, ProjectConfig};
+
+    struct SimpleMemStore(HashMap<String, Vec<u8>>);
+    impl AssetStore for SimpleMemStore {
+        fn exists(&self, path: &str) -> bool {
+            self.0.contains_key(path)
+        }
+        fn read_bytes(&self, path: &str) -> saki_assets::Result<Vec<u8>> {
+            self.0
+                .get(path)
+                .cloned()
+                .ok_or_else(|| AssetError::NotFound(path.to_string()))
+        }
+        fn list_files(&self) -> Vec<String> {
+            self.0.keys().cloned().collect()
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([60, 140, 240, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+
+    // 1. Store 模式下 NativeUiRuntime::load_from_store 识别 Assets/web_overlay/、assets/web_overlay/ 与 thumb:// 逻辑资产
+    let manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "test".into(),
+        baked_with_chrome: false,
+        fonts: Vec::new(),
+        screens: Vec::new(),
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let mut store_map = HashMap::new();
+    store_map.insert("ui_baked/ui_manifest.json".to_string(), manifest_bytes);
+    store_map.insert("Assets/web_overlay/images/star.png".to_string(), png_bytes.clone());
+    store_map.insert("assets/web_overlay/gui/btn.png".to_string(), png_bytes.clone());
+    store_map.insert("Assets/cg/thumb_probe.png".to_string(), png_bytes.clone());
+    let store: Arc<dyn AssetStore> = Arc::new(SimpleMemStore(store_map));
+
+    let mut rt = NativeUiRuntime::load_from_store(store.as_ref(), "ui_baked").unwrap();
+    rt.attach_asset_store(Arc::clone(&store));
+
+    assert_eq!(
+        rt.find_optional_asset("images/star.png"),
+        Some(TextureKey::asset("Assets/web_overlay/images/star.png"))
+    );
+    assert_eq!(
+        rt.resolve_image_key("gui/btn.png"),
+        Some(TextureKey::asset("assets/web_overlay/gui/btn.png"))
+    );
+    let thumb_key = rt
+        .resolve_image_key("thumb://cg/thumb_probe.png")
+        .expect("thumb:// 逻辑资产应成功解析");
+    assert_eq!(
+        thumb_key,
+        saki_renderer::asset_thumbnail_key("Assets/cg/thumb_probe.png", 128)
+    );
+    let mut renderer = SakiRenderer::new(
+        saki_vm::GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init renderer");
+    rt.ensure_resolved_texture(&thumb_key, &mut renderer);
+    assert!(
+        renderer.has_texture(&thumb_key),
+        "ensure_resolved_texture 应能同步预加载逻辑资产缩略图"
+    );
+
+    // 2. 磁盘模式下 NativeUiRuntime::load 识别 Assets/fonts/ 与 Assets/web_overlay/
+    let dir = std::env::temp_dir().join("saki_ui_native_loader_assets_consistency_test");
+    let _ = fs::remove_dir_all(&dir);
+    let baked = dir.join("ui_baked");
+    fs::create_dir_all(&baked).unwrap();
+    fs::create_dir_all(dir.join("Assets/web_overlay/images")).unwrap();
+    fs::create_dir_all(dir.join("Assets/fonts")).unwrap();
+    fs::write(
+        baked.join("ui_manifest.json"),
+        serde_json::to_vec(&UiManifest {
+            version: 1,
+            canvas: [1280, 720],
+            source_hash: "disk".into(),
+            baked_with_chrome: false,
+            fonts: vec![saki_ui_compiler::FontAsset {
+                family: "DiskTestFont".into(),
+                path: "custom_disk.ttf".into(),
+            }],
+            screens: Vec::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let web_overlay_img = dir.join("Assets/web_overlay/images/range_star_thumb.png");
+    fs::write(&web_overlay_img, &png_bytes).unwrap();
+    let disk_font = dir.join("Assets/fonts/custom_disk.ttf");
+    fs::write(&disk_font, b"dummy").unwrap();
+
+    let disk_rt = NativeUiRuntime::load(baked.clone(), vec![dir.clone()]).unwrap();
+    assert_eq!(
+        disk_rt.find_optional_asset("images/range_star_thumb.png"),
+        Some(TextureKey::FilePath(
+            web_overlay_img.to_string_lossy().into_owned()
+        ))
+    );
+    assert!(
+        disk_rt.text.has_registered_font_alias("DiskTestFont"),
+        "磁盘模式应从 Assets/fonts/ 解析并登记字体"
+    );
+
+    // 3. PixelUiRuntime::resolve_tex 覆盖 assets/web_overlay/ 并规范化 TextureKey::Asset
+    let mut pixel_rt = crate::pixel_ui::PixelUiRuntime::new(
+        Vec::new(),
+        Some(Arc::clone(&store)),
+        Arc::new(ProjectConfig::default()),
+    );
+    assert_eq!(
+        pixel_rt.resolve_tex("./gui\\btn.png"),
+        TextureKey::asset("assets/web_overlay/gui/btn.png")
+    );
+    assert_eq!(
+        pixel_rt.resolve_tex("./gui\\missing_icon.png"),
+        TextureKey::asset("Assets/gui/missing_icon.png")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

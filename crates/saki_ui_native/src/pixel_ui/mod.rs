@@ -1171,52 +1171,43 @@ impl PixelUiRuntime {
 
     /// 解析相对资产路径（如 `"gui/say/saybox_background.png"` 或 `"Assets/gui/crt1.png"`）为 `TextureKey`，带内存缓存。
     pub(crate) fn resolve_tex(&mut self, rel: &str) -> TextureKey {
-        if let Some(cached) = self.tex_cache.get(rel) {
+        let norm_rel = saki_assets::normalize_logical_asset_path(rel);
+        let cache_key = if norm_rel.is_empty() {
+            rel.to_string()
+        } else {
+            norm_rel.clone()
+        };
+        if let Some(cached) = self.tex_cache.get(&cache_key) {
             return cached.clone();
         }
-        let clean = rel.trim().replace('\\', "/");
-        let trimmed = clean.trim_start_matches('/');
-        let stripped = trimmed
-            .strip_prefix("Assets/")
-            .or_else(|| trimmed.strip_prefix("assets/"))
-            .unwrap_or(trimmed);
-        let fallback_asset = if trimmed.starts_with("Assets/") || trimmed.starts_with("assets/") {
-            trimmed.to_string()
+        let stripped = saki_assets::strip_assets_root_prefix(&norm_rel);
+        let fallback_asset = if norm_rel.is_empty() {
+            String::new()
+        } else if stripped != norm_rel {
+            norm_rel.clone()
         } else {
             format!("Assets/{stripped}")
         };
-        let candidates = [
-            trimmed.to_string(),
-            stripped.to_string(),
-            format!("Assets/{stripped}"),
-            format!("assets/{stripped}"),
-        ];
         let key = if let Some(store) = &self.asset_store {
-            let mut found = None;
-            for cand in &candidates {
-                if store.exists(cand) {
-                    found = Some(TextureKey::Asset(cand.clone()));
-                    break;
-                }
-            }
-            found.unwrap_or_else(|| TextureKey::Asset(fallback_asset.clone()))
+            saki_assets::resolve_asset_path_in_store(store.as_ref(), &norm_rel, &["web_overlay"])
+                .map(|hit| TextureKey::asset(&hit))
+                .unwrap_or_else(|| TextureKey::asset(&fallback_asset))
         } else {
+            let candidates =
+                saki_assets::expand_asset_path_candidates(&norm_rel, &["web_overlay"]);
             let mut found = None;
-            for root in &self.asset_roots {
+            'outer: for root in &self.asset_roots {
                 for cand in &candidates {
                     let full = root.join(cand);
                     if full.is_file() {
                         found = Some(TextureKey::FilePath(full.to_string_lossy().into_owned()));
-                        break;
+                        break 'outer;
                     }
                 }
-                if found.is_some() {
-                    break;
-                }
             }
-            found.unwrap_or_else(|| TextureKey::Asset(fallback_asset))
+            found.unwrap_or_else(|| TextureKey::asset(&fallback_asset))
         };
-        self.tex_cache.insert(rel.to_string(), key.clone());
+        self.tex_cache.insert(cache_key, key.clone());
         key
     }
 

@@ -130,6 +130,70 @@ pub enum TextureKey {
     Named(String),
 }
 
+impl TextureKey {
+    /// 构造规范化后的逻辑资产纹理键（统一 `/`、剥离前导 `./` 与 `/`、折叠连续 `/`），
+    /// 避免同一资产以不同拼写形式重复解码并占用多份 GPU 显存。
+    pub fn asset(rel_path: &str) -> Self {
+        Self::Asset(saki_assets::normalize_logical_asset_path(rel_path))
+    }
+
+    /// 规范化键中的逻辑资产路径（`Asset` 与非绝对路径 `AssetThumb`）。
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Asset(p) => Self::Asset(saki_assets::normalize_logical_asset_path(&p)),
+            Self::AssetThumb { path, max_dim } => {
+                let clamped = max_dim.clamp(32, 1024);
+                if std::path::Path::new(&path).is_absolute() {
+                    Self::AssetThumb {
+                        path,
+                        max_dim: clamped,
+                    }
+                } else {
+                    Self::AssetThumb {
+                        path: saki_assets::normalize_logical_asset_path(&path),
+                        max_dim: clamped,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+#[inline]
+fn needs_logical_path_normalization(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0].is_ascii_whitespace()
+        || bytes[bytes.len() - 1].is_ascii_whitespace()
+        || bytes[0] == b'/'
+        || bytes[bytes.len() - 1] == b'/'
+        || s.starts_with("./")
+        || s == "."
+    {
+        return true;
+    }
+    s.contains('\\') || s.contains("//") || s.contains("/./") || s.ends_with("/.")
+}
+
+fn canonical_texture_key<'a>(key: &'a TextureKey) -> std::borrow::Cow<'a, TextureKey> {
+    match key {
+        TextureKey::Asset(p) if needs_logical_path_normalization(p) => {
+            std::borrow::Cow::Owned(TextureKey::asset(p))
+        }
+        TextureKey::AssetThumb { path, max_dim }
+            if !std::path::Path::new(path).is_absolute()
+                && (needs_logical_path_normalization(path)
+                    || *max_dim != (*max_dim).clamp(32, 1024)) =>
+        {
+            std::borrow::Cow::Owned(asset_thumbnail_key(path, *max_dim))
+        }
+        _ => std::borrow::Cow::Borrowed(key),
+    }
+}
+
 /// 构造本地磁盘图片缩略图缓存键（与 `request_file_thumbnail_async` / `ensure_file_thumbnail` 一致）。
 pub fn file_thumbnail_key(path: &str, max_dim: u32) -> TextureKey {
     TextureKey::AssetThumb {
@@ -141,7 +205,7 @@ pub fn file_thumbnail_key(path: &str, max_dim: u32) -> TextureKey {
 /// 构造游戏逻辑资产缩略图缓存键（与 `request_asset_thumbnail_async` / `prefetch_asset_thumbnails` 一致）。
 pub fn asset_thumbnail_key(rel_path: &str, max_dim: u32) -> TextureKey {
     TextureKey::AssetThumb {
-        path: rel_path.to_string(),
+        path: saki_assets::normalize_logical_asset_path(rel_path),
         max_dim: max_dim.clamp(32, 1024),
     }
 }
@@ -1735,13 +1799,11 @@ impl ThumbWorkerPool {
                             rel_path,
                             max_dim,
                         } => {
-                            let key = asset_thumbnail_key(&rel_path, max_dim);
-                            let bytes = store
-                                .read_bytes(&rel_path)
-                                .or_else(|_| store.read_bytes(&format!("assets/{rel_path}")));
-                            let data = bytes
-                                .ok()
-                                .and_then(|b| decode_thumbnail_payload(&b, max_dim));
+                            let norm = saki_assets::normalize_logical_asset_path(&rel_path);
+                            let key = asset_thumbnail_key(&norm, max_dim);
+                            let data =
+                                saki_assets::read_asset_bytes_resolved(store.as_ref(), &norm, &[])
+                                    .and_then(|(_, b)| decode_thumbnail_payload(&b, max_dim));
                             (key, data)
                         }
                     };
@@ -4212,6 +4274,7 @@ impl SakiRenderer {
         height: u32,
         premul_rgba: &[u8],
     ) {
+        let key = key.normalized();
         let max_dim = self.device.limits().max_texture_dimension_2d.max(2048);
         let (final_w, final_h, resized_buf);
         let upload_bytes: &[u8] = if width > max_dim || height > max_dim {
@@ -4286,6 +4349,7 @@ impl SakiRenderer {
     /// 注册流式动图（仅创建 **1 张**可复写 GPU 纹理并上传第 0 帧，后台异步逐帧预解下一帧，
     /// 彻底消除百帧 GIF 全帧展开导致的数百 MB 显存/内存爆炸与主线程冻屏）。
     fn upload_streaming_animated(&mut self, key: TextureKey, init: StreamingAnimatedInit) {
+        let key = key.normalized();
         let max_gpu_dim = self.device.limits().max_texture_dimension_2d.max(2048);
         let (out_w, out_h, first_bytes): (u32, u32, Vec<u8>) =
             if init.width > max_gpu_dim || init.height > max_gpu_dim {
@@ -4402,6 +4466,7 @@ impl SakiRenderer {
     }
 
     fn upload_animated_premultiplied(&mut self, key: TextureKey, anim: AnimatedRgbaFrames) {
+        let key = key.normalized();
         let max_dim = self.device.limits().max_texture_dimension_2d.max(2048);
         let mut frames_premul = Vec::with_capacity(anim.frames.len());
         let mut frame_end_ms = Vec::with_capacity(anim.frames.len());
@@ -4717,7 +4782,9 @@ impl SakiRenderer {
     }
 
     pub fn has_texture(&self, key: &TextureKey) -> bool {
-        self.textures.contains_key(key) || self.animated_textures.contains_key(key)
+        let key = canonical_texture_key(key);
+        self.textures.contains_key(key.as_ref())
+            || self.animated_textures.contains_key(key.as_ref())
     }
 
     pub fn pending_prefetch_count(&self) -> usize {
@@ -4742,9 +4809,10 @@ impl SakiRenderer {
     }
 
     fn touch_texture(&mut self, key: &TextureKey) {
-        if let Some(t) = self.textures.get_mut(key) {
+        let key = canonical_texture_key(key);
+        if let Some(t) = self.textures.get_mut(key.as_ref()) {
             t.last_used = self.frame_tick;
-        } else if let Some(a) = self.animated_textures.get_mut(key) {
+        } else if let Some(a) = self.animated_textures.get_mut(key.as_ref()) {
             a.last_used = self.frame_tick;
         }
     }
@@ -4958,20 +5026,24 @@ impl SakiRenderer {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut todo: Vec<(u64, String)> = Vec::new();
-            for rel in rel_paths {
+            for raw_rel in rel_paths {
+                let rel = saki_assets::normalize_logical_asset_path(&raw_rel);
+                if rel.is_empty() {
+                    continue;
+                }
                 let key = TextureKey::Asset(rel.clone());
                 if !self.has_texture(&key)
                     && !self.prefetch_failed.contains(&key)
                     && self.prefetch_queued.insert(key)
                 {
-                    let sz = store
-                        .byte_len(&rel)
-                        .or_else(|| store.byte_len(&format!("assets/{rel}")))
-                        .or_else(|| {
-                            store
-                                .resolve_disk_path(&rel)
-                                .or_else(|| store.resolve_disk_path(&format!("assets/{rel}")))
-                                .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    let sz = saki_assets::expand_asset_path_candidates(&rel, &[])
+                        .into_iter()
+                        .find_map(|cand| {
+                            store.byte_len(&cand).or_else(|| {
+                                store
+                                    .resolve_disk_path(&cand)
+                                    .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                            })
                         })
                         .unwrap_or(u64::MAX);
                     todo.push((sz, rel));
@@ -4998,12 +5070,9 @@ impl SakiRenderer {
                                 break;
                             };
                             let key = TextureKey::Asset(rel.clone());
-                            let bytes = st
-                                .read_bytes(&rel)
-                                .or_else(|_| st.read_bytes(&format!("assets/{rel}")));
-                            let data = bytes
-                                .ok()
-                                .and_then(|b| decode_premultiplied_payload(&b));
+                            let data =
+                                saki_assets::read_asset_bytes_resolved(st.as_ref(), &rel, &[])
+                                    .and_then(|(_, b)| decode_premultiplied_payload(&b));
                             let _ = tx.send(DecodedTexture { key, data });
                         }
                     });
@@ -5055,7 +5124,11 @@ impl SakiRenderer {
         rel_path: &str,
         max_dim: u32,
     ) -> Option<TextureKey> {
-        let key = asset_thumbnail_key(rel_path, max_dim);
+        let norm = saki_assets::normalize_logical_asset_path(rel_path);
+        if norm.is_empty() {
+            return None;
+        }
+        let key = asset_thumbnail_key(&norm, max_dim);
         let clamped_dim = match &key {
             TextureKey::AssetThumb { max_dim, .. } => *max_dim,
             _ => max_dim.clamp(32, 1024),
@@ -5072,7 +5145,7 @@ impl SakiRenderer {
             if !self.prefetch_failed.contains(&key) && self.prefetch_queued.insert(key) {
                 self.enqueue_thumb_job(ThumbJob::Asset {
                     store,
-                    rel_path: rel_path.to_string(),
+                    rel_path: norm,
                     max_dim: clamped_dim,
                 });
             }
@@ -5095,7 +5168,11 @@ impl SakiRenderer {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let clamped_dim = max_dim.clamp(32, 1024);
-            for rel in rel_paths {
+            for raw_rel in rel_paths {
+                let rel = saki_assets::normalize_logical_asset_path(&raw_rel);
+                if rel.is_empty() {
+                    continue;
+                }
                 let key = asset_thumbnail_key(&rel, clamped_dim);
                 if !self.has_texture(&key)
                     && !self.prefetch_failed.contains(&key)
@@ -5297,8 +5374,22 @@ impl SakiRenderer {
         true
     }
 
-    pub fn ensure_asset_texture(&mut self, store: &dyn AssetStore, rel_path: &str) -> bool {
-        let key = TextureKey::Asset(rel_path.to_string());
+    /// 同步加载游戏逻辑资产缩略图并高质量缩放到 `max_dim` 以内（兼容静图与动图首帧/多帧）。
+    pub fn ensure_asset_thumbnail(
+        &mut self,
+        store: &dyn AssetStore,
+        rel_path: &str,
+        max_dim: u32,
+    ) -> bool {
+        let norm = saki_assets::normalize_logical_asset_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        let key = asset_thumbnail_key(&norm, max_dim);
+        let clamped_dim = match &key {
+            TextureKey::AssetThumb { max_dim, .. } => *max_dim,
+            _ => max_dim.clamp(32, 1024),
+        };
         if self.has_texture(&key) {
             self.touch_texture(&key);
             return true;
@@ -5308,10 +5399,42 @@ impl SakiRenderer {
             self.touch_texture(&key);
             return true;
         }
-        let bytes = store
-            .read_bytes(rel_path)
-            .or_else(|_| store.read_bytes(&format!("assets/{rel_path}")));
-        let Ok(bytes) = bytes else {
+        let Some((_, bytes)) = saki_assets::read_asset_bytes_resolved(store, &norm, &[]) else {
+            return false;
+        };
+        let Some(payload) = decode_thumbnail_payload(&bytes, clamped_dim) else {
+            return false;
+        };
+        match payload {
+            DecodedImagePayload::Static {
+                width,
+                height,
+                premul_rgba,
+            } => self.upload_premultiplied_rgba(key, width, height, &premul_rgba),
+            DecodedImagePayload::StreamingAnimated(init) => {
+                self.upload_streaming_animated(key, init)
+            }
+            DecodedImagePayload::Animated(anim) => self.upload_animated_premultiplied(key, anim),
+        }
+        true
+    }
+
+    pub fn ensure_asset_texture(&mut self, store: &dyn AssetStore, rel_path: &str) -> bool {
+        let norm = saki_assets::normalize_logical_asset_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        let key = TextureKey::Asset(norm.clone());
+        if self.has_texture(&key) {
+            self.touch_texture(&key);
+            return true;
+        }
+        self.pump_prefetched_textures_budget(3.0);
+        if self.has_texture(&key) || self.wait_in_flight(&key, 20) {
+            self.touch_texture(&key);
+            return true;
+        }
+        let Some((_, bytes)) = saki_assets::read_asset_bytes_resolved(store, &norm, &[]) else {
             return false;
         };
         let Some(payload) = decode_premultiplied_payload(&bytes) else {
@@ -5333,13 +5456,14 @@ impl SakiRenderer {
 
     /// 加载并解码 SKS `anime` WebP 动图全部帧（纯 Rust `image::codecs::webp::WebPDecoder`，静态图亦自动退化为单帧）。
     pub fn ensure_animated_webp(&mut self, store: &dyn AssetStore, rel_path: &str) -> bool {
-        if self.animated_webps.contains_key(rel_path) {
+        let norm = saki_assets::normalize_logical_asset_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        if self.animated_webps.contains_key(&norm) {
             return true;
         }
-        let bytes = store
-            .read_bytes(rel_path)
-            .or_else(|_| store.read_bytes(&format!("assets/{rel_path}")));
-        let Ok(bytes) = bytes else {
+        let Some((_, bytes)) = saki_assets::read_asset_bytes_resolved(store, &norm, &[]) else {
             return false;
         };
         let mut frames_out: Vec<(GpuTexture, f32)> = Vec::new();
@@ -5365,7 +5489,7 @@ impl SakiRenderer {
                             w,
                             h,
                             &rgba,
-                            rel_path,
+                            &norm,
                         );
                         total_dur += delay_s;
                         frames_out.push((tex, total_dur));
@@ -5382,7 +5506,7 @@ impl SakiRenderer {
                     w,
                     h,
                     &rgba,
-                    rel_path,
+                    &norm,
                 );
                 total_dur = 1.0;
                 frames_out.push((tex, 1.0));
@@ -5391,7 +5515,7 @@ impl SakiRenderer {
             }
         }
         self.animated_webps.insert(
-            rel_path.to_string(),
+            norm,
             AnimatedWebpCache {
                 frames: frames_out,
                 total_duration: total_dur.max(0.016),
@@ -5435,17 +5559,24 @@ impl SakiRenderer {
         }
     }
 
-    /// 热重载单个图片资产纹理缓存（清理 `textures`、`animated_textures`、`prefetch_queued`、`prefetch_failed` 与包含该图的离屏预合成缓存 `composites`）。
+    /// 热重载单个图片资产纹理缓存（清理 `textures`、`animated_textures`、`animated_webps`、`prefetch_queued`、`prefetch_failed` 与包含该图的离屏预合成缓存 `composites`；对称支持 `Assets/` 与 `assets/`）。
     pub fn invalidate_asset_texture(&mut self, rel_path: &str) {
-        let norm = rel_path.replace('\\', "/").trim_start_matches('/').to_string();
-        let stripped = norm.strip_prefix("assets/").unwrap_or(&norm).to_string();
+        let norm = saki_assets::normalize_logical_asset_path(rel_path);
+        if norm.is_empty() {
+            return;
+        }
+        let stripped = saki_assets::strip_assets_root_prefix(&norm);
+        let norm_suffix = format!("/{norm}");
+        let stripped_suffix = (!stripped.is_empty()).then(|| format!("/{stripped}"));
         let matches_path = |candidate: &str| -> bool {
-            let c = candidate.replace('\\', "/").trim_start_matches('/').to_string();
-            let c_stripped = c.strip_prefix("assets/").unwrap_or(&c);
+            let c = saki_assets::normalize_logical_asset_path(candidate);
+            let c_stripped = saki_assets::strip_assets_root_prefix(&c);
             c == norm
-                || c_stripped == stripped
-                || c.ends_with(&format!("/{norm}"))
-                || c.ends_with(&format!("/{stripped}"))
+                || (!stripped.is_empty() && c_stripped == stripped)
+                || c.ends_with(&norm_suffix)
+                || stripped_suffix
+                    .as_deref()
+                    .is_some_and(|sfx| c.ends_with(sfx))
         };
 
         let mut evicted_ids = Vec::new();
@@ -5470,6 +5601,15 @@ impl SakiRenderer {
             };
             if !keep {
                 evicted_ids.push(a.gpu_tex.id);
+            }
+            keep
+        });
+        self.animated_webps.retain(|p, cache| {
+            let keep = !matches_path(p);
+            if !keep {
+                for (tex, _) in &cache.frames {
+                    evicted_ids.push(tex.id);
+                }
             }
             keep
         });
@@ -5514,25 +5654,22 @@ impl SakiRenderer {
         if trimmed.is_empty() {
             return;
         }
-        let norm = trimmed.replace('\\', "/").trim_start_matches('/').to_string();
-        let stripped = norm
-            .strip_prefix("assets/")
-            .or_else(|| norm.strip_prefix("Assets/"))
-            .unwrap_or(&norm)
-            .to_string();
+        let norm = saki_assets::normalize_logical_asset_path(trimmed);
+        let stripped = saki_assets::strip_assets_root_prefix(&norm);
+        let norm_suffix = (!norm.is_empty()).then(|| format!("/{norm}"));
+        let stripped_suffix = (!stripped.is_empty()).then(|| format!("/{stripped}"));
         let matches_str = |candidate: &str| -> bool {
-            if candidate == trimmed || candidate == norm {
+            if candidate == trimmed || (!norm.is_empty() && candidate == norm) {
                 return true;
             }
-            let c = candidate.replace('\\', "/").trim_start_matches('/').to_string();
-            let c_stripped = c
-                .strip_prefix("assets/")
-                .or_else(|| c.strip_prefix("Assets/"))
-                .unwrap_or(&c);
-            c == norm
-                || c_stripped == stripped
-                || c.ends_with(&format!("/{norm}"))
-                || c.ends_with(&format!("/{stripped}"))
+            let c = saki_assets::normalize_logical_asset_path(candidate);
+            let c_stripped = saki_assets::strip_assets_root_prefix(&c);
+            (!norm.is_empty() && c == norm)
+                || (!stripped.is_empty() && c_stripped == stripped)
+                || norm_suffix.as_deref().is_some_and(|sfx| c.ends_with(sfx))
+                || stripped_suffix
+                    .as_deref()
+                    .is_some_and(|sfx| c.ends_with(sfx))
         };
         let matches_key = |k: &TextureKey| -> bool {
             match k {
@@ -5608,15 +5745,23 @@ impl SakiRenderer {
             let a = self.active_glyph_atlas_info();
             return Some((a.width, a.height));
         }
+        let key = canonical_texture_key(key);
         self.textures
-            .get(key)
+            .get(key.as_ref())
             .map(|t| (t.width, t.height))
-            .or_else(|| self.animated_textures.get(key).map(|a| (a.width, a.height)))
+            .or_else(|| {
+                self.animated_textures
+                    .get(key.as_ref())
+                    .map(|a| (a.width, a.height))
+            })
     }
 
     /// 返回动图纹理（如 GIF）的总播放时长（毫秒），非动图返回 `None`。
     pub fn animated_texture_duration_ms(&self, key: &TextureKey) -> Option<u64> {
-        self.animated_textures.get(key).map(|a| a.total_duration_ms)
+        let key = canonical_texture_key(key);
+        self.animated_textures
+            .get(key.as_ref())
+            .map(|a| a.total_duration_ms)
     }
 
     fn upload_nv12_into(
@@ -6874,7 +7019,16 @@ impl SakiRenderer {
                     self.ensure_asset_texture(st, rel);
                 }
             }
-            TextureKey::AssetThumb { .. } | TextureKey::Named(_) => {
+            TextureKey::AssetThumb { path, max_dim } => {
+                if self.has_texture(key) {
+                    self.touch_texture(key);
+                } else if std::path::Path::new(path).is_absolute() {
+                    self.ensure_file_thumbnail(path, *max_dim);
+                } else if let Some(st) = store {
+                    self.ensure_asset_thumbnail(st, path, *max_dim);
+                }
+            }
+            TextureKey::Named(_) => {
                 self.touch_texture(key);
             }
             TextureKey::GlyphAtlas => {}
@@ -6891,9 +7045,10 @@ impl SakiRenderer {
                 (atlas.id, atlas.view, 1.0)
             }
             Some(k) => {
-                if let Some(tex) = self.textures.get(k) {
+                let k = canonical_texture_key(k);
+                if let Some(tex) = self.textures.get(k.as_ref()) {
                     (tex.id, tex.view.clone(), 1.0)
-                } else if let Some(anim) = self.animated_textures.get(k) {
+                } else if let Some(anim) = self.animated_textures.get(k.as_ref()) {
                     (anim.gpu_tex.id, anim.gpu_tex.view.clone(), 1.0)
                 } else {
                     (self.white_tex.id, self.white_tex.view.clone(), 0.0)
@@ -7050,7 +7205,8 @@ impl SakiRenderer {
             {
                 return None;
             }
-            let (w, h) = self.texture_size(&TextureKey::Asset(p.clone()))?;
+            let tex_key = TextureKey::asset(p);
+            let (w, h) = self.texture_size(&tex_key)?;
             if w == 0 || h == 0 || w > max_dim || h > max_dim {
                 return None;
             }
@@ -7058,7 +7214,7 @@ impl SakiRenderer {
                 base_size = Some((w, h));
             }
             key_layers.push((
-                TextureKey::Asset(p.clone()),
+                tex_key,
                 layer.blend == BlendMode::Multiply,
                 0u32,
             ));
@@ -7071,7 +7227,7 @@ impl SakiRenderer {
         CompositeKey {
             layers: layers
                 .iter()
-                .map(|l| (l.texture.clone(), l.is_multiply, y_offset_key_bits(l.y_offset)))
+                .map(|l| (l.texture.clone().normalized(), l.is_multiply, y_offset_key_bits(l.y_offset)))
                 .collect(),
         }
     }
@@ -7217,7 +7373,7 @@ impl SakiRenderer {
                 let LayerSource::Image(p) = &layer.source else {
                     return None;
                 };
-                let tex_key = TextureKey::Asset(p.clone());
+                let tex_key = TextureKey::asset(p);
                 let use_nearest = self.texture_size(&tex_key) == Some((w, h));
                 Some(CompositeLayerDrawSpec {
                     texture: tex_key,
@@ -7518,7 +7674,7 @@ impl SakiRenderer {
                     if layer.blend == BlendMode::Normal
                         && layer.matrixcolor == MatrixColor::default()
                     {
-                        let key = TextureKey::Asset(p.clone());
+                        let key = TextureKey::asset(p);
                         let (full_w, full_h) = self
                             .texture_size(&key)
                             .map(|(w, h)| (w as f32, h as f32))
@@ -7662,7 +7818,7 @@ impl SakiRenderer {
                 for layer in layers {
                     let (tex_key, solid_col, is_solid) = match &layer.source {
                         LayerSource::Image(p) => {
-                            (Some(TextureKey::Asset(p.clone())), [1.0, 1.0, 1.0, 1.0], false)
+                            (Some(TextureKey::asset(p)), [1.0, 1.0, 1.0, 1.0], false)
                         }
                         LayerSource::Solid(rgba) => (None, *rgba, true),
                         LayerSource::Video(_) => continue,
@@ -8549,7 +8705,7 @@ impl SakiRenderer {
                         let key = CompositeKey {
                             layers: layers
                                 .iter()
-                                .map(|(p, is_m)| (TextureKey::Asset(p.clone()), *is_m, 0u32))
+                                .map(|(p, is_m)| (TextureKey::asset(p), *is_m, 0u32))
                                 .collect(),
                         };
                         if let Some(comp) = self.composites.get(&key) {
@@ -8582,7 +8738,7 @@ impl SakiRenderer {
                         }
                     }
                     for (p, is_mult) in layers {
-                        let k = TextureKey::Asset(p.clone());
+                        let k = TextureKey::asset(p);
                         let (tex_id, view, has_tex) = self.resolve_view_with_id(Some(&k));
                         let sharp = use_sharp && has_tex > 0.5;
                         let bg_idx = get_or_create_bg(
@@ -9342,7 +9498,7 @@ impl SakiRenderer {
                             .unwrap_or([0, 0, 0, 0]);
                         post_fx_ops.push(PostFxOp::Scissor([0, clip[1], rt_w, clip[3]]));
 
-                        let bg_key = TextureKey::Asset(op.background.clone());
+                        let bg_key = TextureKey::asset(&op.background);
                         let (bg_id, bg_view, bg_has) = self.resolve_view_with_id(Some(&bg_key));
                         let u_bg = QuadUniform {
                             rect: [-48.0, strip_y - 48.0, canvas_w + 96.0, strip_h + 96.0],
@@ -9402,7 +9558,7 @@ impl SakiRenderer {
                             layers: op
                                 .layers
                                 .iter()
-                                .map(|p| (TextureKey::Asset(p.clone()), false, 0u32))
+                                .map(|p| (TextureKey::asset(p), false, 0u32))
                                 .collect(),
                         };
                         let char_w = op.character_width;
@@ -9433,7 +9589,7 @@ impl SakiRenderer {
                             post_fx_ops.push(PostFxOp::Draw(bg, off));
                         } else {
                             for p in &op.layers {
-                                let k = TextureKey::Asset(p.clone());
+                                let k = TextureKey::asset(p);
                                 let (sw, sh) = self
                                     .texture_size(&k)
                                     .map(|(w, h)| (w as f32, h as f32))
@@ -11113,7 +11269,7 @@ impl SakiRenderer {
                         let key = CompositeKey {
                             layers: layers
                                 .iter()
-                                .map(|(p, is_m)| (TextureKey::Asset(p.clone()), *is_m, 0u32))
+                                .map(|(p, is_m)| (TextureKey::asset(p), *is_m, 0u32))
                                 .collect(),
                         };
                         if let Some(comp) = self.composites.get(&key) {
@@ -11150,7 +11306,7 @@ impl SakiRenderer {
                         }
                     }
                     for (p, is_mult) in layers {
-                        let k = TextureKey::Asset(p.clone());
+                        let k = TextureKey::asset(p);
                         let (tex_id, view, has_tex) = self.resolve_view_with_id(Some(&k));
                         let sharp = use_sharp && has_tex > 0.5;
                         let bg_idx = get_or_create_bg(
@@ -11510,7 +11666,8 @@ impl SakiRenderer {
 
                     // 3. SKS `anime` 全内容区 WebP 动图叠加层
                     if let Some(anim) = &sc.anime_overlay {
-                        if let Some(cache) = self.animated_webps.get(&anim.path) {
+                        let norm_anim_path = saki_assets::normalize_logical_asset_path(&anim.path);
+                        if let Some(cache) = self.animated_webps.get(&norm_anim_path) {
                             if !cache.frames.is_empty() {
                                 let sample_t = if anim.looping {
                                     anim.elapsed % cache.total_duration
@@ -16992,5 +17149,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn texture_key_asset_normalization_deduplicates_gpu_uploads_and_supports_both_assets_cases() {
+        struct MemAssetStore(HashMap<String, Vec<u8>>);
+        impl AssetStore for MemAssetStore {
+            fn exists(&self, path: &str) -> bool {
+                self.0.contains_key(path)
+            }
+            fn read_bytes(&self, path: &str) -> saki_assets::Result<Vec<u8>> {
+                self.0
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| saki_assets::AssetError::NotFound(path.to_string()))
+            }
+            fn list_files(&self) -> Vec<String> {
+                self.0.keys().cloned().collect()
+            }
+        }
+
+        // 1. TextureKey::asset 与 asset_thumbnail_key 统一规范化等价
+        assert_eq!(TextureKey::asset("gui/a.png"), TextureKey::asset("./gui/a.png"));
+        assert_eq!(TextureKey::asset("gui/a.png"), TextureKey::asset("gui\\a.png"));
+        assert_eq!(TextureKey::asset("gui/a.png"), TextureKey::asset("/gui//a.png"));
+        assert_eq!(
+            asset_thumbnail_key("gui/a.png", 128),
+            asset_thumbnail_key("./gui\\a.png", 128)
+        );
+
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 80, 40, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let mut map = HashMap::new();
+        map.insert("Assets/gui/a.png".to_string(), png_bytes.clone());
+        map.insert("assets/gui/b.png".to_string(), png_bytes);
+        let store = MemAssetStore(map);
+
+        let mut renderer = SakiRenderer::new(
+            GraphicsBackendChoice::Auto,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("init wgpu renderer");
+
+        // 2. 从 Assets/ 加载：以多种拼写重复请求仅上传 1 份 GPU 纹理
+        assert!(renderer.ensure_asset_texture(&store, "gui/a.png"));
+        let count_after_first = renderer.textures.len();
+        assert!(renderer.ensure_asset_texture(&store, "./gui\\a.png"));
+        assert!(renderer.ensure_asset_texture(&store, "/gui//a.png"));
+        assert_eq!(
+            renderer.textures.len(),
+            count_after_first,
+            "等价路径变体不得产生重复 GPU 纹理上传"
+        );
+        assert!(renderer.has_texture(&TextureKey::Asset("./gui\\a.png".into())));
+        assert_eq!(
+            renderer.texture_size(&TextureKey::Asset("/gui//a.png".into())),
+            Some((4, 4))
+        );
+
+        // 3. 从小写 assets/ 加载并同时验证 ensure_asset_thumbnail 与 ensure_animated_webp
+        assert!(renderer.ensure_asset_texture(&store, "gui/b.png"));
+        assert!(renderer.ensure_asset_thumbnail(&store, "./gui\\b.png", 64));
+        assert!(renderer.has_texture(&asset_thumbnail_key("gui/b.png", 64)));
+        assert!(renderer.ensure_animated_webp(&store, "./gui\\a.png"));
+        assert!(renderer.animated_webps.contains_key("gui/a.png"));
+
+        // 4. invalidate_asset_texture 对 Assets/ 与 assets/ 对称失效（含缩略图与 animated_webps）
+        renderer.invalidate_asset_texture("Assets/gui/a.png");
+        assert!(!renderer.has_texture(&TextureKey::asset("gui/a.png")));
+        assert!(!renderer.animated_webps.contains_key("gui/a.png"));
+        assert!(renderer.has_texture(&TextureKey::asset("gui/b.png")));
+
+        renderer.invalidate_asset_texture("Assets/gui/b.png");
+        assert!(!renderer.has_texture(&TextureKey::asset("gui/b.png")));
+        assert!(!renderer.has_texture(&asset_thumbnail_key("gui/b.png", 64)));
     }
 }

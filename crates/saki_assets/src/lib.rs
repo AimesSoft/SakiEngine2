@@ -39,6 +39,15 @@ pub enum AssetError {
 
 pub type Result<T> = std::result::Result<T, AssetError>;
 
+/// 引擎统一音频无扩展名试探优先级。
+pub const AUDIO_PROBE_EXTENSIONS: &[&str] = &["ogg", "flac", "wav", "mp3", "m4a", "opus"];
+
+/// 引擎统一视频无扩展名试探优先级。
+pub const VIDEO_PROBE_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov"];
+
+/// 引擎统一视频默认子目录前缀。
+pub const DEFAULT_VIDEO_SUB_PREFIXES: &[&str] = &["movies", "videos"];
+
 /// 规范化游戏内部逻辑路径（统一使用正斜杠，禁止路径穿越）。
 pub fn normalize_asset_path(raw: &str) -> Result<String> {
     let replaced = raw.replace('\\', "/");
@@ -54,6 +63,186 @@ pub fn normalize_asset_path(raw: &str) -> Result<String> {
         parts.push(seg);
     }
     Ok(parts.join("/"))
+}
+
+/// 统一逻辑资源路径规范化（面向全仓调用方）：
+/// - `trim` 去除首尾空白；
+/// - 反斜杠 `\` 统一转为 `/`；
+/// - 剥离开头连续 `./` 与 `/`、折叠连续 `//` 与中间 `.` 段；
+/// - 保留原始大小写（因为物理路径或归档键可能区分大小写），保留 `..` 供下游安全校验拦截。
+pub fn normalize_logical_asset_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+/// 若规范路径以 `Assets/` 或 `assets/`（ASCII 大小写不敏感）开头，则剥离该首段；否则返回原串。
+pub fn strip_assets_root_prefix(norm: &str) -> &str {
+    strip_prefix_dir_ignore_ascii_case(norm, "assets").unwrap_or(norm)
+}
+
+/// 基于统一逻辑路径按稳定优先顺序生成去重候选路径列表：
+/// 1. `norm`（原规范路径）
+/// 2. `stripped`（剥离 `Assets/` / `assets/` 首段后的路径，若与 `norm` 不同）
+/// 3. `Assets/{stripped}`、`assets/{stripped}`
+/// 4. 对每个 `sub`（规范化去除首尾 `/`）：若 `stripped` 尚未以 `{sub}/` 开头，生成
+///    `{sub}/{stripped}`、`Assets/{sub}/{stripped}`、`assets/{sub}/{stripped}`。
+pub fn expand_asset_path_candidates(raw: &str, extra_sub_prefixes: &[&str]) -> Vec<String> {
+    let norm = normalize_logical_asset_path(raw);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(3 + extra_sub_prefixes.len() * 3);
+    let push_unique = |list: &mut Vec<String>, cand: String| {
+        if !cand.is_empty() && !list.iter().any(|existing| existing == &cand) {
+            list.push(cand);
+        }
+    };
+
+    push_unique(&mut out, norm.clone());
+    let stripped = strip_assets_root_prefix(&norm);
+    if !stripped.is_empty() {
+        push_unique(&mut out, stripped.to_string());
+        push_unique(&mut out, format!("Assets/{stripped}"));
+        push_unique(&mut out, format!("assets/{stripped}"));
+    }
+
+    if !stripped.is_empty() {
+        for raw_sub in extra_sub_prefixes {
+            let sub = normalize_logical_asset_path(raw_sub);
+            if sub.is_empty() || sub.eq_ignore_ascii_case("assets") {
+                continue;
+            }
+            if strip_prefix_dir_ignore_ascii_case(stripped, &sub).is_some() {
+                continue;
+            }
+            if let Some(sub_stripped) = strip_prefix_dir_ignore_ascii_case(&sub, "assets") {
+                if sub_stripped.is_empty()
+                    || strip_prefix_dir_ignore_ascii_case(stripped, sub_stripped).is_some()
+                {
+                    continue;
+                }
+                push_unique(&mut out, format!("{sub}/{stripped}"));
+                push_unique(&mut out, format!("{sub_stripped}/{stripped}"));
+                push_unique(&mut out, format!("Assets/{sub_stripped}/{stripped}"));
+                push_unique(&mut out, format!("assets/{sub_stripped}/{stripped}"));
+            } else {
+                push_unique(&mut out, format!("{sub}/{stripped}"));
+                push_unique(&mut out, format!("Assets/{sub}/{stripped}"));
+                push_unique(&mut out, format!("assets/{sub}/{stripped}"));
+            }
+        }
+    }
+
+    out
+}
+
+/// 遍历 `expand_asset_path_candidates` 返回首个 `store.exists(&cand)` 命中的真实逻辑路径。
+pub fn resolve_asset_path_in_store(
+    store: &dyn AssetStore,
+    raw: &str,
+    extra_sub_prefixes: &[&str],
+) -> Option<String> {
+    for cand in expand_asset_path_candidates(raw, extra_sub_prefixes) {
+        if store.exists(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// 按统一候选路径顺序查找并直接读取资源字节，返回 `(命中逻辑路径, 字节内容)`。
+pub fn read_asset_bytes_resolved(
+    store: &dyn AssetStore,
+    raw: &str,
+    extra_sub_prefixes: &[&str],
+) -> Option<(String, Vec<u8>)> {
+    for cand in expand_asset_path_candidates(raw, extra_sub_prefixes) {
+        if let Ok(bytes) = store.read_bytes(&cand) {
+            return Some((cand, bytes));
+        }
+    }
+    None
+}
+
+fn has_known_file_extension(norm: &str, known_exts: &[&str]) -> bool {
+    let file_name = norm.rsplit('/').next().unwrap_or(norm);
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    known_exts.iter().any(|k| ext.eq_ignore_ascii_case(k))
+}
+
+/// 在 `AssetStore` 中解析音频资源路径：
+/// - 先按 `expand_asset_path_candidates(raw, default_channel_dirs)` 直接查找；
+/// - 若未命中且文件名未带已知音频扩展名，则按引擎统一优先级
+///   `["ogg", "flac", "wav", "mp3", "m4a", "opus"]` 试探扩展名。
+pub fn resolve_audio_path_in_store(
+    store: &dyn AssetStore,
+    raw: &str,
+    default_channel_dirs: &[&str],
+) -> Option<String> {
+    let norm = normalize_logical_asset_path(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some(hit) = resolve_asset_path_in_store(store, &norm, default_channel_dirs) {
+        return Some(hit);
+    }
+    const KNOWN_AUDIO_EXTS: &[&str] = &["ogg", "flac", "wav", "mp3", "m4a", "opus", "aac", "wma"];
+    if has_known_file_extension(&norm, KNOWN_AUDIO_EXTS) {
+        return None;
+    }
+    for cand in expand_asset_path_candidates(&norm, default_channel_dirs) {
+        for ext in AUDIO_PROBE_EXTENSIONS {
+            let with_ext = format!("{cand}.{ext}");
+            if store.exists(&with_ext) {
+                return Some(with_ext);
+            }
+        }
+    }
+    None
+}
+
+/// 在 `AssetStore` 中解析视频资源路径：
+/// - 默认子目录前缀为 `["movies", "videos"]`；
+/// - 同时兼容普通资源（`exists`）与 Web/WASM 外部流式媒体映射（`resolve_disk_path`）；
+/// - 若未命中且文件名未带已知视频扩展名，则按引擎统一优先级
+///   `["mp4", "webm", "mkv", "mov"]` 试探扩展名。
+pub fn resolve_video_path_in_store(store: &dyn AssetStore, raw: &str) -> Option<String> {
+    let norm = normalize_logical_asset_path(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let has_video = |cand: &str| store.exists(cand) || store.resolve_disk_path(cand).is_some();
+    for cand in expand_asset_path_candidates(&norm, DEFAULT_VIDEO_SUB_PREFIXES) {
+        if has_video(&cand) {
+            return Some(cand);
+        }
+    }
+    const KNOWN_VIDEO_EXTS: &[&str] = &["mp4", "webm", "mkv", "mov", "avi", "m4v", "ogv"];
+    if has_known_file_extension(&norm, KNOWN_VIDEO_EXTS) {
+        return None;
+    }
+    for cand in expand_asset_path_candidates(&norm, DEFAULT_VIDEO_SUB_PREFIXES) {
+        for ext in VIDEO_PROBE_EXTENSIONS {
+            let with_ext = format!("{cand}.{ext}");
+            if has_video(&with_ext) {
+                return Some(with_ext);
+            }
+        }
+    }
+    None
 }
 
 fn strip_prefix_dir_exact<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
@@ -599,9 +788,17 @@ pub trait AssetStore: Send + Sync {
 pub struct MemoryAssetStore {
     chunks: Vec<SakipakMemArchive>,
     pak_index: HashMap<String, (usize, SakipakEntryMeta)>,
+    pak_index_lower: HashMap<String, String>,
     loose: HashMap<String, Vec<u8>>,
+    loose_lower: HashMap<String, String>,
     media_uris: HashMap<String, String>,
+    media_uris_lower: HashMap<String, String>,
     virtual_roots: Vec<String>,
+}
+
+enum MemoryAssetHit<'a> {
+    Loose(&'a [u8]),
+    Pak(usize, &'a SakipakEntryMeta),
 }
 
 impl MemoryAssetStore {
@@ -617,15 +814,78 @@ impl MemoryAssetStore {
         &self.virtual_roots
     }
 
+    fn expand_candidates(&self, norm: &str) -> Vec<String> {
+        let mut candidates = expand_virtual_root_candidates(norm, &self.virtual_roots);
+        if norm.is_empty() {
+            return candidates;
+        }
+        let push_unique = |list: &mut Vec<String>, val: String| {
+            if !val.is_empty() && !list.iter().any(|existing| existing == &val) {
+                list.push(val);
+            }
+        };
+        let stripped = strip_assets_root_prefix(norm);
+        if !stripped.is_empty() {
+            push_unique(&mut candidates, stripped.to_string());
+            push_unique(&mut candidates, format!("Assets/{stripped}"));
+            push_unique(&mut candidates, format!("assets/{stripped}"));
+        }
+        candidates
+    }
+
+    fn locate_candidate(&self, cand: &str) -> Option<MemoryAssetHit<'_>> {
+        if let Some(bytes) = self.loose.get(cand) {
+            return Some(MemoryAssetHit::Loose(bytes.as_slice()));
+        }
+        if let Some((chunk_idx, meta)) = self.pak_index.get(cand) {
+            return Some(MemoryAssetHit::Pak(*chunk_idx, meta));
+        }
+        let lower = cand.to_ascii_lowercase();
+        if let Some(bytes) = self
+            .loose_lower
+            .get(&lower)
+            .and_then(|canonical| self.loose.get(canonical))
+        {
+            return Some(MemoryAssetHit::Loose(bytes.as_slice()));
+        }
+        if let Some((chunk_idx, meta)) = self
+            .pak_index_lower
+            .get(&lower)
+            .and_then(|canonical| self.pak_index.get(canonical))
+        {
+            return Some(MemoryAssetHit::Pak(*chunk_idx, meta));
+        }
+        None
+    }
+
+    fn locate(&self, norm: &str) -> Option<MemoryAssetHit<'_>> {
+        for cand in self.expand_candidates(norm) {
+            if let Some(hit) = self.locate_candidate(&cand) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn lookup_media_uri(&self, cand: &str) -> Option<&str> {
+        if let Some(uri) = self.media_uris.get(cand) {
+            return Some(uri.as_str());
+        }
+        let lower = cand.to_ascii_lowercase();
+        self.media_uris_lower
+            .get(&lower)
+            .and_then(|canonical| self.media_uris.get(canonical))
+            .map(String::as_str)
+    }
+
     pub fn refresh_virtual_roots_from_project_json(&mut self) {
-        let raw_bytes = if let Some(bytes) = self.loose.get("project.json") {
-            Some(bytes.clone())
-        } else if let Some((chunk_idx, meta)) = self.pak_index.get("project.json") {
-            self.chunks
-                .get(*chunk_idx)
-                .and_then(|chunk| chunk.read_entry_meta(meta).ok())
-        } else {
-            None
+        let raw_bytes = match self.locate_candidate("project.json") {
+            Some(MemoryAssetHit::Loose(bytes)) => Some(bytes.to_vec()),
+            Some(MemoryAssetHit::Pak(chunk_idx, meta)) => self
+                .chunks
+                .get(chunk_idx)
+                .and_then(|chunk| chunk.read_entry_meta(meta).ok()),
+            None => None,
         };
         if let Some(bytes) = raw_bytes {
             let text = String::from_utf8_lossy(&bytes);
@@ -640,8 +900,13 @@ impl MemoryAssetStore {
         let chunk_idx = self.chunks.len();
         let count = archive.entries.len();
         let mut saw_project_json = false;
+        for (lower, canonical) in &archive.entries_lower {
+            self.pak_index_lower
+                .entry(lower.clone())
+                .or_insert_with(|| canonical.clone());
+        }
         for (norm, meta) in &archive.entries {
-            if norm == "project.json" {
+            if norm.eq_ignore_ascii_case("project.json") {
                 saw_project_json = true;
             }
             self.pak_index
@@ -658,8 +923,10 @@ impl MemoryAssetStore {
     pub fn insert_bytes(&mut self, logical_path: &str, bytes: Vec<u8>) -> Result<()> {
         let norm = normalize_asset_path(logical_path)?;
         if !norm.is_empty() {
-            let is_project_json = norm == "project.json";
-            self.loose.insert(norm, bytes);
+            let is_project_json = norm.eq_ignore_ascii_case("project.json");
+            let lower = norm.to_ascii_lowercase();
+            self.loose.insert(norm.clone(), bytes);
+            self.loose_lower.insert(lower, norm);
             if is_project_json {
                 self.refresh_virtual_roots_from_project_json();
             }
@@ -670,7 +937,9 @@ impl MemoryAssetStore {
     pub fn register_media_uri(&mut self, logical_path: &str, uri: String) -> Result<()> {
         let norm = normalize_asset_path(logical_path)?;
         if !norm.is_empty() {
-            self.media_uris.insert(norm, uri);
+            let lower = norm.to_ascii_lowercase();
+            self.media_uris.insert(norm.clone(), uri);
+            self.media_uris_lower.insert(lower, norm);
         }
         Ok(())
     }
@@ -679,29 +948,24 @@ impl MemoryAssetStore {
 impl AssetStore for MemoryAssetStore {
     fn read_bytes(&self, logical_path: &str) -> Result<Vec<u8>> {
         let norm = normalize_asset_path(logical_path)?;
-        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
-            if let Some(bytes) = self.loose.get(&cand) {
-                return Ok(bytes.clone());
-            }
-            if let Some((chunk_idx, meta)) = self.pak_index.get(&cand) {
-                if let Some(chunk) = self.chunks.get(*chunk_idx) {
-                    return chunk.read_entry_meta(meta);
+        match self.locate(&norm) {
+            Some(MemoryAssetHit::Loose(bytes)) => Ok(bytes.to_vec()),
+            Some(MemoryAssetHit::Pak(chunk_idx, meta)) => {
+                if let Some(chunk) = self.chunks.get(chunk_idx) {
+                    chunk.read_entry_meta(meta)
+                } else {
+                    Err(AssetError::NotFound(norm))
                 }
             }
+            None => Err(AssetError::NotFound(norm)),
         }
-        Err(AssetError::NotFound(norm))
     }
 
     fn exists(&self, logical_path: &str) -> bool {
         let Ok(norm) = normalize_asset_path(logical_path) else {
             return false;
         };
-        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
-            if self.loose.contains_key(&cand) || self.pak_index.contains_key(&cand) {
-                return true;
-            }
-        }
-        false
+        self.locate(&norm).is_some()
     }
 
     fn list_files(&self) -> Vec<String> {
@@ -718,27 +982,19 @@ impl AssetStore for MemoryAssetStore {
 
     fn byte_len(&self, logical_path: &str) -> Option<u64> {
         let norm = normalize_asset_path(logical_path).ok()?;
-        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
-            if let Some(bytes) = self.loose.get(&cand) {
-                return Some(bytes.len() as u64);
-            }
-            if let Some((_, meta)) = self.pak_index.get(&cand) {
-                return Some(meta.raw_len);
-            }
+        match self.locate(&norm) {
+            Some(MemoryAssetHit::Loose(bytes)) => Some(bytes.len() as u64),
+            Some(MemoryAssetHit::Pak(_, meta)) => Some(meta.raw_len),
+            None => None,
         }
-        None
     }
 
     fn resolve_disk_path(&self, logical_path: &str) -> Option<PathBuf> {
         let norm = normalize_asset_path(logical_path).ok()?;
-        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
-            if let Some(uri) = self.media_uris.get(&cand) {
+        for cand in self.expand_candidates(&norm) {
+            if let Some(uri) = self.lookup_media_uri(&cand) {
                 return Some(PathBuf::from(uri));
             }
-        }
-        let alt = format!("assets/{norm}");
-        if let Some(uri) = self.media_uris.get(&alt) {
-            return Some(PathBuf::from(uri));
         }
         None
     }
@@ -891,8 +1147,57 @@ struct PakEntry {
 pub struct LocalAssetStore {
     roots: Vec<PathBuf>,
     pak_entries: HashMap<String, PakEntry>,
+    pak_entries_lower: HashMap<String, String>,
     rpa_entries: HashMap<String, RpaEntry>,
+    rpa_entries_lower: HashMap<String, String>,
     virtual_roots: Vec<String>,
+}
+
+enum LocalAssetHit<'a> {
+    Disk(PathBuf),
+    Pak(&'a PakEntry),
+    Rpa(&'a RpaEntry),
+}
+
+fn resolve_disk_file_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || !root.is_dir() {
+        return None;
+    }
+    let mut cur = root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let direct = cur.join(seg);
+        if direct.exists() {
+            cur = direct;
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else {
+            return None;
+        };
+        let mut best_match: Option<(std::ffi::OsString, PathBuf)> = None;
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .map(|s| s.eq_ignore_ascii_case(seg))
+                .unwrap_or(false)
+            {
+                let path = entry.path();
+                let replace = match &best_match {
+                    None => true,
+                    Some((prev_name, _)) => name < *prev_name,
+                };
+                if replace {
+                    best_match = Some((name, path));
+                }
+            }
+        }
+        let (_, matched_path) = best_match?;
+        cur = matched_path;
+    }
+    if cur.is_file() { Some(cur) } else { None }
 }
 
 impl LocalAssetStore {
@@ -908,7 +1213,9 @@ impl LocalAssetStore {
         let mut store = Self {
             roots,
             pak_entries: HashMap::new(),
+            pak_entries_lower: HashMap::new(),
             rpa_entries: HashMap::new(),
+            rpa_entries_lower: HashMap::new(),
             virtual_roots: Vec::new(),
         };
         store.scan_sakipak_archives();
@@ -1040,10 +1347,15 @@ impl LocalAssetStore {
 
     fn index_sakipak(&mut self, path: &Path) -> Result<()> {
         let archive = SakipakArchive::open(path)?;
+        let archive_path = archive.path;
+        let xor_key = archive.xor_key;
+        for (lower, canonical) in archive.entries_lower {
+            self.pak_entries_lower.entry(lower).or_insert(canonical);
+        }
         for (norm, meta) in archive.entries {
             self.pak_entries.entry(norm).or_insert(PakEntry {
-                archive_path: archive.path.clone(),
-                xor_key: archive.xor_key,
+                archive_path: archive_path.clone(),
+                xor_key,
                 meta,
             });
         }
@@ -1101,8 +1413,9 @@ impl LocalAssetStore {
         // 解析极简 RPA 索引（{ "path": [(offset ^ key, len ^ key, prefix)] }）
         for (name, raw_offset, raw_len, prefix) in parse_rpa_index(&pickled) {
             if let Ok(norm) = normalize_asset_path(&name) {
+                let lower = norm.to_ascii_lowercase();
                 self.rpa_entries.insert(
-                    norm,
+                    norm.clone(),
                     RpaEntry {
                         archive_path: path.to_path_buf(),
                         offset: raw_offset ^ key,
@@ -1110,6 +1423,7 @@ impl LocalAssetStore {
                         prefix,
                     },
                 );
+                self.rpa_entries_lower.insert(lower, norm);
             }
         }
         Ok(())
@@ -1159,27 +1473,73 @@ impl LocalAssetStore {
         let files = self.list_files();
         Self::discover_auto_backgrounds_from_files(&files, prefix)
     }
+
+    fn locate_disk_exact(&self, cand: &str) -> Option<PathBuf> {
+        for root in &self.roots {
+            let full = root.join(cand);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+        None
+    }
+
+    fn locate_disk_case_insensitive(&self, cand: &str) -> Option<PathBuf> {
+        for root in &self.roots {
+            if let Some(full) = resolve_disk_file_case_insensitive(root, cand) {
+                return Some(full);
+            }
+        }
+        None
+    }
+
+    fn locate(&self, norm: &str) -> Option<LocalAssetHit<'_>> {
+        for cand in expand_virtual_root_candidates(norm, &self.virtual_roots) {
+            // 散文件最高优先级，方便开发覆盖封包内资源
+            if let Some(full) = self.locate_disk_exact(&cand) {
+                return Some(LocalAssetHit::Disk(full));
+            }
+            if let Some(entry) = self.pak_entries.get(&cand) {
+                return Some(LocalAssetHit::Pak(entry));
+            }
+            if let Some(entry) = self.rpa_entries.get(&cand) {
+                return Some(LocalAssetHit::Rpa(entry));
+            }
+            // 区分大小写文件系统与归档索引的 ASCII 大小写不敏感回退（保持散文件 > sakipak > rpa 优先级）
+            if let Some(full) = self.locate_disk_case_insensitive(&cand) {
+                return Some(LocalAssetHit::Disk(full));
+            }
+            let lower = cand.to_ascii_lowercase();
+            if let Some(entry) = self
+                .pak_entries_lower
+                .get(&lower)
+                .and_then(|canonical| self.pak_entries.get(canonical))
+            {
+                return Some(LocalAssetHit::Pak(entry));
+            }
+            if let Some(entry) = self
+                .rpa_entries_lower
+                .get(&lower)
+                .and_then(|canonical| self.rpa_entries.get(canonical))
+            {
+                return Some(LocalAssetHit::Rpa(entry));
+            }
+        }
+        None
+    }
 }
 
 impl AssetStore for LocalAssetStore {
     fn read_bytes(&self, logical_path: &str) -> Result<Vec<u8>> {
         let norm = normalize_asset_path(logical_path)?;
-        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
-            // 散文件最高优先级，方便开发覆盖封包内资源
-            for root in &self.roots {
-                let full = root.join(&cand);
-                if full.is_file() {
-                    return Ok(fs::read(full)?);
-                }
-            }
-            if let Some(entry) = self.pak_entries.get(&cand) {
-                return sakipak::read_sakipak_entry_from_disk(
-                    &entry.archive_path,
-                    entry.xor_key,
-                    &entry.meta,
-                );
-            }
-            if let Some(entry) = self.rpa_entries.get(&cand) {
+        match self.locate(&norm) {
+            Some(LocalAssetHit::Disk(full)) => Ok(fs::read(full)?),
+            Some(LocalAssetHit::Pak(entry)) => sakipak::read_sakipak_entry_from_disk(
+                &entry.archive_path,
+                entry.xor_key,
+                &entry.meta,
+            ),
+            Some(LocalAssetHit::Rpa(entry)) => {
                 let mut f = fs::File::open(&entry.archive_path)?;
                 f.seek(SeekFrom::Start(entry.offset))?;
                 let mut body = vec![0u8; entry.length as usize];
@@ -1187,27 +1547,17 @@ impl AssetStore for LocalAssetStore {
                 let mut out = Vec::with_capacity(entry.prefix.len() + body.len());
                 out.extend_from_slice(&entry.prefix);
                 out.extend_from_slice(&body);
-                return Ok(out);
+                Ok(out)
             }
+            None => Err(AssetError::NotFound(norm)),
         }
-        Err(AssetError::NotFound(norm))
     }
 
     fn exists(&self, logical_path: &str) -> bool {
         let Ok(norm) = normalize_asset_path(logical_path) else {
             return false;
         };
-        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
-            for root in &self.roots {
-                if root.join(&cand).is_file() {
-                    return true;
-                }
-            }
-            if self.pak_entries.contains_key(&cand) || self.rpa_entries.contains_key(&cand) {
-                return true;
-            }
-        }
-        false
+        self.locate(&norm).is_some()
     }
 
     fn list_files(&self) -> Vec<String> {
@@ -1227,31 +1577,24 @@ impl AssetStore for LocalAssetStore {
 
     fn byte_len(&self, logical_path: &str) -> Option<u64> {
         let norm = normalize_asset_path(logical_path).ok()?;
-        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
-            for root in &self.roots {
-                let full = root.join(&cand);
-                if full.is_file() {
-                    return fs::metadata(full).ok().map(|m| m.len());
-                }
+        match self.locate(&norm) {
+            Some(LocalAssetHit::Disk(full)) => fs::metadata(full).ok().map(|m| m.len()),
+            Some(LocalAssetHit::Pak(entry)) => Some(entry.meta.raw_len),
+            Some(LocalAssetHit::Rpa(entry)) => {
+                Some(entry.length.saturating_add(entry.prefix.len() as u64))
             }
-            if let Some(entry) = self.pak_entries.get(&cand) {
-                return Some(entry.meta.raw_len);
-            }
-            if let Some(entry) = self.rpa_entries.get(&cand) {
-                return Some(entry.length.saturating_add(entry.prefix.len() as u64));
-            }
+            None => None,
         }
-        None
     }
 
     fn resolve_disk_path(&self, logical_path: &str) -> Option<PathBuf> {
         let norm = normalize_asset_path(logical_path).ok()?;
         for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
-            for root in &self.roots {
-                let full = root.join(&cand);
-                if full.is_file() {
-                    return Some(full);
-                }
+            if let Some(full) = self.locate_disk_exact(&cand) {
+                return Some(full);
+            }
+            if let Some(full) = self.locate_disk_case_insensitive(&cand) {
+                return Some(full);
             }
         }
         None
@@ -1259,17 +1602,12 @@ impl AssetStore for LocalAssetStore {
 
     fn open_stream(&self, logical_path: &str) -> Result<AssetStream> {
         let norm = normalize_asset_path(logical_path)?;
-        for cand in expand_virtual_root_candidates(&norm, &self.virtual_roots) {
+        match self.locate(&norm) {
             // 1. 散文件直接打开 std::fs::File（零整文件堆拷贝）
-            for root in &self.roots {
-                let full = root.join(&cand);
-                if full.is_file() {
-                    return AssetStream::open_file(full);
-                }
-            }
+            Some(LocalAssetHit::Disk(full)) => AssetStream::open_file(full),
             // 2. .sakipak 条目：未压缩条目（compression == 0）直接打开底层包文件切片视图（支持流式 XOR 还原），
             //    仅当确实经过 zlib 压缩时才回退到内存缓冲。
-            if let Some(entry) = self.pak_entries.get(&cand) {
+            Some(LocalAssetHit::Pak(entry)) => {
                 if entry.meta.compression == 0 && entry.meta.stored_len == entry.meta.raw_len {
                     let obfuscated = (entry.meta.entry_flags & 1) != 0;
                     return AssetStream::open_sakipak_stream(
@@ -1286,10 +1624,10 @@ impl AssetStore for LocalAssetStore {
                     entry.xor_key,
                     &entry.meta,
                 )?;
-                return Ok(AssetStream::from_bytes(bytes));
+                Ok(AssetStream::from_bytes(bytes))
             }
             // 3. .rpa 条目：无 prefix 时直接切片读，含 prefix 时回退内存缓冲
-            if let Some(entry) = self.rpa_entries.get(&cand) {
+            Some(LocalAssetHit::Rpa(entry)) => {
                 if entry.prefix.is_empty() {
                     return AssetStream::open_bounded_file(
                         &entry.archive_path,
@@ -1304,10 +1642,10 @@ impl AssetStore for LocalAssetStore {
                 let mut out = Vec::with_capacity(entry.prefix.len() + body.len());
                 out.extend_from_slice(&entry.prefix);
                 out.extend_from_slice(&body);
-                return Ok(AssetStream::from_bytes(out));
+                Ok(AssetStream::from_bytes(out))
             }
+            None => Err(AssetError::NotFound(norm)),
         }
-        Err(AssetError::NotFound(norm))
     }
 }
 
@@ -1758,6 +2096,9 @@ pub struct ProjectConfig {
     /// 隐藏 UI 时舞台查看的最大缩放倍率（默认 `3.0`，运行时钳制 `>= 1.0`）。
     #[serde(default = "default_hidden_ui_scene_max_zoom")]
     pub hidden_ui_scene_max_zoom: f32,
+    /// 项目级编辑器（Studio / 舞台调试器）JSON 扩展配置（也可通过同目录 `saki.editor.json` 独立覆盖/补充）。
+    #[serde(default)]
+    pub editor: EditorConfig,
     #[serde(default)]
     pub custom: serde_json::Map<String, serde_json::Value>,
     #[serde(flatten)]
@@ -1929,6 +2270,7 @@ impl Default for ProjectConfig {
             preview_samples: Vec::new(),
             hidden_ui_scene_zoom: true,
             hidden_ui_scene_max_zoom: default_hidden_ui_scene_max_zoom(),
+            editor: EditorConfig::default(),
             custom: serde_json::Map::new(),
             extra: serde_json::Map::new(),
         }
@@ -2443,6 +2785,201 @@ pub struct CanvasPresetConfig {
     pub end_center_y: Option<f32>,
 }
 
+/// 项目级编辑器（Studio / 舞台调试器）JSON 扩展配置。
+/// 可写在 `saki.config.json` 的 `"editor"` 字段，或项目根目录独立的 `saki.editor.json` 中。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EditorConfig {
+    /// 角色特定姿势的差分选择与渲染规则。
+    /// key 为角色资源 ID 或角色别名（大小写不敏感，如 `"shioke"` / `"xk"`）。
+    #[serde(default)]
+    pub character_pose_rules: BTreeMap<String, Vec<EditorCharacterPoseRule>>,
+    /// 项目自定义扩展 Tab 列表（按 `insert_after` / 声明顺序插入到调试器 Tab 栏）。
+    #[serde(default)]
+    pub custom_tabs: Vec<EditorCustomTabConfig>,
+}
+
+impl EditorConfig {
+    /// 将独立的 `saki.editor.json` 配置合并覆盖到当前 `EditorConfig`。
+    pub fn merge_from(&mut self, other: EditorConfig) {
+        for (char_key, rules) in other.character_pose_rules {
+            let entry = self.character_pose_rules.entry(char_key).or_default();
+            entry.extend(rules);
+        }
+        for tab in other.custom_tabs {
+            let tab_id = tab.id.trim();
+            if let Some(existing) = self
+                .custom_tabs
+                .iter_mut()
+                .find(|t| !tab_id.is_empty() && t.id.trim().eq_ignore_ascii_case(tab_id))
+            {
+                *existing = tab;
+            } else {
+                self.custom_tabs.push(tab);
+            }
+        }
+    }
+
+    /// 按候选角色键（如 `[char_id, resource_id, aliases...]`）与当前姿势查找首条匹配的姿势规则。
+    pub fn match_pose_rule<'a>(
+        &'a self,
+        candidate_keys: &[&str],
+        pose: Option<&str>,
+    ) -> Option<&'a EditorCharacterPoseRule> {
+        let pose_clean = pose.map(str::trim).filter(|s| !s.is_empty());
+        for cand in candidate_keys {
+            let cand_clean = cand.trim();
+            if cand_clean.is_empty() {
+                continue;
+            }
+            for (rule_key, rules) in &self.character_pose_rules {
+                if !rule_key.trim().eq_ignore_ascii_case(cand_clean) {
+                    continue;
+                }
+                for rule in rules {
+                    if rule.matches_pose(pose_clean) {
+                        return Some(rule);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 单个角色特定姿势的差分约束规则（同时服务于编辑器「差分」面板与运行时图层解析）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditorCharacterPoseRule {
+    /// 适用的姿势名称列表（大小写不敏感，如 `["pose4"]`；为空时表示适用于该角色全部姿势）。
+    #[serde(default)]
+    pub poses: Vec<String>,
+    /// 该姿势是否自带固定头部/表情，无需选择第一层表情。
+    #[serde(default)]
+    pub no_expression: bool,
+    /// 在 `no_expression = true` 时是否仍允许选择第二层叠加差分（`--overlay`），默认 `false`。
+    #[serde(default)]
+    pub allow_overlays: bool,
+    /// 可选：当 `no_expression = true` 时，写入剧本/预览时显式发出的占位表情名（例如 `"empty"`）；
+    /// 留空时直接省略第一层表情（如 `show xk pose4 at cp2center`）。
+    #[serde(default)]
+    pub emit_expression: Option<String>,
+    /// 可选：该姿势仅允许使用的第一层表情白名单（为空表示不限制）。
+    #[serde(default)]
+    pub allowed_expressions: Vec<String>,
+    /// 可选：该姿势需隐藏/排除的第一层表情黑名单（如 `["empty"]`）。
+    #[serde(default)]
+    pub excluded_expressions: Vec<String>,
+    /// 可选：切换到该姿势时默认选中的第一层表情。
+    #[serde(default)]
+    pub default_expression: Option<String>,
+    /// 可选：面板内展示的简短说明（如 `"pose4 已切换头部角度，无需选择表情"`）。
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl EditorCharacterPoseRule {
+    /// 判断该规则是否匹配指定姿势名（`poses` 为空时匹配任意姿势）。
+    pub fn matches_pose(&self, pose: Option<&str>) -> bool {
+        if self.poses.is_empty() {
+            return true;
+        }
+        let Some(p) = pose.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.poses
+            .iter()
+            .any(|cand| cand.trim().eq_ignore_ascii_case(p))
+    }
+
+    /// 判断某个第一层表情名称在当前规则下是否可选。
+    pub fn allows_expression(&self, expr_name: &str) -> bool {
+        if self.no_expression {
+            return false;
+        }
+        let clean = expr_name.trim();
+        if !self.allowed_expressions.is_empty()
+            && !self
+                .allowed_expressions
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(clean))
+        {
+            return false;
+        }
+        if self
+            .excluded_expressions
+            .iter()
+            .any(|e| e.trim().eq_ignore_ascii_case(clean))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// 项目自定义编辑器扩展 Tab 类型。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorCustomTabKind {
+    /// 主角对话框头像/差分选择器（单击实时预览当前对话框头像，双击/插入当前行改写对白行尾标签）。
+    #[default]
+    ProtagonistAvatar,
+    /// 通用对白行尾标签选择器（单击实时预览，双击/插入当前行改写对白行尾标签）。
+    DialogueTag,
+    /// 通用 `.sks` 指令预设卡片面板。
+    CommandPresets,
+}
+
+/// 项目自定义编辑器扩展 Tab 配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EditorCustomTabConfig {
+    /// Tab 唯一标识（如 `"protagonist_avatar"`）。
+    pub id: String,
+    /// Tab 顶栏显示名称（如 `"主角差分"`）。
+    pub title: String,
+    /// Tab 类型。
+    #[serde(default)]
+    pub kind: EditorCustomTabKind,
+    /// 可选：插入到某个内置 Tab 之后（`"speaker"` / `"expression"` / `"pose"` / `"background"` / `"music"` / `"canvas"` / `"animation"` / `"logs"`）。
+    #[serde(default)]
+    pub insert_after: Option<String>,
+    /// 可选数据源（如 `"dialogue_ext.protagonist_expressions"`），自动继承并合并其条目与预览图模板。
+    #[serde(default)]
+    pub source: Option<String>,
+    /// 预览图路径模板（支持 `{expr}` 与 `{tag}` 占位符，如 `"Assets/gui/player/{expr}.png"`）。
+    #[serde(default)]
+    pub preview_template: Option<String>,
+    /// 是否显示「清除 / 默认」卡片（点击后移除行尾对应标签）。
+    #[serde(default)]
+    pub allow_clear: bool,
+    /// 「清除 / 默认」卡片文案（默认 `"默认 / 旁白"` 或 `"清除"`）。
+    #[serde(default)]
+    pub clear_label: Option<String>,
+    /// 「清除 / 默认」卡片预览图路径（例如 `"Assets/gui/player/narrator.png"`）。
+    #[serde(default)]
+    pub clear_preview: Option<String>,
+    /// 面板内可选项列表（可独立配置，或作为 `source` 的补充/覆盖）。
+    #[serde(default)]
+    pub items: Vec<EditorCustomTabItem>,
+}
+
+/// 自定义编辑器扩展 Tab 中的单个选项卡片。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditorCustomTabItem {
+    /// 对应写入的标签或标识（如 `"happy"`、`"fuzu_then_avert"`）。
+    pub tag: String,
+    /// 卡片显示名称（如 `"开心"`；留空时显示 `tag`）。
+    #[serde(default)]
+    pub label: String,
+    /// 可选独立预览图路径（覆盖 `preview_template`）。
+    #[serde(default)]
+    pub preview: Option<String>,
+    /// 可选双半切分预览（如 `["fuzu", "avert"]`）。
+    #[serde(default)]
+    pub split_preview: Option<[String; 2]>,
+    /// 仅 `CommandPresets` 使用：点击/插入的 `.sks` 命令片段。
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
 /// 项目级音频配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AudioProjectConfig {
@@ -2678,23 +3215,43 @@ impl Default for AutoLightingConfig {
 
 impl ProjectConfig {
     pub fn load_from_store(store: &dyn AssetStore) -> Result<Self> {
-        if !store.exists("saki.config.json") {
-            return Ok(Self::default());
+        let mut cfg = if store.exists("saki.config.json") {
+            let text = store.read_text("saki.config.json")?;
+            serde_json::from_str::<Self>(&text)?
+        } else {
+            Self::default()
+        };
+        if store.exists("saki.editor.json") {
+            let text = store.read_text("saki.editor.json")?;
+            let editor_cfg: EditorConfig = serde_json::from_str(&text)?;
+            cfg.editor.merge_from(editor_cfg);
         }
-        let text = store.read_text("saki.config.json")?;
-        let cfg: Self = serde_json::from_str(&text)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        if !path.is_file() {
-            return Ok(Self::default());
+        let mut cfg = if path.is_file() {
+            let text = fs::read_to_string(path)?;
+            serde_json::from_str::<Self>(&text)?
+        } else {
+            Self::default()
+        };
+        if let Some(parent) = path.parent() {
+            let editor_path = parent.join("saki.editor.json");
+            if editor_path.is_file() {
+                let text = fs::read_to_string(&editor_path)?;
+                let editor_cfg: EditorConfig = serde_json::from_str(&text)?;
+                cfg.editor.merge_from(editor_cfg);
+            }
         }
-        let text = fs::read_to_string(path)?;
-        let cfg: Self = serde_json::from_str(&text)?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// 按游戏目录加载 `saki.config.json` 并自动合并同目录可选的 `saki.editor.json`。
+    pub fn load_for_game_dir(game_dir: &Path) -> Result<Self> {
+        Self::load_from_file(&game_dir.join("saki.config.json"))
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
@@ -3032,48 +3589,44 @@ fn detect_legacy_saki1_metadata(
 }
 
 impl ProjectMeta {
-    pub fn load(project_dir: &Path) -> Option<Self> {
-        let has_game_dir = project_dir.join("game").is_dir();
-        let has_sks_dir = project_dir.join("GameScript").is_dir();
-        if !has_game_dir && !has_sks_dir {
-            return None;
-        }
-        let game_dir = if has_game_dir {
-            project_dir.join("game")
-        } else {
-            project_dir.to_path_buf()
-        };
-        let folder_name = project_dir.file_name()?.to_string_lossy().into_owned();
+    fn from_dir_parts(
+        project_dir: &Path,
+        folder_name: String,
+        game_dir: PathBuf,
+        auto_attach_assets_dir: bool,
+    ) -> Self {
         let pj: ProjectJson = fs::read_to_string(project_dir.join("project.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let display_name = pj
             .display_name
-            .or_else(|| pj.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| pj.name.clone().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| folder_name.clone());
         let steam_app_id = fs::read_to_string(game_dir.join("steam_appid.txt"))
             .or_else(|_| fs::read_to_string(project_dir.join("steam_appid.txt")))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let mut extra_asset_roots: Vec<PathBuf> = pj
-            .extra_asset_roots
-            .into_iter()
-            .map(|rel| {
-                let p = PathBuf::from(&rel);
-                if p.is_absolute() {
-                    p
-                } else {
-                    project_dir.join(p)
-                }
-            })
-            .collect();
-        // 原版 SakiEngine 工程结构：`GameScript/` + `Assets/`，自动把 `Assets/` 加入资源搜索根
+        let mut extra_asset_roots: Vec<PathBuf> = Vec::new();
+        for rel in pj.extra_asset_roots {
+            let trimmed = rel.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                project_dir.join(p)
+            };
+            push_unique_dir(&mut extra_asset_roots, resolved);
+        }
+        // 原版 SakiEngine 工程结构：`GameScript/` + `Assets/`（或兜底加载时存在 `Assets/`），自动把 `Assets/` 加入资源搜索根
         let saki_assets_dir = project_dir.join("Assets");
-        if has_sks_dir && saki_assets_dir.is_dir() && !extra_asset_roots.contains(&saki_assets_dir)
-        {
-            extra_asset_roots.push(saki_assets_dir);
+        if auto_attach_assets_dir && saki_assets_dir.is_dir() {
+            push_unique_dir(&mut extra_asset_roots, saki_assets_dir);
         }
         let mut legacy_saki1_names = Vec::new();
         for n in &pj.legacy_saki1_names {
@@ -3089,7 +3642,7 @@ impl ProjectMeta {
             &mut legacy_saki1_names,
             &mut legacy_app_ids,
         );
-        Some(Self {
+        Self {
             name: folder_name,
             display_name,
             path: project_dir.to_path_buf(),
@@ -3098,10 +3651,30 @@ impl ProjectMeta {
             game_dir,
             steam_app_id,
             extra_asset_roots,
-            start_label: pj.start_label,
+            start_label: pj.start_label.filter(|s| !s.trim().is_empty()),
             legacy_saki1_names,
             legacy_app_ids,
-        })
+        }
+    }
+
+    pub fn load(project_dir: &Path) -> Option<Self> {
+        let has_game_dir = project_dir.join("game").is_dir();
+        let has_sks_dir = project_dir.join("GameScript").is_dir();
+        if !has_game_dir && !has_sks_dir {
+            return None;
+        }
+        let game_dir = if has_game_dir {
+            project_dir.join("game")
+        } else {
+            project_dir.to_path_buf()
+        };
+        let folder_name = project_dir.file_name()?.to_string_lossy().into_owned();
+        Some(Self::from_dir_parts(
+            project_dir,
+            folder_name,
+            game_dir,
+            has_sks_dir,
+        ))
     }
 
     pub fn load_or_default(project_dir: &Path) -> Self {
@@ -3117,42 +3690,7 @@ impl ProjectMeta {
             } else {
                 project_dir.join("game")
             };
-            let pj: ProjectJson = fs::read_to_string(project_dir.join("project.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            let mut extra_asset_roots = Vec::new();
-            let saki_assets_dir = project_dir.join("Assets");
-            if saki_assets_dir.is_dir() {
-                extra_asset_roots.push(saki_assets_dir);
-            }
-            let mut legacy_saki1_names = Vec::new();
-            for n in &pj.legacy_saki1_names {
-                push_unique_non_empty(&mut legacy_saki1_names, n);
-            }
-            let mut legacy_app_ids = Vec::new();
-            for id in &pj.legacy_app_ids {
-                push_unique_non_empty(&mut legacy_app_ids, id);
-            }
-            detect_legacy_saki1_metadata(
-                project_dir,
-                &game_dir,
-                &mut legacy_saki1_names,
-                &mut legacy_app_ids,
-            );
-            Self {
-                display_name: name.clone(),
-                name,
-                path: project_dir.to_path_buf(),
-                ui_src_dir: project_dir.join("ui_src"),
-                ui_baked_dir: game_dir.join("ui_baked"),
-                game_dir,
-                steam_app_id: None,
-                extra_asset_roots,
-                start_label: None,
-                legacy_saki1_names,
-                legacy_app_ids,
-            }
+            Self::from_dir_parts(project_dir, name, game_dir, true)
         })
     }
 
@@ -3172,8 +3710,22 @@ impl ProjectMeta {
 
     pub fn build_asset_store(&self) -> LocalAssetStore {
         let mut roots = vec![self.game_dir.clone()];
-        roots.extend(self.extra_asset_roots.clone());
-        LocalAssetStore::with_roots(roots)
+        if !self.game_dir.is_dir() && self.path.is_dir() {
+            push_unique_dir(&mut roots, self.path.clone());
+        }
+        for extra in &self.extra_asset_roots {
+            push_unique_dir(&mut roots, extra.clone());
+        }
+        let mut store = LocalAssetStore::with_roots(roots);
+        store.load_virtual_roots_from_project_json();
+        if store.virtual_roots().is_empty() {
+            if let Ok(raw) = fs::read_to_string(self.path.join("project.json")) {
+                if let Ok(pj) = serde_json::from_str::<ProjectJson>(&raw) {
+                    store.set_virtual_roots(pj.extra_asset_roots);
+                }
+            }
+        }
+        store
     }
 
     pub fn discover_in(dirs: &[PathBuf]) -> Vec<Self> {
@@ -5647,5 +6199,460 @@ mod tests {
             rules[1].exclude_label_prefixes,
             vec!["arc2_flashback".to_string()]
         );
+    }
+
+    #[test]
+    fn normalize_logical_asset_path_and_strip_assets_root_prefix_cases() {
+        assert_eq!(normalize_logical_asset_path(""), "");
+        assert_eq!(normalize_logical_asset_path("   "), "");
+        assert_eq!(normalize_logical_asset_path("./"), "");
+        assert_eq!(normalize_logical_asset_path("/././"), "");
+        assert_eq!(
+            normalize_logical_asset_path("  \\./Assets\\\\Images///BG_01.PNG  "),
+            "Assets/Images/BG_01.PNG"
+        );
+        assert_eq!(
+            normalize_logical_asset_path("././sound/./bgm.ogg"),
+            "sound/bgm.ogg"
+        );
+        assert_eq!(
+            normalize_logical_asset_path("///assets/fonts/Main Font.ttf/"),
+            "assets/fonts/Main Font.ttf"
+        );
+        assert_eq!(
+            normalize_logical_asset_path("../secret/file.txt"),
+            "../secret/file.txt"
+        );
+
+        assert_eq!(
+            strip_assets_root_prefix("Assets/images/bg.png"),
+            "images/bg.png"
+        );
+        assert_eq!(
+            strip_assets_root_prefix("assets/images/bg.png"),
+            "images/bg.png"
+        );
+        assert_eq!(
+            strip_assets_root_prefix("ASSETS/UI/Logo.PNG"),
+            "UI/Logo.PNG"
+        );
+        assert_eq!(
+            strip_assets_root_prefix("assets_extra/images/bg.png"),
+            "assets_extra/images/bg.png"
+        );
+        assert_eq!(strip_assets_root_prefix("images/bg.png"), "images/bg.png");
+        assert_eq!(
+            strip_assets_root_prefix("Assets/Assets/bg.png"),
+            "Assets/bg.png"
+        );
+    }
+
+    #[test]
+    fn expand_asset_path_candidates_priority_dedup_and_sub_prefixes() {
+        assert!(expand_asset_path_candidates("   ./  ", &["sound"]).is_empty());
+
+        // 1. 无前缀路径
+        assert_eq!(
+            expand_asset_path_candidates("images/bg.png", &[]),
+            vec!["images/bg.png", "Assets/images/bg.png", "assets/images/bg.png"]
+        );
+
+        // 2. Assets/ 前缀路径：保留原规范路径优先，随后 stripped 与 assets/
+        assert_eq!(
+            expand_asset_path_candidates("./Assets\\images//bg.png", &[]),
+            vec!["Assets/images/bg.png", "images/bg.png", "assets/images/bg.png"]
+        );
+
+        // 3. assets/ 前缀路径
+        assert_eq!(
+            expand_asset_path_candidates("assets/images/bg.png", &[]),
+            vec!["assets/images/bg.png", "images/bg.png", "Assets/images/bg.png"]
+        );
+
+        // 4. 带子前缀展开与去重（已带相同子前缀时不重复拼接）
+        assert_eq!(
+            expand_asset_path_candidates("bgm.ogg", &["/sound/", "music"]),
+            vec![
+                "bgm.ogg",
+                "Assets/bgm.ogg",
+                "assets/bgm.ogg",
+                "sound/bgm.ogg",
+                "Assets/sound/bgm.ogg",
+                "assets/sound/bgm.ogg",
+                "music/bgm.ogg",
+                "Assets/music/bgm.ogg",
+                "assets/music/bgm.ogg",
+            ]
+        );
+        assert_eq!(
+            expand_asset_path_candidates("Assets/sound/bgm.ogg", &["sound", "Assets"]),
+            vec![
+                "Assets/sound/bgm.ogg",
+                "sound/bgm.ogg",
+                "assets/sound/bgm.ogg",
+            ]
+        );
+        assert_eq!(
+            expand_asset_path_candidates("menu.html", &["Assets/web_overlay"]),
+            vec![
+                "menu.html",
+                "Assets/menu.html",
+                "assets/menu.html",
+                "Assets/web_overlay/menu.html",
+                "web_overlay/menu.html",
+                "assets/web_overlay/menu.html",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_asset_audio_and_video_paths_in_store_cases() {
+        let mut store = MemoryAssetStore::new();
+        store
+            .insert_bytes("Assets/fonts/Story.ttf", b"TTF_DATA".to_vec())
+            .unwrap();
+        store
+            .insert_bytes("Assets/music/theme.flac", b"FLAC".to_vec())
+            .unwrap();
+        store
+            .insert_bytes("Assets/music/theme.ogg", b"OGG".to_vec())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/click.opus", b"OPUS".to_vec())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/ep1.2.wav", b"WAV".to_vec())
+            .unwrap();
+        store
+            .insert_bytes("Assets/movies/op.webm", b"WEBM".to_vec())
+            .unwrap();
+        store
+            .insert_bytes("Assets/movies/op.mp4", b"MP4".to_vec())
+            .unwrap();
+        store
+            .register_media_uri("assets/videos/ed.mkv", "media/ed.mkv".into())
+            .unwrap();
+
+        // 通用解析与读取
+        let font_path = resolve_asset_path_in_store(&store, "Story.ttf", &["fonts"]).unwrap();
+        assert_eq!(font_path, "fonts/Story.ttf");
+        let (resolved_key, font_bytes) =
+            read_asset_bytes_resolved(&store, "./Story.ttf", &["fonts"]).unwrap();
+        assert_eq!(resolved_key, "fonts/Story.ttf");
+        assert_eq!(font_bytes, b"TTF_DATA");
+
+        // 音频优先级：ogg > flac > wav > mp3 > m4a > opus
+        let bgm = resolve_audio_path_in_store(&store, "theme", &["music", "sound"]).unwrap();
+        assert!(bgm.ends_with("music/theme.ogg"), "got {bgm}");
+        assert_eq!(store.read_bytes(&bgm).unwrap(), b"OGG");
+
+        let sfx = resolve_audio_path_in_store(&store, "click", &["sound"]).unwrap();
+        assert!(sfx.ends_with("sound/click.opus"), "got {sfx}");
+
+        // 文件名含版本号小数点但无音频扩展名，仍能正确试探扩展名
+        let ep = resolve_audio_path_in_store(&store, "ep1.2", &["sound"]).unwrap();
+        assert!(ep.ends_with("sound/ep1.2.wav"), "got {ep}");
+
+        // 明确指定缺失音频扩展名时不再拼接额外扩展名
+        assert_eq!(
+            resolve_audio_path_in_store(&store, "theme.mp3", &["music"]),
+            None
+        );
+
+        // 视频优先级：mp4 > webm > mkv > mov，且兼容仅登记 media_uris 的流式视频
+        let op = resolve_video_path_in_store(&store, "op").unwrap();
+        assert!(op.ends_with("movies/op.mp4"), "got {op}");
+        let ed = resolve_video_path_in_store(&store, "ed").unwrap();
+        assert!(ed.ends_with("videos/ed.mkv"), "got {ed}");
+        assert_eq!(
+            store.resolve_disk_path(&ed),
+            Some(PathBuf::from("media/ed.mkv"))
+        );
+    }
+
+    #[test]
+    fn memory_and_local_asset_store_case_insensitive_fallback_and_consistency() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_assets_ci_consistency_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Assets/Images")).unwrap();
+        fs::write(base.join("Assets/Images/DiskHero.PNG"), b"DISK_HERO").unwrap();
+
+        let pak_path = base.join("game.sakipak");
+        {
+            let mut writer = SakipakWriter::create(&pak_path, SakipakOptions::default()).unwrap();
+            writer
+                .add_bytes("Assets/Sound/MainTheme.OGG", b"PAK_THEME")
+                .unwrap();
+            writer
+                .add_bytes("Assets/Images/DiskHero.PNG", b"OLD_PAK_HERO")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        // 1. MemoryAssetStore（即使未配置 virtual_roots）：
+        //    read_bytes / exists / byte_len / resolve_disk_path 行为完全一致，且支持 ASCII 大小写回退
+        let mut mem = MemoryAssetStore::new();
+        mem.add_sakipak_chunk(fs::read(&pak_path).unwrap()).unwrap();
+        mem.insert_bytes("assets/Images/LooseCard.PNG", b"LOOSE_CARD".to_vec())
+            .unwrap();
+        mem.insert_bytes("Assets/Images/DiskHero.PNG", b"LOOSE_HERO".to_vec())
+            .unwrap();
+        mem.register_media_uri("assets/Videos/Intro.WEBM", "media/Intro.WEBM".into())
+            .unwrap();
+
+        for q in [
+            "assets/Images/LooseCard.PNG",
+            "Assets/images/loosecard.png",
+            "images/loosecard.png",
+            "IMAGES/LOOSECARD.PNG",
+        ] {
+            assert!(mem.exists(q), "mem.exists({q})");
+            assert_eq!(mem.read_bytes(q).unwrap(), b"LOOSE_CARD");
+            assert_eq!(mem.byte_len(q), Some(10));
+        }
+        // loose 覆盖 pak（含大小写不敏感查询）
+        assert_eq!(mem.read_bytes("images/diskhero.png").unwrap(), b"LOOSE_HERO");
+        assert_eq!(mem.byte_len("assets/IMAGES/diskhero.PNG"), Some(10));
+        // pak 条目大小写回退
+        for q in [
+            "Assets/Sound/MainTheme.OGG",
+            "assets/sound/maintheme.ogg",
+            "sound/maintheme.ogg",
+        ] {
+            assert!(mem.exists(q), "mem pak exists({q})");
+            assert_eq!(mem.read_bytes(q).unwrap(), b"PAK_THEME");
+            assert_eq!(mem.byte_len(q), Some(9));
+        }
+        // media_uri 与其他方法共享相同候选和大小写回退
+        for q in [
+            "assets/Videos/Intro.WEBM",
+            "Assets/videos/intro.webm",
+            "videos/intro.webm",
+            "VIDEOS/INTRO.WEBM",
+        ] {
+            assert_eq!(
+                mem.resolve_disk_path(q),
+                Some(PathBuf::from("media/Intro.WEBM"))
+            );
+        }
+
+        // 2. LocalAssetStore：.sakipak 大小写回退、散文件优先覆盖、resolve_disk_file_case_insensitive
+        let mut local = LocalAssetStore::new(&base);
+        local.set_virtual_roots(vec!["Assets".into()]);
+        for q in [
+            "Assets/Sound/MainTheme.OGG",
+            "assets/sound/maintheme.ogg",
+            "sound/maintheme.ogg",
+        ] {
+            assert!(local.exists(q), "local pak exists({q})");
+            assert_eq!(local.read_bytes(q).unwrap(), b"PAK_THEME");
+            assert_eq!(local.byte_len(q), Some(9));
+            let mut stream = local.open_stream(q).unwrap();
+            let mut streamed = Vec::new();
+            std::io::Read::read_to_end(&mut stream, &mut streamed).unwrap();
+            assert_eq!(streamed, b"PAK_THEME");
+        }
+        // 散文件在大小写回退时依然优先于 .sakipak
+        assert_eq!(local.read_bytes("images/diskhero.png").unwrap(), b"DISK_HERO");
+        let resolved_ci = resolve_disk_file_case_insensitive(&base, "assets/images/diskhero.png")
+            .expect("case-insensitive disk resolver should locate DiskHero.PNG");
+        assert_eq!(
+            fs::canonicalize(&resolved_ci).unwrap(),
+            fs::canonicalize(base.join("Assets/Images/DiskHero.PNG")).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_meta_load_or_default_preserves_fields_and_build_asset_store_loads_virtual_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "saki_project_meta_vroot_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. 无 game/ 也无 GameScript/（触发 load_or_default 回退路径），但有 project.json + Assets/ + ExtraPack/ + game.sakipak
+        let standalone = base.join("StandaloneProject");
+        fs::create_dir_all(standalone.join("Assets/images")).unwrap();
+        fs::create_dir_all(standalone.join("ExtraPack")).unwrap();
+        fs::write(
+            standalone.join("project.json"),
+            r#"{
+                "name": "StandaloneRaw",
+                "display_name": "独立封包工程",
+                "extra_asset_roots": ["ExtraPack", "Assets"],
+                "start_label": "prologue_entry",
+                "legacy_saki1_names": ["LegacyStandalone"],
+                "legacy_app_ids": ["com.example.standalone"]
+            }"#,
+        )
+        .unwrap();
+        fs::write(standalone.join("steam_appid.txt"), "480\n").unwrap();
+        {
+            let mut writer = SakipakWriter::create(
+                &standalone.join("game.sakipak"),
+                SakipakOptions::default(),
+            )
+            .unwrap();
+            writer
+                .add_bytes("ExtraPack/ui/banner.png", b"BANNER_BYTES")
+                .unwrap();
+            writer
+                .add_bytes("Assets/images/title.png", b"TITLE_BYTES")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        assert!(ProjectMeta::load(&standalone).is_none());
+        let meta = ProjectMeta::load_or_default(&standalone);
+        assert_eq!(meta.name, "StandaloneProject");
+        assert_eq!(meta.display_name, "独立封包工程");
+        assert_eq!(meta.start_label.as_deref(), Some("prologue_entry"));
+        assert_eq!(meta.steam_app_id.as_deref(), Some("480"));
+        assert_eq!(
+            meta.extra_asset_roots,
+            vec![standalone.join("ExtraPack"), standalone.join("Assets")]
+        );
+        assert_eq!(meta.legacy_saki1_names, vec!["LegacyStandalone"]);
+        assert_eq!(meta.legacy_app_ids, vec!["com.example.standalone"]);
+
+        let store = meta.build_asset_store();
+        assert_eq!(store.virtual_roots(), &["ExtraPack", "Assets"]);
+        assert_eq!(store.read_bytes("ui/banner.png").unwrap(), b"BANNER_BYTES");
+        assert_eq!(store.read_bytes("images/title.png").unwrap(), b"TITLE_BYTES");
+
+        // 2. 标准 game/ 子目录布局：project.json 位于项目根目录，game.sakipak 位于 game/
+        let with_game = base.join("GameDirProject");
+        fs::create_dir_all(with_game.join("game")).unwrap();
+        fs::write(
+            with_game.join("project.json"),
+            r#"{
+                "display_name": "标准工程",
+                "extra_asset_roots": ["Assets", "PackA"],
+                "start_label": "start"
+            }"#,
+        )
+        .unwrap();
+        {
+            let mut writer = SakipakWriter::create(
+                &with_game.join("game/game.sakipak"),
+                SakipakOptions::default(),
+            )
+            .unwrap();
+            writer
+                .add_bytes("PackA/audio/bgm.ogg", b"PACK_A_BGM")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let game_meta = ProjectMeta::load(&with_game).expect("should load game/ project");
+        let game_store = game_meta.build_asset_store();
+        assert_eq!(game_store.virtual_roots(), &["Assets", "PackA"]);
+        assert_eq!(
+            game_store.read_bytes("audio/bgm.ogg").unwrap(),
+            b"PACK_A_BGM"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn editor_config_json_load_and_saki_editor_json_merge() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_assets_editor_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("saki.config.json"),
+            r#"{
+              "version": 1,
+              "editor": {
+                "character_pose_rules": {
+                  "shioke": [
+                    {
+                      "poses": ["pose4"],
+                      "no_expression": true,
+                      "allow_overlays": false,
+                      "note": "pose4 切换了头部角度"
+                    },
+                    {
+                      "poses": ["pose1", "pose2", "pose3"],
+                      "excluded_expressions": ["empty"]
+                    }
+                  ]
+                },
+                "custom_tabs": [
+                  {
+                    "id": "protagonist_avatar",
+                    "title": "主角差分",
+                    "kind": "protagonist_avatar",
+                    "insert_after": "expression",
+                    "source": "dialogue_ext.protagonist_expressions",
+                    "allow_clear": true
+                  }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("saki.editor.json"),
+            r#"{
+              "custom_tabs": [
+                {
+                  "id": "protagonist_avatar",
+                  "title": "主角头像",
+                  "kind": "protagonist_avatar",
+                  "insert_after": "expression",
+                  "source": "dialogue_ext.protagonist_expressions",
+                  "allow_clear": true
+                },
+                {
+                  "id": "quick_cmds",
+                  "title": "演出预设",
+                  "kind": "command_presets",
+                  "items": [
+                    { "tag": "shake_light", "label": "轻震", "command": "shake duration 0.25 intensity 6 target all" }
+                  ]
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = ProjectConfig::load_for_game_dir(&dir).unwrap();
+        let p4 = cfg
+            .editor
+            .match_pose_rule(&["xk", "shioke"], Some("pose4"))
+            .expect("should match shioke pose4");
+        assert!(p4.no_expression);
+        assert!(!p4.allow_overlays);
+        assert!(!p4.allows_expression("happy"));
+
+        let p1 = cfg
+            .editor
+            .match_pose_rule(&["shioke"], Some("pose1"))
+            .expect("should match shioke pose1");
+        assert!(!p1.no_expression);
+        assert!(!p1.allows_expression("empty"));
+        assert!(p1.allows_expression("happy"));
+
+        assert_eq!(cfg.editor.custom_tabs.len(), 2);
+        assert_eq!(cfg.editor.custom_tabs[0].id, "protagonist_avatar");
+        assert_eq!(cfg.editor.custom_tabs[0].title, "主角头像");
+        assert_eq!(cfg.editor.custom_tabs[1].id, "quick_cmds");
+        assert_eq!(
+            cfg.editor.custom_tabs[1].kind,
+            EditorCustomTabKind::CommandPresets
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,20 +7,19 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use saki_assets::{AutoLightingConfig, AutoLightingFilterSpec};
 use saki_script::{
-    AtlStmt, BinOp, EvalContext, Expr, ImageSpec, LayeredImageDecl, SksAnimationDecl,
-    SksCharacterDecl, SksPoseDecl, Value, eval_expr,
+    AtlStmt, BinOp, CharacterExpressionLayers, EvalContext, Expr, ImageSpec, LayeredImageDecl,
+    SksAnimationDecl, SksCharacterDecl, SksPoseDecl, Value, eval_expr,
 };
 
 pub use sks_scene::{
     AnimeOverlayState, DuplicateImageAsset, FilterAnimKind, RelayoutTargetBehavior,
-    SceneFilterKind, SceneFilterState, ShakeState, SksAssetIndex, SksCharacterLayerSet,
-    eval_sks_animation_frame_with_canvas, format_duplicate_image_errors,
-    merge_letter_suffix_cg_groups, merge_sks_expression,
-    natural_token_cmp, parse_sks_transition, parse_sks_transition_with_aliases,
-    relayout_auto_positions, relayout_auto_positions_for_canvas,
-    relayout_auto_positions_for_canvas_with_behavior, resolve_sks_char_target,
-    sks_animation_to_atl, sks_animation_to_atl_with_canvas, sks_pose_to_transform,
-    sks_pose_to_transform_for_canvas,
+    SceneFilterKind, SceneFilterState, ShakeState, SksAssetIndex, SksCgGroupInfo,
+    SksCharacterLayerSet, eval_sks_animation_frame_with_canvas, format_duplicate_image_errors,
+    merge_letter_suffix_cg_groups, merge_sks_expression, natural_token_cmp, parse_sks_transition,
+    parse_sks_transition_with_aliases, relayout_auto_positions,
+    relayout_auto_positions_for_canvas, relayout_auto_positions_for_canvas_with_behavior,
+    resolve_sks_char_target, sks_animation_to_atl, sks_animation_to_atl_with_canvas,
+    sks_pose_to_transform, sks_pose_to_transform_for_canvas, split_sks_cg_spec,
 };
 
 pub const VIRTUAL_WIDTH: f32 = 1280.0;
@@ -1399,6 +1398,7 @@ pub struct DisplayableCatalog {
     pub tag_transforms: HashMap<String, String>,
     pub parallax_tag_depth: HashMap<String, f32>,
     pub parallax_name_depth: HashMap<String, f32>,
+    /// 历史兼容字段：运行时自动扫描背景已统一写入 `images` 与 `sks_assets`，本表仅供旧调用方或单测兼容保留。
     pub auto_backgrounds: HashMap<String, String>,
     pub sks_characters: HashMap<String, SksCharacterDecl>,
     pub sks_poses: HashMap<String, SksPoseDecl>,
@@ -1505,24 +1505,41 @@ impl DisplayableCatalog {
             return (layers, None);
         }
 
-        // 3. 自动背景映射 (images/bg/<name>.png)
-        if tag == "bg" && !attrs.is_empty() {
-            let bg_name = attrs.join("_");
-            if let Some(path) = self.auto_backgrounds.get(&bg_name) {
-                return (
-                    vec![ResolvedLayer {
-                        source: LayerSource::Image(path.clone()),
-                        blend: BlendMode::Normal,
-                        zoom: 1.0,
-                        fit_to_viewport: true,
-                        crop: None,
-                        matrixcolor: MatrixColor::default(),
-                    }],
-                    None,
-                );
+        // 3. 历史兼容自动背景映射 (仅当调用方显式填充 `auto_backgrounds` 时生效)
+        if !self.auto_backgrounds.is_empty() {
+            if tag == "bg" && !attrs.is_empty() {
+                let bg_name = attrs.join("_");
+                if let Some(path) = self.auto_backgrounds.get(&bg_name) {
+                    return (
+                        vec![ResolvedLayer {
+                            source: LayerSource::Image(path.clone()),
+                            blend: BlendMode::Normal,
+                            zoom: 1.0,
+                            fit_to_viewport: true,
+                            crop: None,
+                            matrixcolor: MatrixColor::default(),
+                        }],
+                        None,
+                    );
+                }
+                let bg_space = attrs.join(" ");
+                if let Some(path) = self.auto_backgrounds.get(&bg_space) {
+                    return (
+                        vec![ResolvedLayer {
+                            source: LayerSource::Image(path.clone()),
+                            blend: BlendMode::Normal,
+                            zoom: 1.0,
+                            fit_to_viewport: true,
+                            crop: None,
+                            matrixcolor: MatrixColor::default(),
+                        }],
+                        None,
+                    );
+                }
             }
-            let bg_space = attrs.join(" ");
-            if let Some(path) = self.auto_backgrounds.get(&bg_space) {
+
+            // 4. 退回按文件名直接尝试
+            if let Some(path) = self.auto_backgrounds.get(&full_key.replace(' ', "_")) {
                 return (
                     vec![ResolvedLayer {
                         source: LayerSource::Image(path.clone()),
@@ -1537,23 +1554,19 @@ impl DisplayableCatalog {
             }
         }
 
-        // 4. 退回按文件名直接尝试
-        if let Some(path) = self.auto_backgrounds.get(&full_key.replace(' ', "_")) {
-            return (
-                vec![ResolvedLayer {
-                    source: LayerSource::Image(path.clone()),
-                    blend: BlendMode::Normal,
-                    zoom: 1.0,
-                    fit_to_viewport: true,
-                    crop: None,
-                    matrixcolor: MatrixColor::default(),
-                }],
-                None,
-            );
+        // 4.5. SKS 多层 CG 差分规格优先走完整图层栈（底图 + 差分），防止退化成孤立透明差分层
+        if self.is_sks_cg_variant_or_alias_spec(&full_key) {
+            let cg_layers = self.resolve_sks_cg_spec(&full_key);
+            if !cg_layers.is_empty() {
+                return (cg_layers, None);
+            }
         }
 
-        // 4.5. SKS 背景资源索引回退（例如 `bamboo` / `home-yuu` / `bg home`）
-        if let Some(path) = self.sks_assets.find_background(&full_key) {
+        // 4.6. SKS 背景资源索引回退（例如 `bamboo` / `home-yuu` / `bg home`，且绝不误返回孤立 CG 差分层）
+        if let Some(path) = self
+            .sks_assets
+            .find_background_strict_or_non_cg_variant(&full_key)
+        {
             return (
                 vec![ResolvedLayer {
                     source: LayerSource::Image(path.to_string()),
@@ -1583,6 +1596,43 @@ impl DisplayableCatalog {
         }
 
         (Vec::new(), None)
+    }
+
+    fn is_sks_cg_variant_or_alias_spec(&self, full_key: &str) -> bool {
+        if self.sks_assets.is_cg_variant_spec(full_key) {
+            return true;
+        }
+        let trimmed = full_key.trim();
+        let (head, pose, expr) = split_sks_cg_spec(trimmed);
+        if head.is_empty() {
+            return false;
+        }
+        if let Some(decl) = self.sks_characters.get(head).or_else(|| {
+            self.sks_characters
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(head))
+                .map(|(_, v)| v)
+        }) {
+            let mut rewritten = decl.resource_id.clone();
+            if let Some(p) = pose {
+                rewritten.push(' ');
+                rewritten.push_str(&p);
+            }
+            if let Some(e) = expr {
+                rewritten.push(' ');
+                rewritten.push_str(&e);
+            }
+            if self.sks_assets.is_cg_variant_spec(&rewritten) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 结合 `sks_characters` 别名表与 `sks_assets` 解析完整 SKS CG 图层栈（底图 + 差分）。
+    pub fn resolve_sks_cg_spec(&self, cg_spec: &str) -> Vec<ResolvedLayer> {
+        self.sks_assets
+            .resolve_cg_spec_with_aliases(cg_spec, &self.sks_characters)
     }
 
     fn eval_image_expr(
@@ -3055,11 +3105,36 @@ impl SceneState {
                 }
             });
 
-        // 保留既有 pose 与第二层差分（当仅修改第一层时）
+        // 保留既有 pose 与第二层差分（当仅修改第一层时）；若目标姿势配置为 `no_expression` 则剥离旧第一层表情
         let prev_pose = existing_idx.and_then(|i| objs[i].sks_pose.as_deref());
         let prev_expr = existing_idx.and_then(|i| objs[i].sks_expression.as_deref());
         let final_pose = pose.map(str::to_string).or_else(|| prev_pose.map(str::to_string));
-        let final_expr = merge_sks_expression(prev_expr, expression);
+        let effective_pose_str = final_pose.as_deref().unwrap_or("pose1");
+        let active_pose_rule = catalog
+            .sks_assets
+            .pose_rule_for(&resource_id, effective_pose_str);
+        let final_expr = if let Some(rule) = active_pose_rule.filter(|r| r.no_expression) {
+            if !rule.allow_overlays {
+                None
+            } else {
+                merge_sks_expression(prev_expr, expression).and_then(|raw| {
+                    let parsed = CharacterExpressionLayers::parse(&raw);
+                    let kept: Vec<String> = parsed
+                        .layers
+                        .into_iter()
+                        .filter(|l| l.level >= 2)
+                        .map(|l| format!("{}{}", "-".repeat(l.level), l.name))
+                        .collect();
+                    if kept.is_empty() {
+                        None
+                    } else {
+                        Some(kept.join(" "))
+                    }
+                })
+            }
+        } else {
+            merge_sks_expression(prev_expr, expression)
+        };
 
         let layers = catalog.sks_assets.resolve_character_layers(
             &resource_id,
@@ -4537,6 +4612,129 @@ pub fn derive_scene_lighting(name_parts: &[String]) -> Option<String> {
     }
     let joined = name_parts.join(" ");
     derive_scene_lighting_with_config(&joined, None, None)
+}
+
+/// 拆分背景名/文件名 stem 末尾的时段后缀，统一覆盖：
+/// `-yuu`/`-yuu2`/`-yoru`/`-asa`/`-dusk`/`-sunset`/`-evening`/`-night`/`-morning`/`-day`
+/// 及其下划线（`_`）与空格（ ）变体（大小写不敏感）。
+///
+/// 返回 `(base_stem, Some("morning" | "dusk" | "night" | "day"))`；无已知时段后缀时返回 `(trimmed_stem, None)`。
+pub fn split_background_time_variant(stem: &str) -> (&str, Option<&'static str>) {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return ("", None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const SUFFIX_TABLE: &[(&str, &str)] = &[
+        ("-yuu2", "dusk"),
+        ("_yuu2", "dusk"),
+        (" yuu2", "dusk"),
+        ("-morning", "morning"),
+        ("_morning", "morning"),
+        (" morning", "morning"),
+        ("-evening", "dusk"),
+        ("_evening", "dusk"),
+        (" evening", "dusk"),
+        ("-sunset", "dusk"),
+        ("_sunset", "dusk"),
+        (" sunset", "dusk"),
+        ("-night", "night"),
+        ("_night", "night"),
+        (" night", "night"),
+        ("-dusk", "dusk"),
+        ("_dusk", "dusk"),
+        (" dusk", "dusk"),
+        ("-yoru", "night"),
+        ("_yoru", "night"),
+        (" yoru", "night"),
+        ("-yuu", "dusk"),
+        ("_yuu", "dusk"),
+        (" yuu", "dusk"),
+        ("-asa", "morning"),
+        ("_asa", "morning"),
+        (" asa", "morning"),
+        ("-day", "day"),
+        ("_day", "day"),
+        (" day", "day"),
+    ];
+    for &(suffix, period) in SUFFIX_TABLE {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            let base = trimmed[..trimmed.len() - suffix.len()].trim_end();
+            if !base.is_empty() {
+                return (base, Some(period));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+/// 统一推断背景名对应的标准光照预设（返回 `"none" | "dusk" | "night"`），
+/// 供 `saki_vm`、`gallery.rs`、`saki_devtools` 共享，消除各处手写后缀表不一致问题。
+///
+/// 优先级：
+/// 1. 若传入已启用的 `AutoLightingConfig`，优先遵循 `exact_backgrounds`（含显式排除 `"none"`/`"day"`）与项目自定义关键词；
+/// 2. 否则按 [`split_background_time_variant`] 统一后缀表匹配（覆盖 `-yuu`/`-yuu2`/`-yoru`/`-asa`/`-dusk`/`-sunset`/`-evening`/`-night`/`-morning` 及下划线/空格变体）；
+/// 3. 最后兜底调用内置中英文默认关键词规则（如 `夕阳`/`黄昏`/`夜晚`/`深夜`）。
+pub fn infer_background_lighting_preset(
+    bg_name: &str,
+    config: Option<&AutoLightingConfig>,
+) -> &'static str {
+    let trimmed = bg_name.trim();
+    if trimmed.is_empty() || parse_hex_color(trimmed).is_some() {
+        return "none";
+    }
+
+    if let Some(cfg) = config {
+        if cfg.enabled {
+            let raw_lower = trimmed.to_ascii_lowercase();
+            let stripped_bg = raw_lower.strip_prefix("bg ").unwrap_or(&raw_lower).trim();
+            let normalized_dash = stripped_bg
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("-");
+            for cand in [stripped_bg, normalized_dash.as_str()] {
+                if cand.is_empty() {
+                    continue;
+                }
+                if let Some(mapped) = cfg.exact_backgrounds.get(cand).or_else(|| {
+                    cfg.exact_backgrounds
+                        .iter()
+                        .find(|(k, _)| k.trim().to_ascii_lowercase() == cand)
+                        .map(|(_, v)| v)
+                }) {
+                    return match mapped.trim().to_ascii_lowercase().as_str() {
+                        "dusk" => "dusk",
+                        "night" => "night",
+                        _ => "none",
+                    };
+                }
+            }
+            if let Some(period) = derive_scene_lighting_with_config(trimmed, None, Some(cfg)) {
+                return match period.trim().to_ascii_lowercase().as_str() {
+                    "dusk" => "dusk",
+                    "night" => "night",
+                    _ => "none",
+                };
+            }
+        }
+    }
+
+    match split_background_time_variant(trimmed).1 {
+        Some("dusk") => return "dusk",
+        Some("night") => return "night",
+        Some("morning") | Some("day") => return "none",
+        _ => {}
+    }
+
+    match derive_scene_lighting_with_config(trimmed, None, None)
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("dusk") => "dusk",
+        Some("night") => "night",
+        _ => "none",
+    }
 }
 
 pub fn parse_transition_expr(expr: &Expr, ctx: &mut dyn EvalContext) -> Option<TransitionKind> {
@@ -7374,6 +7572,96 @@ mod tests {
             sc.effective_mouse_parallax_norm()[0] > 0.1,
             "复位完成后应恢复鼠标视差，实际 {:?}",
             sc.effective_mouse_parallax_norm()
+        );
+    }
+
+    #[test]
+    fn split_background_time_variant_and_infer_lighting_preset_unify_all_suffixes() {
+        assert_eq!(split_background_time_variant("park-asa"), ("park", Some("morning")));
+        assert_eq!(split_background_time_variant("park_morning"), ("park", Some("morning")));
+        assert_eq!(split_background_time_variant("home-yuu"), ("home", Some("dusk")));
+        assert_eq!(split_background_time_variant("home-yuu2"), ("home", Some("dusk")));
+        assert_eq!(split_background_time_variant("home_dusk"), ("home", Some("dusk")));
+        assert_eq!(split_background_time_variant("home-sunset"), ("home", Some("dusk")));
+        assert_eq!(split_background_time_variant("home_evening"), ("home", Some("dusk")));
+        assert_eq!(split_background_time_variant("sky-yoru"), ("sky", Some("night")));
+        assert_eq!(split_background_time_variant("sky_night"), ("sky", Some("night")));
+        assert_eq!(split_background_time_variant("bg park dusk"), ("bg park", Some("dusk")));
+        assert_eq!(split_background_time_variant("bg park night"), ("bg park", Some("night")));
+        assert_eq!(split_background_time_variant("night_market_01_day"), ("night_market_01", Some("day")));
+        assert_eq!(split_background_time_variant("schoolgate"), ("schoolgate", None));
+
+        // 无配置时的统一预设推断
+        assert_eq!(infer_background_lighting_preset("home-yuu", None), "dusk");
+        assert_eq!(infer_background_lighting_preset("home-yuu2", None), "dusk");
+        assert_eq!(infer_background_lighting_preset("home_sunset", None), "dusk");
+        assert_eq!(infer_background_lighting_preset("home-evening", None), "dusk");
+        assert_eq!(infer_background_lighting_preset("sky-yoru", None), "night");
+        assert_eq!(infer_background_lighting_preset("sky_night", None), "night");
+        assert_eq!(infer_background_lighting_preset("bg park night", None), "night");
+        assert_eq!(infer_background_lighting_preset("park-asa", None), "none");
+        assert_eq!(infer_background_lighting_preset("park-morning", None), "none");
+        assert_eq!(infer_background_lighting_preset("bg night_market night_market_01_day", None), "none");
+        assert_eq!(infer_background_lighting_preset("黄昏街道", None), "dusk");
+        assert_eq!(infer_background_lighting_preset("深夜走廊", None), "night");
+
+        // 显式 AutoLightingConfig 优先尊重 exact_backgrounds 映射与排除
+        let cfg = AutoLightingConfig {
+            enabled: true,
+            exact_backgrounds: BTreeMap::from([
+                ("shiokegate17".into(), "dusk".into()),
+                ("home-yuu".into(), "none".into()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(infer_background_lighting_preset("shiokegate17", Some(&cfg)), "dusk");
+        assert_eq!(infer_background_lighting_preset("home-yuu", Some(&cfg)), "none");
+        assert_eq!(infer_background_lighting_preset("sky-yoru", Some(&cfg)), "night");
+    }
+
+    #[test]
+    fn resolve_displayable_expands_sks_cg_variant_spec_with_base_layer() {
+        use saki_assets::{AssetError, AssetStore};
+        use std::path::PathBuf;
+
+        struct MemStore(Vec<String>);
+        impl AssetStore for MemStore {
+            fn read_bytes(&self, _: &str) -> Result<Vec<u8>, AssetError> {
+                Ok(Vec::new())
+            }
+            fn exists(&self, p: &str) -> bool {
+                self.0.iter().any(|f| f == p)
+            }
+            fn list_files(&self) -> Vec<String> {
+                self.0.clone()
+            }
+            fn resolve_disk_path(&self, _: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let store = MemStore(vec![
+            "Assets/images/cg/shincg4/shincg4-pose1.webp".into(),
+            "Assets/images/cg/shincg4/shincg4-8.webp".into(),
+        ]);
+        let mut catalog = DisplayableCatalog::default();
+        catalog.sks_assets = SksAssetIndex::try_build_from_store(&store).expect("no dup");
+        let mut ctx = MapEvalContext::default();
+
+        let (layers, _) = catalog.resolve_displayable("shincg4", &["8".to_string()], &mut ctx);
+        let paths: Vec<&str> = layers
+            .iter()
+            .filter_map(|l| match &l.source {
+                LayerSource::Image(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "Assets/images/cg/shincg4/shincg4-pose1.webp",
+                "Assets/images/cg/shincg4/shincg4-8.webp",
+            ]
         );
     }
 }
