@@ -8398,3 +8398,210 @@ fn ui_loader_and_pixel_ui_resolve_assets_case_and_web_overlay_consistently() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_speaker_badge_in_tight_wrapper_expands_without_ellipsis() {
+    // 回归测试：旧版 v1 清单（无 width_auto / width_fixed / out_of_flow 标记，属于 LegacyUnknown）中，
+    // 外层 `.dlg-speaker-wrap` 与内层 `.dlg-speaker` 均按 2 字占位文本烘焙成 60.6px 窄盒。
+    // 当角色名变为 3 字及以上（如 "陈雏莺"）时，名牌及包裹盒必须正常扩张，不得被父盒 avail_h_bounds
+    // 反向夹死在 60.6px 而截断成 "陈…"；同时新清单显式 width_fixed 名牌仍须遵守固定宽度。
+    let mut speaker_style = NodeVisualStyle::default();
+    speaker_style.background = [0.0, 0.0, 0.0, 1.0];
+    speaker_style.color = [1.0, 1.0, 1.0, 1.0];
+    speaker_style.font_size = 23.0;
+    speaker_style.letter_spacing = 0.3;
+    speaker_style.padding = [2.0, 7.0, 2.0, 7.0];
+    speaker_style.no_wrap = true;
+
+    let legacy_manifest = UiManifest {
+        version: 1,
+        canvas: [1280, 720],
+        source_hash: "legacy_speaker_test".into(),
+        baked_with_chrome: true,
+        fonts: Vec::new(),
+        screens: vec![CompiledScreen {
+            id: "dialogue".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "dlg_root".into(),
+                tag: "div".into(),
+                classes: vec!["dlg-screen".into()],
+                rect: [0.0, 0.0, 1280.0, 720.0],
+                style: NodeVisualStyle::default(),
+                static_text: None,
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding::default(),
+                children: vec![CompiledNode {
+                    id: "speaker_wrap".into(),
+                    tag: "div".into(),
+                    classes: vec!["dlg-speaker-wrap".into()],
+                    rect: [228.27, 526.69, 60.6, 29.3],
+                    style: NodeVisualStyle::default(),
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: None,
+                    binding: NodeBinding {
+                        visible: Some("dialogue.has_speaker".into()),
+                        ..Default::default()
+                    },
+                    children: vec![CompiledNode {
+                        id: "speaker_badge".into(),
+                        tag: "span".into(),
+                        classes: vec!["dlg-speaker".into()],
+                        rect: [228.27, 526.69, 60.6, 29.3],
+                        style: speaker_style.clone(),
+                        static_text: Some("夏悠".into()),
+                        image_src: None,
+                        baked_skin: None,
+                        binding: NodeBinding {
+                            bind: Some("dialogue.speaker".into()),
+                            ..Default::default()
+                        },
+                        children: Vec::new(),
+                    }],
+                }],
+            }],
+        }],
+    };
+
+    let mut ui = NativeUiRuntime::from_parts(
+        legacy_manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.dialogue.visible = true;
+    state.dialogue.speaker = "陈雏莺".into();
+    state.dialogue.speaker_id = "ccy".into();
+    state.dialogue.text = "嘿嘿...三秒之后见咯...".into();
+    state.settings.speaker_animation = false;
+
+    let mut renderer = SakiRenderer::new(
+        saki_vm::GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init renderer");
+    let frame = ui.build_frame(0.5, (1280, 720), &state, &custom, &mut renderer);
+
+    let badge_quad = frame
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[0] - 228.27).abs() < 1.0
+                    && (rect[1] - 526.69).abs() < 1.0
+                    && color[3] > 0.9 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("legacy speaker badge quad must be rendered");
+    assert!(
+        badge_quad[2] > 76.0,
+        "旧清单 3 字说话人名牌必须从 60.6px 正常扩张以容纳全名，实际宽={:.1}",
+        badge_quad[2]
+    );
+
+    let badge_glyphs: Vec<_> = frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|g| g.rect[1] >= 520.0 && g.rect[1] <= 565.0)
+        .collect();
+    assert_eq!(
+        badge_glyphs.len(),
+        3,
+        "「陈雏莺」3 个字形必须全部完整渲染，不得被截断成「陈…」，实际字形数={}",
+        badge_glyphs.len()
+    );
+    let max_glyph_right = badge_glyphs
+        .iter()
+        .map(|g| g.rect[0] + g.rect[2])
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_glyph_right <= badge_quad[0] + badge_quad[2],
+        "全部名牌字形必须完整落在扩张后的黑底名牌内: max_glyph_right={max_glyph_right:.1}, badge_right={:.1}",
+        badge_quad[0] + badge_quad[2]
+    );
+    let has_overflow_clip = frame.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::PushClip(r) if (r[1] - 526.69).abs() < 2.0
+        )
+    });
+    assert!(
+        !has_overflow_clip,
+        "正常扩张后的旧清单名牌不得触发防溢出缩字/省略号裁剪"
+    );
+
+    // 显式 width_fixed=true 的定宽名牌仍须遵守固定宽度，不被动态扩宽破坏
+    let mut fixed_style = speaker_style;
+    fixed_style.width_fixed = true;
+    let fixed_manifest = UiManifest {
+        version: saki_ui_compiler::UI_MANIFEST_CURRENT_VERSION,
+        canvas: [1280, 720],
+        source_hash: "fixed_speaker_test".into(),
+        baked_with_chrome: true,
+        fonts: Vec::new(),
+        screens: vec![CompiledScreen {
+            id: "dialogue".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "speaker_fixed".into(),
+                tag: "span".into(),
+                classes: vec!["dlg-speaker".into()],
+                rect: [228.27, 526.69, 60.6, 29.3],
+                style: fixed_style,
+                static_text: Some("夏悠".into()),
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    bind: Some("dialogue.speaker".into()),
+                    ..Default::default()
+                },
+                children: Vec::new(),
+            }],
+        }],
+    };
+    let mut fixed_ui = NativeUiRuntime::from_parts(
+        fixed_manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let fixed_frame = fixed_ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let fixed_quad = fixed_frame
+        .draw_commands
+        .iter()
+        .find_map(|c| match c {
+            UiDrawCommand::Quad { rect, color, .. }
+                if (rect[0] - 228.27).abs() < 1.0
+                    && (rect[1] - 526.69).abs() < 1.0
+                    && color[3] > 0.9 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("fixed speaker badge quad must be rendered");
+    assert!(
+        (fixed_quad[2] - 60.6).abs() < 0.5,
+        "显式 width_fixed 名牌不得扩张宽度，实际宽={:.1}",
+        fixed_quad[2]
+    );
+}

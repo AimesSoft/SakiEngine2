@@ -6255,9 +6255,7 @@ fn locate_workspace_and_resources() -> (PathBuf, PathBuf, Vec<PathBuf>) {
             ui_check(&src).ok(),
             load_manifest_from_dir(&baked).ok().map(|(m, _)| m),
         ) {
-            (Some(rep), Some(m)) => {
-                rep.source_hash != m.source_hash || (chrome_available && !m.baked_with_chrome)
-            }
+            (Some(rep), Some(m)) => m.needs_rebake(&rep.source_hash, chrome_available),
             _ => true,
         };
         if need_bake {

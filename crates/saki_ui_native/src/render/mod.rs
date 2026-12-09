@@ -182,6 +182,39 @@ fn node_width_sizing_mode(node: &CompiledNode) -> WidthSizingMode {
     }
 }
 
+#[inline]
+fn is_dynamic_speaker_badge_node(node: &CompiledNode) -> bool {
+    node.binding.bind.as_deref() == Some("dialogue.speaker")
+        && node.baked_skin.is_none()
+        && node.style.background[3] > 0.5
+}
+
+/// 兼容旧版清单（`LegacyUnknown`）：识别包裹动态说话人名牌的容器盒（如 `.dlg-speaker-wrap`），
+/// 使缺少 `width_auto`/`out_of_flow` 标记的旧清单父盒也能随实测角色名撑宽并传递正确的 `avail_h_bounds`。
+fn is_legacy_speaker_badge_wrapper(node: &CompiledNode, depth: usize) -> bool {
+    if depth > 2
+        || node.children.is_empty()
+        || node.children.len() > 3
+        || is_full_canvas_rect(node.rect)
+        || node.style.width_fixed
+        || node.style.overflow_scroll
+        || node.baked_skin.as_ref().is_some_and(|s| s.slice9.is_none())
+        || node.children.iter().any(|ch| {
+            matches!(
+                ch.binding.bind.as_deref(),
+                Some("dialogue.text" | "dialogue.rich_text" | "custom.typewriter_preview")
+            )
+        })
+    {
+        return false;
+    }
+    node.children.iter().any(|ch| {
+        is_dynamic_speaker_badge_node(ch)
+            || (node_width_sizing_mode(ch) == WidthSizingMode::LegacyUnknown
+                && is_legacy_speaker_badge_wrapper(ch, depth + 1))
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HorizontalAnchor {
     Left,
@@ -318,7 +351,12 @@ impl NativeUiRuntime {
                         pixel_scale,
                         opts,
                     );
-                    let h_pad = (node.style.padding[1] + node.style.padding[3]) * eff_scale[0];
+                    let h_pad = if is_dynamic_speaker_badge_node(node) {
+                        (node.style.padding[1] * eff_scale[0]).max(6.0)
+                            + (node.style.padding[3] * eff_scale[0]).max(6.0)
+                    } else {
+                        (node.style.padding[1] + node.style.padding[3]) * eff_scale[0]
+                    };
                     let needed = (measured + h_pad + 2.0).ceil();
                     if needed > best_w {
                         best_w = needed;
@@ -949,7 +987,10 @@ impl NativeUiRuntime {
         let baked_rect = rect;
         let mut expanded_self = false;
         let sizing_mode = node_width_sizing_mode(node);
+        let is_legacy_speaker_wrap = sizing_mode == WidthSizingMode::LegacyUnknown
+            && is_legacy_speaker_badge_wrapper(node, 0);
         let can_auto_expand = sizing_mode == WidthSizingMode::Auto
+            || is_legacy_speaker_wrap
             || (sizing_mode == WidthSizingMode::LegacyUnknown
                 && ctx.in_expanded_auto_box
                 && node.children.is_empty()
@@ -962,7 +1003,7 @@ impl NativeUiRuntime {
                 state,
                 item_ctx,
                 0,
-                ctx.in_expanded_auto_box,
+                ctx.in_expanded_auto_box || is_legacy_speaker_wrap,
             ) {
                 if has_dyn && needed_w > rect[2] + 0.5 {
                     let raw_expand = needed_w - rect[2];
@@ -1006,24 +1047,35 @@ impl NativeUiRuntime {
         // 说话人名牌动态宽度（兼容旧清单 `LegacyUnknown`）：对带不透明背景的 dialogue.speaker 按实测宽动态扩张
         let is_speaker_badge = has_class(node, "dlg-speaker")
             || node.binding.bind.as_deref() == Some("dialogue.speaker");
-        let is_dynamic_speaker_badge = node.binding.bind.as_deref() == Some("dialogue.speaker")
-            && node.baked_skin.is_none()
-            && node.style.background[3] > 0.5;
-        if is_dynamic_speaker_badge && !state.dialogue.speaker.is_empty() {
+        let is_dynamic_speaker_badge = is_dynamic_speaker_badge_node(node);
+        if is_dynamic_speaker_badge
+            && sizing_mode != WidthSizingMode::Fixed
+            && !state.dialogue.speaker.is_empty()
+        {
+            let font_family = Self::resolve_node_font_family(node, state);
             let measured_w = self.text.measure_styled_text_width(
                 &state.dialogue.speaker,
-                &node.style.font_family,
+                font_family,
                 node.style.font_size * eff_scale[1],
                 node.style.font_weight,
                 node.style.letter_spacing * eff_scale[0],
                 ctx.pixel_scale,
                 crate::text::TextRenderOptions::plain(),
             );
-            let h_pad = ((node.style.padding[1] + node.style.padding[3]) * eff_scale[0]).max(12.0);
+            let h_pad = (node.style.padding[1] * eff_scale[0]).max(6.0)
+                + (node.style.padding[3] * eff_scale[0]).max(6.0);
             let mut needed_w = (measured_w + h_pad + 2.0).ceil();
-            if let Some([_, max_x]) = ctx.avail_h_bounds {
-                needed_w = needed_w.min((max_x - rect[0]).max(rect[2]));
-            }
+            let max_x = match ctx.avail_h_bounds {
+                Some([_, hi])
+                    if sizing_mode != WidthSizingMode::LegacyUnknown
+                        || ctx.in_expanded_auto_box
+                        || hi > rect[0] + rect[2] + 1.0 =>
+                {
+                    hi
+                }
+                _ => (ctx.full_rect[0] + ctx.full_rect[2] - 16.0).max(rect[0] + rect[2]),
+            };
+            needed_w = needed_w.min((max_x - rect[0]).max(rect[2]));
             rect[2] = rect[2].max(needed_w);
             if rect[2] > baked_rect[2] + 0.5 {
                 expanded_self = true;

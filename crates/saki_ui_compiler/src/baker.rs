@@ -136,7 +136,7 @@ pub fn bake_ui(opts: &BakeOptions) -> Result<UiManifest> {
     };
 
     let manifest = UiManifest {
-        version: 1,
+        version: crate::manifest::UI_MANIFEST_CURRENT_VERSION,
         canvas: [1280, 720],
         source_hash: report.source_hash,
         baked_with_chrome,

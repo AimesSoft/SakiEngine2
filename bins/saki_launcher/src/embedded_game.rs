@@ -566,7 +566,7 @@ impl EmbeddedGameSession {
                     ui_check(&project.ui_src_dir),
                     load_manifest_from_dir(&project.ui_baked_dir),
                 ) {
-                    if rep.ok && (m.source_hash != rep.source_hash || !m.baked_with_chrome) {
+                    if rep.ok && m.needs_rebake(&rep.source_hash, true) {
                         let mut extra_roots = vec![project.game_dir.clone(), project.path.clone()];
                         extra_roots.extend(project.extra_asset_roots.clone());
                         if let Err(e) = bake_ui(&BakeOptions {

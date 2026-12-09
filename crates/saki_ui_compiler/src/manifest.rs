@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 pub const UI_MANIFEST_COMPACT_FILE: &str = "ui_manifest.sakiui";
 pub const UI_MANIFEST_LEGACY_JSON_FILE: &str = "ui_manifest.json";
 pub const SAKI_UI_IR_MAGIC: &[u8; 8] = b"SAKIUI01";
+/// 当前 UI 清单 IR 的元数据版本：
+/// - `1`: 初始 `SAKIUI01`（不含 bits 46..=52 排版元数据）
+/// - `2`: 包含 bits 46..=52（`text_ellipsis`、`width_auto`、`width_fixed`、`height_fixed`、`out_of_flow`、`right_anchored`、`center_anchored`）
+/// 每次向 `UiManifest` / `NodeVisualStyle` 新增影响排版或渲染的烘焙元数据时，必须递增该常量，
+/// 使所有增量烘焙入口自动重烘旧项目。
+pub const UI_MANIFEST_CURRENT_VERSION: u32 = 2;
 
 const MAX_UNCOMPRESSED_LEN: usize = 64 * 1024 * 1024;
 const MAX_NODE_DEPTH: usize = 256;
@@ -25,6 +31,23 @@ pub struct UiManifest {
     pub baked_with_chrome: bool,
     pub fonts: Vec<FontAsset>,
     pub screens: Vec<CompiledScreen>,
+}
+
+impl UiManifest {
+    /// 判断当前已烘焙清单是否需要重新烘焙：
+    /// - 源码哈希变化时始终重烘；
+    /// - 源码未变但本地可用 Chrome 时，若清单版本落后于 `UI_MANIFEST_CURRENT_VERSION` 或此前非 Chrome 烘焙，自动重烘补齐元数据；
+    /// - 源码未变且本地无 Chrome 时，绝不用静态兜底覆盖已有的 Chrome 烘焙清单。
+    pub fn needs_rebake(&self, source_hash: &str, chrome_available: bool) -> bool {
+        if self.source_hash != source_hash {
+            return true;
+        }
+        if chrome_available {
+            self.version < UI_MANIFEST_CURRENT_VERSION || !self.baked_with_chrome
+        } else {
+            !self.baked_with_chrome && self.version < UI_MANIFEST_CURRENT_VERSION
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2137,5 +2160,38 @@ mod tests {
         let compact = encode_manifest_compact(&decoded_legacy).unwrap();
         let roundtrip = decode_manifest_bytes(&compact).unwrap();
         assert_manifest_bit_eq(&decoded_legacy, &roundtrip);
+    }
+
+    #[test]
+    fn manifest_needs_rebake_checks_version_hash_and_chrome() {
+        let make = |version: u32, hash: &str, baked_with_chrome: bool| UiManifest {
+            version,
+            canvas: [1280, 720],
+            source_hash: hash.into(),
+            baked_with_chrome,
+            fonts: Vec::new(),
+            screens: Vec::new(),
+        };
+
+        // 1. 旧版 v1 清单在有 Chrome 时即使 source_hash 未变也必须触发重烘以补齐新排版元数据
+        let legacy_chrome = make(1, "same_hash", true);
+        assert!(legacy_chrome.needs_rebake("same_hash", true));
+        // 无 Chrome 环境下绝不用静态兜底覆盖已有的 Chrome 烘焙清单
+        assert!(!legacy_chrome.needs_rebake("same_hash", false));
+
+        // 2. 当前版本 + Chrome 烘焙 + hash 一致 -> 直接增量复用
+        let current_chrome = make(UI_MANIFEST_CURRENT_VERSION, "same_hash", true);
+        assert!(!current_chrome.needs_rebake("same_hash", true));
+        assert!(!current_chrome.needs_rebake("same_hash", false));
+        // 源码变化 -> 无论是否有 Chrome 都必须重烘
+        assert!(current_chrome.needs_rebake("changed_hash", true));
+        assert!(current_chrome.needs_rebake("changed_hash", false));
+
+        // 3. 非 Chrome 兜底产物在检测到 Chrome 可用时自动升级为 Chrome 烘焙
+        let current_static = make(UI_MANIFEST_CURRENT_VERSION, "same_hash", false);
+        assert!(current_static.needs_rebake("same_hash", true));
+        assert!(!current_static.needs_rebake("same_hash", false));
+        let legacy_static = make(1, "same_hash", false);
+        assert!(legacy_static.needs_rebake("same_hash", false));
     }
 }

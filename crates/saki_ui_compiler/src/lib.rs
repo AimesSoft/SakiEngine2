@@ -22,8 +22,9 @@ pub use codegen::generate_rust_bindings;
 pub use dev_server::{DevServerStatus, UiDevServerHandle};
 pub use manifest::{
     BakedSkinSpec, CompiledNode, CompiledScreen, FontAsset, NodeBinding, NodeVisualStyle,
-    SAKI_UI_IR_MAGIC, UI_MANIFEST_COMPACT_FILE, UI_MANIFEST_LEGACY_JSON_FILE, UiManifest,
-    decode_manifest_bytes, encode_manifest_compact, is_compact_manifest_bytes,
+    SAKI_UI_IR_MAGIC, UI_MANIFEST_COMPACT_FILE, UI_MANIFEST_CURRENT_VERSION,
+    UI_MANIFEST_LEGACY_JSON_FILE, UiManifest, decode_manifest_bytes, encode_manifest_compact,
+    is_compact_manifest_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use manifest::{find_manifest_path_in_dir, load_manifest_from_dir, write_manifest_to_dir};

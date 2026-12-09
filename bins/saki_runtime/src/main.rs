@@ -2059,15 +2059,16 @@ fn ensure_ui_compiled_and_baked(project_root: &Path, meta: &ProjectMeta) -> Resu
         return Err(anyhow!("启动游戏前 UI 编译校验失败:\n{}", errs.join("\n")));
     }
 
-    // 增量判断：若已烘焙清单的 source_hash 一致则直接复用（冷启动 < 50ms，兼容 .sakiui 与旧 .json）
+    // 增量判断：若已烘焙清单与源码哈希及清单元数据版本一致则直接复用（冷启动 < 50ms，兼容 .sakiui 与旧 .json）
+    let chrome_available = saki_ui_compiler::find_chrome_binary().is_some();
     if let Ok((existing, _)) = load_manifest_from_dir(&meta.ui_baked_dir) {
-        if existing.source_hash == report.source_hash {
+        if !existing.needs_rebake(&report.source_hash, chrome_available) {
             return Ok(());
         }
     }
 
     println!(
-        "[saki_runtime] 检测到 ui_src/ 变更，正在增量 2x 烘焙纯数据 UI 皮肤与清单..."
+        "[saki_runtime] 检测到 ui_src/ 变更或清单元数据升级，正在增量 2x 烘焙纯数据 UI 皮肤与清单..."
     );
     let mut extra_roots = vec![meta.game_dir.clone(), project_root.to_path_buf()];
     extra_roots.extend(meta.extra_asset_roots.clone());

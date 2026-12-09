@@ -390,17 +390,18 @@ fn ensure_ui_baked_for_export(project_dir: &Path, meta: &ProjectMeta, no_bake: b
     }
 
     // 增量复用判断（优先读取 ui_manifest.sakiui，向下兼容旧 ui_manifest.json）
+    let chrome_available = find_chrome_binary().is_some();
     if let Ok((existing, _)) = load_manifest_from_dir(&meta.ui_baked_dir) {
-        if existing.source_hash == report.source_hash {
+        if !existing.needs_rebake(&report.source_hash, chrome_available) {
             println!(
-                "[export]     ui_baked/ 已是最新 (hash={})，增量复用。",
-                existing.source_hash
+                "[export]     ui_baked/ 已是最新 (v{}, hash={})，增量复用。",
+                existing.version, existing.source_hash
             );
             return Ok(());
         }
     }
 
-    if find_chrome_binary().is_none() {
+    if !chrome_available {
         if existing_manifest_path.is_some() {
             println!(
                 "[export]     未检测到 Chrome/Edge，但已有 ui_baked/，直接复用现有烘焙结果继续导出。"
@@ -409,7 +410,7 @@ fn ensure_ui_baked_for_export(project_dir: &Path, meta: &ProjectMeta, no_bake: b
         }
         println!("[export]     未检测到 Chrome/Edge，将使用纯 Rust 静态布局兜底烘焙 UI...");
     } else {
-        println!("[export]     检测到 ui_src/ 变更，正在 2x 烘焙纯数据皮肤...");
+        println!("[export]     检测到 ui_src/ 变更或清单元数据升级，正在 2x 烘焙纯数据皮肤...");
     }
 
     let mut extra_roots = vec![meta.game_dir.clone(), project_dir.to_path_buf()];
