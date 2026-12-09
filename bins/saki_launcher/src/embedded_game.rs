@@ -1371,6 +1371,48 @@ impl EmbeddedGameSession {
         }
     }
 
+    pub fn on_viewport_pinch(
+        &mut self,
+        gx: f32,
+        gy: f32,
+        scale_factor: f32,
+        pan_dx: f32,
+        pan_dy: f32,
+    ) {
+        self.pointer_game = [gx, gy];
+        if self.vm.ui.is_splash_blocking() {
+            return;
+        }
+        match &mut self.ui {
+            EmbeddedUi::Native(_) => {
+                if self.vm.ui.screen == ActiveScreen::Dialogue
+                    && self.vm.ui.confirm.is_none()
+                    && !self.vm.ui.video_playing
+                    && self.vm.ui.dialogue.hidden
+                {
+                    self.hidden_ui_gesture.reset();
+                    self.vm
+                        .handle_hidden_ui_pinch(gx, gy, scale_factor, pan_dx, pan_dy);
+                }
+            }
+            EmbeddedUi::Pixel(p) => {
+                p.ui.handle_pinch([gx, gy], scale_factor, [pan_dx, pan_dy], &self.vm.ui);
+                self.pending_commands.extend(p.ui.take_pending_vm_commands());
+            }
+        }
+    }
+
+    pub fn on_viewport_pointer_cancel(&mut self) {
+        self.hidden_ui_gesture.reset();
+        match &mut self.ui {
+            EmbeddedUi::Native(ui) => ui.cancel_drag(),
+            EmbeddedUi::Pixel(p) => {
+                p.last_left_click = None;
+                p.ui.cancel_all_drags();
+            }
+        }
+    }
+
     pub fn on_viewport_key_event(&mut self, key: AppKey, pressed: bool, modifiers: AppModifiers) {
         match key {
             AppKey::Control => {

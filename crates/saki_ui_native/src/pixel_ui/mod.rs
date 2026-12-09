@@ -2206,6 +2206,38 @@ impl PixelUiRuntime {
         self.handle_pointer_down(pos, false, state);
     }
 
+    pub fn handle_pinch(
+        &mut self,
+        pos: [f32; 2],
+        scale_factor: f32,
+        pan_delta: [f32; 2],
+        state: &UiState,
+    ) {
+        if self.loading.is_some()
+            || self.glitch.active
+            || self.overlays.confirm_dialog.is_some()
+            || self.menu_space.active_tab.is_some()
+        {
+            return;
+        }
+        if state.in_game
+            && state.screen == ActiveScreen::Dialogue
+            && state.dialogue.hidden
+            && state.confirm.is_none()
+            && !state.video_playing
+        {
+            self.mouse_pos = pos;
+            self.hidden_ui_gesture.reset();
+            self.push_vm_cmd(UiCommand::HiddenUiPinch {
+                x: pos[0],
+                y: pos[1],
+                scale_factor,
+                pan_dx: pan_delta[0],
+                pan_dy: pan_delta[1],
+            });
+        }
+    }
+
     pub fn handle_scroll(&mut self, delta_y: f32, state: &UiState) {
         if self.loading.is_some() || self.glitch.active || self.overlays.confirm_dialog.is_some() {
             return;

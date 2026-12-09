@@ -990,6 +990,25 @@ impl PixelUiRuntimeHost {
         vm.flush_persistent_settings();
     }
 
+    /// 取消进行中的单指指针交互（例如触屏第二根手指落下切入双指捏合）。
+    pub fn on_pointer_cancel(&mut self) {
+        self.last_left_click = None;
+        self.ui.cancel_all_drags();
+        self.sync_cursor_state();
+    }
+
+    /// 隐藏 UI 状态下处理触控板/触屏双指捏合缩放与同步平移。
+    pub fn on_pinch(
+        &mut self,
+        pos: [f32; 2],
+        scale_factor: f32,
+        pan_delta: [f32; 2],
+        vm: &GameVm,
+    ) {
+        self.ui.handle_pinch(pos, scale_factor, pan_delta, &vm.ui);
+        self.sync_cursor_state();
+    }
+
     /// 提前取出输入阶段在 `PixelUiRuntime` 内堆积的 VM 命令，
     /// 供 `main.rs` 在每帧 `vm.dispatch` 前消费，彻底消除滑块 1 帧视觉滞后。
     pub fn drain_pending_vm_commands(&mut self) -> Vec<UiCommand> {

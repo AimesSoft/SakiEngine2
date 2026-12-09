@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
-    DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent,
+    DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, Touch, TouchPhase,
+    WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -29,7 +30,7 @@ use winit::window::{Cursor, CustomCursor, Fullscreen, Icon, Window, WindowAttrib
 use saki_renderer::{SakiRenderer, ViewportFit};
 pub use saki_renderer::ViewportFit as AppViewportFit;
 use saki_scene::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
-use saki_vm::GraphicsBackendChoice;
+use saki_vm::{GraphicsBackendChoice, MultiTouchAction, MultiTouchTracker, TouchPhaseKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerButton {
@@ -454,6 +455,13 @@ pub trait AppController {
     fn on_scroll_xy(&mut self, _delta_x: f32, delta_y: f32) {
         self.on_scroll(delta_y);
     }
+    /// 触控板双指捏合或触屏双指缩放+平移回调：
+    /// - `(vx, vy)`：缩放锚点在虚拟画布中的坐标；
+    /// - `scale_factor`：本步乘法缩放系数（`> 1.0` 放大，`< 1.0` 缩小）；
+    /// - `(pan_dx, pan_dy)`：双指中点同步平移增量（触控板捏合恒为 `(0.0, 0.0)`）。
+    fn on_pinch(&mut self, _vx: f32, _vy: f32, _scale_factor: f32, _pan_dx: f32, _pan_dy: f32) {}
+    /// 取消进行中的单指指针手势（例如触屏第二根手指落下切入双指捏合，或系统取消触控）。
+    fn on_pointer_cancel(&mut self) {}
     fn on_key(&mut self, key: AppKey, pressed: bool, modifiers: AppModifiers);
     fn on_modifiers_changed(&mut self, _modifiers: AppModifiers) {}
     fn on_cursor_in_window_changed(&mut self, _in_window: bool) {}
@@ -816,6 +824,17 @@ fn adjust_win32_sizing_rect(
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_win32_touch_synthesized_mouse(extra_info: isize) -> bool {
+    // Microsoft 官方文档规范：触摸合成的传统鼠标消息 GetMessageExtraInfo() 高 24 位为 MI_WP_SIGNATURE，
+    // 且低字节 0x80 位为 1（0 表示触控笔，1 表示手指触控）。
+    const MI_WP_SIGNATURE: u32 = 0xFF51_5700;
+    const SIGNATURE_MASK: u32 = 0xFFFF_FF00;
+    const TOUCH_FLAG: u32 = 0x80;
+    let low = extra_info as u32;
+    (low & SIGNATURE_MASK) == MI_WP_SIGNATURE && (low & TOUCH_FLAG) != 0
+}
+
 /// Windows 窗口子类与事件循环之间的无锁原子共享态（避免在 `WndProc` 重入时发生任何锁竞争）。
 #[cfg(any(target_os = "windows", test))]
 struct Win32WindowHookState {
@@ -826,6 +845,8 @@ struct Win32WindowHookState {
     min_inner_w: AtomicU32,
     min_inner_h: AtomicU32,
     pending_external_maximize: AtomicBool,
+    last_wheel_had_ctrl: AtomicBool,
+    saw_native_touch: AtomicBool,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -839,6 +860,8 @@ impl Win32WindowHookState {
             min_inner_w: AtomicU32::new(800),
             min_inner_h: AtomicU32::new(450),
             pending_external_maximize: AtomicBool::new(false),
+            last_wheel_had_ctrl: AtomicBool::new(false),
+            saw_native_touch: AtomicBool::new(false),
         }
     }
 
@@ -900,6 +923,22 @@ impl Win32WindowHookState {
     fn take_pending_external_maximize(&self) -> bool {
         self.pending_external_maximize
             .swap(false, Ordering::AcqRel)
+    }
+
+    fn set_wheel_had_ctrl(&self, had_ctrl: bool) {
+        self.last_wheel_had_ctrl.store(had_ctrl, Ordering::Release);
+    }
+
+    fn take_wheel_had_ctrl(&self) -> bool {
+        self.last_wheel_had_ctrl.swap(false, Ordering::AcqRel)
+    }
+
+    fn mark_native_touch(&self) {
+        self.saw_native_touch.store(true, Ordering::Release);
+    }
+
+    fn has_seen_native_touch(&self) -> bool {
+        self.saw_native_touch.load(Ordering::Acquire)
     }
 }
 
@@ -1012,12 +1051,26 @@ mod win_borderless {
     use super::{
         Win32AutoHideTaskbarEdge, Win32Rect, Win32WindowHookState, adjust_win32_sizing_rect,
         compute_win32_aspect_locked_minmax, compute_win32_borderless_minmax,
+        is_win32_touch_synthesized_mouse,
     };
 
     const WM_GETMINMAXINFO: u32 = 0x0024;
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_SYSCOMMAND: u32 = 0x0112;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_RBUTTONDBLCLK: u32 = 0x0206;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
     const WM_SIZING: u32 = 0x0214;
+    const WM_TOUCH: u32 = 0x0240;
+    const WM_POINTERUPDATE: u32 = 0x0245;
+    const WM_POINTERDOWN: u32 = 0x0246;
+    const WM_POINTERUP: u32 = 0x0247;
+    const MK_CONTROL: usize = 0x0008;
     const SC_MAXIMIZE: usize = 0xF030;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
@@ -1114,6 +1167,7 @@ mod win_borderless {
         fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
         fn SetWindowRgn(hwnd: isize, h_rgn: isize, b_redraw: i32) -> i32;
         fn InvalidateRect(hwnd: isize, lp_rect: *const Rect, b_erase: i32) -> i32;
+        fn GetMessageExtraInfo() -> isize;
     }
 
     #[link(name = "gdi32")]
@@ -1251,6 +1305,41 @@ mod win_borderless {
         } else {
             None
         };
+
+        // Windows 精确触控板双指捏合以 WM_MOUSEWHEEL + MK_CONTROL 派发（且不按物理 VK_CONTROL），
+        // winit 只解析 HIWORD(wParam) 滚轮值而丢弃 MK_CONTROL，故在此记录标志交由 MouseWheel 分流至 on_pinch。
+        if u_msg == WM_MOUSEWHEEL {
+            if let Some(st) = state {
+                st.set_wheel_had_ctrl((w_param & MK_CONTROL) != 0);
+            }
+        }
+
+        // 记录原生触屏消息已到达，后续屏蔽系统为同一手指额外合成的传统鼠标消息，防止双指捏合串扰/双击误触。
+        if matches!(
+            u_msg,
+            WM_TOUCH | WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP
+        ) {
+            if let Some(st) = state {
+                st.mark_native_touch();
+            }
+        } else if matches!(
+            u_msg,
+            WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_LBUTTONDBLCLK
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_RBUTTONDBLCLK
+        ) {
+            if let Some(st) = state {
+                if st.has_seen_native_touch()
+                    && is_win32_touch_synthesized_mouse(unsafe { GetMessageExtraInfo() })
+                {
+                    return 0;
+                }
+            }
+        }
 
         if u_msg == WM_SYSCOMMAND && (w_param & 0xFFF0) == SC_MAXIMIZE {
             if let Some(st) = state {
@@ -1550,6 +1639,7 @@ struct WinitRunner<C: AppController> {
     aspect_enforce_streak: u8,
     pending_keep_aspect_enforce: bool,
     active_manual_resize: Option<ManualResizeState>,
+    touch_tracker: MultiTouchTracker,
     #[cfg(target_os = "macos")]
     last_macos_content_aspect: Option<Option<f32>>,
     #[cfg(target_os = "windows")]
@@ -1615,6 +1705,19 @@ impl<C: AppController> WinitRunner<C> {
             }
         }
         self.current_content_top_inset_px()
+    }
+
+    fn take_win32_wheel_had_ctrl(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.win32_hook_state
+                .as_ref()
+                .is_some_and(|st| st.take_wheel_had_ctrl())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     fn sync_win32_hook_state(&mut self) {
@@ -2969,6 +3072,9 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                     self.active_manual_resize = None;
                     self.notify_resize_edge_cursor(None);
                     self.controller.on_modifiers_changed(AppModifiers::default());
+                    if self.touch_tracker.reset() {
+                        self.controller.on_pointer_cancel();
+                    }
                     if self.left_mouse_pressed {
                         self.left_mouse_pressed = false;
                         let [vx, vy] = self.cursor_virtual;
@@ -3003,6 +3109,9 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.touch_tracker.active_count() > 0 {
+                    return;
+                }
                 let inside = self.gpu.as_ref().is_none_or(|gpu| {
                     position.x >= 0.0
                         && position.y >= 0.0
@@ -3037,6 +3146,9 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                 self.sync_native_cursor(event_loop, None);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.touch_tracker.active_count() > 0 {
+                    return;
+                }
                 let btn = match button {
                     MouseButton::Left => PointerButton::Left,
                     MouseButton::Right => PointerButton::Right,
@@ -3101,12 +3213,82 @@ impl<C: AppController> ApplicationHandler for WinitRunner<C> {
                     MouseScrollDelta::LineDelta(x, y) => (x, y),
                     MouseScrollDelta::PixelDelta(p) => ((p.x as f32) / 36.0, (p.y as f32) / 36.0),
                 };
+                // Windows 精确触控板双指捏合（WM_MOUSEWHEEL + MK_CONTROL）与 Linux/桌面 Ctrl+滚轮统一路由至 on_pinch，
+                // 避免与普通滚轮推进/回退混淆。
+                if self.take_win32_wheel_had_ctrl() || self.modifiers.control_key() {
+                    if dy.is_finite() && dy.abs() > 1e-4 {
+                        let scale_factor = (dy * 36.0 / 200.0).exp();
+                        let [vx, vy] = self.cursor_virtual;
+                        self.controller.on_pinch(vx, vy, scale_factor, 0.0, 0.0);
+                        self.process_actions(event_loop);
+                    }
+                    return;
+                }
                 // Shift + 垂直滚轮转为横向滚动，兼容无横向滚轮的普通鼠标
                 if self.modifiers.shift_key() && dx.abs() < 0.001 && dy.abs() > 0.001 {
                     dx = dy;
                     dy = 0.0;
                 }
                 self.controller.on_scroll_xy(dx, dy);
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                if delta.is_finite() && delta.abs() > 1e-6 {
+                    let scale_factor = (delta as f32).exp();
+                    let [vx, vy] = self.cursor_virtual;
+                    self.controller.on_pinch(vx, vy, scale_factor, 0.0, 0.0);
+                    self.process_actions(event_loop);
+                }
+            }
+            WindowEvent::Touch(Touch {
+                id,
+                phase,
+                location,
+                ..
+            }) => {
+                let kind = match phase {
+                    TouchPhase::Started => TouchPhaseKind::Started,
+                    TouchPhase::Moved => TouchPhaseKind::Moved,
+                    TouchPhase::Ended => TouchPhaseKind::Ended,
+                    TouchPhase::Cancelled => TouchPhaseKind::Cancelled,
+                };
+                self.cursor_physical = (location.x as f32, location.y as f32);
+                if let Some(gpu) = &self.gpu {
+                    self.controller.on_pointer_physical(
+                        location.x as f32,
+                        location.y as f32,
+                        (gpu.config.width, gpu.config.height),
+                    );
+                }
+                let (vx, vy) = self.map_physical_to_virtual(location.x, location.y);
+                self.cursor_virtual = [vx, vy];
+                match self.touch_tracker.on_touch(id, kind, [vx, vy]) {
+                    MultiTouchAction::PointerDown { pos } => {
+                        self.controller
+                            .on_pointer_down(pos[0], pos[1], PointerButton::Left);
+                    }
+                    MultiTouchAction::PointerMove { pos } => {
+                        self.controller.on_pointer_move(pos[0], pos[1]);
+                    }
+                    MultiTouchAction::PointerUp { pos } => {
+                        self.controller
+                            .on_pointer_up(pos[0], pos[1], PointerButton::Left);
+                    }
+                    MultiTouchAction::CancelPointer => {
+                        self.controller.on_pointer_cancel();
+                    }
+                    MultiTouchAction::Pinch {
+                        anchor,
+                        scale_factor,
+                        pan_dx,
+                        pan_dy,
+                    } => {
+                        self.cursor_virtual = [anchor[0] + pan_dx, anchor[1] + pan_dy];
+                        self.controller
+                            .on_pinch(anchor[0], anchor[1], scale_factor, pan_dx, pan_dy);
+                    }
+                    MultiTouchAction::None => {}
+                }
+                self.process_actions(event_loop);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
@@ -4261,6 +4443,7 @@ pub fn run_app<C: AppController>(controller: C) -> Result<()> {
         aspect_enforce_streak: 0,
         pending_keep_aspect_enforce: false,
         active_manual_resize: None,
+        touch_tracker: MultiTouchTracker::new(),
         #[cfg(target_os = "macos")]
         last_macos_content_aspect: None,
         #[cfg(target_os = "windows")]
@@ -6267,5 +6450,26 @@ mod tests {
         assert!(((w as f32 / h as f32) - 1.25).abs() < 0.01);
         assert_eq!(y, 40);
         assert_eq!(x, ((1920 - w) / 2) as i32);
+    }
+
+    #[test]
+    fn win32_touch_signature_and_hook_flags_behave_accurately() {
+        // 普通物理鼠标 / 精确触控板 extra_info == 0，绝不能误判为触屏合成鼠标
+        assert!(!is_win32_touch_synthesized_mouse(0));
+        // 触控笔（MI_WP_SIGNATURE 且 bit 0x80 为 0）不按手指触屏屏蔽
+        assert!(!is_win32_touch_synthesized_mouse(0xFF51_5701u32 as i32 as isize));
+        // 手指触屏合成鼠标（MI_WP_SIGNATURE | 0x80）应被精准识别
+        assert!(is_win32_touch_synthesized_mouse(0xFF51_5780u32 as i32 as isize));
+        assert!(is_win32_touch_synthesized_mouse(0xFF51_5785u32 as i32 as isize));
+
+        let hook = Win32WindowHookState::new(false);
+        assert!(!hook.take_wheel_had_ctrl());
+        hook.set_wheel_had_ctrl(true);
+        assert!(hook.take_wheel_had_ctrl());
+        assert!(!hook.take_wheel_had_ctrl());
+
+        assert!(!hook.has_seen_native_touch());
+        hook.mark_native_touch();
+        assert!(hook.has_seen_native_touch());
     }
 }

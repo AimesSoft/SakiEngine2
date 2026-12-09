@@ -3813,6 +3813,62 @@ impl SceneState {
         }
     }
 
+    /// 隐藏 UI 下以虚拟画布坐标 `(anchor_x, anchor_y)` 为锚点应用乘法缩放因子 `scale_factor`
+    /// 并叠加同步平移增量 `(pan_dx, pan_dy)`（供滚轮、触控板双指捏合与触屏双指缩放+平移复用）：
+    /// - 变换前位于 `(anchor_x, anchor_y)` 的场景点，在倍率未撞界时变换后严格落于 `(anchor_x + pan_dx, anchor_y + pan_dy)`；
+    /// - 缩放倍率钳制到 `[1.0, max_zoom]`，平移严格走边界钳制防黑边；
+    /// - 中断拖拽惯性滑行；处于 260ms 复位动画中或输入无效/无变化时返回 `false`。
+    pub fn hidden_ui_zoom_by_factor(
+        &mut self,
+        anchor_x: f32,
+        anchor_y: f32,
+        scale_factor: f32,
+        pan_dx: f32,
+        pan_dy: f32,
+        max_zoom: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> bool {
+        self.camera_fling = None;
+        if self.camera_reset_anim.is_some()
+            || !scale_factor.is_finite()
+            || scale_factor <= 0.0
+        {
+            return false;
+        }
+        let dx = if pan_dx.is_finite() { pan_dx } else { 0.0 };
+        let dy = if pan_dy.is_finite() { pan_dy } else { 0.0 };
+        let has_scale = (scale_factor - 1.0).abs() >= 1e-5;
+        let has_pan = dx.abs() >= 1e-4 || dy.abs() >= 1e-4;
+        if !has_scale && !has_pan {
+            return false;
+        }
+        let max_z = if max_zoom.is_finite() {
+            max_zoom.max(1.0)
+        } else {
+            3.0
+        };
+        let old_s = if self.camera_zoom.is_finite() {
+            self.camera_zoom.clamp(1.0, max_z)
+        } else {
+            1.0
+        };
+        if !has_scale && old_s <= 1.001 {
+            self.camera_pan = [0.0, 0.0];
+            return false;
+        }
+        let new_s = (old_s * scale_factor).clamp(1.0, max_z);
+
+        let ax = if anchor_x.is_finite() { anchor_x } else { 0.0 };
+        let ay = if anchor_y.is_finite() { anchor_y } else { 0.0 };
+        let scene_x = (ax - self.camera_pan[0]) / old_s;
+        let scene_y = (ay - self.camera_pan[1]) / old_s;
+        let raw_pan = [ax + dx - scene_x * new_s, ay + dy - scene_y * new_s];
+        self.camera_zoom = new_s;
+        self.camera_pan = Self::clamp_camera_pan(raw_pan, new_s, canvas_w, canvas_h);
+        true
+    }
+
     /// 隐藏 UI 下以鼠标指针虚拟画布坐标 `(local_x, local_y)` 为锚点执行指数缩放：
     /// - `wheel_delta_y > 0`（滚轮向上）放大，`wheel_delta_y < 0`（滚轮向下）缩小；
     /// - 对齐 `saki_app` 的 `PixelDelta / 36.0` 语义，折算回逻辑像素 `scroll_px = wheel_delta_y * 36.0`，
@@ -3834,28 +3890,18 @@ impl SceneState {
         {
             return false;
         }
-        let max_z = if max_zoom.is_finite() {
-            max_zoom.max(1.0)
-        } else {
-            3.0
-        };
-        let old_s = if self.camera_zoom.is_finite() {
-            self.camera_zoom.clamp(1.0, max_z)
-        } else {
-            1.0
-        };
         let scroll_px = wheel_delta_y * 36.0;
         let scale_change = (scroll_px / 200.0).exp();
-        let new_s = (old_s * scale_change).clamp(1.0, max_z);
-
-        let lx = if local_x.is_finite() { local_x } else { 0.0 };
-        let ly = if local_y.is_finite() { local_y } else { 0.0 };
-        let scene_x = (lx - self.camera_pan[0]) / old_s;
-        let scene_y = (ly - self.camera_pan[1]) / old_s;
-        let raw_pan = [lx - scene_x * new_s, ly - scene_y * new_s];
-        self.camera_zoom = new_s;
-        self.camera_pan = Self::clamp_camera_pan(raw_pan, new_s, canvas_w, canvas_h);
-        true
+        self.hidden_ui_zoom_by_factor(
+            local_x,
+            local_y,
+            scale_change,
+            0.0,
+            0.0,
+            max_zoom,
+            canvas_w,
+            canvas_h,
+        )
     }
 
     /// 隐藏 UI 下按逻辑像素增量 `(dx, dy)` 平移舞台并严格边界钳制。
@@ -7429,6 +7475,41 @@ mod tests {
         assert!(sc.hidden_ui_zoom_at(anchor2.0, anchor2.1, -20.0, 3.0, w, h));
         assert!((sc.camera_zoom - 1.0).abs() < 1e-6);
         assert_eq!(sc.camera_pan, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn hidden_ui_zoom_by_factor_pins_two_finger_midpoint_and_clamps_bounds() {
+        let mut sc = SceneState::default();
+        let (w, h) = (1280.0, 720.0);
+
+        // 双指初始位于 (400, 360) 与 (800, 360)，中点 (600, 360)、间距 400
+        // 左指外扩至 (300, 360)，右指不动 (800, 360) -> 新中点 (550, 360)、新间距 500
+        // scale_factor = 1.25，中点位移 (-50, 0)
+        assert!(sc.hidden_ui_zoom_by_factor(600.0, 360.0, 1.25, -50.0, 0.0, 3.0, w, h));
+        assert!((sc.camera_zoom - 1.25).abs() < 1e-5);
+        // 右指下方的场景点 (800, 360) 应严格停在屏幕 (800, 360)
+        let f2_screen_x = 800.0 * sc.camera_zoom + sc.camera_pan[0];
+        let f1_screen_x = 400.0 * sc.camera_zoom + sc.camera_pan[0];
+        assert!((f2_screen_x - 800.0).abs() < 1e-3);
+        assert!((f1_screen_x - 300.0).abs() < 1e-3);
+
+        // 纯双指平行平移（scale_factor = 1.0）
+        let pan_before = sc.camera_pan;
+        assert!(sc.hidden_ui_zoom_by_factor(550.0, 360.0, 1.0, 30.0, -20.0, 3.0, w, h));
+        assert!((sc.camera_zoom - 1.25).abs() < 1e-5);
+        assert!((sc.camera_pan[0] - (pan_before[0] + 30.0)).abs() < 1e-3);
+        assert!((sc.camera_pan[1] - (pan_before[1] - 20.0)).abs() < 1e-3);
+
+        // 缩回 1.0× 时偏移归零，且纯平移不再返回 true
+        assert!(sc.hidden_ui_zoom_by_factor(640.0, 360.0, 0.5, 0.0, 0.0, 3.0, w, h));
+        assert!((sc.camera_zoom - 1.0).abs() < 1e-6);
+        assert_eq!(sc.camera_pan, [0.0, 0.0]);
+        assert!(!sc.hidden_ui_zoom_by_factor(640.0, 360.0, 1.0, 20.0, 10.0, 3.0, w, h));
+
+        // 异常输入（NaN / 非正倍率 / 无操作）直接拒绝
+        assert!(!sc.hidden_ui_zoom_by_factor(640.0, 360.0, f32::NAN, 0.0, 0.0, 3.0, w, h));
+        assert!(!sc.hidden_ui_zoom_by_factor(640.0, 360.0, 0.0, 0.0, 0.0, 3.0, w, h));
+        assert!(!sc.hidden_ui_zoom_by_factor(640.0, 360.0, 1.0, 0.0, 0.0, 3.0, w, h));
     }
 
     #[test]

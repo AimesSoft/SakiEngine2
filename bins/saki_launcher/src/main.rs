@@ -5062,6 +5062,37 @@ impl AppController for LauncherApp {
         self.ui_runtime.on_scroll(delta_y);
     }
 
+    fn on_pinch(&mut self, vx: f32, vy: f32, scale_factor: f32, pan_dx: f32, pan_dy: f32) {
+        self.pointer = [vx, vy];
+        if self.pointer_in_top_bar || !self.in_workbench || self.is_editor_fullscreen() {
+            return;
+        }
+        let vp_rect = self.viewport_rect();
+        if self.stage_config_editor.is_open() {
+            return;
+        }
+        if point_in_rect(vx, vy, vp_rect) {
+            let (gx, gy) = self.map_to_viewport_coords(vx, vy);
+            let (lw, lh) = self
+                .game
+                .as_ref()
+                .map(|g| g.logical_size())
+                .unwrap_or((VIRTUAL_WIDTH, VIRTUAL_HEIGHT));
+            let game_pan_dx = (pan_dx / vp_rect[2].max(1.0)) * lw;
+            let game_pan_dy = (pan_dy / vp_rect[3].max(1.0)) * lh;
+            if let Some(g) = self.game.as_mut() {
+                g.on_viewport_pinch(gx, gy, scale_factor, game_pan_dx, game_pan_dy);
+            }
+        }
+    }
+
+    fn on_pointer_cancel(&mut self) {
+        self.ui_runtime.cancel_drag();
+        if let Some(g) = self.game.as_mut() {
+            g.on_viewport_pointer_cancel();
+        }
+    }
+
     fn on_modifiers_changed(&mut self, modifiers: AppModifiers) {
         self.stage_config_editor.set_shift_held(modifiers.shift);
         if self.in_workbench {

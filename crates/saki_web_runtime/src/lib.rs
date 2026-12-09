@@ -27,7 +27,7 @@ mod web_impl {
     use saki_ui_native::{CustomUiData, NativeUiRuntime};
     use saki_vm::{
         ActiveScreen, GameVm, GraphicsBackendChoice, HiddenUiGestureAction, HiddenUiGestureState,
-        UiCommand, UiEvent,
+        MultiTouchAction, MultiTouchTracker, TouchPhaseKind, UiCommand, UiEvent,
     };
 
     const SAKI_RUNTIME_STAMP: &str = concat!(
@@ -132,6 +132,7 @@ mod web_impl {
         hold_skip_sent: bool,
         pointer_pos: [f32; 2],
         hidden_ui_gesture: HiddenUiGestureState,
+        touch_tracker: MultiTouchTracker,
         gallery_dragging: bool,
         gallery_last_ptr: [f32; 2],
         last_stage_click: Option<Instant>,
@@ -360,6 +361,7 @@ mod web_impl {
                 hold_skip_sent: false,
                 pointer_pos: [640.0, 360.0],
                 hidden_ui_gesture: HiddenUiGestureState::new(),
+                touch_tracker: MultiTouchTracker::new(),
                 gallery_dragging: false,
                 gallery_last_ptr: [640.0, 360.0],
                 last_stage_click: None,
@@ -586,11 +588,70 @@ mod web_impl {
             }
         }
 
+        pub fn on_pinch(
+            &mut self,
+            vx: f32,
+            vy: f32,
+            scale_factor: f32,
+            pan_dx: f32,
+            pan_dy: f32,
+        ) {
+            self.pointer_pos = [vx, vy];
+            if self.vm.ui.is_splash_blocking() {
+                return;
+            }
+            if self.vm.ui.screen == ActiveScreen::Dialogue
+                && self.vm.ui.confirm.is_none()
+                && !self.vm.ui.video_playing
+                && self.vm.ui.dialogue.hidden
+            {
+                self.hidden_ui_gesture.reset();
+                self.vm
+                    .handle_hidden_ui_pinch(vx, vy, scale_factor, pan_dx, pan_dy);
+            }
+        }
+
+        pub fn on_pointer_cancel(&mut self) {
+            self.hidden_ui_gesture.reset();
+            self.gallery_dragging = false;
+            self.ui.cancel_drag();
+        }
+
+        /// Web 触屏多点触控入口：`phase` 为 `0=Started, 1=Moved, 2=Ended, 3=Cancelled`。
+        pub fn on_touch(&mut self, id: u32, phase: u8, vx: f32, vy: f32) {
+            let kind = match phase {
+                0 => TouchPhaseKind::Started,
+                1 => TouchPhaseKind::Moved,
+                2 => TouchPhaseKind::Ended,
+                3 => TouchPhaseKind::Cancelled,
+                _ => return,
+            };
+            match self.touch_tracker.on_touch(id as u64, kind, [vx, vy]) {
+                MultiTouchAction::PointerDown { pos } => self.on_pointer_down(pos[0], pos[1], 0),
+                MultiTouchAction::PointerMove { pos } => self.on_pointer_move(pos[0], pos[1]),
+                MultiTouchAction::PointerUp { pos } => self.on_pointer_up(pos[0], pos[1], 0),
+                MultiTouchAction::CancelPointer => self.on_pointer_cancel(),
+                MultiTouchAction::Pinch {
+                    anchor,
+                    scale_factor,
+                    pan_dx,
+                    pan_dy,
+                } => {
+                    self.on_pinch(anchor[0], anchor[1], scale_factor, pan_dx, pan_dy);
+                }
+                MultiTouchAction::None => {}
+            }
+        }
+
         pub fn on_focus(&mut self, focused: bool) {
             if !focused {
                 self.ctrl_held = false;
                 self.super_held = false;
-                self.hidden_ui_gesture.reset();
+                if self.touch_tracker.reset() {
+                    self.on_pointer_cancel();
+                } else {
+                    self.hidden_ui_gesture.reset();
+                }
                 self.sync_hold_skip();
             }
         }

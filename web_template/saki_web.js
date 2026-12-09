@@ -615,30 +615,117 @@ async function bootstrap() {
 function startMainLoop(runtime, audioBridge, videoBridge, savesDb) {
   const unlock = () => audioBridge.unlock();
 
+  const activeTouchIds = new Set();
+  let lastPointerVirtual = [640, 360];
+  let safariGestureScale = 1.0;
+
   window.addEventListener("resize", () => syncCanvasResolution(runtime));
-  window.addEventListener("blur", () => runtime.on_focus(false));
+  window.addEventListener("blur", () => {
+    activeTouchIds.clear();
+    safariGestureScale = 1.0;
+    runtime.on_focus(false);
+  });
   window.addEventListener("focus", () => runtime.on_focus(true));
 
   gameCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
   gameCanvas.addEventListener("pointermove", (e) => {
     const [vx, vy] = eventToVirtual(e);
+    lastPointerVirtual = [vx, vy];
+    if (e.pointerType === "touch") {
+      if (!activeTouchIds.has(e.pointerId)) return;
+      e.preventDefault();
+      runtime.on_touch(e.pointerId >>> 0, 1, vx, vy);
+      return;
+    }
     runtime.on_pointer_move(vx, vy);
   });
   gameCanvas.addEventListener("pointerdown", (e) => {
     unlock();
     const [vx, vy] = eventToVirtual(e);
+    lastPointerVirtual = [vx, vy];
+    if (e.pointerType === "touch") {
+      e.preventDefault();
+      activeTouchIds.add(e.pointerId);
+      try {
+        gameCanvas.setPointerCapture?.(e.pointerId);
+      } catch (_) {}
+      runtime.on_touch(e.pointerId >>> 0, 0, vx, vy);
+      return;
+    }
     runtime.on_pointer_down(vx, vy, e.button);
   });
   gameCanvas.addEventListener("pointerup", (e) => {
     const [vx, vy] = eventToVirtual(e);
+    lastPointerVirtual = [vx, vy];
+    if (e.pointerType === "touch") {
+      if (!activeTouchIds.delete(e.pointerId)) return;
+      e.preventDefault();
+      try {
+        gameCanvas.releasePointerCapture?.(e.pointerId);
+      } catch (_) {}
+      runtime.on_touch(e.pointerId >>> 0, 2, vx, vy);
+      return;
+    }
     runtime.on_pointer_up(vx, vy, e.button);
+  });
+  gameCanvas.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "touch") {
+      if (!activeTouchIds.delete(e.pointerId)) return;
+      const [vx, vy] = eventToVirtual(e);
+      runtime.on_touch(e.pointerId >>> 0, 3, vx, vy);
+      return;
+    }
+    runtime.on_pointer_cancel?.();
   });
   gameCanvas.addEventListener(
     "wheel",
     (e) => {
       e.preventDefault();
+      const [vx, vy] = eventToVirtual(e);
+      lastPointerVirtual = [vx, vy];
+      if (e.ctrlKey) {
+        // Chrome / Edge / Firefox 触控板双指捏合以 wheel + ctrlKey 派发
+        const rawDelta = e.deltaMode === 1 ? e.deltaY * 36.0 : e.deltaY;
+        const scaleFactor = Math.exp(-rawDelta * 0.01);
+        runtime.on_pinch(vx, vy, scaleFactor, 0.0, 0.0);
+        return;
+      }
       const dy = e.deltaMode === 1 ? -e.deltaY : -e.deltaY / 36.0;
       runtime.on_scroll(dy);
+    },
+    { passive: false },
+  );
+  // macOS Safari 触控板双指捏合使用非标准 gesture* 事件；iPadOS/iOS 触屏由上方 pointer* 多指追踪处理，
+  // 通过 activeTouchIds.size === 0 互斥避免触屏双重缩放。
+  gameCanvas.addEventListener(
+    "gesturestart",
+    (e) => {
+      e.preventDefault();
+      safariGestureScale = Number.isFinite(e.scale) && e.scale > 1e-4 ? e.scale : 1.0;
+    },
+    { passive: false },
+  );
+  gameCanvas.addEventListener(
+    "gesturechange",
+    (e) => {
+      e.preventDefault();
+      const curScale = Number.isFinite(e.scale) && e.scale > 1e-4 ? e.scale : 1.0;
+      const factor = safariGestureScale > 1e-4 ? curScale / safariGestureScale : 1.0;
+      safariGestureScale = curScale;
+      if (activeTouchIds.size > 0) return;
+      const [vx, vy] =
+        Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
+          ? eventToVirtual(e)
+          : lastPointerVirtual;
+      runtime.on_pinch(vx, vy, factor, 0.0, 0.0);
+    },
+    { passive: false },
+  );
+  gameCanvas.addEventListener(
+    "gestureend",
+    (e) => {
+      e.preventDefault();
+      safariGestureScale = 1.0;
     },
     { passive: false },
   );

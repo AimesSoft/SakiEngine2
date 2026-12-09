@@ -1878,6 +1878,13 @@ pub enum UiCommand {
     ToggleHideUi,
     ExitHiddenUi,
     HiddenUiScroll { x: f32, y: f32, delta_y: f32 },
+    HiddenUiPinch {
+        x: f32,
+        y: f32,
+        scale_factor: f32,
+        pan_dx: f32,
+        pan_dy: f32,
+    },
     HiddenUiDrag { dx: f32, dy: f32 },
     HiddenUiFling { vx: f32, vy: f32 },
     HiddenUiCancelFling,
@@ -2763,6 +2770,233 @@ impl HiddenUiGestureState {
             [vx, vy]
         } else {
             [0.0, 0.0]
+        }
+    }
+}
+
+/// 跨端统一的触摸阶段（映射 winit `TouchPhase` 与 Web `PointerEvent`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhaseKind {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// 共享多点触控追踪器输出给宿主/运行时的手势动作。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MultiTouchAction {
+    None,
+    /// 单指按下（尚未进入多指捏合会话）
+    PointerDown { pos: [f32; 2] },
+    /// 单指移动（尚未进入多指捏合会话）
+    PointerMove { pos: [f32; 2] },
+    /// 单指抬起（未曾进入多指捏合会话，允许触发单击或惯性）
+    PointerUp { pos: [f32; 2] },
+    /// 取消未完成的单指状态（例如第二指落下进入双指捏合，或系统取消触控）
+    CancelPointer,
+    /// 双指捏合缩放 + 双指中心同步平移（或捏合中抬起一指后单指延续平移，此时 `scale_factor == 1.0`）
+    Pinch {
+        anchor: [f32; 2],
+        scale_factor: f32,
+        pan_dx: f32,
+        pan_dy: f32,
+    },
+}
+
+const MULTI_TOUCH_MIN_PINCH_DIST_PX: f32 = 4.0;
+
+/// 跨端（桌面 `saki_app` / Web `saki_web_runtime`）共享的触屏多点触控追踪器：
+/// - 单指透明映射为 `PointerDown / PointerMove / PointerUp`，保持按钮点击与隐藏 UI 单指拖拽/单击退出兼容；
+/// - 第二根手指按下时立即发出 `CancelPointer` 清掉未完成的单指状态（绝不误触单击恢复 UI），并进入双指捏合会话；
+/// - 双指移动时按两指中心点与距离比计算精确 `Pinch { anchor, scale_factor, pan_dx, pan_dy }`；
+/// - 捏合会话期间抬起其中一指可无跳变单指延续平移，直到全部手指离开才结束捏合会话且绝不误触发单击退出。
+#[derive(Debug, Clone, Default)]
+pub struct MultiTouchTracker {
+    touches: Vec<(u64, [f32; 2])>,
+    pinch_session: bool,
+    single_pointer_active: bool,
+    last_pinch_pair: Option<([f32; 2], f32)>,
+}
+
+impl MultiTouchTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.touches.len()
+    }
+
+    pub fn is_in_pinch_session(&self) -> bool {
+        self.pinch_session
+    }
+
+    /// 失焦或中断时重置追踪器；若之前存在未结束的单指按下态则返回 `true` 提示宿主取消单指手势。
+    pub fn reset(&mut self) -> bool {
+        let had_single = self.single_pointer_active;
+        self.touches.clear();
+        self.pinch_session = false;
+        self.single_pointer_active = false;
+        self.last_pinch_pair = None;
+        had_single
+    }
+
+    fn current_pair(&self) -> Option<([f32; 2], f32)> {
+        if self.touches.len() < 2 {
+            return None;
+        }
+        let p0 = self.touches[0].1;
+        let p1 = self.touches[1].1;
+        let center = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
+        let dist = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+        Some((center, dist))
+    }
+
+    pub fn on_touch(
+        &mut self,
+        id: u64,
+        phase: TouchPhaseKind,
+        pos: [f32; 2],
+    ) -> MultiTouchAction {
+        if !pos[0].is_finite() || !pos[1].is_finite() {
+            return MultiTouchAction::None;
+        }
+        match phase {
+            TouchPhaseKind::Started => {
+                if let Some(entry) = self.touches.iter_mut().find(|(tid, _)| *tid == id) {
+                    entry.1 = pos;
+                } else {
+                    self.touches.push((id, pos));
+                }
+                if self.touches.len() == 1 && !self.pinch_session {
+                    self.single_pointer_active = true;
+                    self.last_pinch_pair = None;
+                    MultiTouchAction::PointerDown { pos }
+                } else if self.touches.len() >= 2 {
+                    self.pinch_session = true;
+                    self.last_pinch_pair = self.current_pair();
+                    if self.single_pointer_active {
+                        self.single_pointer_active = false;
+                        MultiTouchAction::CancelPointer
+                    } else {
+                        MultiTouchAction::None
+                    }
+                } else {
+                    MultiTouchAction::None
+                }
+            }
+            TouchPhaseKind::Moved => {
+                let Some(idx) = self.touches.iter().position(|(tid, _)| *tid == id) else {
+                    return MultiTouchAction::None;
+                };
+                let prev_pos = self.touches[idx].1;
+                self.touches[idx].1 = pos;
+
+                if self.touches.len() >= 2 {
+                    self.pinch_session = true;
+                    if self.single_pointer_active {
+                        self.single_pointer_active = false;
+                        self.last_pinch_pair = self.current_pair();
+                        return MultiTouchAction::CancelPointer;
+                    }
+                    let Some((new_center, new_dist)) = self.current_pair() else {
+                        return MultiTouchAction::None;
+                    };
+                    let Some((old_center, old_dist)) = self.last_pinch_pair else {
+                        self.last_pinch_pair = Some((new_center, new_dist));
+                        return MultiTouchAction::None;
+                    };
+                    let pan_dx = new_center[0] - old_center[0];
+                    let pan_dy = new_center[1] - old_center[1];
+                    let scale_factor = if old_dist >= MULTI_TOUCH_MIN_PINCH_DIST_PX
+                        && new_dist >= MULTI_TOUCH_MIN_PINCH_DIST_PX
+                    {
+                        self.last_pinch_pair = Some((new_center, new_dist));
+                        (new_dist / old_dist).clamp(0.25, 4.0)
+                    } else {
+                        let keep_dist = if new_dist >= MULTI_TOUCH_MIN_PINCH_DIST_PX {
+                            new_dist
+                        } else {
+                            old_dist
+                        };
+                        self.last_pinch_pair = Some((new_center, keep_dist));
+                        1.0
+                    };
+                    if (scale_factor - 1.0).abs() < 1e-5
+                        && pan_dx.abs() < 1e-4
+                        && pan_dy.abs() < 1e-4
+                    {
+                        MultiTouchAction::None
+                    } else {
+                        MultiTouchAction::Pinch {
+                            anchor: old_center,
+                            scale_factor,
+                            pan_dx,
+                            pan_dy,
+                        }
+                    }
+                } else if self.touches.len() == 1 {
+                    if self.pinch_session {
+                        let dx = pos[0] - prev_pos[0];
+                        let dy = pos[1] - prev_pos[1];
+                        if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
+                            MultiTouchAction::None
+                        } else {
+                            MultiTouchAction::Pinch {
+                                anchor: prev_pos,
+                                scale_factor: 1.0,
+                                pan_dx: dx,
+                                pan_dy: dy,
+                            }
+                        }
+                    } else if self.single_pointer_active {
+                        MultiTouchAction::PointerMove { pos }
+                    } else {
+                        MultiTouchAction::None
+                    }
+                } else {
+                    MultiTouchAction::None
+                }
+            }
+            TouchPhaseKind::Ended => {
+                if let Some(idx) = self.touches.iter().position(|(tid, _)| *tid == id) {
+                    self.touches.remove(idx);
+                }
+                if self.touches.is_empty() {
+                    let emit_up = self.single_pointer_active && !self.pinch_session;
+                    self.single_pointer_active = false;
+                    self.pinch_session = false;
+                    self.last_pinch_pair = None;
+                    if emit_up {
+                        MultiTouchAction::PointerUp { pos }
+                    } else {
+                        MultiTouchAction::None
+                    }
+                } else {
+                    self.last_pinch_pair = self.current_pair();
+                    MultiTouchAction::None
+                }
+            }
+            TouchPhaseKind::Cancelled => {
+                if let Some(idx) = self.touches.iter().position(|(tid, _)| *tid == id) {
+                    self.touches.remove(idx);
+                }
+                if self.touches.is_empty() {
+                    let had_single = self.single_pointer_active;
+                    self.single_pointer_active = false;
+                    self.pinch_session = false;
+                    self.last_pinch_pair = None;
+                    if had_single {
+                        MultiTouchAction::CancelPointer
+                    } else {
+                        MultiTouchAction::None
+                    }
+                } else {
+                    self.last_pinch_pair = self.current_pair();
+                    MultiTouchAction::None
+                }
+            }
         }
     }
 }

@@ -1671,6 +1671,41 @@ impl AppController for RuntimeController {
         }
     }
 
+    fn on_pinch(&mut self, vx: f32, vy: f32, scale_factor: f32, pan_dx: f32, pan_dy: f32) {
+        self.pointer_pos = [vx, vy];
+        if self.devtools_enabled && self.devtools_state.open {
+            return;
+        }
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.on_pinch([vx, vy], scale_factor, [pan_dx, pan_dy], &self.vm);
+            return;
+        }
+        if self.vm.ui.is_splash_blocking() {
+            return;
+        }
+        if self.vm.ui.screen == ActiveScreen::Dialogue
+            && self.vm.ui.confirm.is_none()
+            && !self.vm.ui.video_playing
+            && self.vm.ui.dialogue.hidden
+        {
+            self.hidden_ui_gesture.reset();
+            self.vm
+                .handle_hidden_ui_pinch(vx, vy, scale_factor, pan_dx, pan_dy);
+        }
+    }
+
+    fn on_pointer_cancel(&mut self) {
+        self.hidden_ui_gesture.reset();
+        self.gallery_dragging = false;
+        self.flowchart_dragging = false;
+        if let Some(p) = self.pixel_ui.as_mut() {
+            p.on_pointer_cancel();
+        }
+        if let Some(ui) = self.ui.as_mut() {
+            ui.cancel_drag();
+        }
+    }
+
     fn on_modifiers_changed(&mut self, modifiers: AppModifiers) {
         let ctrl_newly_pressed = modifiers.ctrl && !self.ctrl_held;
         self.ctrl_held = modifiers.ctrl;

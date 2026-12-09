@@ -4876,6 +4876,15 @@ impl GameVm {
             UiCommand::HiddenUiScroll { x, y, delta_y } => {
                 self.handle_hidden_ui_scroll(x, y, delta_y);
             }
+            UiCommand::HiddenUiPinch {
+                x,
+                y,
+                scale_factor,
+                pan_dx,
+                pan_dy,
+            } => {
+                self.handle_hidden_ui_pinch(x, y, scale_factor, pan_dx, pan_dy);
+            }
             UiCommand::HiddenUiDrag { dx, dy } => {
                 self.handle_hidden_ui_drag(dx, dy);
             }
@@ -7163,6 +7172,31 @@ impl GameVm {
         let [cw, ch] = self.scene.virtual_canvas_size;
         let max_zoom = self.project_config.effective_hidden_ui_scene_max_zoom();
         if self.scene.hidden_ui_zoom_at(x, y, delta_y, max_zoom, cw, ch) {
+            self.show_scene_zoom_indicator();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 隐藏 UI 状态下处理触控板/触屏双指捏合缩放（锚点缩放 + 可选双指同步平移 + 刷新 900ms 倍率角标）。
+    pub fn handle_hidden_ui_pinch(
+        &mut self,
+        x: f32,
+        y: f32,
+        scale_factor: f32,
+        pan_dx: f32,
+        pan_dy: f32,
+    ) -> bool {
+        if !self.can_interact_hidden_ui_scene() {
+            return false;
+        }
+        let [cw, ch] = self.scene.virtual_canvas_size;
+        let max_zoom = self.project_config.effective_hidden_ui_scene_max_zoom();
+        if self
+            .scene
+            .hidden_ui_zoom_by_factor(x, y, scale_factor, pan_dx, pan_dy, max_zoom, cw, ch)
+        {
             self.show_scene_zoom_indicator();
             true
         } else {
@@ -20183,13 +20217,112 @@ return
         assert!((vm.scene.camera_zoom - 1.0).abs() < 1e-6);
         assert_eq!(vm.scene.camera_pan, [0.0, 0.0]);
 
-        // 4. 隐藏态下放大后，切离对话屏（OpenScreen）也会统一退出隐藏并触发镜头复位
+        // 4. 隐藏态下双指捏合（UiCommand::HiddenUiPinch）同步缩放+平移并刷新 900ms 角标
+        vm.dispatch(
+            UiCommand::HiddenUiPinch {
+                x: 640.0,
+                y: 360.0,
+                scale_factor: 1.5,
+                pan_dx: 24.0,
+                pan_dy: -16.0,
+            },
+            None,
+        );
+        assert!((vm.scene.camera_zoom - 1.5).abs() < 1e-4);
+        assert!(vm.ui.dialogue.scene_zoom_indicator_visible);
+        assert!((vm.ui.dialogue.scene_zoom_indicator_value - 1.5).abs() < 1e-4);
+
+        // 5. 隐藏态下放大后，切离对话屏（OpenScreen）也会统一退出隐藏并触发镜头复位，且非隐藏态捏合被忽略
         assert!(vm.handle_hidden_ui_scroll(640.0, 360.0, 3.0));
         assert!(vm.scene.camera_zoom > 1.5);
         vm.dispatch(UiCommand::OpenScreen(ActiveScreen::Settings), None);
         assert!(!vm.ui.dialogue.hidden);
         assert!(!vm.ui.dialogue.scene_zoom_indicator_visible);
         assert!(vm.scene.is_camera_resetting());
+        assert!(!vm.handle_hidden_ui_pinch(640.0, 360.0, 1.8, 0.0, 0.0));
+    }
+
+    #[test]
+    fn hidden_ui_multi_touch_tracker_and_pinch_command_flow() {
+        let mut tracker = MultiTouchTracker::new();
+        let mut gesture = HiddenUiGestureState::new();
+
+        // 1. 第一指落下 -> 单指进入隐藏 UI 手势态
+        assert_eq!(
+            tracker.on_touch(1, TouchPhaseKind::Started, [400.0, 360.0]),
+            MultiTouchAction::PointerDown { pos: [400.0, 360.0] }
+        );
+        gesture.on_pointer_down([400.0, 360.0]);
+        assert!(gesture.is_pointer_down());
+
+        // 2. 第二指落下 -> 立即取消未完成的单指手势，切入双指捏合会话
+        assert_eq!(
+            tracker.on_touch(2, TouchPhaseKind::Started, [800.0, 360.0]),
+            MultiTouchAction::CancelPointer
+        );
+        gesture.reset();
+        assert!(!gesture.is_pointer_down());
+        assert!(tracker.is_in_pinch_session());
+
+        // 3. 左指外扩至 (300, 360) -> 输出锚点 (600, 360)、倍率 1.25、同步平移 (-50, 0)
+        match tracker.on_touch(1, TouchPhaseKind::Moved, [300.0, 360.0]) {
+            MultiTouchAction::Pinch {
+                anchor,
+                scale_factor,
+                pan_dx,
+                pan_dy,
+            } => {
+                assert!((anchor[0] - 600.0).abs() < 1e-4);
+                assert!((anchor[1] - 360.0).abs() < 1e-4);
+                assert!((scale_factor - 1.25).abs() < 1e-4);
+                assert!((pan_dx + 50.0).abs() < 1e-4);
+                assert!(pan_dy.abs() < 1e-4);
+            }
+            other => panic!("双指外扩应输出 Pinch，实际 {other:?}"),
+        }
+
+        // 4. 抬起第二指后保持捏合会话，单指继续滑动无跳变延续平移（scale_factor = 1.0）
+        assert_eq!(
+            tracker.on_touch(2, TouchPhaseKind::Ended, [800.0, 360.0]),
+            MultiTouchAction::None
+        );
+        assert!(tracker.is_in_pinch_session());
+        match tracker.on_touch(1, TouchPhaseKind::Moved, [320.0, 375.0]) {
+            MultiTouchAction::Pinch {
+                scale_factor,
+                pan_dx,
+                pan_dy,
+                ..
+            } => {
+                assert!((scale_factor - 1.0).abs() < 1e-6);
+                assert!((pan_dx - 20.0).abs() < 1e-4);
+                assert!((pan_dy - 15.0).abs() < 1e-4);
+            }
+            other => panic!("捏合后单指延续移动应输出纯平移 Pinch，实际 {other:?}"),
+        }
+
+        // 5. 抬起最后一指：结束捏合会话且绝不输出 PointerUp（防止误触发单击恢复 UI）
+        assert_eq!(
+            tracker.on_touch(1, TouchPhaseKind::Ended, [320.0, 375.0]),
+            MultiTouchAction::None
+        );
+        assert!(!tracker.is_in_pinch_session());
+        assert_eq!(tracker.active_count(), 0);
+
+        // 6. 新一轮单指轻点恢复正常：PointerDown + PointerUp -> ExitHiddenUi
+        assert_eq!(
+            tracker.on_touch(3, TouchPhaseKind::Started, [500.0, 300.0]),
+            MultiTouchAction::PointerDown { pos: [500.0, 300.0] }
+        );
+        gesture.on_pointer_down([500.0, 300.0]);
+        assert_eq!(
+            tracker.on_touch(3, TouchPhaseKind::Ended, [500.5, 300.5]),
+            MultiTouchAction::PointerUp { pos: [500.5, 300.5] }
+        );
+        assert_eq!(
+            gesture.on_pointer_up([500.5, 300.5]),
+            HiddenUiGestureAction::ExitHiddenUi
+        );
     }
 
     #[test]
