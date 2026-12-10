@@ -498,6 +498,12 @@ plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>SakiEngine2 需要访问您打开的游戏工程目录及其中的剧本与资源文件。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>SakiEngine2 需要访问您位于桌面的游戏工程目录及其中的剧本与资源文件。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>SakiEngine2 需要访问您位于下载目录的游戏工程与资源文件。</string>
 {copyright_entry}</dict>
 </plist>
 """

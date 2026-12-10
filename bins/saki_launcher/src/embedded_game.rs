@@ -16,8 +16,8 @@ use saki_devtools::{AssetChange, DevToolsState, ProjectFileWatcher};
 use saki_renderer::{CrtOverlayParams, SakiRenderer, TextureKey};
 use saki_scene::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use saki_ui_compiler::{
-    BakeOptions, bake_ui, find_chrome_binary, find_manifest_path_in_dir, load_manifest_from_dir,
-    ui_check,
+    BakeOptions, bake_ui, find_chrome_binary, find_manifest_path_in_dir, has_missing_baked_skins,
+    load_manifest_from_dir, ui_check,
 };
 use saki_ui_native::pixel_ui::{
     NATIVE_CURSOR_DP, PixelCrtRequest, PixelCursorKind, PixelGlitchRequest, PixelHostInput,
@@ -357,10 +357,25 @@ pub struct EmbeddedGameSession {
     pub ctrl_held: bool,
     pub super_held: bool,
     hold_skip_sent: bool,
+    /// 启动时已快速复用磁盘上的旧版/待升级 `ui_baked`，进入工作台后应立即在后台非阻塞原子重烘并自动热重载。
+    pub needs_background_ui_rebake: bool,
 }
 
-fn is_saki1_migration_disabled() -> bool {
-    std::env::var("SAKI_DISABLE_SAKI1_MIGRATION")
+fn is_workbench_saki1_migration_enabled() -> bool {
+    let disabled = std::env::var("SAKI_DISABLE_SAKI1_MIGRATION")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        });
+    if disabled {
+        return false;
+    }
+    // Studio 创作工作台面向开发者编辑工程，不应在打开编辑器时默认扫描用户的 `~/Documents`
+    // 与 `~/Library/Containers` 执行一代玩家存档自动迁移（既会误触发 macOS 文稿权限弹窗，
+    // 也会将个人游玩存档写入开发工程的 `saves/` 目录）。
+    // 玩家侧独立运行时 `saki_runtime` 仍保持默认自动迁移；工作台仅在显式开启时执行。
+    std::env::var("SAKI_ENABLE_WORKBENCH_SAKI1_MIGRATION")
         .ok()
         .is_some_and(|v| {
             let trimmed = v.trim();
@@ -369,7 +384,7 @@ fn is_saki1_migration_disabled() -> bool {
 }
 
 fn maybe_auto_migrate_saki1_saves(vm: &mut GameVm) {
-    if is_saki1_migration_disabled() {
+    if !is_workbench_saki1_migration_enabled() {
         return;
     }
     let report = vm.auto_migrate_saki1_saves();
@@ -534,6 +549,7 @@ impl EmbeddedGameSession {
         asset_roots.extend(project.extra_asset_roots.clone());
 
         let t_ui = std::time::Instant::now();
+        let mut needs_background_ui_rebake = false;
         let ui = if vm.project_config.uses_pixel_ui() {
             // 像素画中画原生界面预设（`ui_profile == "pixel_pip"`）：完全绕过声明式 HTML UI 烘焙与加载
             let mut pixel_ui = PixelUiRuntime::new(
@@ -547,7 +563,11 @@ impl EmbeddedGameSession {
             vm.set_external_loading_blocking(false);
             EmbeddedUi::Pixel(Box::new(EmbeddedPixelUiHost::new(pixel_ui)))
         } else {
-            // 标准声明式 UI：确保纯数据 UI 清单存在（优先复用已有 ui_baked，避免在无 Chrome 机器上阻塞加载）
+            // 标准声明式 UI：
+            // 1. 若尚未存在任何烘焙清单（全新工程），才在加载阶段执行一次首次烘焙；
+            // 2. 若已存在可用清单（即便清单版本落后、源码变更或旧版中断导致 skins/ 残缺），
+            //    绝不在工作台启动关键路径里同步阻塞等待长达数十秒的 Chrome 2x 重烘（避免整个编辑器长时间卡在空状态），
+            //    而是立即复用现有清单秒开工作台，并交由后台非阻塞原子重烘任务完成后通过 `check_hot_reload` 自动热重载。
             let t_check = std::time::Instant::now();
             if find_manifest_path_in_dir(&project.ui_baked_dir).is_none()
                 && project.ui_src_dir.is_dir()
@@ -561,26 +581,18 @@ impl EmbeddedGameSession {
                     extra_asset_roots: extra_roots,
                     use_chrome: find_chrome_binary().is_some(),
                 });
-            } else if project.ui_src_dir.is_dir() && find_chrome_binary().is_some() {
+            } else if project.ui_src_dir.is_dir() {
+                let chrome_available = find_chrome_binary().is_some();
                 if let (Ok(rep), Ok((m, _))) = (
                     ui_check(&project.ui_src_dir),
                     load_manifest_from_dir(&project.ui_baked_dir),
                 ) {
-                    if rep.ok && m.needs_rebake(&rep.source_hash, true) {
-                        let mut extra_roots = vec![project.game_dir.clone(), project.path.clone()];
-                        extra_roots.extend(project.extra_asset_roots.clone());
-                        if let Err(e) = bake_ui(&BakeOptions {
-                            ui_src_dir: project.ui_src_dir.clone(),
-                            out_baked_dir: project.ui_baked_dir.clone(),
-                            out_rs_path: None,
-                            extra_asset_roots: extra_roots,
-                            use_chrome: true,
-                        }) {
-                            eprintln!(
-                                "[saki_launcher] 重烘嵌入项目 UI 失败 ({}): {e:#}",
-                                project.ui_src_dir.display()
-                            );
-                        }
+                    if rep.ok
+                        && (m.needs_rebake(&rep.source_hash, chrome_available)
+                            || (chrome_available
+                                && has_missing_baked_skins(&m, &project.ui_baked_dir)))
+                    {
+                        needs_background_ui_rebake = true;
                     }
                 }
             }
@@ -634,6 +646,7 @@ impl EmbeddedGameSession {
             ctrl_held: false,
             super_held: false,
             hold_skip_sent: false,
+            needs_background_ui_rebake,
         })
     }
 
@@ -1685,5 +1698,98 @@ pub(crate) fn summarize_error_for_toast(err: &str, max_chars: usize) -> String {
         "未知错误".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saki_ui_compiler::{
+        CompiledScreen, UiManifest, write_manifest_to_dir,
+    };
+
+    #[test]
+    fn workbench_saki1_migration_is_disabled_by_default() {
+        // 默认未设置 SAKI_ENABLE_WORKBENCH_SAKI1_MIGRATION 时，工作台不得扫描 ~/Documents 触发系统文稿权限弹窗
+        if std::env::var_os("SAKI_ENABLE_WORKBENCH_SAKI1_MIGRATION").is_none() {
+            assert!(!is_workbench_saki1_migration_enabled());
+        }
+    }
+
+    #[test]
+    fn embedded_load_reuses_stale_v1_manifest_without_blocking_and_flags_background_rebake() {
+        let root = std::env::temp_dir().join(format!(
+            "saki_embedded_nonblocking_rebake_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let script_dir = root.join("GameScript/labels");
+        let ui_src = root.join("ui_src");
+        let ui_baked = root.join("ui_baked");
+        fs::create_dir_all(&script_dir).unwrap();
+        fs::create_dir_all(&ui_src).unwrap();
+        fs::create_dir_all(ui_baked.join("skins")).unwrap();
+
+        fs::write(
+            root.join("project.json"),
+            r#"{"name":"TestProj","display_name":"TestProj","engine":"saki_engine2","start_label":"start"}"#,
+        )
+        .unwrap();
+        fs::write(script_dir.join("start.sks"), "label start\n\"hello\"\n").unwrap();
+        fs::write(
+            ui_src.join("screens.saki.html"),
+            r#"<section data-saki-screen="main_menu"><div class="box">Hi</div></section>
+<section data-saki-screen="dialogue"><div data-saki-bind="dialogue.text"></div></section>"#,
+        )
+        .unwrap();
+        fs::write(ui_src.join("style.css"), ".box { width: 100px; height: 40px; }").unwrap();
+
+        let rep = ui_check(&ui_src).unwrap();
+        assert!(rep.ok);
+
+        // 写入一个过时的 v1 manifest（与最新 v2 版本不匹配）
+        let stale_manifest = UiManifest {
+            version: 1,
+            canvas: [1280, 720],
+            source_hash: rep.source_hash.clone(),
+            baked_with_chrome: true,
+            fonts: Vec::new(),
+            screens: vec![
+                CompiledScreen {
+                    id: "main_menu".into(),
+                    source_file: "screens.saki.html".into(),
+                    nodes: Vec::new(),
+                },
+                CompiledScreen {
+                    id: "dialogue".into(),
+                    source_file: "screens.saki.html".into(),
+                    nodes: Vec::new(),
+                },
+            ],
+        };
+        write_manifest_to_dir(&ui_baked, &stale_manifest).unwrap();
+
+        let meta = ProjectMeta::load(&root).expect("load temp project");
+        let t0 = Instant::now();
+        let session = EmbeddedGameSession::load(&meta, Some(root.join("saves")))
+            .expect("embedded session load should succeed without blocking on chrome rebake");
+        let elapsed = t0.elapsed();
+
+        // 不应在启动路径同步拉起 Chrome（应远小于 Chrome 烘焙耗时）
+        assert!(
+            elapsed.as_secs_f32() < 5.0,
+            "EmbeddedGameSession::load 不应被 Chrome 重烘阻塞，实际耗时: {elapsed:?}"
+        );
+        if find_chrome_binary().is_some() {
+            assert!(
+                session.needs_background_ui_rebake,
+                "检测到旧版 v1 清单且本机有 Chrome 时应标记后台非阻塞重烘"
+            );
+        }
+        // 磁盘上的旧清单应保持未被同步覆盖，交给后台任务原子更新
+        let (on_disk, _) = load_manifest_from_dir(&ui_baked).unwrap();
+        assert_eq!(on_disk.version, 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

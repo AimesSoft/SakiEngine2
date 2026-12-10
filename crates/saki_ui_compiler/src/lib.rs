@@ -13,7 +13,10 @@ pub mod manifest;
 pub mod spec_doc;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use baker::{BakeOptions, bake_ui, find_chrome_binary, parse_css_color};
+pub use baker::{
+    BakeOptions, bake_ui, find_chrome_binary, has_missing_baked_skins, parse_css_color,
+    terminate_active_bake_children,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use checker::{CheckReport, Diagnostic, Severity, ui_check};
 #[cfg(not(target_arch = "wasm32"))]

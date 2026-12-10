@@ -14,8 +14,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -67,6 +67,194 @@ pub fn find_chrome_binary() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+struct ActiveBakeRecord {
+    id: u64,
+    child: Arc<Mutex<Option<Child>>>,
+    tmp_profile: PathBuf,
+}
+
+static NEXT_BAKE_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_BAKE_CHILDREN: OnceLock<Mutex<Vec<ActiveBakeRecord>>> = OnceLock::new();
+
+fn active_bake_registry() -> &'static Mutex<Vec<ActiveBakeRecord>> {
+    ACTIVE_BAKE_CHILDREN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_active_bake_child(child: Arc<Mutex<Option<Child>>>, tmp_profile: PathBuf) -> u64 {
+    let id = NEXT_BAKE_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut list) = active_bake_registry().lock() {
+        list.push(ActiveBakeRecord {
+            id,
+            child,
+            tmp_profile,
+        });
+    }
+    id
+}
+
+fn unregister_active_bake_child(id: u64) {
+    if let Ok(mut list) = active_bake_registry().lock() {
+        list.retain(|rec| rec.id != id);
+    }
+}
+
+/// 强制终止当前进程内仍在运行的全部无头 Chrome 烘焙子进程并清理其临时配置目录。
+/// 供启动器/工作台窗口退出时调用，彻底避免关闭窗口后遗留孤儿 Chrome 进程与临时垃圾目录。
+pub fn terminate_active_bake_children() {
+    let records: Vec<ActiveBakeRecord> = active_bake_registry()
+        .lock()
+        .map(|mut list| std::mem::take(&mut *list))
+        .unwrap_or_default();
+    for rec in records {
+        if let Ok(mut guard) = rec.child.lock() {
+            if let Some(mut ch) = guard.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+        let _ = fs::remove_dir_all(&rec.tmp_profile);
+    }
+}
+
+struct ChromeBakeGuard {
+    id: u64,
+    child: Arc<Mutex<Option<Child>>>,
+    tmp_profile: PathBuf,
+}
+
+impl Drop for ChromeBakeGuard {
+    fn drop(&mut self) {
+        unregister_active_bake_child(self.id);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut ch) = guard.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+        let _ = fs::remove_dir_all(&self.tmp_profile);
+    }
+}
+
+struct StagingBakeDir {
+    path: PathBuf,
+}
+
+impl StagingBakeDir {
+    fn create_for(out_baked_dir: &Path) -> Result<Self> {
+        let parent = out_baked_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let seq = NEXT_BAKE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!(".saki_ui_bake_staging_{}_{}", std::process::id(), seq);
+        let path = parent.join(dir_name);
+        if path.exists() {
+            let _ = fs::remove_dir_all(&path);
+        }
+        fs::create_dir_all(path.join("skins"))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for StagingBakeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn replace_dir_atomically(staged_dir: &Path, target_dir: &Path) -> Result<()> {
+    let parent = target_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = NEXT_BAKE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup = parent.join(format!(".skins_prev_{}_{}", std::process::id(), seq));
+    let had_existing = target_dir.exists();
+    if had_existing {
+        fs::rename(target_dir, &backup).with_context(|| {
+            format!(
+                "备份旧皮肤目录失败: {} -> {}",
+                target_dir.display(),
+                backup.display()
+            )
+        })?;
+    }
+    if let Err(err) = fs::rename(staged_dir, target_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup, target_dir);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "原子替换皮肤目录失败: {} -> {}",
+                staged_dir.display(),
+                target_dir.display()
+            )
+        });
+    }
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
+fn commit_staged_bake_dir(staging_dir: &Path, out_baked_dir: &Path, replace_skins: bool) -> Result<()> {
+    fs::create_dir_all(out_baked_dir)?;
+    if replace_skins {
+        let staged_skins = staging_dir.join("skins");
+        if staged_skins.is_dir() {
+            replace_dir_atomically(&staged_skins, &out_baked_dir.join("skins"))?;
+        }
+    } else {
+        fs::create_dir_all(out_baked_dir.join("skins"))?;
+    }
+
+    let staged_manifest = staging_dir.join(crate::manifest::UI_MANIFEST_COMPACT_FILE);
+    let target_manifest = out_baked_dir.join(crate::manifest::UI_MANIFEST_COMPACT_FILE);
+    if fs::rename(&staged_manifest, &target_manifest).is_err() {
+        fs::copy(&staged_manifest, &target_manifest).with_context(|| {
+            format!(
+                "写入目标 UI 清单失败: {} -> {}",
+                staged_manifest.display(),
+                target_manifest.display()
+            )
+        })?;
+    }
+    let legacy_json = out_baked_dir.join(crate::manifest::UI_MANIFEST_LEGACY_JSON_FILE);
+    if legacy_json.is_file() {
+        let _ = fs::remove_file(legacy_json);
+    }
+    Ok(())
+}
+
+fn node_has_missing_skin(node: &CompiledNode, baked_dir: &Path) -> bool {
+    if let Some(skin) = &node.baked_skin {
+        if !skin.normal_png.is_empty() && !baked_dir.join(&skin.normal_png).is_file() {
+            return true;
+        }
+        for opt_png in [&skin.hover_png, &skin.active_png, &skin.mask_png] {
+            if let Some(rel) = opt_png {
+                if !rel.is_empty() && !baked_dir.join(rel).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    node.children
+        .iter()
+        .any(|child| node_has_missing_skin(child, baked_dir))
+}
+
+/// 检查已烘焙清单引用的 2x 皮肤 PNG 是否存在磁盘缺失（例如历史上烘焙被中途强杀导致 `skins/` 残缺）。
+pub fn has_missing_baked_skins(manifest: &UiManifest, baked_dir: &Path) -> bool {
+    manifest.screens.iter().any(|screen| {
+        screen
+            .nodes
+            .iter()
+            .any(|node| node_has_missing_skin(node, baked_dir))
+    })
+}
+
 pub fn bake_ui(opts: &BakeOptions) -> Result<UiManifest> {
     let report = ui_check(&opts.ui_src_dir)?;
     if !report.ok {
@@ -78,9 +266,15 @@ pub fn bake_ui(opts: &BakeOptions) -> Result<UiManifest> {
         return Err(anyhow!("UI 静态检查未通过，无法烘焙:\n{}", summary.join("\n")));
     }
 
-    fs::create_dir_all(&opts.out_baked_dir)?;
-    let skins_dir = opts.out_baked_dir.join("skins");
-    fs::create_dir_all(&skins_dir)?;
+    // 原子化分阶段烘焙：全程只写入同级临时 staging 目录，绝不在中途破坏已有的 `ui_baked/skins/` 与清单。
+    let staging = StagingBakeDir::create_for(&opts.out_baked_dir)?;
+    let staged_opts = BakeOptions {
+        ui_src_dir: opts.ui_src_dir.clone(),
+        out_baked_dir: staging.path.clone(),
+        out_rs_path: None,
+        extra_asset_roots: opts.extra_asset_roots.clone(),
+        use_chrome: opts.use_chrome,
+    };
 
     let fonts: Vec<FontAsset> = discover_local_fonts(&opts.ui_src_dir, &opts.extra_asset_roots)
         .into_iter()
@@ -101,7 +295,7 @@ pub fn bake_ui(opts: &BakeOptions) -> Result<UiManifest> {
         if let Some(chrome_bin) = find_chrome_binary() {
             let scrs = bake_with_headless_chrome(
                 &chrome_bin,
-                opts,
+                &staged_opts,
                 &report.html_files,
                 &report.css_files,
                 &state_overrides,
@@ -144,7 +338,8 @@ pub fn bake_ui(opts: &BakeOptions) -> Result<UiManifest> {
         screens,
     };
 
-    let _manifest_path = crate::manifest::write_manifest_to_dir(&opts.out_baked_dir, &manifest)?;
+    let _manifest_path = crate::manifest::write_manifest_to_dir(&staging.path, &manifest)?;
+    commit_staged_bake_dir(&staging.path, &opts.out_baked_dir, baked_with_chrome)?;
 
     if let Some(rs_out) = &opts.out_rs_path {
         crate::codegen::generate_rust_bindings(&manifest, rs_out)?;
@@ -762,7 +957,7 @@ fn bake_with_headless_chrome(
     let stderr_stdio = fs::File::create(&stderr_log_path)
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
-    let mut chrome: Child = Command::new(chrome_bin)
+    let chrome: Child = Command::new(chrome_bin)
         .args([
             "--headless=new",
             "--disable-gpu",
@@ -792,8 +987,15 @@ fn bake_with_headless_chrome(
         .stderr(stderr_stdio)
         .spawn()
         .context("启动无头 Chrome 失败")?;
+    let chrome_shared = Arc::new(Mutex::new(Some(chrome)));
+    let bake_id = register_active_bake_child(Arc::clone(&chrome_shared), tmp_profile.clone());
+    let _chrome_guard = ChromeBakeGuard {
+        id: bake_id,
+        child: Arc::clone(&chrome_shared),
+        tmp_profile: tmp_profile.clone(),
+    };
 
-    let result = run_cdp_bake_session(cdp_port, &mut chrome, opts, state_overrides).map_err(|e| {
+    let result = run_cdp_bake_session(cdp_port, &chrome_shared, opts, state_overrides).map_err(|e| {
         let tail = fs::read_to_string(&stderr_log_path)
             .ok()
             .map(|s| {
@@ -812,11 +1014,9 @@ fn bake_with_headless_chrome(
         }
     });
 
-    let _ = chrome.kill();
-    let _ = chrome.wait();
+    drop(_chrome_guard);
     stop_flag.store(true, Ordering::Relaxed);
     let _ = http_thread.join();
-    let _ = fs::remove_dir_all(&tmp_profile);
 
     result
 }
@@ -827,11 +1027,20 @@ struct CdpClient {
 }
 
 impl CdpClient {
-    fn connect(port: u16, chrome: &mut Child) -> Result<Self> {
+    fn connect(port: u16, chrome: &Arc<Mutex<Option<Child>>>) -> Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(30);
         let ws_url = loop {
-            if let Ok(Some(status)) = chrome.try_wait() {
-                return Err(anyhow!("无头 Chrome 提前退出（退出码: {status}）"));
+            if let Ok(mut guard) = chrome.lock() {
+                match guard.as_mut() {
+                    Some(ch) => {
+                        if let Ok(Some(status)) = ch.try_wait() {
+                            return Err(anyhow!("无头 Chrome 提前退出（退出码: {status}）"));
+                        }
+                    }
+                    None => {
+                        return Err(anyhow!("无头 Chrome 烘焙已被中止"));
+                    }
+                }
             }
             if Instant::now() > deadline {
                 return Err(anyhow!("等待 Chrome CDP 端口 {port} 就绪超时（30s）"));
@@ -867,6 +1076,10 @@ impl CdpClient {
         };
 
         let (ws, _) = tungstenite::connect(&ws_url).context("连接 Chrome CDP WebSocket 失败")?;
+        if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = ws.get_ref() {
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+        }
         Ok(Self { ws, next_id: 1 })
     }
 
@@ -913,7 +1126,7 @@ impl CdpClient {
 
 fn run_cdp_bake_session(
     cdp_port: u16,
-    chrome: &mut Child,
+    chrome: &Arc<Mutex<Option<Child>>>,
     opts: &BakeOptions,
     state_overrides: &HashMap<String, CssStateOverride>,
 ) -> Result<Vec<CompiledScreen>> {
@@ -2735,5 +2948,97 @@ mod tests {
             strip_localhost_prefix("http://127.0.0.1:4318/Assets/gui/Title_CHS.png"),
             "gui/Title_CHS.png"
         );
+    }
+
+    #[test]
+    fn staged_bake_commit_atomically_replaces_skins_and_preserves_target_on_abort() {
+        let root = std::env::temp_dir().join(format!(
+            "saki_baker_atomic_stage_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("ui_baked");
+        fs::create_dir_all(target.join("skins")).unwrap();
+        fs::write(target.join("skins/old_skin.png"), b"old_png").unwrap();
+        fs::write(target.join("ui_manifest.sakiui"), b"old_manifest").unwrap();
+        fs::write(target.join("ui_manifest.json"), b"{}").unwrap();
+
+        // 1. 模拟烘焙中途失败/退出：StagingBakeDir Drop 自动清理，目标目录原样保留
+        {
+            let staging = StagingBakeDir::create_for(&target).unwrap();
+            fs::write(staging.path.join("skins/partial.png"), b"partial").unwrap();
+        }
+        assert!(target.join("skins/old_skin.png").is_file());
+        assert_eq!(fs::read(target.join("ui_manifest.sakiui")).unwrap(), b"old_manifest");
+
+        // 2. 模拟烘焙成功提交：原子替换 skins/ 与 ui_manifest.sakiui，并清理旧 json
+        {
+            let staging = StagingBakeDir::create_for(&target).unwrap();
+            fs::write(staging.path.join("skins/new_skin.png"), b"new_png").unwrap();
+            fs::write(staging.path.join("ui_manifest.sakiui"), b"new_manifest").unwrap();
+            commit_staged_bake_dir(&staging.path, &target, true).unwrap();
+        }
+        assert!(!target.join("skins/old_skin.png").exists());
+        assert_eq!(fs::read(target.join("skins/new_skin.png")).unwrap(), b"new_png");
+        assert_eq!(fs::read(target.join("ui_manifest.sakiui")).unwrap(), b"new_manifest");
+        assert!(!target.join("ui_manifest.json").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn has_missing_baked_skins_detects_missing_normal_and_hover_files() {
+        let root = std::env::temp_dir().join(format!(
+            "saki_baker_missing_skin_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let skins = root.join("skins");
+        fs::create_dir_all(&skins).unwrap();
+        fs::write(skins.join("btn_normal.png"), b"png").unwrap();
+
+        let make_manifest = |hover: Option<&str>| UiManifest {
+            version: crate::manifest::UI_MANIFEST_CURRENT_VERSION,
+            canvas: [1280, 720],
+            source_hash: "h".into(),
+            baked_with_chrome: true,
+            fonts: Vec::new(),
+            screens: vec![CompiledScreen {
+                id: "main_menu".into(),
+                source_file: "screens.saki.html".into(),
+                nodes: vec![CompiledNode {
+                    id: "btn".into(),
+                    tag: "button".into(),
+                    classes: Vec::new(),
+                    rect: [0.0, 0.0, 100.0, 40.0],
+                    static_text: None,
+                    image_src: None,
+                    baked_skin: Some(BakedSkinSpec {
+                        normal_png: "skins/btn_normal.png".into(),
+                        hover_png: hover.map(str::to_string),
+                        active_png: None,
+                        mask_png: None,
+                        slice9: None,
+                    }),
+                    binding: NodeBinding::default(),
+                    style: NodeVisualStyle::default(),
+                    children: Vec::new(),
+                }],
+            }],
+        };
+
+        assert!(!has_missing_baked_skins(&make_manifest(None), &root));
+        assert!(has_missing_baked_skins(
+            &make_manifest(Some("skins/btn_hover.png")),
+            &root
+        ));
+
+        fs::write(skins.join("btn_hover.png"), b"png").unwrap();
+        assert!(!has_missing_baked_skins(
+            &make_manifest(Some("skins/btn_hover.png")),
+            &root
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

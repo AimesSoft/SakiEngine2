@@ -142,6 +142,7 @@ struct LauncherApp {
         String,
         std::sync::mpsc::Receiver<std::result::Result<(EmbeddedGameSession, LocalizationPanel), String>>,
     )>,
+    workbench_load_error: Option<String>,
     wb_exp_tab: String,   // "scripts" | "labels" | "search"
     wb_right_tab: String, // "editor" | "localization" | "assets" | "vars" | "terminal"
     wb_editor_fullscreen: bool,
@@ -335,6 +336,7 @@ impl LauncherApp {
             game: None,
             game_project_idx: None,
             workbench_loader: None,
+            workbench_load_error: None,
             wb_exp_tab: "scripts".into(),
             wb_right_tab: "editor".into(),
             wb_editor_fullscreen: false,
@@ -1229,6 +1231,9 @@ impl LauncherApp {
             return;
         }
         let Some(proj) = self.selected_project().cloned() else {
+            self.workbench_load_error = Some(
+                "未找到可打开的游戏工程，请检查目录访问权限或从项目中心重新选择项目。".into(),
+            );
             self.in_workbench = true;
             self.sync_ui_state();
             return;
@@ -1238,6 +1243,7 @@ impl LauncherApp {
         let saves_override = self.saves_dir_override.clone();
         self.game = None;
         self.game_project_idx = None;
+        self.workbench_load_error = None;
         self.in_workbench = true;
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1302,6 +1308,7 @@ impl LauncherApp {
     fn exit_workbench(&mut self, switch_tab: Option<&str>) {
         self.flush_editor_live_preview_and_autosave();
         self.workbench_loader = None;
+        self.workbench_load_error = None;
         if let Some(g) = self.game.as_mut() {
             g.paused = true;
         }
@@ -1326,6 +1333,10 @@ impl LauncherApp {
         preloaded_loc: Option<LocalizationPanel>,
     ) {
         let proj_display_name = session.project.display_name.clone();
+        #[cfg(not(test))]
+        let proj_for_bg_bake = session
+            .needs_background_ui_rebake
+            .then(|| session.project.clone());
         let default_lang = session.vm.ui.settings.default_script_language.clone();
         self.code_editor.set_default_script_language(&default_lang);
         if let Some(mut loc_panel) = preloaded_loc {
@@ -1369,6 +1380,7 @@ impl LauncherApp {
         ));
         self.game = Some(session);
         self.game_project_idx = Some(project_idx);
+        self.workbench_load_error = None;
         self.code_editor.clear_drafts();
         self.last_exec_loc = exec_loc.clone();
         self.last_editor_synced_exec_loc = None;
@@ -1379,6 +1391,13 @@ impl LauncherApp {
             }
         }
         self.sync_editor_live_preview_baseline(true);
+        #[cfg(not(test))]
+        if let Some(proj) = proj_for_bg_bake {
+            if self.tasks.spawn_bake_ui(proj) {
+                self.push_log("检测到 UI 清单待升级，已在后台启动非阻塞原子重烘（完成后自动热重载）");
+                self.show_toast("正在后台刷新 UI 皮肤，工作台可立即使用...");
+            }
+        }
         self.sync_ui_state();
     }
 
@@ -1386,6 +1405,7 @@ impl LauncherApp {
         eprintln!("[saki_launcher] 加载工作台嵌入式会话失败: {full_err}");
         self.push_log(&format!("加载工作台嵌入式会话失败: {full_err}"));
         let summary = embedded_game::summarize_error_for_toast(&full_err, 140);
+        self.workbench_load_error = Some(format!("加载工作台工程失败：{summary}"));
         self.show_toast(&format!("加载工作台工程失败：{summary}"));
         self.game = None;
         self.game_project_idx = None;
@@ -4108,6 +4128,36 @@ impl LauncherApp {
                     if !glyphs.is_empty() {
                         cmds.push(UiDrawCommand::GlyphRun { glyphs });
                     }
+                } else if let Some(err_msg) = &self.workbench_load_error {
+                    cmds.push(UiDrawCommand::Quad {
+                        rect: vp_rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: pal.surface,
+                        border_color: pal.border_strong,
+                        border_width: 1.0,
+                        radius: 0.0,
+                        texture: None,
+                    });
+                    let glyphs = self.ui_runtime.text.layout_text(
+                        err_msg,
+                        vp_rect,
+                        [16.0, 24.0, 16.0, 24.0],
+                        "PingFang SC",
+                        14.0,
+                        500,
+                        22.0,
+                        0.0,
+                        "center",
+                        pal.text_muted,
+                        None,
+                        None,
+                        false,
+                        true,
+                        pixel_scale,
+                    );
+                    if !glyphs.is_empty() {
+                        cmds.push(UiDrawCommand::GlyphRun { glyphs });
+                    }
                 }
 
                 // 2. 中下专职区：五大可视化舞台调试器（常驻显示，完整 608×324 高度）
@@ -6531,6 +6581,12 @@ fn prepare_studio_executable(src_exe: &Path, run_root: &Path) -> Result<PathBuf>
   <string>1</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>SakiEngine2 需要访问您打开的游戏工程目录及其中的剧本与资源文件。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>SakiEngine2 需要访问您位于桌面的游戏工程目录及其中的剧本与资源文件。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>SakiEngine2 需要访问您位于下载目录的游戏工程与资源文件。</string>
 </dict>
 </plist>
 "#,
@@ -6694,7 +6750,9 @@ fn main() -> Result<()> {
     );
     log_startup_timing("main.app_new_total", t_app_new);
     log_startup_timing("main.before_run_app", t_main);
-    run_app(app)
+    let run_res = run_app(app);
+    saki_ui_compiler::terminate_active_bake_children();
+    run_res
 }
 
 fn find_project_icon_path(p: &ProjectMeta) -> Option<PathBuf> {
