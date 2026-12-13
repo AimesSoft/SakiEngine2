@@ -127,6 +127,8 @@ mod web_impl {
         last_video_volume: f32,
         last_cinematic_nonce: u64,
         cinematic_active: bool,
+        last_anime_video_nonce: u64,
+        anime_video_active: bool,
         ctrl_held: bool,
         super_held: bool,
         hold_skip_sent: bool,
@@ -356,6 +358,8 @@ mod web_impl {
                 last_video_volume: -1.0,
                 last_cinematic_nonce: 0,
                 cinematic_active: false,
+                last_anime_video_nonce: 0,
+                anime_video_active: false,
                 ctrl_held: false,
                 super_held: false,
                 hold_skip_sent: false,
@@ -882,7 +886,21 @@ mod web_impl {
 
             if self.cinematic_active && self.vm.scene.cinematic_video.is_none() {
                 self.cinematic_active = false;
-                self.pending_video_cmds.push(WebVideoCmd::CinematicStop);
+                if !self.anime_video_active {
+                    self.pending_video_cmds.push(WebVideoCmd::CinematicStop);
+                }
+            }
+            let wants_anime_video = self
+                .vm
+                .scene
+                .anime_overlay
+                .as_ref()
+                .is_some_and(|a| a.is_video && !a.finished);
+            if self.anime_video_active && !wants_anime_video {
+                self.anime_video_active = false;
+                if !self.cinematic_active {
+                    self.pending_video_cmds.push(WebVideoCmd::CinematicStop);
+                }
             }
 
             // 同步视频有效音量给前端 liberika Player
@@ -949,7 +967,13 @@ mod web_impl {
                     let op = cv.effective_opacity();
                     (self.cinematic_active && !self.vm.ui.video_playing && op > 0.002, op)
                 })
-                .unwrap_or((false, 0.0));
+                .filter(|(vis, _)| *vis)
+                .unwrap_or_else(|| {
+                    let anime_vis = self.anime_video_active
+                        && wants_anime_video
+                        && !self.vm.ui.video_playing;
+                    (anime_vis, if anime_vis { 1.0 } else { 0.0 })
+                });
 
             let capture_scene_thumb = self.vm.ui.in_game
                 && self.vm.ui.screen == ActiveScreen::Dialogue
@@ -1096,7 +1120,37 @@ mod web_impl {
                     }
                     UiEvent::StopCinematicVideo => {
                         self.cinematic_active = false;
-                        self.pending_video_cmds.push(WebVideoCmd::CinematicStop);
+                        if !self.anime_video_active {
+                            self.pending_video_cmds.push(WebVideoCmd::CinematicStop);
+                        }
+                    }
+                    UiEvent::PlayAnimeVideo {
+                        path,
+                        looping,
+                        keep: _,
+                        nonce,
+                    } => {
+                        if self.anime_video_active && self.last_anime_video_nonce == nonce {
+                            continue;
+                        }
+                        self.anime_video_active = true;
+                        self.last_anime_video_nonce = nonce;
+                        if !self.cinematic_active {
+                            self.pending_video_cmds.push(WebVideoCmd::CinematicOpen {
+                                url: path,
+                                looping,
+                                start_secs: 0.0,
+                                playback_rate: 1.0,
+                            });
+                        }
+                    }
+                    UiEvent::StopAnimeVideo => {
+                        if self.anime_video_active {
+                            self.anime_video_active = false;
+                            if !self.cinematic_active {
+                                self.pending_video_cmds.push(WebVideoCmd::CinematicStop);
+                            }
+                        }
                     }
                 }
             }

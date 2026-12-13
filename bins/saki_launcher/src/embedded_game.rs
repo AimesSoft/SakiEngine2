@@ -345,6 +345,11 @@ pub struct EmbeddedGameSession {
     pub cinematic_video: Box<dyn VideoPlayer>,
     pub cinematic_active: bool,
     pub last_cinematic_nonce: u64,
+    pub anime_video: Box<dyn VideoPlayer>,
+    pub anime_video_active: bool,
+    pub anime_video_keep: bool,
+    pub anime_video_has_frame: bool,
+    pub last_anime_video_nonce: u64,
     pub file_watcher: Option<ProjectFileWatcher>,
     pub paused: bool,
     /// 工作台暂停态下由「动画」调试页触发的一次性实时舞台动画演示标记。
@@ -635,6 +640,11 @@ impl EmbeddedGameSession {
             cinematic_video: create_default_video_player(),
             cinematic_active: false,
             last_cinematic_nonce: 0,
+            anime_video: create_default_video_player(),
+            anime_video_active: false,
+            anime_video_keep: false,
+            anime_video_has_frame: false,
+            last_anime_video_nonce: 0,
             file_watcher,
             paused: false,
             anim_preview_active: false,
@@ -836,6 +846,36 @@ impl EmbeddedGameSession {
                     self.cinematic_video.stop();
                     self.cinematic_active = false;
                 }
+                UiEvent::PlayAnimeVideo {
+                    path,
+                    looping,
+                    keep,
+                    nonce,
+                } => {
+                    if self.anime_video_active && self.last_anime_video_nonce == nonce {
+                        continue;
+                    }
+                    self.anime_video_keep = keep;
+                    self.anime_video_has_frame = false;
+                    let opts = VideoOpenOptions {
+                        looping,
+                        start_secs: 0.0,
+                        playback_rate: 1.0,
+                        muted: true,
+                    };
+                    if self.anime_video.open_with_options(&path, opts).is_ok() {
+                        self.anime_video_active = true;
+                        self.last_anime_video_nonce = nonce;
+                    } else {
+                        self.anime_video_active = false;
+                    }
+                }
+                UiEvent::StopAnimeVideo => {
+                    self.anime_video.stop();
+                    self.anime_video_active = false;
+                    self.anime_video_keep = false;
+                    self.anime_video_has_frame = false;
+                }
                 UiEvent::QuitRequested
                 | UiEvent::ToggleFullscreen(_)
                 | UiEvent::SetAspectRatio(_)
@@ -878,6 +918,30 @@ impl EmbeddedGameSession {
             renderer.clear_cinematic_video_frame();
         }
 
+        let wants_anime_video = self
+            .vm
+            .scene
+            .anime_overlay
+            .as_ref()
+            .is_some_and(|a| a.is_video && !a.finished);
+        if !wants_anime_video {
+            if self.anime_video_active {
+                self.anime_video.stop();
+                self.anime_video_active = false;
+                self.anime_video_keep = false;
+                self.anime_video_has_frame = false;
+            }
+            renderer.clear_anime_video_frame();
+        } else if self.paused && self.anime_video_active && !self.anime_video_has_frame {
+            // 工作台暂停态跳转至含 `anime` 视频的脚本行时，至少拉取首帧供舞台预览显示
+            if let Some(frame) = self.anime_video.poll_video_frame() {
+                renderer.upload_anime_video_frame(&frame);
+                self.anime_video.recycle_video_frame(frame);
+                self.anime_video_has_frame = true;
+            }
+            let _ = self.anime_video.poll_audio_chunks();
+        }
+
         if !self.paused {
             let gallery_film_open = self.vm.ui.screen == ActiveScreen::Gallery
                 && self.vm.ui.gallery.viewer_kind.as_deref() == Some("film");
@@ -913,6 +977,25 @@ impl EmbeddedGameSession {
                     self.cinematic_video.recycle_video_frame(frame);
                 }
                 let _ = self.cinematic_video.poll_audio_chunks();
+            }
+
+            if self.anime_video_active && wants_anime_video {
+                if let Some(frame) = self.anime_video.poll_video_frame() {
+                    renderer.upload_anime_video_frame(&frame);
+                    self.anime_video.recycle_video_frame(frame);
+                    self.anime_video_has_frame = true;
+                }
+                let _ = self.anime_video.poll_audio_chunks();
+                if matches!(
+                    self.anime_video.status(),
+                    VideoStatus::Ended | VideoStatus::Error
+                ) && !self.anime_video_keep
+                {
+                    self.anime_video.stop();
+                    self.anime_video_active = false;
+                    self.anime_video_has_frame = false;
+                    renderer.clear_anime_video_frame();
+                }
             }
 
             self.vm.tick(eff_dt);

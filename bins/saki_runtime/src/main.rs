@@ -100,9 +100,14 @@ struct RuntimeController {
     cinematic_video: Box<dyn VideoPlayer>,
     cinematic_active: bool,
     last_cinematic_nonce: u64,
+    anime_video: Box<dyn VideoPlayer>,
+    anime_video_active: bool,
+    anime_video_keep: bool,
+    last_anime_video_nonce: u64,
     window_occluded: bool,
     video_paused_by_occlusion: bool,
     cinematic_paused_by_occlusion: bool,
+    anime_video_paused_by_occlusion: bool,
     preferred_backend: GraphicsBackendChoice,
     backend_settings_path: PathBuf,
     app_actions: Vec<AppAction>,
@@ -763,6 +768,40 @@ impl RuntimeController {
                     self.cinematic_video.stop();
                     self.cinematic_active = false;
                 }
+                UiEvent::PlayAnimeVideo {
+                    path,
+                    looping,
+                    keep,
+                    nonce,
+                } => {
+                    if self.anime_video_active && self.last_anime_video_nonce == nonce {
+                        continue;
+                    }
+                    self.anime_video_paused_by_occlusion = false;
+                    self.anime_video_keep = keep;
+                    let opts = VideoOpenOptions {
+                        looping,
+                        start_secs: 0.0,
+                        playback_rate: 1.0,
+                        muted: true,
+                    };
+                    match self.anime_video.open_with_options(&path, opts) {
+                        Ok(()) => {
+                            self.anime_video_active = true;
+                            self.last_anime_video_nonce = nonce;
+                        }
+                        Err(e) => {
+                            eprintln!("[saki_runtime] 播放 anime 视频叠层失败 ({path}): {e}");
+                            self.anime_video_active = false;
+                        }
+                    }
+                }
+                UiEvent::StopAnimeVideo => {
+                    self.anime_video_paused_by_occlusion = false;
+                    self.anime_video_keep = false;
+                    self.anime_video.stop();
+                    self.anime_video_active = false;
+                }
             }
         }
     }
@@ -953,6 +992,13 @@ impl AppController for RuntimeController {
                 self.cinematic_video.pause();
                 self.cinematic_paused_by_occlusion = true;
             }
+            if matches!(
+                self.anime_video.status(),
+                VideoStatus::Playing | VideoStatus::Opening
+            ) {
+                self.anime_video.pause();
+                self.anime_video_paused_by_occlusion = true;
+            }
             if let Some(p) = self.pixel_ui.as_mut() {
                 p.on_occluded_changed(true);
             }
@@ -965,6 +1011,12 @@ impl AppController for RuntimeController {
                 self.cinematic_paused_by_occlusion = false;
                 if self.cinematic_active {
                     self.cinematic_video.resume();
+                }
+            }
+            if self.anime_video_paused_by_occlusion {
+                self.anime_video_paused_by_occlusion = false;
+                if self.anime_video_active {
+                    self.anime_video.resume();
                 }
             }
             if let Some(p) = self.pixel_ui.as_mut() {
@@ -1311,6 +1363,40 @@ impl AppController for RuntimeController {
             }
         } else if self.vm.scene.cinematic_video.is_none() {
             renderer.clear_cinematic_video_frame();
+        }
+
+        // 推进 SKS `anime` 独立静音视频叠层帧（线性亮度自遮罩，单帧 NV12 原地复写）
+        let wants_anime_video = self
+            .vm
+            .scene
+            .anime_overlay
+            .as_ref()
+            .is_some_and(|a| a.is_video && !a.finished);
+        if self.anime_video_active {
+            if !wants_anime_video {
+                self.anime_video_paused_by_occlusion = false;
+                self.anime_video_keep = false;
+                self.anime_video.stop();
+                self.anime_video_active = false;
+                renderer.clear_anime_video_frame();
+            } else {
+                if let Some(frame) = self.anime_video.poll_video_frame() {
+                    renderer.upload_anime_video_frame(&frame);
+                    self.anime_video.recycle_video_frame(frame);
+                }
+                let _ = self.anime_video.poll_audio_chunks();
+                if matches!(
+                    self.anime_video.status(),
+                    VideoStatus::Ended | VideoStatus::Error
+                ) && !self.anime_video_keep
+                {
+                    self.anime_video.stop();
+                    self.anime_video_active = false;
+                    renderer.clear_anime_video_frame();
+                }
+            }
+        } else if !wants_anime_video {
+            renderer.clear_anime_video_frame();
         }
 
         self.vm.tick(dt);
@@ -2781,9 +2867,14 @@ fn run() -> Result<()> {
         cinematic_video: create_default_video_player(),
         cinematic_active: false,
         last_cinematic_nonce: 0,
+        anime_video: create_default_video_player(),
+        anime_video_active: false,
+        anime_video_keep: false,
+        last_anime_video_nonce: 0,
         window_occluded: false,
         video_paused_by_occlusion: false,
         cinematic_paused_by_occlusion: false,
+        anime_video_paused_by_occlusion: false,
         preferred_backend,
         backend_settings_path: saves_dir.join("graphics_backend.json"),
         app_actions: Vec::new(),

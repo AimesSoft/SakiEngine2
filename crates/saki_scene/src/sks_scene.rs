@@ -136,11 +136,15 @@ impl SceneFilterState {
 pub struct AnimeOverlayState {
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub is_video: bool,
     pub looping: bool,
     pub keep: bool,
     pub elapsed: f32,
     pub timer: Option<f32>,
     pub finished: bool,
+    #[serde(default)]
+    pub nonce: u64,
 }
 
 impl AnimeOverlayState {
@@ -432,7 +436,7 @@ fn is_audio_path(path: &str) -> bool {
     audio_path_ext_priority(path) > 0
 }
 
-fn is_video_path(path: &str) -> bool {
+pub(crate) fn is_video_path(path: &str) -> bool {
     video_path_ext_priority(path) > 0
 }
 
@@ -1450,7 +1454,7 @@ impl SksAssetIndex {
         if let Some(p) = self.find_image(raw_name).filter(|p| is_anime_movie_image_path(p)) {
             return Some(p);
         }
-        // 3. 兜底查其他图片逻辑路径（严禁返回视频/音频）
+        // 3. 兜底查其他图片逻辑路径
         let stripped = no_ext.strip_prefix("assets/").unwrap_or(no_ext);
         let dash = stripped.replace(' ', "-");
         let under = stripped.replace(' ', "_");
@@ -1459,7 +1463,8 @@ impl SksAssetIndex {
                 return Some(p.as_str());
             }
         }
-        None
+        // 4. 支持视频叠层动画（如黑底白烟 `smoke.mp4` / `smoke.webm`，走硬件/后台 NV12 线性自遮罩管线）
+        self.find_movie(raw_name)
     }
 
     /// 查找视频资源（严格仅返回视频扩展名 `.mp4`/`.webm`/`.mkv`/`.mov`，绝不退回 `.webp` 等图片）。
@@ -3116,7 +3121,7 @@ mod tests {
     }
 
     #[test]
-    fn find_anime_resolves_movies_animated_images_and_ignores_videos() {
+    fn find_anime_resolves_animated_images_and_falls_back_to_videos() {
         let store = MemAssetStore {
             files: vec![
                 "Assets/movies/smoke.webp".into(),
@@ -3133,9 +3138,9 @@ mod tests {
         assert_eq!(index.find_anime("smoke"), Some("Assets/movies/smoke.webp"));
         assert_eq!(index.find_anime("spark"), Some("Assets/movies/spark.gif"));
         assert_eq!(index.find_anime("rain"), Some("Assets/images/anime/rain.webp"));
-        assert_eq!(index.find_anime("OP"), None);
-        assert_eq!(index.find_anime("movies/OP"), None);
-        assert_eq!(index.find_anime("intro"), None);
+        assert_eq!(index.find_anime("OP"), Some("Assets/movies/OP.mp4"));
+        assert_eq!(index.find_anime("movies/OP"), Some("Assets/movies/OP.mp4"));
+        assert_eq!(index.find_anime("intro"), Some("Assets/movies/intro.webm"));
         assert_eq!(index.find_anime("dual"), Some("Assets/movies/dual.webp"));
         assert_eq!(index.find_movie("OP"), Some("Assets/movies/OP.mp4"));
         assert_eq!(index.find_movie("dual"), Some("Assets/movies/dual.mp4"));

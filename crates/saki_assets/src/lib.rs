@@ -2060,6 +2060,9 @@ pub struct ProjectConfig {
     /// 项目默认场景转场类型（如 `"pixel"` / `"fade"` / `"diss"`）。
     #[serde(default)]
     pub default_scene_transition: Option<String>,
+    /// 同 CG 切换差分时的非阻塞局部溶解时长（秒；缺省 `0.45`，设 `0.0` 可禁用局部溶图）。
+    #[serde(default)]
+    pub cg_diff_dissolve_duration: Option<f32>,
     /// 原生 UI 切屏转场风格（如 `"matrix_wipe"` 启用 20×12 方块矩阵波浪擦除；缺省 `None` 保持既有转场）。
     #[serde(default)]
     pub ui_transition: Option<String>,
@@ -2258,6 +2261,7 @@ impl Default for ProjectConfig {
             custom_cursor: false,
             lock_light_mode: false,
             default_scene_transition: None,
+            cg_diff_dissolve_duration: None,
             ui_transition: None,
             default_bgm_volume: None,
             save_thumbnail_include_ui: false,

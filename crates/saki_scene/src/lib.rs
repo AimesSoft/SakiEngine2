@@ -1958,6 +1958,12 @@ fn default_transition_speed_multiplier() -> f32 {
     1.0
 }
 
+pub const DEFAULT_CG_DIFF_DISSOLVE_DURATION: f32 = 0.45;
+
+fn default_cg_diff_dissolve_duration() -> f32 {
+    DEFAULT_CG_DIFF_DISSOLVE_DURATION
+}
+
 fn default_scene_canvas_size() -> [f32; 2] {
     [VIRTUAL_WIDTH, VIRTUAL_HEIGHT]
 }
@@ -2038,6 +2044,9 @@ pub struct SceneState {
     /// 递增画布修订号，确保同一画布重播时外层可感知重启
     #[serde(default)]
     canvas_revision: u64,
+    /// 递增 `anime` 修订号，确保同一 `anime` 视频重播时宿主层感知重启
+    #[serde(default)]
+    anime_nonce: u64,
     /// 项目级自定义转场别名映射（`旧转场名 -> 通用转场名`，由 `ProjectConfig.transition_aliases` 注入）
     #[serde(skip)]
     pub transition_aliases: BTreeMap<String, String>,
@@ -2047,6 +2056,9 @@ pub struct SceneState {
     /// 场景转场播放速度倍率（默认 `1.0`；`> 1.0` 加快，`< 1.0` 放慢）。
     #[serde(default = "default_transition_speed_multiplier")]
     pub transition_speed_multiplier: f32,
+    /// 同 CG 切换差分时的非阻塞局部溶解时长（秒；默认 `0.45`，`0.0` 表示禁用局部溶图）。
+    #[serde(default = "default_cg_diff_dissolve_duration")]
+    pub cg_diff_dissolve_duration: f32,
     /// 虚拟逻辑画布尺寸 `[width, height]`（默认 `[1280.0, 720.0]`；供 `poses.sks`/`animation.sks` 与自动站位换算）。
     #[serde(default = "default_scene_canvas_size")]
     pub virtual_canvas_size: [f32; 2],
@@ -2084,9 +2096,11 @@ impl Default for SceneState {
             shake_state: None,
             active_canvas: None,
             canvas_revision: 0,
+            anime_nonce: 0,
             transition_aliases: BTreeMap::new(),
             default_transition: None,
             transition_speed_multiplier: default_transition_speed_multiplier(),
+            cg_diff_dissolve_duration: default_cg_diff_dissolve_duration(),
             virtual_canvas_size: default_scene_canvas_size(),
             stage_viewport: None,
             auto_lighting_config: None,
@@ -2131,6 +2145,14 @@ impl SceneState {
         if multiplier.is_finite() && multiplier > 0.0 {
             self.transition_speed_multiplier = multiplier.clamp(0.05, 32.0);
         }
+    }
+
+    /// 配置同 CG 切换差分时的非阻塞局部溶解时长（秒；传 `None` 恢复默认 `0.45`，传 `0.0` 禁用）。
+    pub fn set_cg_diff_dissolve_duration(&mut self, secs: Option<f32>) {
+        self.cg_diff_dissolve_duration = match secs {
+            Some(v) if v.is_finite() => v.clamp(0.0, 5.0),
+            _ => DEFAULT_CG_DIFF_DISSOLVE_DURATION,
+        };
     }
 
     /// 配置虚拟画布逻辑尺寸（默认 `[1280.0, 720.0]`；忽略非正值）。
@@ -2414,7 +2436,7 @@ impl SceneState {
         })
     }
 
-    /// 在同背景回滚时，为前后角色叠加表情局部溶解与站位/姿态补间过渡。
+    /// 在同背景回滚时，为前后角色与同 CG 差分叠加局部溶解与站位/姿态补间过渡。
     pub fn apply_rollback_character_transitions(&mut self, live_prev: &SceneState) {
         if self.current_sks_scene_info().2 != live_prev.current_sks_scene_info().2 {
             return;
@@ -2422,11 +2444,30 @@ impl SceneState {
         let Some(prev_objs) = live_prev.layers.get("master") else {
             return;
         };
+        let cg_rollback_dur = self.cg_diff_dissolve_duration.min(0.35);
         let Some(cur_objs) = self.layers.get_mut("master") else {
             return;
         };
         for o in cur_objs.iter_mut() {
-            if o.is_scene_bg || o.is_cg {
+            if o.is_cg {
+                if cg_rollback_dur > 0.001 {
+                    if let Some(old) = prev_objs.iter().find(|p| {
+                        p.is_cg
+                            && !p.hiding
+                            && (p.tag == o.tag
+                                || (o.sks_resource_id.is_some()
+                                    && p.sks_resource_id == o.sks_resource_id))
+                    }) {
+                        if old.layers != o.layers {
+                            o.previous_layers = Some(old.layers.clone());
+                            o.local_dissolve_elapsed = 0.0;
+                            o.local_dissolve_duration = cg_rollback_dur;
+                        }
+                    }
+                }
+                continue;
+            }
+            if o.is_scene_bg {
                 continue;
             }
             let Some(old) = prev_objs
@@ -3482,9 +3523,16 @@ impl SceneState {
         if let Some(idx) = existing_cg_idx {
             let prev_layers = objs[idx].layers.clone();
             objs[idx].tag = character.to_string();
-            objs[idx].previous_layers = Some(prev_layers);
-            objs[idx].local_dissolve_elapsed = 0.0;
-            objs[idx].local_dissolve_duration = 0.22;
+            // 仅同 CG 切不同差分且启用了局部溶解时挂接平滑溶图；跨不同 CG 由 VM 触发全局 Dissolve，避免双重溶解
+            if same_cg && layers != prev_layers && self.cg_diff_dissolve_duration > 0.001 {
+                objs[idx].previous_layers = Some(prev_layers);
+                objs[idx].local_dissolve_elapsed = 0.0;
+                objs[idx].local_dissolve_duration = self.cg_diff_dissolve_duration;
+            } else {
+                objs[idx].previous_layers = None;
+                objs[idx].local_dissolve_elapsed = 0.0;
+                objs[idx].local_dissolve_duration = 0.0;
+            }
             objs[idx].layers = layers;
             objs[idx].transform = transform;
             objs[idx].base_transform = Some(base_transform);
@@ -3620,14 +3668,18 @@ impl SceneState {
             .find_anime(name)
             .map(str::to_string)
             .unwrap_or_else(|| format!("images/{name}.webp"));
+        let is_video = sks_scene::is_video_path(&path);
+        self.anime_nonce = self.anime_nonce.wrapping_add(1).max(1);
         self.anime_overlay = Some(AnimeOverlayState {
             name: name.to_string(),
             path,
+            is_video,
             looping,
             keep,
             elapsed: 0.0,
             timer: timer.map(|t| t as f32),
             finished: false,
+            nonce: self.anime_nonce,
         });
     }
 
@@ -4063,7 +4115,14 @@ impl SceneState {
                     }
                 }
                 if obj.previous_layers.is_some() {
-                    obj.local_dissolve_elapsed += dt;
+                    // CG 大图首次切差分时若触发主线程同步解码，首帧 dt 可能含卡顿峰值（0.10–0.15s），
+                    // 对首步推进做 1/30s 软钳制，避免吞掉前段溶图观感
+                    let step = if obj.is_cg && obj.local_dissolve_elapsed == 0.0 {
+                        dt.min(1.0 / 30.0)
+                    } else {
+                        dt
+                    };
+                    obj.local_dissolve_elapsed += step;
                     if obj.local_dissolve_elapsed >= obj.local_dissolve_duration {
                         obj.previous_layers = None;
                     }
@@ -7744,5 +7803,89 @@ mod tests {
                 "Assets/images/cg/shincg4/shincg4-8.webp",
             ]
         );
+    }
+
+    #[test]
+    fn sks_cg_diff_uses_smooth_dissolve_caps_first_spike_and_supports_rollback_and_anime_video() {
+        use saki_assets::AssetStore;
+        use std::path::PathBuf;
+        struct MemStore(Vec<String>);
+        impl AssetStore for MemStore {
+            fn exists(&self, p: &str) -> bool {
+                self.0.iter().any(|x| x == p)
+            }
+            fn read_bytes(&self, p: &str) -> Result<Vec<u8>, saki_assets::AssetError> {
+                Err(saki_assets::AssetError::NotFound(p.to_string()))
+            }
+            fn list_files(&self) -> Vec<String> {
+                self.0.clone()
+            }
+            fn resolve_disk_path(&self, _: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let store = MemStore(vec![
+            "Assets/images/cg/cg_cp0_q2/cgq2-pose1.webp".into(),
+            "Assets/images/cg/cg_cp0_q2/cgq2-4.webp".into(),
+            "Assets/images/cg/cg_cp0_q2/cgq2-7.webp".into(),
+            "Assets/movies/smoke.mp4".into(),
+            "Assets/images/cg/cg_cp0_q2/cg_igiari.webp".into(),
+        ]);
+        let mut catalog = DisplayableCatalog::default();
+        catalog.sks_assets = SksAssetIndex::try_build_from_store(&store).expect("no dup");
+        let mut ctx = MapEvalContext::default();
+        let mut scene = SceneState::default();
+
+        // 1. 首次出现 CG 不挂 local_dissolve
+        scene.apply_sks_cg("cgq2", None, Some("4"), None, None, None, &catalog, &mut ctx);
+        let prev_live = scene.clone();
+        {
+            let cg = scene.layers["master"].iter().find(|o| o.is_cg).unwrap();
+            assert!(cg.previous_layers.is_none());
+        }
+
+        // 2. 同 CG 切不同差分：默认 0.45s 局部溶图
+        scene.apply_sks_cg("cgq2", None, Some("7"), None, None, None, &catalog, &mut ctx);
+        {
+            let cg = scene.layers["master"].iter().find(|o| o.is_cg).unwrap();
+            assert!(cg.previous_layers.is_some());
+            assert!((cg.local_dissolve_duration - 0.45).abs() < 1e-5);
+        }
+
+        // 3. 首帧遇到同步解码卡顿峰值 dt=0.15s 时，首步被软钳制在 1/30s，不会直接吞掉溶图
+        scene.tick(0.15, &mut ctx);
+        {
+            let cg = scene.layers["master"].iter().find(|o| o.is_cg).unwrap();
+            assert!(cg.previous_layers.is_some());
+            assert!(cg.local_dissolve_elapsed <= (1.0 / 30.0) + 1e-4);
+        }
+
+        // 4. 重复切相同差分不应重播溶解
+        scene.tick(0.5, &mut ctx);
+        scene.apply_sks_cg("cgq2", None, Some("7"), None, None, None, &catalog, &mut ctx);
+        {
+            let cg = scene.layers["master"].iter().find(|o| o.is_cg).unwrap();
+            assert!(cg.previous_layers.is_none());
+        }
+
+        // 5. 同 CG 差分回滚也应挂载平滑溶图
+        let mut rolled_back = prev_live;
+        rolled_back.apply_rollback_character_transitions(&scene);
+        {
+            let cg = rolled_back.layers["master"].iter().find(|o| o.is_cg).unwrap();
+            assert!(cg.previous_layers.is_some());
+            assert!((cg.local_dissolve_duration - 0.35).abs() < 1e-5);
+        }
+
+        // 6. anime 支持视频路径与动图路径自动分流 is_video
+        scene.apply_sks_anime("smoke", true, true, None, &catalog);
+        let anim_v = scene.anime_overlay.as_ref().unwrap();
+        assert_eq!(anim_v.path, "Assets/movies/smoke.mp4");
+        assert!(anim_v.is_video);
+        scene.apply_sks_anime("cg_igiari", false, false, None, &catalog);
+        let anim_w = scene.anime_overlay.as_ref().unwrap();
+        assert_eq!(anim_w.path, "Assets/images/cg/cg_cp0_q2/cg_igiari.webp");
+        assert!(!anim_w.is_video);
     }
 }

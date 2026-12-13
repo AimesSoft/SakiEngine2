@@ -1845,6 +1845,23 @@ impl GameVm {
         self.pending_events.push(UiEvent::StopCinematicVideo);
     }
 
+    fn emit_anime_video_sync(&mut self) {
+        if let Some(anim) = self.scene.anime_overlay.clone() {
+            if anim.is_video && !anim.finished {
+                if let Some(full) = self.assets.resolve_disk_path(&anim.path) {
+                    self.pending_events.push(UiEvent::PlayAnimeVideo {
+                        path: full.to_string_lossy().into_owned(),
+                        looping: anim.looping,
+                        keep: anim.keep,
+                        nonce: anim.nonce,
+                    });
+                    return;
+                }
+            }
+        }
+        self.pending_events.push(UiEvent::StopAnimeVideo);
+    }
+
     fn compile_scripts(&mut self, files: &[ScriptFile]) {
         // 第 1 遍：init 阶段声明（define / default / image / layeredimage / transform / python config）
         let mut init_defines: Vec<(i32, String, Expr)> = Vec::new();
@@ -2781,7 +2798,7 @@ impl GameVm {
         let mut visited = 0usize;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        while visited < max_ops && cur < self.ops.len() && out.len() < 3 {
+        while visited < max_ops && cur < self.ops.len() && out.len() < 8 {
             visited += 1;
             match &self.ops[cur] {
                 FlatOp::JumpUncond { target } => {
@@ -2961,6 +2978,7 @@ impl GameVm {
         self.audio.stop(AudioChannel::Sound, 0.2);
         self.pending_events.push(UiEvent::StopVideo);
         self.pending_events.push(UiEvent::StopCinematicVideo);
+        self.pending_events.push(UiEvent::StopAnimeVideo);
 
         if let Some(lbl) = start_label {
             if let Some(title) = Self::chapter_title_for_label(&lbl) {
@@ -4740,6 +4758,7 @@ impl GameVm {
         self.sync_script_canvas_view();
         self.pending_events.push(UiEvent::StopVideo);
         self.pending_events.push(UiEvent::StopCinematicVideo);
+        self.pending_events.push(UiEvent::StopAnimeVideo);
         self.current_music_spec = None;
         self.active_looping_sounds.clear();
         self.main_menu_bgm_active = false;
@@ -6760,12 +6779,26 @@ impl GameVm {
         self.tick_studio_splash(dt);
         self.sync_main_menu_bgm();
         let had_cinematic = self.scene.cinematic_video.is_some();
+        let had_anime_video = self
+            .scene
+            .anime_overlay
+            .as_ref()
+            .is_some_and(|a| a.is_video);
         let mut ctx = self.eval_ctx();
         self.scene.tick(dt, &mut ctx);
         self.dispatch_script_canvas_audio_cues();
         self.sync_script_canvas_view();
         if had_cinematic && self.scene.cinematic_video.is_none() {
             self.pending_events.push(UiEvent::StopCinematicVideo);
+        }
+        if had_anime_video
+            && !self
+                .scene
+                .anime_overlay
+                .as_ref()
+                .is_some_and(|a| a.is_video && !a.finished)
+        {
+            self.pending_events.push(UiEvent::StopAnimeVideo);
         }
 
         if let Some(toast) = self.ui.toast.as_mut() {
@@ -7516,6 +7549,7 @@ impl GameVm {
         self.sync_extended_ui_state();
         self.sync_script_canvas_view();
         self.emit_cinematic_video_sync();
+        self.emit_anime_video_sync();
         self.stop_auto_mode();
         self.toggle_skip_mode = false;
         self.hold_skip_mode = false;
@@ -7626,6 +7660,7 @@ impl GameVm {
         self.clear_sks_line_timers();
         self.current_say_snapshot = Some(snap.clone());
         self.emit_cinematic_video_sync();
+        self.emit_anime_video_sync();
         if let Some(bgm) = snap.current_music {
             if self.current_music_spec.as_deref() != Some(bgm.as_str()) {
                 let _ = self.audio.play_from_store(
@@ -8592,6 +8627,7 @@ impl GameVm {
             } => {
                 self.scene
                     .apply_sks_anime(name, *looping, *keep, *timer, &self.catalog);
+                self.emit_anime_video_sync();
                 if let Some(tr) = transition.as_deref() {
                     if !self.is_fast_traversing() && !self.after_rollback {
                         if let Some(kind) = parse_sks_transition_with_aliases(
@@ -8610,6 +8646,7 @@ impl GameVm {
             }
             Stmt::SksStopAnime => {
                 self.scene.stop_sks_anime();
+                self.pending_events.push(UiEvent::StopAnimeVideo);
                 false
             }
             Stmt::SksCanvas { id } => {
@@ -10745,6 +10782,7 @@ impl GameVm {
         self.scene.active_transition = None;
         self.finish_current_typewriter_immediately();
         self.emit_cinematic_video_sync();
+        self.emit_anime_video_sync();
     }
 
     /// 跳转到指定 `.rpy` 脚本中首个有效对白行（无对白则跳至该文件首条可执行语句），供点击左侧脚本树时即时同步预览。
@@ -11208,6 +11246,7 @@ impl GameVm {
         self.after_rollback = false;
         self.finish_current_typewriter_immediately();
         self.emit_cinematic_video_sync();
+        self.emit_anime_video_sync();
         true
     }
 
@@ -11275,6 +11314,7 @@ impl GameVm {
             }
         }
         self.emit_cinematic_video_sync();
+        self.emit_anime_video_sync();
         true
     }
 
@@ -11437,6 +11477,7 @@ impl GameVm {
             if let Ok(reloaded_cfg) = ProjectConfig::load_for_game_dir(&game_dir) {
                 self.project_config = reloaded_cfg;
                 self.scene.transition_aliases = self.project_config.transition_aliases.clone();
+                self.apply_project_config_to_scene();
                 self.ui.speaker_styles = self.project_config.dialogue_speaker_styles.clone();
             }
         }
@@ -11580,6 +11621,7 @@ impl GameVm {
 
         self.ui.screen = old_screen;
         self.emit_cinematic_video_sync();
+        self.emit_anime_video_sync();
 
         let loc = self.current_source_location();
         Ok(HotReloadReport {

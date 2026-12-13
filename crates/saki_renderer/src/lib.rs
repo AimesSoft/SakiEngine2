@@ -911,6 +911,8 @@ struct FrameGpuCache {
     crt_overlay_bg: Option<((u64, u64, u64, u64, bool), wgpu::BindGroup)>,
     cinematic_buf: wgpu::Buffer,
     cinematic_bg: Option<(u64, wgpu::BindGroup)>,
+    anime_video_buf: wgpu::Buffer,
+    anime_video_bg: Option<(u64, wgpu::BindGroup)>,
     ui_compose_blit_bg: Option<(u64, wgpu::BindGroup)>,
     top_bar_instance_buf: wgpu::Buffer,
     top_bar_instance_cap: usize,
@@ -944,6 +946,10 @@ impl FrameGpuCache {
             "cinematic_uniform_buf",
             std::mem::size_of::<CinematicUniform>(),
         );
+        let anime_video_buf = make_single_uniform(
+            "anime_video_uniform_buf",
+            std::mem::size_of::<CinematicUniform>(),
+        );
         let top_bar_instance_cap = 256usize;
         let top_bar_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("top_bar_instance_buf"),
@@ -973,13 +979,15 @@ impl FrameGpuCache {
             crt_overlay_bg: None,
             cinematic_buf,
             cinematic_bg: None,
+            anime_video_buf,
+            anime_video_bg: None,
             ui_compose_blit_bg: None,
             top_bar_instance_buf,
             top_bar_instance_cap,
             stage_chrome_instance_buf,
             stage_chrome_instance_cap,
             bind_group_alloc_count: 1,
-            extra_buffer_alloc_count: 5,
+            extra_buffer_alloc_count: 6,
         }
     }
 
@@ -1477,6 +1485,51 @@ impl FrameGpuCache {
         created
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn get_anime_video_bg(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl: &wgpu::BindGroupLayout,
+        u: &CinematicUniform,
+        video_id: u64,
+        y_view: &wgpu::TextureView,
+        uv_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        queue.write_buffer(&self.anime_video_buf, 0, bytemuck::bytes_of(u));
+        if let Some((k, bg)) = &self.anime_video_bg {
+            if *k == video_id {
+                return bg.clone();
+            }
+        }
+        let created = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("anime_video_cached_bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.anime_video_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.bind_group_alloc_count = self.bind_group_alloc_count.saturating_add(1);
+        self.anime_video_bg = Some((video_id, created.clone()));
+        created
+    }
+
     fn get_ui_compose_blit_bg(
         &mut self,
         device: &wgpu::Device,
@@ -1592,6 +1645,13 @@ impl FrameGpuCache {
             .is_some_and(|(v, _)| *v == id)
         {
             self.cinematic_bg = None;
+        }
+        if self
+            .anime_video_bg
+            .as_ref()
+            .is_some_and(|(v, _)| *v == id)
+        {
+            self.anime_video_bg = None;
         }
         if self
             .ui_compose_blit_bg
@@ -2241,11 +2301,6 @@ struct CachedComposite {
     last_frame: u64,
 }
 
-struct AnimatedWebpCache {
-    frames: Vec<(GpuTexture, f32)>,
-    total_duration: f32,
-}
-
 pub struct SakiRenderer {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -2330,7 +2385,6 @@ pub struct SakiRenderer {
 
     textures: HashMap<TextureKey, GpuTexture>,
     animated_textures: HashMap<TextureKey, AnimatedTexture>,
-    animated_webps: HashMap<String, AnimatedWebpCache>,
     composites: HashMap<CompositeKey, CachedComposite>,
     composite_tick: u64,
     frame_tick: u64,
@@ -2348,6 +2402,7 @@ pub struct SakiRenderer {
     anim_stream_pool: Option<AnimStreamPool>,
     video_gpu: Option<VideoGpuBuffers>,
     cinematic_video_gpu: Option<VideoGpuBuffers>,
+    anime_video_gpu: Option<VideoGpuBuffers>,
     bg_video_gpu: Option<VideoSlotGpu>,
     bg_video_visible: bool,
     glitch_video_gpu: Option<VideoSlotGpu>,
@@ -3587,7 +3642,6 @@ impl SakiRenderer {
             ui_transition_rt: None,
             textures: HashMap::new(),
             animated_textures: HashMap::new(),
-            animated_webps: HashMap::new(),
             composites: HashMap::new(),
             composite_tick: 0,
             frame_tick: 1,
@@ -3604,6 +3658,7 @@ impl SakiRenderer {
             anim_stream_pool: None,
             video_gpu: None,
             cinematic_video_gpu: None,
+            anime_video_gpu: None,
             bg_video_gpu: None,
             bg_video_visible: false,
             glitch_video_gpu: None,
@@ -5454,76 +5509,6 @@ impl SakiRenderer {
         true
     }
 
-    /// 加载并解码 SKS `anime` WebP 动图全部帧（纯 Rust `image::codecs::webp::WebPDecoder`，静态图亦自动退化为单帧）。
-    pub fn ensure_animated_webp(&mut self, store: &dyn AssetStore, rel_path: &str) -> bool {
-        let norm = saki_assets::normalize_logical_asset_path(rel_path);
-        if norm.is_empty() {
-            return false;
-        }
-        if self.animated_webps.contains_key(&norm) {
-            return true;
-        }
-        let Some((_, bytes)) = saki_assets::read_asset_bytes_resolved(store, &norm, &[]) else {
-            return false;
-        };
-        let mut frames_out: Vec<(GpuTexture, f32)> = Vec::new();
-        let mut total_dur = 0.0f32;
-        if let Ok(dec) = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes)) {
-            if dec.has_animation() {
-                use image::AnimationDecoder;
-                if let Ok(frames) = dec.into_frames().collect_frames() {
-                    for frame in frames {
-                        let (num, den) = frame.delay().numer_denom_ms();
-                        let delay_s = if den == 0 {
-                            0.08
-                        } else {
-                            ((num as f32) / (den as f32) / 1000.0).clamp(0.016, 10.0)
-                        };
-                        let buf = frame.into_buffer();
-                        let (w, h) = buf.dimensions();
-                        let mut rgba = buf.into_raw();
-                        premultiply_rgba_in_place(&mut rgba);
-                        let tex = upload_rgba_texture(
-                            &self.device,
-                            &self.queue,
-                            w,
-                            h,
-                            &rgba,
-                            &norm,
-                        );
-                        total_dur += delay_s;
-                        frames_out.push((tex, total_dur));
-                    }
-                }
-            }
-        }
-        if frames_out.is_empty() {
-            if let Ok((w, h, mut rgba)) = decode_rgba8(&bytes) {
-                premultiply_rgba_in_place(&mut rgba);
-                let tex = upload_rgba_texture(
-                    &self.device,
-                    &self.queue,
-                    w,
-                    h,
-                    &rgba,
-                    &norm,
-                );
-                total_dur = 1.0;
-                frames_out.push((tex, 1.0));
-            } else {
-                return false;
-            }
-        }
-        self.animated_webps.insert(
-            norm,
-            AnimatedWebpCache {
-                frames: frames_out,
-                total_duration: total_dur.max(0.016),
-            },
-        );
-        true
-    }
-
     pub fn invalidate_file_textures(&mut self) {
         let mut evicted_ids = Vec::new();
         self.textures.retain(|k, t| {
@@ -5559,7 +5544,7 @@ impl SakiRenderer {
         }
     }
 
-    /// 热重载单个图片资产纹理缓存（清理 `textures`、`animated_textures`、`animated_webps`、`prefetch_queued`、`prefetch_failed` 与包含该图的离屏预合成缓存 `composites`；对称支持 `Assets/` 与 `assets/`）。
+    /// 热重载单个图片资产纹理缓存（清理 `textures`、`animated_textures`、`prefetch_queued`、`prefetch_failed` 与包含该图的离屏预合成缓存 `composites`；对称支持 `Assets/` 与 `assets/`）。
     pub fn invalidate_asset_texture(&mut self, rel_path: &str) {
         let norm = saki_assets::normalize_logical_asset_path(rel_path);
         if norm.is_empty() {
@@ -5601,15 +5586,6 @@ impl SakiRenderer {
             };
             if !keep {
                 evicted_ids.push(a.gpu_tex.id);
-            }
-            keep
-        });
-        self.animated_webps.retain(|p, cache| {
-            let keep = !matches_path(p);
-            if !keep {
-                for (tex, _) in &cache.frames {
-                    evicted_ids.push(tex.id);
-                }
             }
             keep
         });
@@ -5698,16 +5674,6 @@ impl SakiRenderer {
             if !keep {
                 evicted_ids.push(a.gpu_tex.id);
                 evicted_bytes = evicted_bytes.saturating_add(a.bytes);
-            }
-            keep
-        });
-        self.animated_webps.retain(|p, cache| {
-            let keep = !matches_str(p);
-            if !keep {
-                for (tex, _) in &cache.frames {
-                    evicted_ids.push(tex.id);
-                    evicted_bytes = evicted_bytes.saturating_add(tex.bytes);
-                }
             }
             keep
         });
@@ -5967,6 +5933,44 @@ impl SakiRenderer {
 
     pub fn clear_cinematic_video_frame(&mut self) {
         if let Some(old) = self.cinematic_video_gpu.take() {
+            self.gpu_cache.borrow_mut().evict_tex_id(old.id);
+        }
+    }
+
+    /// 上传 SKS `anime` 视频叠层帧到独立 GPU 通道（单帧 NV12 原地复写，与主视频/后期滤镜隔离）。
+    pub fn upload_anime_video_frame(&mut self, frame: &VideoFrameData) {
+        if let VideoFrameData::Nv12 {
+            width,
+            height,
+            luma,
+            chroma,
+            color_info,
+        } = frame
+        {
+            let prev_id = self.anime_video_gpu.as_ref().map(|v| v.id);
+            Self::upload_nv12_into(
+                &self.device,
+                &self.queue,
+                &self.nv12_bgl,
+                &self.linear_sampler,
+                &mut self.anime_video_gpu,
+                *width,
+                *height,
+                luma,
+                chroma,
+                *color_info,
+                "anime_video",
+            );
+            if let Some(old_id) = prev_id {
+                if self.anime_video_gpu.as_ref().map(|v| v.id) != Some(old_id) {
+                    self.gpu_cache.borrow_mut().evict_tex_id(old_id);
+                }
+            }
+        }
+    }
+
+    pub fn clear_anime_video_frame(&mut self) {
+        if let Some(old) = self.anime_video_gpu.take() {
             self.gpu_cache.borrow_mut().evict_tex_id(old.id);
         }
     }
@@ -6549,7 +6553,9 @@ impl SakiRenderer {
                 }
             }
             if let Some(anim) = &sc.anime_overlay {
-                self.ensure_animated_webp(st, &anim.path);
+                if !anim.is_video && !anim.finished {
+                    self.ensure_asset_texture(st, &anim.path);
+                }
             }
         }
         for cmd in ui_commands {
@@ -6699,6 +6705,15 @@ impl SakiRenderer {
                         let loop_play = secs.is_sign_negative();
                         let ms = (secs.abs() * 1000.0).round() as u64;
                         anim_overrides.insert(k.clone(), (ms, loop_play));
+                    }
+                }
+            }
+            if let Some(anim) = scene.and_then(|s| s.anime_overlay.as_ref()) {
+                if !anim.is_video && !anim.finished {
+                    let key = TextureKey::asset(&anim.path);
+                    if self.animated_textures.contains_key(&key) {
+                        let ms = (anim.elapsed.max(0.0) * 1000.0).round() as u64;
+                        anim_overrides.insert(key, (ms, anim.looping));
                     }
                 }
             }
@@ -9458,6 +9473,61 @@ impl SakiRenderer {
             None
         };
 
+        // SKS `anime` 视频叠层（线性亮度自遮罩 `key_mode = 3.0`，零扫描线/暗角，与 `cinematic_bg` 独立）
+        let anime_video_bg = if !video_active {
+            if let (Some(sc), Some(av_gpu)) = (scene, self.anime_video_gpu.as_ref()) {
+                sc.anime_overlay.as_ref().and_then(|anim| {
+                    if !anim.is_video || anim.finished {
+                        return None;
+                    }
+                    let target_aspect = rt_w / content_h;
+                    let vid_aspect = (av_gpu.width.max(1) as f32) / (av_gpu.height.max(1) as f32);
+                    let (mut sx, mut sy) = if self.viewport_fit == ViewportFit::Stretch {
+                        (1.0, 1.0)
+                    } else if vid_aspect > target_aspect {
+                        (target_aspect / vid_aspect, 1.0)
+                    } else {
+                        (1.0, vid_aspect / target_aspect)
+                    };
+                    let mut ox = (1.0 - sx) * 0.5;
+                    let mut oy = (1.0 - sy) * 0.5;
+                    if (cam_zoom - 1.0).abs() > 0.0001
+                        || cam_pan[0].abs() > 0.0001
+                        || cam_pan[1].abs() > 0.0001
+                    {
+                        let sx_z = sx / cam_zoom;
+                        let sy_z = sy / cam_zoom;
+                        ox -= (cam_pan[0] / canvas_w.max(1.0)) * sx_z;
+                        oy -= (cam_pan[1] / canvas_h.max(1.0)) * sy_z;
+                        sx = sx_z;
+                        sy = sy_z;
+                    }
+                    let u = CinematicUniform {
+                        params0: [3.0, 0.0, 0.001, 1.0],
+                        params1: [0.0, 1.0, 1.0, 1.0],
+                        params2: [0.0, 0.0, 0.0, anim.elapsed],
+                        params3: [sx, sy, ox, oy],
+                        params4: [canvas_w, canvas_h, 0.0, 0.0],
+                        color_params: video_color_params(av_gpu.color_info),
+                    };
+                    Some(self.gpu_cache.borrow_mut().get_anime_video_bg(
+                        &self.device,
+                        &self.queue,
+                        &self.cinematic_bgl,
+                        &u,
+                        av_gpu.id,
+                        &av_gpu.y_view,
+                        &av_gpu.uv_view,
+                        &self.linear_sampler,
+                    ))
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // 叠在后期视频滤镜之上的场景内叠层（SKS `anime` 动图叠层、`outfit_panel` 服饰特写条；
         // 全内容区场景转场遮罩 Fade / Flash / Blink / Wipe / Squint / BodyJolt 已统一后移至 Pass 3 UI 之后绘制）
         enum PostFxOp {
@@ -9468,50 +9538,48 @@ impl SakiRenderer {
         let mut post_fx_ops: Vec<PostFxOp> = Vec::new();
         if !video_active {
             if let Some(sc) = scene {
-                // SKS `anime` 场景内 WebP 动图叠加层（位于背景/立绘/CG 与后期视频滤镜之上，
-                // 留在 Pass 1 `scene_rt` 中，绝不遮盖 Pass 3 对话框、HUD 与菜单 UI）
+                // SKS `anime` 场景内动图/静图叠加层（复用 `AnimStreamPool` 单纹理流式管线，
+                // 位于背景/立绘/CG 与后期视频滤镜之上，留在 Pass 1 `scene_rt` 中，绝不遮盖 Pass 3 对话框、HUD 与菜单 UI）
                 if let Some(anim) = &sc.anime_overlay {
-                    let norm_anim_path = saki_assets::normalize_logical_asset_path(&anim.path);
-                    if let Some(cache) = self.animated_webps.get(&norm_anim_path) {
-                        if !cache.frames.is_empty() {
-                            let sample_t = if anim.looping {
-                                anim.elapsed % cache.total_duration
-                            } else {
-                                anim.elapsed
-                            };
-                            let frame_tex = if !anim.looping
-                                && !anim.keep
-                                && anim.elapsed > cache.total_duration
-                            {
+                    if !anim.is_video && !anim.finished {
+                        let key = TextureKey::asset(&anim.path);
+                        let frame_tex: Option<&GpuTexture> = if let Some(at) =
+                            self.animated_textures.get(&key)
+                        {
+                            let dur_s = (at.total_duration_ms as f32) / 1000.0;
+                            if !anim.looping && !anim.keep && anim.elapsed > dur_s {
                                 None
                             } else {
-                                let idx = cache
-                                    .frames
-                                    .iter()
-                                    .position(|(_, end_t)| sample_t <= *end_t)
-                                    .unwrap_or(cache.frames.len() - 1);
-                                Some(&cache.frames[idx].0)
-                            };
-                            if let Some(tex) = frame_tex {
-                                let u_anim = QuadUniform {
-                                    rect: [0.0, 0.0, canvas_w, canvas_h],
-                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                    color: [1.0, 1.0, 1.0, 1.0],
-                                    border_color: [0.0; 4],
-                                    params: [0.0; 4],
-                                    color_adj: [0.0, 1.0, 1.0, 1.0],
-                                    aux: [0.0; 4],
-                                };
-                                let (bg, off) = self.create_quad_bg_with_sampler(
-                                    &u_anim,
-                                    tex.id,
-                                    &tex.view,
-                                    self.white_tex.id,
-                                    &self.white_tex.view,
-                                    self.nearest_sampling,
-                                );
-                                post_fx_ops.push(PostFxOp::Draw(bg, off));
+                                Some(&at.gpu_tex)
                             }
+                        } else if let Some(tex) = self.textures.get(&key) {
+                            if !anim.looping && !anim.keep && anim.elapsed > 1.0 {
+                                None
+                            } else {
+                                Some(tex)
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(tex) = frame_tex {
+                            let u_anim = QuadUniform {
+                                rect: [0.0, 0.0, canvas_w, canvas_h],
+                                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                                color: [1.0, 1.0, 1.0, 1.0],
+                                border_color: [0.0; 4],
+                                params: [0.0; 4],
+                                color_adj: [0.0, 1.0, 1.0, 1.0],
+                                aux: [0.0; 4],
+                            };
+                            let (bg, off) = self.create_quad_bg_with_sampler(
+                                &u_anim,
+                                tex.id,
+                                &tex.view,
+                                self.white_tex.id,
+                                &self.white_tex.view,
+                                self.nearest_sampling,
+                            );
+                            post_fx_ops.push(PostFxOp::Draw(bg, off));
                         }
                     }
                 }
@@ -9908,6 +9976,18 @@ impl SakiRenderer {
             }
             rpass.set_pipeline(&self.cinematic_pipeline);
             rpass.set_bind_group(0, cbg, &[]);
+            rpass.draw(0..3, 0..1);
+            if inset_px > 0.0 {
+                rpass.set_viewport(0.0, 0.0, rt_w, rt_h, 0.0, 1.0);
+            }
+        }
+
+        if let Some(avbg) = &anime_video_bg {
+            if inset_px > 0.0 {
+                rpass.set_viewport(0.0, inset_px, rt_w, content_h, 0.0, 1.0);
+            }
+            rpass.set_pipeline(&self.cinematic_pipeline);
+            rpass.set_bind_group(0, avbg, &[]);
             rpass.draw(0..3, 0..1);
             if inset_px > 0.0 {
                 rpass.set_viewport(0.0, 0.0, rt_w, rt_h, 0.0, 1.0);
@@ -16626,22 +16706,13 @@ mod tests {
         renderer.set_nearest_sampling(true);
         renderer.set_virtual_canvas_size(1280.0, 720.0);
 
-        // 注入纯红场景背景与纯绿不透明 `anime` 动图帧（例如烟雾/氛围叠加层）
+        // 注入纯红场景背景与纯绿不透明 `anime` 动图帧（经统一单纹理缓存路径）
         let norm_anim = saki_assets::normalize_logical_asset_path("movies/smoke.webp");
-        let anim_tex = upload_rgba_texture(
-            &renderer.device,
-            &renderer.queue,
+        renderer.upload_named_rgba(
+            TextureKey::asset(&norm_anim),
             16,
             9,
             &[20u8, 220, 40, 255].repeat(16 * 9),
-            &norm_anim,
-        );
-        renderer.animated_webps.insert(
-            norm_anim.clone(),
-            AnimatedWebpCache {
-                frames: vec![(anim_tex, 1.0)],
-                total_duration: 1.0,
-            },
         );
 
         let mut sc = SceneState::default();
@@ -16683,11 +16754,13 @@ mod tests {
         sc.anime_overlay = Some(AnimeOverlayState {
             name: "smoke".into(),
             path: norm_anim,
+            is_video: false,
             looping: true,
             keep: true,
             elapsed: 0.25,
             timer: None,
             finished: false,
+            nonce: 1,
         });
 
         // 底部纯蓝对话框 UI（位于 y=520..700）
@@ -16722,6 +16795,43 @@ mod tests {
         assert!(
             ui_px[2] > 210 && ui_px[1] < 80 && ui_px[0] < 50,
             "Pass 3 对话框 UI 必须位于 anime 叠加层之上（纯蓝），实际={ui_px:?}"
+        );
+
+        // 验证 `anime` NV12 视频叠层（线性亮度自遮罩）：纯白烟帧压在红色场景之上，但仍在蓝色对话框 UI 之下
+        renderer.upload_anime_video_frame(&VideoFrameData::Nv12 {
+            width: 16,
+            height: 8,
+            luma: vec![235u8; 16 * 8],
+            chroma: vec![128u8; 16 * 4],
+            color_info: saki_video::VideoColorInfo::default(),
+        });
+        sc.anime_overlay = Some(AnimeOverlayState {
+            name: "smoke".into(),
+            path: "movies/smoke.mp4".into(),
+            is_video: true,
+            looping: true,
+            keep: true,
+            elapsed: 0.25,
+            timer: None,
+            finished: false,
+            nonce: 2,
+        });
+        let img_vid = image::load_from_memory(
+            &renderer
+                .render_offscreen_png(w, h, Some(&sc), None, &ui_dialogue)
+                .expect("anime video overlay + UI render"),
+        )
+        .unwrap()
+        .to_rgba8();
+        let vid_scene_px = img_vid.get_pixel(w / 2, h / 4).0;
+        let vid_ui_px = img_vid.get_pixel(w / 2, (h * 5) / 6).0;
+        assert!(
+            vid_scene_px[0] > 220 && vid_scene_px[1] > 220 && vid_scene_px[2] > 220,
+            "非 UI 区域应显示线性自遮罩视频白烟（亮白），实际={vid_scene_px:?}"
+        );
+        assert!(
+            vid_ui_px[2] > 210 && vid_ui_px[1] < 80 && vid_ui_px[0] < 50,
+            "Pass 3 对话框 UI 必须位于 anime 视频叠层之上（纯蓝），实际={vid_ui_px:?}"
         );
 
         // 全内容区 Fade 转场仍应覆盖 anime 与 Pass 3 UI（全黑）
@@ -17324,17 +17434,14 @@ mod tests {
             Some((4, 4))
         );
 
-        // 3. 从小写 assets/ 加载并同时验证 ensure_asset_thumbnail 与 ensure_animated_webp
+        // 3. 从小写 assets/ 加载并同时验证 ensure_asset_thumbnail
         assert!(renderer.ensure_asset_texture(&store, "gui/b.png"));
         assert!(renderer.ensure_asset_thumbnail(&store, "./gui\\b.png", 64));
         assert!(renderer.has_texture(&asset_thumbnail_key("gui/b.png", 64)));
-        assert!(renderer.ensure_animated_webp(&store, "./gui\\a.png"));
-        assert!(renderer.animated_webps.contains_key("gui/a.png"));
 
-        // 4. invalidate_asset_texture 对 Assets/ 与 assets/ 对称失效（含缩略图与 animated_webps）
+        // 4. invalidate_asset_texture 对 Assets/ 与 assets/ 对称失效（含缩略图）
         renderer.invalidate_asset_texture("Assets/gui/a.png");
         assert!(!renderer.has_texture(&TextureKey::asset("gui/a.png")));
-        assert!(!renderer.animated_webps.contains_key("gui/a.png"));
         assert!(renderer.has_texture(&TextureKey::asset("gui/b.png")));
 
         renderer.invalidate_asset_texture("Assets/gui/b.png");

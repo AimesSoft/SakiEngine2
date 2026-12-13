@@ -2061,6 +2061,8 @@ impl GameVm {
         self.scene
             .set_default_transition(self.project_config.default_scene_transition.clone());
         self.scene
+            .set_cg_diff_dissolve_duration(self.project_config.cg_diff_dissolve_duration);
+        self.scene
             .set_auto_lighting_config(self.project_config.auto_lighting.clone());
         if let Some(ext) = self.ui.extended.as_ref() {
             self.scene

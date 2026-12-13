@@ -2471,6 +2471,13 @@ pub enum UiEvent {
         nonce: u64,
     },
     StopCinematicVideo,
+    PlayAnimeVideo {
+        path: String,
+        looping: bool,
+        keep: bool,
+        nonce: u64,
+    },
+    StopAnimeVideo,
 }
 
 fn matches_label_prefix(label: &str, prefixes: &[String]) -> bool {

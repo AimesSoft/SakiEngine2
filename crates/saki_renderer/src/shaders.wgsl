@@ -715,6 +715,10 @@ fn fs_cinematic_nv12(in: FullscreenOut) -> @location(0) vec4<f32> {
         let dark_val = 1.0 - luma;
         let t = clamp((dark_val - threshold) / softness, 0.0, 1.0);
         alpha = (t * t * (3.0 - 2.0 * t)) * opacity;
+    } else if (key_mode == 3) {
+        // 线性亮度自遮罩（1:1 对齐 Ren'Py `Movie(mask=x, play=x)`，同时保真彩色黑底特效）
+        let max_ch = max(rgb.r, max(rgb.g, rgb.b));
+        alpha = clamp(max_ch, 0.0, 1.0) * opacity;
     }
 
     let tint_mode = i32(u_cin.params1.x + 0.5);
