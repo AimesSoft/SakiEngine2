@@ -300,6 +300,7 @@ pub struct GameVm {
     waiting_click: bool,
     waiting_transition: bool,
     waiting_canvas: bool,
+    waiting_overlay_close: bool,
     pending_scene_transition: bool,
     pending_hide_transition: bool,
     after_rollback: bool,
@@ -709,6 +710,7 @@ impl GameVm {
             waiting_click: false,
             waiting_transition: false,
             waiting_canvas: false,
+            waiting_overlay_close: false,
             pending_scene_transition: false,
             pending_hide_transition: false,
             after_rollback: false,
@@ -1514,6 +1516,38 @@ impl GameVm {
         self.canvas_sound_paths.get(key).map(String::as_str)
     }
 
+    fn play_canvas_sfx_param(
+        &self,
+        canvas_id: &str,
+        param_key: &str,
+        fallback_canvas_key: &str,
+        scale: f32,
+    ) -> bool {
+        if self.ui.settings.all_muted {
+            return false;
+        }
+        let full_key = format!("canvas.{canvas_id}.{param_key}");
+        if let Some(raw) = self
+            .ui
+            .custom
+            .get(&full_key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(path) = self.catalog.sks_assets.find_audio("sound", raw) {
+                return self
+                    .audio
+                    .play_ui_sound_from_store(self.assets.as_ref(), path, scale);
+            }
+            if self.assets.exists(raw) {
+                return self
+                    .audio
+                    .play_ui_sound_from_store(self.assets.as_ref(), raw, scale);
+            }
+        }
+        self.play_canvas_sound(fallback_canvas_key, scale)
+    }
+
     /// 在 `tick` 中检测活跃脚本画布进度单调跨越关键节拍点时自动触发对应伴音（零副作用）。
     fn dispatch_script_canvas_audio_cues(&mut self) {
         let Some(cv) = self.scene.active_canvas.as_ref() else {
@@ -1537,12 +1571,30 @@ impl GameVm {
         self.canvas_cue_canvas_id = Some(cur_id.clone());
         self.canvas_cue_last_progress = cur_p;
 
-        if self.is_skipping() || self.canvas_sound_paths.is_empty() {
+        if self.is_skipping() {
             return;
         }
         let crossed = |mark: f32| prev_p < mark && cur_p >= mark;
         match cur_id.as_str() {
-            "builtin.clock_shift" => {
+            "builtin.magnetic_end" => {
+                if crossed(0.14) {
+                    self.play_canvas_sfx_param(
+                        "builtin.magnetic_end",
+                        "sfx_static",
+                        "magnetic_static",
+                        0.42,
+                    );
+                }
+                if crossed(0.35) {
+                    self.play_canvas_sfx_param(
+                        "builtin.magnetic_end",
+                        "sfx_drop",
+                        "magnetic_drop",
+                        0.85,
+                    );
+                }
+            }
+            "builtin.clock_shift" if !self.canvas_sound_paths.is_empty() => {
                 if crossed(0.28) {
                     self.play_canvas_sound("clock_tick", 0.92);
                 }
@@ -1550,7 +1602,7 @@ impl GameVm {
                     self.play_canvas_sound("clock_invert", 0.96);
                 }
             }
-            "builtin.linux_boot" => {
+            "builtin.linux_boot" if !self.canvas_sound_paths.is_empty() => {
                 if crossed(0.01) {
                     self.play_canvas_sound("linux_static", 0.80);
                 }
@@ -2953,6 +3005,7 @@ impl GameVm {
         self.waiting_click = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.waiting_overlay_close = false;
         self.reset_extended_in_game_state();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
@@ -4744,6 +4797,7 @@ impl GameVm {
         self.dialogue_shake_armed = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.waiting_overlay_close = false;
         self.pending_scene_transition = false;
         self.pending_hide_transition = false;
         self.pending_post_transition_pause = None;
@@ -5001,6 +5055,10 @@ impl GameVm {
                         ActiveScreen::MainMenu
                     };
                     self.release_save_thumbnails();
+                    if self.waiting_overlay_close && self.ui.screen == ActiveScreen::Dialogue {
+                        self.waiting_overlay_close = false;
+                        self.step_until_wait();
+                    }
                 }
             }
             UiCommand::RequestReturnToTitle => {
@@ -7648,6 +7706,7 @@ impl GameVm {
         self.waiting_click = true;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.waiting_overlay_close = false;
         self.restore_extended_state_after_load_or_rollback();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
@@ -11243,6 +11302,7 @@ impl GameVm {
         self.waiting_click = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.waiting_overlay_close = false;
         self.reset_extended_in_game_state();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
@@ -11296,6 +11356,7 @@ impl GameVm {
         self.waiting_click = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.waiting_overlay_close = false;
         self.reset_extended_in_game_state();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;
@@ -11596,6 +11657,7 @@ impl GameVm {
         self.waiting_click = false;
         self.waiting_transition = false;
         self.waiting_canvas = false;
+        self.waiting_overlay_close = false;
         self.restore_extended_state_after_load_or_rollback();
         self.sync_script_canvas_view();
         self.pending_scene_transition = false;

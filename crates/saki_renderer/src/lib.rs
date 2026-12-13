@@ -13036,6 +13036,346 @@ pub fn push_magnetic_wait_backdrop_in_rect(
     }
 }
 
+/// `builtin.magnetic_end` 结局/信号断连画布背景绘制辅助（与 `builtin.magnetic_wait` 形成反向镜像呼应）：
+/// - `tone`: `0 = bad`（暗红失磁脉冲、磁环断裂、磁针偏倒停摆与水平死线），
+///           `1 = normal`（冷银缓停），`2 = true`（暖金余韵缓散）。
+pub fn push_magnetic_end_backdrop(
+    cmds: &mut Vec<UiDrawCommand>,
+    progress: f32,
+    elapsed: f32,
+    tone: u8,
+) {
+    push_magnetic_end_backdrop_in_rect(
+        cmds,
+        [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+        progress,
+        elapsed,
+        tone,
+    );
+}
+
+/// 同 [`push_magnetic_end_backdrop`]，并将深炭底板、纸面渐变、纸纤维与暗角外扩至 `full_rect`。
+pub fn push_magnetic_end_backdrop_in_rect(
+    cmds: &mut Vec<UiDrawCommand>,
+    full_rect: [f32; 4],
+    progress: f32,
+    elapsed: f32,
+    tone: u8,
+) {
+    fn smooth_step(edge0: f32, edge1: f32, value: f32) -> f32 {
+        if (edge1 - edge0).abs() <= f32::EPSILON {
+            return if value < edge0 { 0.0 } else { 1.0 };
+        }
+        let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn window(v: f32, in0: f32, in1: f32, out0: f32, out1: f32) -> f32 {
+        smooth_step(in0, in1, v) * (1.0 - smooth_step(out0, out1, v))
+    }
+
+    fn hash(seed: i32) -> f32 {
+        let v = ((seed as f32) * 12.9898 + 78.233).sin() * 43758.5453;
+        v.abs().fract()
+    }
+
+    let [fx, fy, fw, fh] = full_rect;
+    let w = VIRTUAL_WIDTH;
+    let h = VIRTUAL_HEIGHT;
+    let unit = w.min(h);
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    let p = progress.clamp(0.0, 1.0);
+    let is_bad = tone == 0;
+
+    // 1. 恒定深炭黑底 (#030405)
+    cmds.push(UiDrawCommand::Quad {
+        rect: [fx, fy, fw, fh],
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color: [3.0 / 255.0, 4.0 / 255.0, 5.0 / 255.0, 1.0],
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        radius: 0.0,
+        texture: None,
+    });
+
+    let fade = smooth_step(0.02, 0.11, p) * (1.0 - smooth_step(0.88, 0.99, p));
+    if fade <= 0.001 {
+        return;
+    }
+
+    // 2. 深炭暗纸渐变底（Bad 模式下在失磁脉冲段叠入极克制的深暗红底息）
+    let pulse_glow = if is_bad {
+        window(p, 0.31, 0.37, 0.40, 0.54)
+    } else {
+        0.0
+    };
+    let c0 = [11.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0, fade];
+    let c1 = [
+        (8.0 + pulse_glow * 14.0) / 255.0,
+        (8.0 + pulse_glow * 2.0) / 255.0,
+        (9.0 + pulse_glow * 2.0) / 255.0,
+        fade,
+    ];
+    let c2 = [
+        (15.0 + pulse_glow * 18.0) / 255.0,
+        14.0 / 255.0,
+        16.0 / 255.0,
+        fade,
+    ];
+    let c3 = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0, fade];
+    cmds.push(UiDrawCommand::VerticalGradient {
+        rect: [fx, fy, fw, fh * 0.36],
+        top_color: c0,
+        bottom_color: c1,
+    });
+    cmds.push(UiDrawCommand::VerticalGradient {
+        rect: [fx, fy + fh * 0.36, fw, fh * 0.32],
+        top_color: c1,
+        bottom_color: c2,
+    });
+    cmds.push(UiDrawCommand::VerticalGradient {
+        rect: [fx, fy + fh * 0.68, fw, fh * 0.32],
+        top_color: c2,
+        bottom_color: c3,
+    });
+
+    // 3. 96 条微弱暗纸纤维线（与 magnetic_wait 同源质感）
+    let fiber_h = (unit * 0.00085).max(0.85);
+    for i in 0..96 {
+        let x = fx + hash(i * 19 + 5) * fw;
+        let y = fy + hash(i * 31 + 9) * fh;
+        let len = unit * (0.006 + hash(i * 43 + 2) * 0.032);
+        let alpha = (0.011 + hash(i * 11) * 0.022) * fade;
+        cmds.push(UiDrawCommand::Quad {
+            rect: [x, y, len, fiber_h],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [216.0 / 255.0, 213.0 / 255.0, 203.0 / 255.0, alpha],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: fiber_h * 0.5,
+            texture: None,
+        });
+    }
+
+    cmds.push(UiDrawCommand::Vignette {
+        rect: [fx, fy, fw, fh],
+        color: [1.0 / 255.0, 1.0 / 255.0, 2.0 / 255.0, 0.80 * fade],
+    });
+
+    let accent_rgb: [f32; 3] = match tone {
+        0 => [186.0 / 255.0, 56.0 / 255.0, 56.0 / 255.0],   // Bad: 暗绯红
+        2 => [228.0 / 255.0, 206.0 / 255.0, 162.0 / 255.0], // True: 暖象牙金
+        _ => [178.0 / 255.0, 186.0 / 255.0, 198.0 / 255.0], // Normal: 冷银灰
+    };
+
+    // 4. 前半段（0.07..0.54）：磁场共振失控 -> 0.36 失磁脉冲断裂 -> 波形归零平直 -> 磁针坠落停摆
+    let field_op = window(p, 0.07, 0.16, 0.43, 0.54) * fade;
+    let mut particles: Vec<ParticleInstance> = Vec::with_capacity(2800);
+    let instab = if is_bad {
+        smooth_step(0.14, 0.36, p) * (1.0 - smooth_step(0.36, 0.44, p))
+    } else {
+        smooth_step(0.14, 0.34, p) * (1.0 - smooth_step(0.34, 0.44, p)) * 0.25
+    };
+    let collapse = smooth_step(0.35, 0.45, p);
+
+    if field_op > 0.002 {
+        // 4a. 中央水平磁感波形：从紊乱高频撕裂衰减为一条死寂平直线
+        let wave_amp = (1.0 - smooth_step(0.35, 0.43, p)) * (1.0 + instab * 1.45);
+        let wave_r = (201.0 / 255.0) * (1.0 - pulse_glow * 0.65) + accent_rgb[0] * (pulse_glow * 0.65);
+        let wave_g = (200.0 / 255.0) * (1.0 - pulse_glow * 0.65) + accent_rgb[1] * (pulse_glow * 0.65);
+        let wave_b = (193.0 / 255.0) * (1.0 - pulse_glow * 0.65) + accent_rgb[2] * (pulse_glow * 0.65);
+        let wave_col = [wave_r, wave_g, wave_b, field_op * (0.16 + 0.14 * pulse_glow)];
+        let wave_samples = 720usize;
+        let step_bucket = (elapsed * 18.0).floor() as i32;
+        for i in 0..=wave_samples {
+            let frac = i as f32 / wave_samples as f32;
+            let x = w * frac;
+            let dist = ((x - cx) / (w * 0.24)).abs();
+            let env = (-dist * dist * 2.4).exp();
+            let jitter = if is_bad && instab > 0.05 {
+                (hash((i as i32) / 14 + step_bucket * 37) - 0.5) * unit * 0.014 * instab * env
+            } else {
+                0.0
+            };
+            let wave = (frac * 96.0 * (0.34 + 0.24 * instab) - p * std::f32::consts::PI * 5.4)
+                .sin()
+                * env
+                * unit
+                * 0.007
+                * wave_amp;
+            let y = cy + wave + jitter;
+            particles.push(ParticleInstance {
+                x,
+                y,
+                size: 1.55,
+                color: wave_col,
+            });
+        }
+
+        // 4b. 双重椭圆磁环：失磁时向外轻微散裂并按段断开
+        let ring_expand = 1.0 + collapse * 0.14;
+        let ring_alpha = field_op * (0.115 + 0.08 * pulse_glow) * (1.0 - collapse * 0.45);
+        let ring_col = [wave_r, wave_g, wave_b, ring_alpha];
+        for ring_idx in 0..2 {
+            let r = unit * (0.115 + ring_idx as f32 * 0.095) * ring_expand;
+            let rx = r * 1.125;
+            let ry = r * 0.31;
+            let segs = if ring_idx == 0 { 420usize } else { 640usize };
+            for s in 0..segs {
+                if collapse > 0.05 {
+                    let gap_hash = hash((s as i32) / 10 + ring_idx * 97);
+                    if gap_hash < collapse * 0.62 {
+                        continue;
+                    }
+                }
+                let theta = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                let tx = if is_bad && instab > 0.1 {
+                    (hash((s as i32) / 24 + step_bucket * 17) - 0.5) * 6.0 * instab
+                } else {
+                    0.0
+                };
+                particles.push(ParticleInstance {
+                    x: cx + rx * theta.cos() + tx,
+                    y: cy + ry * theta.sin(),
+                    size: 1.55,
+                    color: ring_col,
+                });
+            }
+        }
+    }
+
+    // 4c. 中心细磁针：先高频颤振失控，于 p=0.36 失磁后无力偏倒停摆
+    let needle_op = window(p, 0.08, 0.17, 0.44, 0.55) * fade;
+    if needle_op > 0.002 {
+        let tremble = if is_bad {
+            (p * std::f32::consts::PI * 38.0).sin() * 0.085 * instab
+                + (p * std::f32::consts::PI * 19.0).cos() * 0.042 * instab
+        } else {
+            (p * std::f32::consts::PI * 12.0).sin() * 0.02 * instab
+        };
+        let drop_t = smooth_step(0.35, 0.47, p);
+        let drop_bounce = if p > 0.36 && p < 0.52 {
+            let bt = (p - 0.36) / 0.16;
+            (bt * std::f32::consts::PI * 2.5).sin() * 0.035 * (1.0 - bt)
+        } else {
+            0.0
+        };
+        let target_tilt = if is_bad { 0.68 } else { 0.18 };
+        let angle = -std::f32::consts::FRAC_PI_2 + tremble + drop_t * target_tilt + drop_bounce;
+        let dir_x = angle.cos();
+        let dir_y = angle.sin();
+        let tail_x = cx - dir_x * unit * 0.055;
+        let tail_y = cy - dir_y * unit * 0.055;
+        let tip_x = cx + dir_x * unit * 0.205;
+        let tip_y = cy + dir_y * unit * 0.205;
+        let dim = 1.0 - collapse * 0.35;
+        let needle_col = [
+            (216.0 / 255.0) * dim,
+            (213.0 / 255.0) * dim,
+            (203.0 / 255.0) * dim,
+            needle_op * 0.78,
+        ];
+        let needle_steps = 240usize;
+        for s in 0..=needle_steps {
+            let t = s as f32 / needle_steps as f32;
+            particles.push(ParticleInstance {
+                x: tail_x + (tip_x - tail_x) * t,
+                y: tail_y + (tip_y - tail_y) * t,
+                size: 1.85,
+                color: needle_col,
+            });
+        }
+
+        if !particles.is_empty() {
+            cmds.push(UiDrawCommand::Particles {
+                instances: particles,
+            });
+        }
+
+        // 枢轴中心圆点（失磁瞬间闪现暗红微光，随后黯淡）
+        let pivot_r = (unit * 0.0046).max(2.5);
+        let pv_r = (203.0 / 255.0) * (1.0 - pulse_glow) + accent_rgb[0] * pulse_glow;
+        let pv_g = (200.0 / 255.0) * (1.0 - pulse_glow) + accent_rgb[1] * pulse_glow;
+        let pv_b = (190.0 / 255.0) * (1.0 - pulse_glow) + accent_rgb[2] * pulse_glow;
+        cmds.push(UiDrawCommand::Quad {
+            rect: [cx - pivot_r, cy - pivot_r, pivot_r * 2.0, pivot_r * 2.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [pv_r, pv_g, pv_b, needle_op * (0.85 + 0.15 * pulse_glow)],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: pivot_r,
+            texture: None,
+        });
+
+        let halo_r = unit * (0.015 + pulse_glow * 0.016);
+        cmds.push(UiDrawCommand::Quad {
+            rect: [cx - halo_r, cy - halo_r, halo_r * 2.0, halo_r * 2.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0.0, 0.0, 0.0, 0.0],
+            border_color: [pv_r, pv_g, pv_b, needle_op * (0.28 + 0.35 * pulse_glow)],
+            border_width: 1.2,
+            radius: halo_r,
+            texture: None,
+        });
+    } else if !particles.is_empty() {
+        cmds.push(UiDrawCommand::Particles {
+            instances: particles,
+        });
+    }
+
+    // 4d. 克制的水平信号撕裂细线（仅 Bad 模式在失控/断连瞬间极简闪烁）
+    if is_bad && instab > 0.12 {
+        let bucket = (elapsed * 20.0).floor() as i32;
+        for idx in 0..3 {
+            let gate = hash(bucket * 29 + idx * 13);
+            if gate > 0.56 {
+                let ty = fy + fh * (0.22 + hash(bucket * 11 + idx * 41) * 0.56);
+                let tw = fw * (0.14 + hash(bucket * 7 + idx * 19) * 0.38);
+                let tx = fx + hash(bucket * 53 + idx * 5) * (fw - tw).max(1.0);
+                let a = instab * 0.22 * fade;
+                cmds.push(UiDrawCommand::Quad {
+                    rect: [tx, ty, tw, 1.5],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [accent_rgb[0], accent_rgb[1], accent_rgb[2], a],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    texture: None,
+                });
+            }
+        }
+    }
+
+    // 5. 后半段（0.48..0.90）：居中结局铭牌极细分割发丝线 + 中心微点（承接熄灭后的磁针枢轴）
+    let rule_in = smooth_step(0.49, 0.61, p);
+    let rule_out = 1.0 - smooth_step(0.84, 0.94, p);
+    let rule_op = rule_in * rule_out * fade;
+    if rule_op > 0.002 {
+        let line_w = 340.0 * rule_in;
+        let line_y = cy + 6.0;
+        cmds.push(UiDrawCommand::Quad {
+            rect: [cx - line_w * 0.5, line_y, line_w, 1.2],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [accent_rgb[0], accent_rgb[1], accent_rgb[2], rule_op * 0.52],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.6,
+            texture: None,
+        });
+        let dot_r = 2.6;
+        cmds.push(UiDrawCommand::Quad {
+            rect: [cx - dot_r, line_y + 0.6 - dot_r, dot_r * 2.0, dot_r * 2.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [accent_rgb[0], accent_rgb[1], accent_rgb[2], rule_op * 0.82],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: dot_r,
+            texture: None,
+        });
+    }
+}
+
 fn trim_process_heap_memory() {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -13404,6 +13744,33 @@ mod tests {
         assert_eq!(ViewportFit::Contain.ui_fit(), ViewportFit::Contain);
         assert_eq!(ViewportFit::Stretch.scene_fit(), ViewportFit::Stretch);
         assert_eq!(ViewportFit::Stretch.ui_fit(), ViewportFit::Stretch);
+    }
+
+    #[test]
+    fn magnetic_end_backdrop_phases_and_tones() {
+        // 1. 失控与断连瞬间（p=0.35）应包含炭纸纤维、磁环/磁针粒子与暗红撕裂线
+        let mut cmds_mid = Vec::new();
+        push_magnetic_end_backdrop(&mut cmds_mid, 0.35, 2.52, 0);
+        assert!(cmds_mid.len() >= 100);
+        assert!(cmds_mid
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::Particles { instances } if instances.len() > 800)));
+
+        // 2. 铭牌定格阶段（p=0.72）：磁场退场，保留炭纸底与居中分割发丝线
+        let mut cmds_plaque = Vec::new();
+        push_magnetic_end_backdrop(&mut cmds_plaque, 0.72, 5.18, 0);
+        assert!(cmds_plaque.len() >= 100);
+        assert!(
+            !cmds_plaque
+                .iter()
+                .any(|c| matches!(c, UiDrawCommand::Particles { .. })),
+            "p=0.72 铭牌定格期磁场粒子应已退场"
+        );
+
+        // 3. 收尾黑寂期（p=0.995）仅保留纯黑底板
+        let mut cmds_end = Vec::new();
+        push_magnetic_end_backdrop(&mut cmds_end, 0.995, 7.16, 0);
+        assert_eq!(cmds_end.len(), 1);
     }
 
     #[test]

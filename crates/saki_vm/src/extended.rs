@@ -2770,6 +2770,50 @@ impl GameVm {
                 Some(false)
             }
 
+            // 13. 剧本打开 UI 浮层屏（如结局收口菜单打开读档/流程图，关闭后自动续行）
+            "ui.open_load" | "ui.load" => {
+                if self.is_fast_traversing() || self.after_rollback {
+                    return Some(false);
+                }
+                self.dispatch(crate::UiCommand::OpenScreen(ActiveScreen::Load), None);
+                self.waiting_overlay_close = true;
+                Some(true)
+            }
+            "ui.open_flowchart" | "ui.flowchart" => {
+                if self.is_fast_traversing() || self.after_rollback {
+                    return Some(false);
+                }
+                self.dispatch(crate::UiCommand::OpenScreen(ActiveScreen::Flowchart), None);
+                self.waiting_overlay_close = true;
+                Some(true)
+            }
+            "ui.open_screen" => {
+                if self.is_fast_traversing() || self.after_rollback {
+                    return Some(false);
+                }
+                let raw = params
+                    .iter()
+                    .find(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "screen" | "id" | "name"))
+                    .map(|(_, v)| v.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let target = match raw.as_str() {
+                    "load" => Some(ActiveScreen::Load),
+                    "save" => Some(ActiveScreen::Save),
+                    "flowchart" => Some(ActiveScreen::Flowchart),
+                    "settings" => Some(ActiveScreen::Settings),
+                    "history" => Some(ActiveScreen::History),
+                    "gallery" => Some(ActiveScreen::Gallery),
+                    _ => None,
+                };
+                if let Some(screen) = target {
+                    self.dispatch(crate::UiCommand::OpenScreen(screen), None);
+                    self.waiting_overlay_close = true;
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            }
+
             _ => None,
         }
     }

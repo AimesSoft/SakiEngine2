@@ -10,7 +10,10 @@ pub(crate) fn is_exclusive_script_canvas(state: &UiState) -> bool {
     state.script_canvas.as_ref().is_some_and(|cv| {
         matches!(
             cv.id.as_str(),
-            "builtin.magnetic_wait" | "builtin.clock_shift" | "builtin.linux_boot"
+            "builtin.magnetic_wait"
+                | "builtin.magnetic_end"
+                | "builtin.clock_shift"
+                | "builtin.linux_boot"
         )
     })
 }
@@ -856,6 +859,10 @@ impl NativeUiRuntime {
                 self.render_magnetic_wait_canvas(cv, state, pixel_scale, full_rect, cmds);
                 true
             }
+            "builtin.magnetic_end" => {
+                self.render_magnetic_end_canvas(cv, state, pixel_scale, full_rect, cmds);
+                true
+            }
             "builtin.clock_shift" => {
                 self.render_clock_shift_canvas(cv, state, pixel_scale, full_rect, cmds);
                 true
@@ -1000,6 +1007,233 @@ impl NativeUiRuntime {
             op2,
             tear2,
         );
+    }
+
+    /// `builtin.magnetic_end` 通用结局/信号断连独占画布演出（参数化协议，适配 Bad / Normal / True 结局）：
+    /// - 参数：`tone`（`bad` / `normal` / `true`，默认 `bad`）、`title`、`subtitle`、`status`、`note`、
+    ///         `font`、`mono_font`（均支持 `.zhs`/`.zhc`/`.en`/`.jp`/`.ko` 多语言后缀覆盖）
+    fn render_magnetic_end_canvas(
+        &mut self,
+        cv: &saki_vm::ScriptCanvasView,
+        state: &UiState,
+        pixel_scale: [f32; 2],
+        full_rect: [f32; 4],
+        cmds: &mut Vec<UiDrawCommand>,
+    ) {
+        let lang = state.settings.script_language.as_str();
+        let lookup_localized = |key: &str, fallback: &str| -> String {
+            if !lang.is_empty() {
+                let loc_key = format!("canvas.{}.{key}.{lang}", cv.id);
+                if let Some(v) = state.custom.get(&loc_key).map(String::as_str) {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+            lookup_canvas_param(state, &cv.id, key, fallback).to_string()
+        };
+
+        let tone_str = lookup_canvas_param(state, &cv.id, "tone", "bad").to_ascii_lowercase();
+        let tone: u8 = match tone_str.as_str() {
+            "true" | "happy" | "warm" => 2,
+            "normal" | "neutral" | "end" => 1,
+            _ => 0,
+        };
+
+        saki_renderer::push_magnetic_end_backdrop_in_rect(
+            cmds,
+            full_rect,
+            cv.progress,
+            cv.elapsed,
+            tone,
+        );
+
+        let w = 1280.0f32;
+        let h = 720.0f32;
+        let p = cv.progress.clamp(0.0, 1.0);
+        let default_title = match tone {
+            0 => "BAD END",
+            2 => "TRUE END",
+            _ => "END",
+        };
+        let default_status = if tone == 0 { "CONNECTION LOST" } else { "" };
+
+        let title = lookup_localized("title", default_title);
+        let subtitle = lookup_localized("subtitle", "");
+        let status = lookup_localized("status", default_status);
+        let note = lookup_localized("note", "");
+
+        let font_family = lookup_canvas_param(
+            state,
+            &cv.id,
+            "font",
+            state
+                .custom
+                .get("magnetic_wait.font")
+                .map(String::as_str)
+                .unwrap_or(""),
+        )
+        .to_string();
+        let mono_font = lookup_canvas_param(
+            state,
+            &cv.id,
+            "mono_font",
+            "IBM Plex Mono, SF Mono, Menlo, JetBrains Mono, Consolas, Sarasa UI SC, PingFang SC, Microsoft YaHei",
+        )
+        .to_string();
+
+        let status_rgb = match tone {
+            0 => [206.0 / 255.0, 88.0 / 255.0, 86.0 / 255.0],
+            2 => [228.0 / 255.0, 212.0 / 255.0, 174.0 / 255.0],
+            _ => [186.0 / 255.0, 194.0 / 255.0, 206.0 / 255.0],
+        };
+        let title_rgb = [232.0 / 255.0, 228.0 / 255.0, 218.0 / 255.0];
+        let sub_rgb = [194.0 / 255.0, 189.0 / 255.0, 178.0 / 255.0];
+
+        // 1. 信号断连等宽冷提示（0.35..0.58，随磁针失磁闪现、带轻微水平撕裂）
+        let status_in = smooth_step(0.35, 0.40, p);
+        let status_out = 1.0 - smooth_step(0.50, 0.58, p);
+        let status_op = status_in * status_out * 0.84;
+        if !status.is_empty() && status_op > 0.004 {
+            let damp = 1.0 - smooth_step(0.36, 0.48, p);
+            let tear = (cv.elapsed * 26.0).sin() * 3.0 * damp;
+            let fs = 15.0;
+            let lh = 22.0;
+            let rect_s = [w * 0.12 + tear * 0.4, h * 0.65, w * 0.76, lh + 10.0];
+            if tear.abs() > 0.25 {
+                let ghost = self.text.layout_text(
+                    &status,
+                    [rect_s[0] + tear * 1.4, rect_s[1], rect_s[2], rect_s[3]],
+                    [0.0; 4],
+                    &mono_font,
+                    fs,
+                    500,
+                    lh,
+                    2.6,
+                    "center",
+                    [status_rgb[0], status_rgb[1], status_rgb[2], status_op * 0.24],
+                    None,
+                    None,
+                    false,
+                    false,
+                    pixel_scale,
+                );
+                if !ghost.is_empty() {
+                    cmds.push(UiDrawCommand::GlyphRun { glyphs: ghost });
+                }
+            }
+            let glyphs = self.text.layout_text(
+                &status,
+                rect_s,
+                [0.0; 4],
+                &mono_font,
+                fs,
+                500,
+                lh,
+                2.6,
+                "center",
+                [status_rgb[0], status_rgb[1], status_rgb[2], status_op],
+                Some([0.0, 0.0, 0.0, 0.55 * status_op]),
+                None,
+                false,
+                false,
+                pixel_scale,
+            );
+            if !glyphs.is_empty() {
+                cmds.push(UiDrawCommand::GlyphRun { glyphs });
+            }
+        }
+
+        // 2. 居中结局主标题（0.52..0.90，位于居中分割发丝线上方）
+        let card_out = 1.0 - smooth_step(0.84, 0.94, p);
+        let title_in = smooth_step(0.52, 0.64, p);
+        let title_op = title_in * card_out * 0.94;
+        if !title.is_empty() && title_op > 0.004 {
+            let fs = 46.0;
+            let lh = fs * 1.28;
+            let dy = (1.0 - title_in) * 8.0;
+            let y = h * 0.5 - lh - 12.0 + dy;
+            let glyphs = self.text.layout_text(
+                &title,
+                [w * 0.10, y, w * 0.80, lh + 16.0],
+                [0.0; 4],
+                &font_family,
+                fs,
+                500,
+                lh,
+                fs * 0.18,
+                "center",
+                [title_rgb[0], title_rgb[1], title_rgb[2], title_op],
+                Some([0.0, 0.0, 0.0, 0.62 * title_op]),
+                None,
+                false,
+                false,
+                pixel_scale,
+            );
+            if !glyphs.is_empty() {
+                cmds.push(UiDrawCommand::GlyphRun { glyphs });
+            }
+        }
+
+        // 3. 副标题（0.58..0.90，位于分割发丝线下方）
+        let sub_in = smooth_step(0.58, 0.69, p);
+        let sub_op = sub_in * card_out * 0.82;
+        if !subtitle.is_empty() && sub_op > 0.004 {
+            let fs = 24.0;
+            let lh = fs * 1.42;
+            let dy = (1.0 - sub_in) * 6.0;
+            let y = h * 0.5 + 24.0 + dy;
+            let glyphs = self.text.layout_text(
+                &subtitle,
+                [w * 0.14, y, w * 0.72, lh + 12.0],
+                [0.0; 4],
+                &font_family,
+                fs,
+                400,
+                lh,
+                fs * 0.24,
+                "center",
+                [sub_rgb[0], sub_rgb[1], sub_rgb[2], sub_op],
+                Some([0.0, 0.0, 0.0, 0.52 * sub_op]),
+                None,
+                false,
+                false,
+                pixel_scale,
+            );
+            if !glyphs.is_empty() {
+                cmds.push(UiDrawCommand::GlyphRun { glyphs });
+            }
+        }
+
+        // 4. 可选底部轻注（0.64..0.88）
+        let note_in = smooth_step(0.64, 0.74, p);
+        let note_op = note_in * card_out * 0.52;
+        if !note.is_empty() && note_op > 0.004 {
+            let fs = 14.0;
+            let lh = 22.0;
+            let y = h * 0.5 + 82.0;
+            let glyphs = self.text.layout_text(
+                &note,
+                [w * 0.16, y, w * 0.68, lh + 8.0],
+                [0.0; 4],
+                &mono_font,
+                fs,
+                400,
+                lh,
+                1.8,
+                "center",
+                [sub_rgb[0], sub_rgb[1], sub_rgb[2], note_op],
+                None,
+                None,
+                false,
+                false,
+                pixel_scale,
+            );
+            if !glyphs.is_empty() {
+                cmds.push(UiDrawCommand::GlyphRun { glyphs });
+            }
+        }
     }
 
     /// `builtin.clock_shift` 5 阶段电影级纯黑白灰零点切换演出（纯 Rust + wgpu 实时排版动效，零外部素材）：
