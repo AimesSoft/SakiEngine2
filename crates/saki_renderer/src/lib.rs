@@ -9458,8 +9458,8 @@ impl SakiRenderer {
             None
         };
 
-        // 叠在后期视频滤镜之上的场景内立绘叠层（outfit_panel 服饰特写条；
-        // 全内容区场景转场遮罩 Fade / Flash / Blink / Wipe / Squint / BodyJolt / Anime 已统一后移至 Pass 3 UI 之后绘制）
+        // 叠在后期视频滤镜之上的场景内叠层（SKS `anime` 动图叠层、`outfit_panel` 服饰特写条；
+        // 全内容区场景转场遮罩 Fade / Flash / Blink / Wipe / Squint / BodyJolt 已统一后移至 Pass 3 UI 之后绘制）
         enum PostFxOp {
             Draw(wgpu::BindGroup, u32),
             Scissor([u32; 4]),
@@ -9468,6 +9468,54 @@ impl SakiRenderer {
         let mut post_fx_ops: Vec<PostFxOp> = Vec::new();
         if !video_active {
             if let Some(sc) = scene {
+                // SKS `anime` 场景内 WebP 动图叠加层（位于背景/立绘/CG 与后期视频滤镜之上，
+                // 留在 Pass 1 `scene_rt` 中，绝不遮盖 Pass 3 对话框、HUD 与菜单 UI）
+                if let Some(anim) = &sc.anime_overlay {
+                    let norm_anim_path = saki_assets::normalize_logical_asset_path(&anim.path);
+                    if let Some(cache) = self.animated_webps.get(&norm_anim_path) {
+                        if !cache.frames.is_empty() {
+                            let sample_t = if anim.looping {
+                                anim.elapsed % cache.total_duration
+                            } else {
+                                anim.elapsed
+                            };
+                            let frame_tex = if !anim.looping
+                                && !anim.keep
+                                && anim.elapsed > cache.total_duration
+                            {
+                                None
+                            } else {
+                                let idx = cache
+                                    .frames
+                                    .iter()
+                                    .position(|(_, end_t)| sample_t <= *end_t)
+                                    .unwrap_or(cache.frames.len() - 1);
+                                Some(&cache.frames[idx].0)
+                            };
+                            if let Some(tex) = frame_tex {
+                                let u_anim = QuadUniform {
+                                    rect: [0.0, 0.0, canvas_w, canvas_h],
+                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                                    color: [1.0, 1.0, 1.0, 1.0],
+                                    border_color: [0.0; 4],
+                                    params: [0.0; 4],
+                                    color_adj: [0.0, 1.0, 1.0, 1.0],
+                                    aux: [0.0; 4],
+                                };
+                                let (bg, off) = self.create_quad_bg_with_sampler(
+                                    &u_anim,
+                                    tex.id,
+                                    &tex.view,
+                                    self.white_tex.id,
+                                    &self.white_tex.view,
+                                    self.nearest_sampling,
+                                );
+                                post_fx_ops.push(PostFxOp::Draw(bg, off));
+                            }
+                        }
+                    }
+                }
+
                 // 角色服饰特写条 (outfit_panel, z-index 35-36)
                 if let Some(op) = &sc.outfit_panel {
                     let a = op.fade_alpha.clamp(0.0, 1.0);
@@ -11548,7 +11596,7 @@ impl SakiRenderer {
             }
         }
 
-        // 全内容区场景转场遮罩（Fade / Flash / Blink / Wipe / Squint / BodyJolt / Anime）：
+        // 全内容区场景转场遮罩（Fade / Flash / Blink / Wipe / Squint / BodyJolt）：
         // 统一置于 Pass 3 全部 UI 之后、Pass 4 CRT 之前，按 content_virtual_rect + content_scissor 铺满整个游戏内容区
         // （完整覆盖外围底图、舞台、白边、破框立绘、CG 与 Pass 3 HUD/UI，绝不遮盖 Pass 5 独立无边框顶栏）。
         if !video_active {
@@ -11556,7 +11604,6 @@ impl SakiRenderer {
                 let fx = sc.transition_effects();
                 let has_overlay_fx = (fx.squint_alpha > 0.005 && fx.squint_progress > 0.005)
                     || fx.jolt_flash > 0.005
-                    || sc.anime_overlay.is_some()
                     || (fx.wipe_progress > 0.001 && fx.wipe_progress < 0.999)
                     || (fx.blink_progress > 0.001 && fx.blink_progress < 0.999)
                     || fx.fade_color[3] > 0.005;
@@ -11664,80 +11711,7 @@ impl SakiRenderer {
                         );
                     }
 
-                    // 3. SKS `anime` 全内容区 WebP 动图叠加层
-                    if let Some(anim) = &sc.anime_overlay {
-                        let norm_anim_path = saki_assets::normalize_logical_asset_path(&anim.path);
-                        if let Some(cache) = self.animated_webps.get(&norm_anim_path) {
-                            if !cache.frames.is_empty() {
-                                let sample_t = if anim.looping {
-                                    anim.elapsed % cache.total_duration
-                                } else {
-                                    anim.elapsed
-                                };
-                                let frame_tex = if !anim.looping
-                                    && !anim.keep
-                                    && anim.elapsed > cache.total_duration
-                                {
-                                    None
-                                } else {
-                                    let idx = cache
-                                        .frames
-                                        .iter()
-                                        .position(|(_, end_t)| sample_t <= *end_t)
-                                        .unwrap_or(cache.frames.len() - 1);
-                                    Some(&cache.frames[idx].0)
-                                };
-                                if let Some(tex) = frame_tex {
-                                    let anim_bg = get_or_create_bg(
-                                        &self.gpu_cache,
-                                        &self.device,
-                                        &self.quad_inst_bgl,
-                                        &self.linear_sampler,
-                                        &self.nearest_sampler,
-                                        &mut tex_bgs,
-                                        &mut tex_bg_map,
-                                        tex.id,
-                                        &tex.view,
-                                        self.white_tex.id,
-                                        &self.white_tex.view,
-                                        default_nearest,
-                                    );
-                                    let (anim_cam_zoom, anim_cam_pan) =
-                                        self.effective_scene_camera(scene);
-                                    let anim_rect = if (anim_cam_zoom - 1.0).abs() > 0.0001
-                                        || anim_cam_pan[0].abs() > 0.0001
-                                        || anim_cam_pan[1].abs() > 0.0001
-                                    {
-                                        [
-                                            fx0 * anim_cam_zoom + anim_cam_pan[0],
-                                            fy0 * anim_cam_zoom + anim_cam_pan[1],
-                                            fw * anim_cam_zoom,
-                                            fh * anim_cam_zoom,
-                                        ]
-                                    } else {
-                                        content_virtual_rect
-                                    };
-                                    push_inst(
-                                        &mut instances,
-                                        &mut ops,
-                                        0,
-                                        anim_bg,
-                                        QuadUniform {
-                                            rect: anim_rect,
-                                            uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                            color: [1.0, 1.0, 1.0, 1.0],
-                                            border_color: [0.0; 4],
-                                            params: [0.0; 4],
-                                            color_adj: [0.0, 1.0, 1.0, 1.0],
-                                            aux: [0.0; 4],
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    // 4. SKS `with wipe` 全内容区旋转扇形擦除（fs_quad_inst mode=13）
+                    // 3. SKS `with wipe` 全内容区旋转扇形擦除（fs_quad_inst mode=13）
                     if fx.wipe_progress > 0.001 && fx.wipe_progress < 0.999 {
                         push_inst(
                             &mut instances,
@@ -11756,7 +11730,7 @@ impl SakiRenderer {
                         );
                     }
 
-                    // 5. SKS `with blink` / `eyeopen` 全内容区双段睁眼转场
+                    // 4. SKS `with blink` / `eyeopen` 全内容区双段睁眼转场
                     if fx.blink_progress > 0.001 && fx.blink_progress < 0.999 {
                         let p = fx.blink_progress.clamp(0.0, 1.0);
                         if p <= 0.5 {
@@ -11860,7 +11834,7 @@ impl SakiRenderer {
                         }
                     }
 
-                    // 6. 全局 Fade / Flash 颜色遮罩（覆盖整个内容区含 HUD/UI，不含 Pass 5 顶栏）
+                    // 5. 全局 Fade / Flash 颜色遮罩（覆盖整个内容区含 HUD/UI，不含 Pass 5 顶栏）
                     if fx.fade_color[3] > 0.005 {
                         push_inst(
                             &mut instances,
@@ -16638,6 +16612,146 @@ mod tests {
         assert!(
             pix2_bar[2] > 210 && pix2_bar[0] < 40,
             "Pixel 后半段不得影响 Pass 5 顶栏，实际={pix2_bar:?}"
+        );
+    }
+
+    #[test]
+    fn anime_overlay_renders_above_scene_and_below_ui_offscreen() {
+        use saki_scene::{ActiveTransition, AnimeOverlayState, TransformState, TransitionKind};
+        let Ok(mut renderer) =
+            SakiRenderer::new(GraphicsBackendChoice::Auto, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        renderer.set_nearest_sampling(true);
+        renderer.set_virtual_canvas_size(1280.0, 720.0);
+
+        // 注入纯红场景背景与纯绿不透明 `anime` 动图帧（例如烟雾/氛围叠加层）
+        let norm_anim = saki_assets::normalize_logical_asset_path("movies/smoke.webp");
+        let anim_tex = upload_rgba_texture(
+            &renderer.device,
+            &renderer.queue,
+            16,
+            9,
+            &[20u8, 220, 40, 255].repeat(16 * 9),
+            &norm_anim,
+        );
+        renderer.animated_webps.insert(
+            norm_anim.clone(),
+            AnimatedWebpCache {
+                frames: vec![(anim_tex, 1.0)],
+                total_duration: 1.0,
+            },
+        );
+
+        let mut sc = SceneState::default();
+        sc.layers.insert(
+            "master".into(),
+            vec![SceneObject {
+                tag: "bg".into(),
+                alias: None,
+                attributes: vec!["#E61919".into()],
+                layers: vec![ResolvedLayer {
+                    source: LayerSource::Solid([0.9, 0.1, 0.1, 1.0]),
+                    blend: BlendMode::Normal,
+                    zoom: 1.0,
+                    fit_to_viewport: true,
+                    crop: None,
+                    matrixcolor: MatrixColor::default(),
+                }],
+                transform: TransformState::scene_default(),
+                base_transform: None,
+                atl: None,
+                zorder: 0,
+                is_scene_bg: true,
+                parallax_depth: 0.0,
+                previous_layers: None,
+                local_dissolve_elapsed: 0.0,
+                local_dissolve_duration: 0.0,
+                hiding: false,
+                auto_position: false,
+                is_cg: false,
+                sks_resource_id: None,
+                sks_pose: None,
+                sks_expression: None,
+                sks_pose_id: None,
+                pose_tween: None,
+                opacity_tween: None,
+                auto_lighting_mc: MatrixColor::default(),
+            }],
+        );
+        sc.anime_overlay = Some(AnimeOverlayState {
+            name: "smoke".into(),
+            path: norm_anim,
+            looping: true,
+            keep: true,
+            elapsed: 0.25,
+            timer: None,
+            finished: false,
+        });
+
+        // 底部纯蓝对话框 UI（位于 y=520..700）
+        let ui_dialogue = vec![UiDrawCommand::Quad {
+            rect: [80.0, 520.0, 1120.0, 180.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0.08, 0.20, 0.95, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            texture: None,
+        }];
+
+        let (w, h) = (320u32, 180u32);
+        let img = image::load_from_memory(
+            &renderer
+                .render_offscreen_png(w, h, Some(&sc), None, &ui_dialogue)
+                .expect("anime overlay + UI render"),
+        )
+        .unwrap()
+        .to_rgba8();
+
+        // 上半区无 UI：应显示绿色 anime 叠加层（压在红色场景背景之上）
+        let scene_px = img.get_pixel(w / 2, h / 4).0;
+        assert!(
+            scene_px[1] > 190 && scene_px[0] < 50 && scene_px[2] < 70,
+            "非 UI 区域应显示 anime 动图叠加层（纯绿），实际={scene_px:?}"
+        );
+
+        // 下半区对话框 UI：UI 必须渲染在 anime 叠加层之上（纯蓝），绝不能被烟雾遮挡
+        let ui_px = img.get_pixel(w / 2, (h * 5) / 6).0;
+        assert!(
+            ui_px[2] > 210 && ui_px[1] < 80 && ui_px[0] < 50,
+            "Pass 3 对话框 UI 必须位于 anime 叠加层之上（纯蓝），实际={ui_px:?}"
+        );
+
+        // 全内容区 Fade 转场仍应覆盖 anime 与 Pass 3 UI（全黑）
+        sc.active_transition = Some(ActiveTransition {
+            kind: TransitionKind::Fade {
+                out_time: 0.5,
+                hold_time: 0.2,
+                in_time: 0.5,
+                color: [0.0, 0.0, 0.0, 1.0],
+            },
+            elapsed: 0.6,
+            total_duration: 1.2,
+            from_layers: None,
+        });
+        let img_fade = image::load_from_memory(
+            &renderer
+                .render_offscreen_png(w, h, Some(&sc), None, &ui_dialogue)
+                .expect("anime overlay + Fade render"),
+        )
+        .unwrap()
+        .to_rgba8();
+        let fade_scene_px = img_fade.get_pixel(w / 2, h / 4).0;
+        let fade_ui_px = img_fade.get_pixel(w / 2, (h * 5) / 6).0;
+        assert!(
+            fade_scene_px[0] < 10 && fade_scene_px[1] < 10 && fade_scene_px[2] < 10,
+            "Fade 全黑段应覆盖 anime 叠加层，实际={fade_scene_px:?}"
+        );
+        assert!(
+            fade_ui_px[0] < 10 && fade_ui_px[1] < 10 && fade_ui_px[2] < 10,
+            "Fade 全黑段应覆盖 Pass 3 UI，实际={fade_ui_px:?}"
         );
     }
 
