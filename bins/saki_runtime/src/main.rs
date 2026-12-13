@@ -1890,11 +1890,19 @@ impl AppController for RuntimeController {
                 && !modifiers.super_key
                 && matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("r"))
                 && !self.devtools_state.var_input_focused
+                && !self.devtools_state.pose_search_focused
+                && !self.devtools_state.anim_search_focused
+                && !self.devtools_state.sound_search_focused
             {
                 self.pending_dev_actions.push(DevToolsAction::HotReload);
                 return;
             }
-            if self.devtools_state.open && self.devtools_state.var_input_focused {
+            if self.devtools_state.open
+                && (self.devtools_state.var_input_focused
+                    || self.devtools_state.pose_search_focused
+                    || self.devtools_state.anim_search_focused
+                    || self.devtools_state.sound_search_focused)
+            {
                 match key {
                     AppKey::Backspace => {
                         self.devtools_ui.on_backspace(&mut self.devtools_state);
@@ -1908,6 +1916,8 @@ impl AppController for RuntimeController {
                     }
                     AppKey::Escape => {
                         self.devtools_state.var_input_focused = false;
+                        let acts = self.devtools_ui.on_escape(&mut self.devtools_state);
+                        self.pending_dev_actions.extend(acts);
                         return;
                     }
                     _ => return,

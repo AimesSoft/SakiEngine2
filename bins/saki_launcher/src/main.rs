@@ -3599,6 +3599,7 @@ impl LauncherApp {
                 self.localization_panel.clear_focus();
                 if let Some(g) = self.game.as_mut() {
                     self.dev_state.music_preview_original = None;
+                    self.dev_state.sound_preview_original = None;
                     self.dev_state.canvas_preview_original = None;
                     g.vm.dev_return_to_title();
                     g.pump_vm_events();
@@ -3743,6 +3744,9 @@ impl LauncherApp {
                         StudioEditOp::SwitchMusic { .. } => {
                             self.dev_state.music_preview_original = None;
                         }
+                        StudioEditOp::SwitchSound { .. } => {
+                            self.dev_state.sound_preview_original = None;
+                        }
                         StudioEditOp::SwitchCanvas { .. } => {
                             self.dev_state.canvas_preview_original = None;
                         }
@@ -3805,6 +3809,13 @@ impl LauncherApp {
                         StudioEditOp::SwitchMusic { music_name } => SksStudioEdit::SwitchMusic {
                             music_name: music_name.clone(),
                         },
+                        StudioEditOp::SwitchSound {
+                            sound_name,
+                            looping,
+                        } => SksStudioEdit::SwitchSound {
+                            sound_name: sound_name.clone(),
+                            looping: *looping,
+                        },
                         StudioEditOp::SwitchCanvas { canvas_id } => SksStudioEdit::SwitchCanvas {
                             canvas_id: canvas_id.clone(),
                         },
@@ -3855,6 +3866,7 @@ impl LauncherApp {
                     if edited {
                         if self.dev_state.insert_auto_reload {
                             self.dev_state.music_preview_original = None;
+                            self.dev_state.sound_preview_original = None;
                             self.dev_state.canvas_preview_original = None;
                             self.save_editor_and_hot_reload();
                         } else if let Some(g) = self.game.as_mut() {
@@ -5364,10 +5376,12 @@ impl AppController for LauncherApp {
             return;
         }
 
-        // 工作台按下 Esc 且舞台调试器处于音乐试听/Canvas/站位/动画预览或搜索聚焦态时，立即还原
+        // 工作台按下 Esc 且舞台调试器处于音乐/音效试听、画布/站位/动画预览或搜索聚焦态时，立即还原
         if self.in_workbench
             && matches!(key, AppKey::Escape)
             && (self.dev_state.music_preview_original.is_some()
+                || self.dev_state.sound_preview_original.is_some()
+                || self.dev_state.sound_search_focused
                 || self.dev_state.canvas_preview_original.is_some()
                 || self.dev_state.pose_preview_active
                 || self.dev_state.pose_search_focused
@@ -5380,9 +5394,11 @@ impl AppController for LauncherApp {
             return;
         }
 
-        // 舞台调试器站位/动画搜索框键盘编辑（退格 / 回车）
+        // 舞台调试器站位/音效/动画搜索框键盘编辑（退格 / 回车）
         if self.in_workbench
-            && (self.dev_state.anim_search_focused || self.dev_state.pose_search_focused)
+            && (self.dev_state.anim_search_focused
+                || self.dev_state.pose_search_focused
+                || self.dev_state.sound_search_focused)
         {
             match key {
                 AppKey::Backspace => {

@@ -309,7 +309,12 @@ pub enum SksStudioEdit {
     SwitchBackground { bg_name: String },
     /// 切换背景音乐（`None` 表示 `stop music`）。
     SwitchMusic { music_name: Option<String> },
-    /// 切换 Canvas 特效/覆盖层（`None` 表示 `hide canvas`）。
+    /// 切换/插入音效（`None` 表示 `stop sound`；`looping` 为 `true` 时附加 `loop`）。
+    SwitchSound {
+        sound_name: Option<String>,
+        looping: bool,
+    },
+    /// 切换画布特效/覆盖层（`None` 表示 `hide canvas`）。
     SwitchCanvas { canvas_id: Option<String> },
     /// 切换站位：优先原地改写当前/锚定说话人对话行或同演出块内 `show` 行的 `at <pose_id>`
     /// （插在说话人差分后面、`an`/`repeat`/`with` 之前）；仅当同演出块无可用说话人行或 `show` 行时才前置插入 `show`。
@@ -1324,6 +1329,61 @@ impl RpyCodeEditor {
                 };
                 if let Some(found_idx) = scan_start.and_then(|start| {
                     scan_upward_in_command_block(&raw_lines, start, false, is_sks_music_line)
+                }) {
+                    let new_text = replace_sks_command_preserving_indent_and_comment(
+                        &raw_lines[found_idx],
+                        &stmt,
+                    );
+                    if new_text == raw_lines[found_idx] {
+                        return false;
+                    }
+                    Some(PlannedSksStudioEdit::ReplaceLine {
+                        line_idx: found_idx,
+                        new_text,
+                        anchor_after: anchor,
+                    })
+                } else {
+                    let indent = leading_whitespace_str(&raw_lines[anchor]);
+                    let new_line = format!("{indent}{stmt}");
+                    if !is_dialogue_anchor && raw_lines[anchor].trim().is_empty() {
+                        Some(PlannedSksStudioEdit::ReplaceLine {
+                            line_idx: anchor,
+                            new_text: new_line,
+                            anchor_after: anchor,
+                        })
+                    } else if !is_dialogue_anchor && is_sks_label_line(&raw_lines[anchor]) {
+                        Some(PlannedSksStudioEdit::InsertAfterLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    } else {
+                        Some(PlannedSksStudioEdit::InsertBeforeLine {
+                            line_idx: anchor,
+                            new_line,
+                            anchor_after: anchor + 1,
+                        })
+                    }
+                }
+            }
+            SksStudioEdit::SwitchSound {
+                sound_name,
+                looping,
+            } => {
+                let stmt = match sound_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(name) if looping => format!("play sound {name} loop"),
+                    Some(name) => format!("play sound {name}"),
+                    None => "stop sound".to_string(),
+                };
+                let (anchor, is_dialogue_anchor) =
+                    find_stage_edit_anchor(&raw_lines, cur_line_idx);
+                let scan_start = if is_dialogue_anchor {
+                    anchor.checked_sub(1)
+                } else {
+                    Some(anchor)
+                };
+                if let Some(found_idx) = scan_start.and_then(|start| {
+                    scan_upward_in_command_block(&raw_lines, start, false, is_sks_sound_line)
                 }) {
                     let new_text = replace_sks_command_preserving_indent_and_comment(
                         &raw_lines[found_idx],
@@ -5423,6 +5483,19 @@ fn is_sks_music_line(line: &str) -> bool {
         && second.eq_ignore_ascii_case("music")
 }
 
+fn is_sks_sound_line(line: &str) -> bool {
+    let (code, _) = split_sks_inline_comment(line);
+    let mut parts = code.trim_start().split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    (first.eq_ignore_ascii_case("play") || first.eq_ignore_ascii_case("stop"))
+        && second.eq_ignore_ascii_case("sound")
+}
+
 fn is_sks_canvas_line(line: &str) -> bool {
     let (code, _) = split_sks_inline_comment(line);
     let mut parts = code.trim_start().split_whitespace();
@@ -7060,5 +7133,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sks_studio_edit_switch_sound_insert_replace_loop_and_stop() {
+        let mut ed = RpyCodeEditor::new();
+        let src = "label start\nplay sound old_prev\n\"上一句\"\n\"当前句\"\n";
+        ed.load_from_str(None, Some("GameScript/labels/start.sks".into()), src);
+        ed.goto_line(4);
+
+        // 1. 当前块无音效指令 -> 前插 play sound door_open，不触碰上一句的 old_prev
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchSound {
+            sound_name: Some("door_open".into()),
+            looping: false,
+        }));
+        assert_eq!(ed.line_text_no_newline(1), "play sound old_prev");
+        assert_eq!(ed.line_text_no_newline(3), "play sound door_open");
+        assert_eq!(ed.cursor_line_col().0, 5);
+
+        // 2. 同演出块内切换为循环音效 -> 原地替换
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchSound {
+            sound_name: Some("rain".into()),
+            looping: true,
+        }));
+        assert_eq!(ed.line_text_no_newline(3), "play sound rain loop");
+        assert_eq!(ed.cursor_line_col().0, 5);
+
+        // 3. 切换为 None -> 原地替换为 stop sound
+        assert!(ed.apply_sks_studio_edit(SksStudioEdit::SwitchSound {
+            sound_name: None,
+            looping: false,
+        }));
+        assert_eq!(ed.line_text_no_newline(3), "stop sound");
+        assert_eq!(ed.cursor_line_col().0, 5);
     }
 }

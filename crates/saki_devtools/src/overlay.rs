@@ -16,7 +16,7 @@ use saki_vm::{AnimationCatalogInfo, CanvasCatalogInfo, GameVm, PoseCatalogInfo};
 
 use crate::state::{
     DevTab, DevToolsAction, DevToolsState, PoseFilter, SnippetKind, StudioEditOp,
-    generate_script_snippet,
+    generate_script_snippet, sound_logical_name,
 };
 
 /// 同一卡片双击判定阈值（毫秒）。
@@ -234,6 +234,7 @@ enum DoubleClickTarget {
     Pose(String),
     Background(usize),
     Music(Option<usize>),
+    Sound(Option<usize>),
     Canvas(Option<String>),
     Animation(String),
     CustomTabItem(usize, Option<String>),
@@ -266,6 +267,10 @@ enum HitAction {
     OpenPoseEditor(Option<String>),
     PickBackground(usize),
     PickMusic(Option<usize>),
+    PickSound(Option<usize>),
+    ToggleSoundLoop,
+    FocusSoundSearch,
+    ClearSoundSearch,
     PickCanvas(Option<String>),
     PickAnimation(String),
     ReplayAnimation,
@@ -375,8 +380,14 @@ impl DevToolsPanelUi {
         if state.pose_search_focused {
             state.pose_search_focused = false;
         }
+        if state.sound_search_focused {
+            state.sound_search_focused = false;
+        }
         if state.music_preview_original.is_some() {
             actions.push(DevToolsAction::RestoreMusicPreview);
+        }
+        if state.sound_preview_original.is_some() {
+            actions.push(DevToolsAction::RestoreSoundPreview);
         }
         if state.canvas_preview_original.is_some() {
             actions.push(DevToolsAction::RestoreCanvasPreview);
@@ -417,6 +428,7 @@ impl DevToolsPanelUi {
             self.expr_char_picker_open = false;
             state.anim_search_focused = false;
             state.pose_search_focused = false;
+            state.sound_search_focused = false;
             return (false, Vec::new());
         }
         let mut actions = Vec::new();
@@ -424,6 +436,7 @@ impl DevToolsPanelUi {
             self.expr_char_picker_open = false;
             state.anim_search_focused = false;
             state.pose_search_focused = false;
+            state.sound_search_focused = false;
             return (true, actions);
         };
         let hit = self.hits[idx].action.clone();
@@ -442,6 +455,9 @@ impl DevToolsPanelUi {
         if !matches!(hit, HitAction::FocusPoseSearch | HitAction::ClearPoseSearch) {
             state.pose_search_focused = false;
         }
+        if !matches!(hit, HitAction::FocusSoundSearch | HitAction::ClearSoundSearch) {
+            state.sound_search_focused = false;
+        }
         match hit {
             HitAction::SwitchTab(next_tab) => {
                 let prev_tab = state.tab;
@@ -451,6 +467,9 @@ impl DevToolsPanelUi {
                     }
                     if prev_tab == DevTab::Music && state.music_preview_original.is_some() {
                         actions.push(DevToolsAction::RestoreMusicPreview);
+                    }
+                    if prev_tab == DevTab::Sound && state.sound_preview_original.is_some() {
+                        actions.push(DevToolsAction::RestoreSoundPreview);
                     }
                     if prev_tab == DevTab::Canvas && state.canvas_preview_original.is_some() {
                         actions.push(DevToolsAction::RestoreCanvasPreview);
@@ -489,6 +508,9 @@ impl DevToolsPanelUi {
                 }
                 if state.music_preview_original.is_some() {
                     actions.push(DevToolsAction::RestoreMusicPreview);
+                }
+                if state.sound_preview_original.is_some() {
+                    actions.push(DevToolsAction::RestoreSoundPreview);
                 }
                 if state.canvas_preview_original.is_some() {
                     actions.push(DevToolsAction::RestoreCanvasPreview);
@@ -827,6 +849,61 @@ impl DevToolsPanelUi {
                     }
                 }
             }
+            HitAction::PickSound(sidx_opt) => {
+                state.snippet_kind = SnippetKind::Sound;
+                match sidx_opt {
+                    None => {
+                        state.sound_stop_selected = true;
+                        if self.check_double_click(DoubleClickTarget::Sound(None)) {
+                            state.sound_preview_original = None;
+                            actions.push(DevToolsAction::ApplyStudioEdit(
+                                StudioEditOp::SwitchSound {
+                                    sound_name: None,
+                                    looping: false,
+                                },
+                            ));
+                        } else {
+                            actions.push(DevToolsAction::PreviewSound {
+                                track: None,
+                                looping: false,
+                            });
+                        }
+                    }
+                    Some(sidx) => {
+                        if let Some((path, _)) = state.sound_tracks.get(sidx).cloned() {
+                            state.sound_idx = sidx;
+                            state.sound_stop_selected = false;
+                            if self.check_double_click(DoubleClickTarget::Sound(Some(sidx))) {
+                                state.sound_preview_original = None;
+                                actions.push(DevToolsAction::ApplyStudioEdit(
+                                    StudioEditOp::SwitchSound {
+                                        sound_name: Some(sound_logical_name(&path)),
+                                        looping: state.sound_looping,
+                                    },
+                                ));
+                            } else {
+                                actions.push(DevToolsAction::PreviewSound {
+                                    track: Some(path),
+                                    looping: state.sound_looping,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            HitAction::ToggleSoundLoop => {
+                state.sound_looping = !state.sound_looping;
+                state.snippet_kind = SnippetKind::Sound;
+                self.last_click = None;
+            }
+            HitAction::FocusSoundSearch => {
+                state.sound_search_focused = true;
+            }
+            HitAction::ClearSoundSearch => {
+                state.sound_search.clear();
+                let ti = state.tab_index();
+                *state.scroll_offset_mut(ti) = 0.0;
+            }
             HitAction::PickCanvas(cid_opt) => {
                 state.selected_canvas_id = cid_opt.clone();
                 state.snippet_kind = SnippetKind::Canvas;
@@ -931,6 +1008,9 @@ impl DevToolsPanelUi {
                         if matches!(op, StudioEditOp::SwitchMusic { .. }) {
                             state.music_preview_original = None;
                         }
+                        if matches!(op, StudioEditOp::SwitchSound { .. }) {
+                            state.sound_preview_original = None;
+                        }
                         if matches!(op, StudioEditOp::SwitchCanvas { .. }) {
                             state.canvas_preview_original = None;
                         }
@@ -975,6 +1055,15 @@ impl DevToolsPanelUi {
                 return true;
             }
         }
+        if state.tab == DevTab::Sound && state.sound_search_focused {
+            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !clean.is_empty() {
+                state.sound_search.push_str(&clean);
+                let ti = state.tab_index();
+                *state.scroll_offset_mut(ti) = 0.0;
+                return true;
+            }
+        }
         false
     }
 
@@ -987,6 +1076,12 @@ impl DevToolsPanelUi {
         }
         if state.tab == DevTab::Pose && state.pose_search_focused {
             state.pose_search.pop();
+            let ti = state.tab_index();
+            *state.scroll_offset_mut(ti) = 0.0;
+            return true;
+        }
+        if state.tab == DevTab::Sound && state.sound_search_focused {
+            state.sound_search.pop();
             let ti = state.tab_index();
             *state.scroll_offset_mut(ti) = 0.0;
             return true;
@@ -1011,6 +1106,20 @@ impl DevToolsPanelUi {
                 state.selected_pose = Some(pose_id.clone());
                 state.snippet_kind = SnippetKind::Pose;
                 return Some(build_preview_pose_action(state, pose_id));
+            }
+        }
+        if state.tab == DevTab::Sound && state.sound_search_focused {
+            state.sound_search_focused = false;
+            if let Some(first_idx) = filtered_sound_indices(state).first().copied() {
+                if let Some((path, _)) = state.sound_tracks.get(first_idx).cloned() {
+                    state.sound_idx = first_idx;
+                    state.sound_stop_selected = false;
+                    state.snippet_kind = SnippetKind::Sound;
+                    return Some(DevToolsAction::PreviewSound {
+                        track: Some(path),
+                        looping: state.sound_looping,
+                    });
+                }
             }
         }
         None
@@ -1378,7 +1487,6 @@ impl DevToolsPanelUi {
                 .iter()
                 .map(|(t, label)| match t {
                     DevTab::Speaker => 58.0,
-                    DevTab::Canvas => 52.0,
                     DevTab::Custom(_) => estimate_tab_base_width(label),
                     _ => 42.0,
                 })
@@ -1505,7 +1613,6 @@ impl DevToolsPanelUi {
                 .iter()
                 .map(|(t, label)| match t {
                     DevTab::Speaker => 1.32,
-                    DevTab::Canvas => 1.16,
                     DevTab::Custom(_) => (estimate_tab_base_width(label) / 45.0).clamp(0.92, 1.55),
                     _ => 0.92,
                 })
@@ -1552,7 +1659,7 @@ impl DevToolsPanelUi {
             y += tab_h + 4.0;
         }
 
-        // 差分 / 站位 / 动画 Tab 顶部固定工具栏
+        // 差分 / 站位 / 音效 / 动画 Tab 顶部固定工具栏
         if state.tab == DevTab::Expression {
             y = self.render_expression_toolbar(
                 &mut cmds,
@@ -1563,6 +1670,14 @@ impl DevToolsPanelUi {
             );
         } else if state.tab == DevTab::Pose {
             y = self.render_pose_toolbar(
+                &mut cmds,
+                [px + pad, y, inner_w, 26.0],
+                state,
+                text,
+                pixel_scale,
+            );
+        } else if state.tab == DevTab::Sound {
+            y = self.render_sound_toolbar(
                 &mut cmds,
                 [px + pad, y, inner_w, 26.0],
                 state,
@@ -1634,6 +1749,14 @@ impl DevToolsPanelUi {
                 pixel_scale,
             ),
             DevTab::Music => self.render_music_tab(
+                &mut cmds,
+                body_rect,
+                content_start_y,
+                state,
+                text,
+                pixel_scale,
+            ),
+            DevTab::Sound => self.render_sound_tab(
                 &mut cmds,
                 body_rect,
                 content_start_y,
@@ -3849,7 +3972,362 @@ impl DevToolsPanelUi {
         start_y + 2.0 + rows as f32 * (card_h + gap) + 4.0
     }
 
-    // ==================== ⑤ Canvas 可视化卡片网格（实时舞台预览） ====================
+    // ==================== ④.5 音效工具栏与可视化卡片网格（实时试听 + 循环开关） ====================
+
+    fn render_sound_toolbar(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        rect: [f32; 4],
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let [rx, ry, rw, _] = rect;
+        let btn_h = 21.0;
+        let by = ry + 2.0;
+
+        let loop_w = 56.0;
+        let loop_x = rx + rw - loop_w;
+        self.draw_button(
+            cmds,
+            text,
+            [loop_x, by, loop_w, btn_h],
+            None,
+            if state.sound_looping { "循环 ✓" } else { "循环" },
+            10.0,
+            state.sound_looping,
+            false,
+            HitAction::ToggleSoundLoop,
+            pixel_scale,
+        );
+
+        let search_w = (loop_x - rx - 6.0).clamp(86.0, 220.0);
+        let search_r = [rx, by, search_w, btn_h];
+        let search_border = if state.sound_search_focused {
+            pal.accent_border
+        } else {
+            pal.border
+        };
+        push_quad(cmds, search_r, pal.code_bg, search_border, 1.0, pal.corner_radius);
+        let has_query = !state.sound_search.is_empty();
+        let clear_btn_w = if has_query { 16.0 } else { 0.0 };
+        let disp_query = if has_query {
+            truncate_chars(&state.sound_search, 22)
+        } else if state.sound_search_focused {
+            "|".into()
+        } else {
+            "搜索音效…".into()
+        };
+        push_text(
+            cmds,
+            text,
+            &disp_query,
+            [rx + 6.0, by, (search_w - 10.0 - clear_btn_w).max(16.0), btn_h],
+            10.0,
+            400,
+            "left",
+            if has_query { pal.text_bright } else { pal.muted },
+            true,
+            pixel_scale,
+        );
+        self.hits.push(HitRegion {
+            rect: [rx, by, (search_w - clear_btn_w).max(16.0), btn_h],
+            clip: None,
+            action: HitAction::FocusSoundSearch,
+        });
+        if has_query {
+            self.draw_button(
+                cmds,
+                text,
+                [rx + search_w - clear_btn_w - 1.0, by + 1.0, clear_btn_w, btn_h - 2.0],
+                None,
+                "×",
+                10.0,
+                false,
+                false,
+                HitAction::ClearSoundSearch,
+                pixel_scale,
+            );
+        }
+
+        ry + 28.0
+    }
+
+    fn render_sound_tab(
+        &mut self,
+        cmds: &mut Vec<UiDrawCommand>,
+        clip: [f32; 4],
+        start_y: f32,
+        state: &DevToolsState,
+        text: &mut TextEngine,
+        pixel_scale: [f32; 2],
+    ) -> f32 {
+        let pal = palette(self.theme);
+        let gap = 6.0;
+        let scrollbar_pad = 6.0;
+        let usable_w = (clip[2] - scrollbar_pad).max(120.0);
+        let cols = ((usable_w + gap) / 138.0).floor().clamp(2.0, 5.0) as usize;
+        let cw = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let card_h = 46.0;
+
+        let show_stop_card = state.sound_search.trim().is_empty();
+        let matched = filtered_sound_indices(state);
+        let total = usize::from(show_stop_card) + matched.len();
+
+        if total == 0 {
+            push_text(
+                cmds,
+                text,
+                "无匹配音效",
+                [clip[0], start_y + 12.0, usable_w, 22.0],
+                11.0,
+                400,
+                "center",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            return start_y + 42.0;
+        }
+
+        for i in 0..total {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = clip[0] + col as f32 * (cw + gap);
+            let cy = start_y + 2.0 + row as f32 * (card_h + gap);
+            if cy + card_h < clip[1] - 4.0 || cy > clip[1] + clip[3] + 4.0 {
+                continue;
+            }
+            let card_r = [cx, cy, cw, card_h];
+            let hov = point_in_rect(self.pointer[0], self.pointer[1], card_r)
+                && point_in_rect(self.pointer[0], self.pointer[1], clip);
+
+            if show_stop_card && i == 0 {
+                let selected = state.sound_stop_selected;
+                let live_stopped = state.active_stage_sounds.is_empty();
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(
+                    cmds,
+                    card_r,
+                    bg,
+                    border,
+                    if selected { 1.5 } else { 1.0 },
+                    pal.corner_radius,
+                );
+                let icon_box = [cx + 8.0, cy + 10.0, 26.0, 26.0];
+                push_quad(cmds, icon_box, pal.thumb_bg, pal.border, 1.0, pal.corner_radius);
+                push_quad(
+                    cmds,
+                    [icon_box[0] + 8.0, icon_box[1] + 8.0, 10.0, 10.0],
+                    if selected { pal.accent_border } else { pal.muted },
+                    [0.0; 4],
+                    0.0,
+                    1.0,
+                );
+                push_text(
+                    cmds,
+                    text,
+                    "停止音效",
+                    [cx + 40.0, cy, cw - 52.0, card_h],
+                    11.0,
+                    if selected { 600 } else { 400 },
+                    "left",
+                    if selected { pal.accent_text } else { pal.text },
+                    true,
+                    pixel_scale,
+                );
+                if live_stopped {
+                    push_quad(
+                        cmds,
+                        [cx + cw - 11.0, cy + 7.0, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickSound(None),
+                });
+            } else {
+                let sidx = matched[i - usize::from(show_stop_card)];
+                let (path, title) = &state.sound_tracks[sidx];
+                let logical = sound_logical_name(path);
+                let stem = std::path::Path::new(path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                let selected = !state.sound_stop_selected && state.sound_idx == sidx;
+                let playing = state.active_stage_sounds.iter().any(|cur| {
+                    let cur_logical = sound_logical_name(cur);
+                    let cur_stem = std::path::Path::new(cur)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(cur);
+                    cur.eq_ignore_ascii_case(path)
+                        || cur_logical.eq_ignore_ascii_case(&logical)
+                        || cur_stem.eq_ignore_ascii_case(stem)
+                });
+
+                let bg = if selected {
+                    pal.accent
+                } else if hov {
+                    pal.card_hov
+                } else {
+                    pal.card
+                };
+                let border = if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                };
+                push_quad(
+                    cmds,
+                    card_r,
+                    bg,
+                    border,
+                    if selected { 1.5 } else { 1.0 },
+                    pal.corner_radius,
+                );
+
+                // 喇叭 + 声波图标（区别于音乐均衡器，选中/播放中高亮）
+                let icon_box = [cx + 8.0, cy + 10.0, 26.0, 26.0];
+                push_quad(cmds, icon_box, pal.thumb_bg, pal.border, 1.0, pal.corner_radius);
+                let icon_col = if playing || selected {
+                    pal.accent_border
+                } else {
+                    pal.muted
+                };
+                // 喇叭主体
+                push_quad(
+                    cmds,
+                    [icon_box[0] + 5.0, icon_box[1] + 10.0, 4.0, 6.0],
+                    icon_col,
+                    [0.0; 4],
+                    0.0,
+                    0.8,
+                );
+                push_quad(
+                    cmds,
+                    [icon_box[0] + 9.0, icon_box[1] + 7.5, 4.0, 11.0],
+                    icon_col,
+                    [0.0; 4],
+                    0.0,
+                    1.0,
+                );
+                // 声波短脉冲
+                push_quad(
+                    cmds,
+                    [icon_box[0] + 15.5, icon_box[1] + 9.5, 2.0, 7.0],
+                    icon_col,
+                    [0.0; 4],
+                    0.0,
+                    1.0,
+                );
+                push_quad(
+                    cmds,
+                    [icon_box[0] + 19.5, icon_box[1] + 6.5, 2.0, 13.0],
+                    icon_col,
+                    [0.0; 4],
+                    0.0,
+                    1.0,
+                );
+
+                let display_name = if title.trim().is_empty() {
+                    stem
+                } else {
+                    title.as_str()
+                };
+                let has_sub = logical != display_name;
+                let title_rect = if has_sub {
+                    [cx + 40.0, cy + 6.0, cw - 52.0, 18.0]
+                } else {
+                    [cx + 40.0, cy, cw - 52.0, card_h]
+                };
+                push_text(
+                    cmds,
+                    text,
+                    &truncate_chars(display_name, 14),
+                    title_rect,
+                    10.8,
+                    if selected || playing { 600 } else { 400 },
+                    "left",
+                    if selected || playing {
+                        pal.accent_text
+                    } else {
+                        pal.text
+                    },
+                    true,
+                    pixel_scale,
+                );
+                if has_sub {
+                    push_text(
+                        cmds,
+                        text,
+                        &truncate_chars(&logical, 16),
+                        [cx + 40.0, cy + 23.0, cw - 52.0, 15.0],
+                        9.4,
+                        400,
+                        "left",
+                        pal.muted,
+                        true,
+                        pixel_scale,
+                    );
+                }
+
+                if playing {
+                    push_quad(
+                        cmds,
+                        [cx + cw - 11.0, cy + 7.0, 5.0, 5.0],
+                        pal.active_dot,
+                        [0.0; 4],
+                        0.0,
+                        2.5,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: card_r,
+                    clip: Some(clip),
+                    action: HitAction::PickSound(Some(sidx)),
+                });
+            }
+        }
+
+        let rows = (total + cols - 1) / cols;
+        let mut end_y = start_y + 2.0 + rows as f32 * (card_h + gap) + 4.0;
+        if state.sound_tracks.is_empty() {
+            push_text(
+                cmds,
+                text,
+                "Assets/sound 目录下暂无音效文件",
+                [clip[0], end_y + 4.0, usable_w, 20.0],
+                10.2,
+                400,
+                "left",
+                pal.muted,
+                true,
+                pixel_scale,
+            );
+            end_y += 28.0;
+        }
+        end_y
+    }
+
+    // ==================== ⑤ 画布可视化卡片网格（实时舞台预览） ====================
 
     #[allow(clippy::too_many_arguments)]
     fn render_canvas_tab(
@@ -3939,7 +4417,7 @@ impl DevToolsPanelUi {
                 push_text(
                     cmds,
                     text,
-                    "隐藏 Canvas",
+                    "隐藏画布",
                     [cx + 4.0, cy + thumb_h, cw - 8.0, label_h],
                     10.6,
                     if selected { 600 } else { 400 },
@@ -5280,10 +5758,29 @@ fn canvas_kind_badge(kind: &str) -> &str {
     } else if trimmed.eq_ignore_ascii_case("vignette_veil") {
         "暗角纱幕"
     } else if trimmed.is_empty() {
-        "Canvas"
+        "画布"
     } else {
         trimmed
     }
+}
+
+fn filtered_sound_indices(state: &DevToolsState) -> Vec<usize> {
+    let q = state.sound_search.trim().to_ascii_lowercase();
+    state
+        .sound_tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, title))| {
+            if q.is_empty() {
+                return true;
+            }
+            let logical = sound_logical_name(path).to_ascii_lowercase();
+            title.to_ascii_lowercase().contains(&q)
+                || logical.contains(&q)
+                || path.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
 }
 
 fn push_quad(
@@ -6516,13 +7013,14 @@ mod tests {
         let mut text = TextEngine::new();
         state.set_tab(DevTab::Pose);
 
-        // 1. 校验宽模式（608px）和窄抽屉模式（400px）下 8 个 Tab 顺序严格递增、无重叠、不撞热重载按钮
+        // 1. 校验宽模式（608px）和窄抽屉模式（400px）下 9 个 Tab 顺序严格递增、无重叠、不撞热重载按钮
         let ordered = [
             DevTab::Speaker,
             DevTab::Expression,
             DevTab::Pose,
             DevTab::Background,
             DevTab::Music,
+            DevTab::Sound,
             DevTab::Canvas,
             DevTab::Animation,
             DevTab::Logs,
@@ -7144,6 +7642,168 @@ mod tests {
             .hits
             .iter()
             .any(|h| matches!(h.action, HitAction::PickExprLayer1(_, _, _))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_tab_preview_loop_search_double_click_and_canvas_chinese_label() {
+        let dir = std::env::temp_dir().join(format!(
+            "saki_devtools_sound_tab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameScript/configs")).unwrap();
+        std::fs::create_dir_all(dir.join("GameScript/labels")).unwrap();
+        std::fs::create_dir_all(dir.join("Assets/sound/ui")).unwrap();
+
+        std::fs::write(
+            dir.join("GameScript/configs/characters.sks"),
+            "nr : \"旁白\" : narrator\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("GameScript/labels/start.sks"),
+            "label start\n\"测试音效选择面板\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("Assets/sound/door_open.wav"), b"RIFF0000WAVE").unwrap();
+        std::fs::write(dir.join("Assets/sound/ui/click.ogg"), b"OggS0000").unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"name":"SoundTabTest","display_name":"SoundTabTest","engine":"saki_engine2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+
+        let mut vm = GameVm::load_project(
+            dir.clone(),
+            Box::new(saki_assets::LocalSaveStorage::new(dir.join("saves")).unwrap()),
+        )
+        .unwrap();
+        vm.start_new_game();
+
+        let mut state = DevToolsState::default();
+        state.script_syntax_sks = true;
+        state.sync_from_vm(&vm);
+
+        // 1. Tab 列表包含「音效」紧跟「音乐」之后，且 Canvas 改为「画布」
+        let tabs = state.visible_tabs();
+        let music_pos = tabs.iter().position(|(t, _)| *t == DevTab::Music).unwrap();
+        assert_eq!(tabs[music_pos + 1], (DevTab::Sound, "音效".to_string()));
+        assert_eq!(tabs[music_pos + 2], (DevTab::Canvas, "画布".to_string()));
+        assert!(tabs.iter().all(|(_, label)| label != "Canvas"));
+
+        // 2. 音效列表已加载（含子目录音效）
+        assert_eq!(state.sound_tracks.len(), 2);
+
+        let mut ui = DevToolsPanelUi::new();
+        let mut text = TextEngine::new();
+        state.set_tab(DevTab::Sound);
+        let _ = ui.render_panel(
+            [0.0, 0.0, 608.0, 324.0],
+            &mut state,
+            &vm,
+            &mut text,
+            [1.0, 1.0],
+            false,
+            true,
+        );
+
+        // 3. 单击音效卡片试听，且记录还原基线
+        let door_idx = state
+            .sound_tracks
+            .iter()
+            .position(|(p, _)| p.contains("door_open"))
+            .expect("door_open track");
+        let door_rect = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::PickSound(Some(i)) if i == door_idx))
+            .expect("door_open card hit")
+            .rect;
+        let (_, click1) = ui.on_pointer_down(
+            door_rect[0] + door_rect[2] * 0.5,
+            door_rect[1] + door_rect[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            click1.first(),
+            Some(DevToolsAction::PreviewSound { track: Some(p), looping: false })
+                if p.contains("door_open")
+        ));
+        for a in &click1 {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert!(state.sound_preview_original.is_some());
+        assert_eq!(generate_script_snippet(&state), "play sound door_open");
+
+        // 4. 开启循环开关后生成带 loop 的指令，且双击直接发出 SwitchSound(looping=true)
+        let loop_rect = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::ToggleSoundLoop))
+            .expect("loop button hit")
+            .rect;
+        let _ = ui.on_pointer_down(
+            loop_rect[0] + loop_rect[2] * 0.5,
+            loop_rect[1] + loop_rect[3] * 0.5,
+            &mut state,
+        );
+        assert!(state.sound_looping);
+        assert_eq!(generate_script_snippet(&state), "play sound door_open loop");
+
+        let _ = ui.on_pointer_down(
+            door_rect[0] + door_rect[2] * 0.5,
+            door_rect[1] + door_rect[3] * 0.5,
+            &mut state,
+        );
+        let (_, dbl_acts) = ui.on_pointer_down(
+            door_rect[0] + door_rect[2] * 0.5,
+            door_rect[1] + door_rect[3] * 0.5,
+            &mut state,
+        );
+        assert!(matches!(
+            dbl_acts.first(),
+            Some(DevToolsAction::ApplyStudioEdit(StudioEditOp::SwitchSound {
+                sound_name: Some(name),
+                looping: true
+            })) if name == "door_open"
+        ));
+
+        // 5. 搜索过滤子目录音效并按回车预览
+        state.sound_search_focused = true;
+        assert!(ui.on_text_commit("click", &mut state));
+        let enter_act = ui.on_enter(&mut state).expect("enter preview");
+        assert!(matches!(
+            enter_act,
+            DevToolsAction::PreviewSound { track: Some(ref p), looping: true }
+                if p.contains("ui/click")
+        ));
+        assert_eq!(generate_script_snippet(&state), "play sound ui/click loop");
+        apply_devtools_action(&enter_act, &mut vm, &mut state);
+        assert!(state.sound_preview_original.is_some());
+
+        // 6. 切离音效 Tab 自动触发 RestoreSoundPreview
+        let canvas_rect = ui
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, HitAction::SwitchTab(DevTab::Canvas)))
+            .expect("canvas tab hit")
+            .rect;
+        let (_, leave_acts) = ui.on_pointer_down(
+            canvas_rect[0] + canvas_rect[2] * 0.5,
+            canvas_rect[1] + canvas_rect[3] * 0.5,
+            &mut state,
+        );
+        assert!(
+            leave_acts
+                .iter()
+                .any(|a| matches!(a, DevToolsAction::RestoreSoundPreview))
+        );
+        for a in &leave_acts {
+            apply_devtools_action(a, &mut vm, &mut state);
+        }
+        assert!(state.sound_preview_original.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

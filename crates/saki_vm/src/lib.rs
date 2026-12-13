@@ -10887,6 +10887,25 @@ impl GameVm {
         seen.into_iter().collect()
     }
 
+    /// 列出全部可用音效 `(asset_path, 显示标题)`（复用 `SksAssetIndex::list_audio_files("sound")`，保持自然序排序）。
+    pub fn list_sound_tracks(&self) -> Vec<(String, String)> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for (stem, rel) in self.catalog.sks_assets.list_audio_files("sound") {
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            let title = std::path::Path::new(&rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&stem)
+                .to_string();
+            out.push((rel, title));
+        }
+        out
+    }
+
     /// 解析背景资源的本地化中文/多语种地名（来自 `project_config.hud.locations` 含时段拼接；未配置时返回 `None`）。
     pub fn resolve_background_display_name(&self, bg_name: &str) -> Option<String> {
         let clean = bg_name.trim().strip_prefix("bg ").unwrap_or(bg_name.trim());
@@ -13620,6 +13639,74 @@ impl GameVm {
                 self.dev_play_music(Some(&resolved));
             }
             None => self.dev_play_music(None),
+        }
+    }
+
+    /// 舞台实时试听指定音效或停止音效（支持相对路径或无后缀 SKS 音效名；不覆写原有循环音效基线）。
+    pub fn dev_preview_sound(&mut self, track: Option<&str>, looping: bool) {
+        match track.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let resolved = self
+                    .catalog
+                    .sks_assets
+                    .find_audio("sound", raw)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| raw.to_string());
+                self.audio.stop(AudioChannel::Sound, 0.0);
+                let _ = self.audio.play_from_store(
+                    self.assets.as_ref(),
+                    AudioChannel::Sound,
+                    &resolved,
+                    looping,
+                    0.0,
+                    0.0,
+                    1.0,
+                );
+            }
+            None => {
+                self.audio.stop(AudioChannel::Sound, 0.15);
+            }
+        }
+    }
+
+    /// 应用舞台音效并同步活跃循环音效状态（用于非自动热重载模式下直接反映 `play sound` / `stop sound`）。
+    pub fn dev_apply_sound(&mut self, track: Option<&str>, looping: bool) {
+        match track.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let resolved = self
+                    .catalog
+                    .sks_assets
+                    .find_audio("sound", raw)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| raw.to_string());
+                self.audio.stop(AudioChannel::Sound, 0.0);
+                let _ = self.audio.play_from_store(
+                    self.assets.as_ref(),
+                    AudioChannel::Sound,
+                    &resolved,
+                    looping,
+                    0.0,
+                    0.0,
+                    1.0,
+                );
+                if looping {
+                    self.active_looping_sounds.clear();
+                    self.record_active_looping_sound(&resolved);
+                }
+            }
+            None => {
+                self.audio.stop(AudioChannel::Sound, 0.15);
+                self.active_looping_sounds.clear();
+            }
+        }
+    }
+
+    /// 结束音效试听并恢复试听前的循环音效集合（原本无循环音效时仅停止残留试听音频）。
+    pub fn dev_restore_sound_preview(&mut self, orig_looping: &[String]) {
+        self.audio.stop(AudioChannel::Sound, 0.1);
+        self.active_looping_sounds.clear();
+        if !orig_looping.is_empty() {
+            self.sync_looping_sounds(orig_looping.to_vec(), true, 0.1);
         }
     }
 

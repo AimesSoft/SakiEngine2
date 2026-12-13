@@ -9,7 +9,7 @@ use saki_vm::{
     AnimationCatalogInfo, CanvasCatalogInfo, GameVm, LayeredImageCatalogInfo, PoseCatalogInfo,
 };
 
-/// 舞台调试器顶部分页（八大内置板块 + 项目 JSON 自定义扩展 Tab）。
+/// 舞台调试器顶部分页（九大内置板块 + 项目 JSON 自定义扩展 Tab）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevTab {
     /// 当前角色（切换对白说话人 / 旁白）
@@ -22,7 +22,9 @@ pub enum DevTab {
     Background,
     /// 音乐（实时试听 + 曲目卡片网格）
     Music,
-    /// Canvas（扫镜 / 像素雨 / 暗角纱幕等自定义画布实时预览）
+    /// 音效（实时试听 + 循环开关 + 音效卡片网格）
+    Sound,
+    /// 画布（扫镜 / 像素雨 / 暗角纱幕等自定义画布实时预览）
     Canvas,
     /// 动画（`animation.sks` 全部预设 + 当前立绘实时演示）
     Animation,
@@ -49,6 +51,7 @@ pub enum SnippetKind {
     Background,
     Cg,
     Music,
+    Sound,
     Canvas,
     Animation,
     Cinematic,
@@ -87,7 +90,12 @@ pub enum StudioEditOp {
     SwitchBackground { bg_name: String },
     /// 切换背景音乐（`None` 表示 `stop music`）。
     SwitchMusic { music_name: Option<String> },
-    /// 切换 Canvas 特效/覆盖层（`None` 表示 `hide canvas`）。
+    /// 切换/插入音效（`None` 表示 `stop sound`；`looping` 为 `true` 时附加 `loop`）。
+    SwitchSound {
+        sound_name: Option<String>,
+        looping: bool,
+    },
+    /// 切换画布特效/覆盖层（`None` 表示 `hide canvas`）。
     SwitchCanvas { canvas_id: Option<String> },
     /// 切换站位：优先原地改写当前/锚定说话人对话行或同演出块内 `show` 行的 `at <pose_id>`，
     /// 仅当同演出块无可用说话人行或 `show` 行时才前置插入 `show`。
@@ -196,9 +204,16 @@ pub enum DevToolsAction {
     PreviewMusic(Option<String>),
     /// 切换 Tab 或按 Esc 时还原试听前的原 BGM。
     RestoreMusicPreview,
-    /// Canvas 卡片单击实时舞台预览（`None` 为隐藏 Canvas）。
+    /// 音效卡片单击实时试听（`track = None` 为停止音效）。
+    PreviewSound {
+        track: Option<String>,
+        looping: bool,
+    },
+    /// 切换 Tab、按 Esc 或关闭抽屉时停止试听音效并还原原循环音效。
+    RestoreSoundPreview,
+    /// 画布卡片单击实时舞台预览（`None` 为隐藏画布）。
     PreviewCanvas(Option<String>),
-    /// 切换 Tab 或按 Esc 时还原预览前的原 Canvas。
+    /// 切换 Tab 或按 Esc 时还原预览前的原画布。
     RestoreCanvasPreview,
     /// 动画卡片单击/重播：用当前舞台立绘（或当前/默认角色立绘）实时播放动画预设。
     PreviewAnimation {
@@ -242,6 +257,11 @@ pub enum DevToolsAction {
     },
     PlayMusic(String),
     StopMusic,
+    PlaySound {
+        path: String,
+        looping: bool,
+    },
+    StopSound,
     JumpLabel(String),
     SetVar {
         key: String,
@@ -312,7 +332,23 @@ pub struct DevToolsState {
     /// 试听音乐前记录的原始曲目（`Some(orig)` 表示正在试听中，切换 Tab / Esc 时还原）。
     pub music_preview_original: Option<Option<String>>,
 
-    // 5. Canvas 目录与预览状态
+    // 4.5 音效（Sound）目录与试听状态
+    pub sound_tracks: Vec<(String, String)>,
+    pub sound_idx: usize,
+    /// `true` 表示当前选中首卡「停止音效」。
+    pub sound_stop_selected: bool,
+    /// 是否以循环模式（`play sound <name> loop`）试听与写入音效。
+    pub sound_looping: bool,
+    /// 音效名称搜索关键字。
+    pub sound_search: String,
+    /// 音效搜索框是否聚焦。
+    pub sound_search_focused: bool,
+    /// 当前游戏舞台正在活跃播放的循环音效列表。
+    pub active_stage_sounds: Vec<String>,
+    /// 试听音效前记录的原始循环音效集合（`Some(orig)` 表示正在试听中，切换 Tab / Esc 时还原）。
+    pub sound_preview_original: Option<Vec<String>>,
+
+    // 5. 画布（Canvas）目录与预览状态
     pub canvases: Vec<CanvasCatalogInfo>,
     /// 当前面板选中的 Canvas ID（`None` = 隐藏 Canvas）。
     pub selected_canvas_id: Option<String>,
@@ -409,6 +445,14 @@ impl Default for DevToolsState {
             music_stop_selected: false,
             active_stage_music: None,
             music_preview_original: None,
+            sound_tracks: Vec::new(),
+            sound_idx: 0,
+            sound_stop_selected: false,
+            sound_looping: false,
+            sound_search: String::new(),
+            sound_search_focused: false,
+            active_stage_sounds: Vec::new(),
+            sound_preview_original: None,
             canvases: Vec::new(),
             selected_canvas_id: None,
             active_stage_canvas: None,
@@ -434,7 +478,7 @@ impl Default for DevToolsState {
             insert_auto_reload: true,
             script_syntax_sks: false,
             last_status: String::new(),
-            scroll_offsets: vec![0.0; 8],
+            scroll_offsets: vec![0.0; 9],
             editor_config: EditorConfig::default(),
             custom_tabs: Vec::new(),
             active_stage_char: None,
@@ -472,6 +516,7 @@ impl DevToolsState {
             DevTab::Pose => SnippetKind::Pose,
             DevTab::Background => SnippetKind::Background,
             DevTab::Music => SnippetKind::Music,
+            DevTab::Sound => SnippetKind::Sound,
             DevTab::Canvas => SnippetKind::Canvas,
             DevTab::Animation => SnippetKind::Animation,
             DevTab::Logs => self.snippet_kind,
@@ -479,7 +524,7 @@ impl DevToolsState {
         };
     }
 
-    /// 返回当前可见的完整有序 Tab 列表（内置 8 个 Tab + 按 `insert_after` 插入的项目自定义 Tab）。
+    /// 返回当前可见的完整有序 Tab 列表（内置 9 个 Tab + 按 `insert_after` 插入的项目自定义 Tab）。
     pub fn visible_tabs(&self) -> Vec<(DevTab, String)> {
         let mut list: Vec<(DevTab, String, String)> = vec![
             (DevTab::Speaker, "当前角色".into(), "speaker".into()),
@@ -487,7 +532,8 @@ impl DevToolsState {
             (DevTab::Pose, "站位".into(), "pose".into()),
             (DevTab::Background, "背景".into(), "background".into()),
             (DevTab::Music, "音乐".into(), "music".into()),
-            (DevTab::Canvas, "Canvas".into(), "canvas".into()),
+            (DevTab::Sound, "音效".into(), "sound".into()),
+            (DevTab::Canvas, "画布".into(), "canvas".into()),
             (DevTab::Animation, "动画".into(), "animation".into()),
             (DevTab::Logs, "日志".into(), "logs".into()),
         ];
@@ -512,7 +558,7 @@ impl DevToolsState {
     }
 
     pub fn ensure_scroll_capacity(&mut self) {
-        let needed = 8 + self.custom_tabs.len();
+        let needed = 9 + self.custom_tabs.len();
         if self.scroll_offsets.len() < needed {
             self.scroll_offsets.resize(needed, 0.0);
         }
@@ -705,6 +751,14 @@ impl DevToolsState {
             self.music_idx = 0;
         }
 
+        self.sound_tracks = vm.list_sound_tracks();
+        if self.sound_idx >= self.sound_tracks.len() {
+            self.sound_idx = 0;
+        }
+        if self.sound_tracks.is_empty() {
+            self.sound_stop_selected = true;
+        }
+
         self.canvases = vm.list_catalog_canvases();
 
         self.poses = vm.list_catalog_poses();
@@ -830,13 +884,14 @@ impl DevToolsState {
         let mut sig = String::with_capacity(320);
         let _ = write!(
             sig,
-            "g={};pc={};sp={}:{};l={:?};m={:?};cv={:?};vf={};dt={:?};pe={:?};",
+            "g={};pc={};sp={}:{};l={:?};m={:?};se={:?};cv={:?};vf={};dt={:?};pe={:?};",
             vm.ui.in_game as u8,
             vm.current_pc(),
             vm.ui.dialogue.speaker_id,
             vm.ui.dialogue.speaker,
             vm.scene.current_scene_lighting.as_deref(),
             vm.current_music_spec(),
+            vm.active_looping_sounds(),
             vm.active_canvas_id(),
             vm.vars_fingerprint(),
             vm.ui.dialogue.dialogue_tags,
@@ -1157,6 +1212,28 @@ impl DevToolsState {
                 }
             } else {
                 self.music_stop_selected = true;
+            }
+        }
+
+        self.active_stage_sounds = vm.active_looping_sounds().to_vec();
+        if self.sound_preview_original.is_none() {
+            if let Some(first_spec) = self.active_stage_sounds.first() {
+                let spec_stem = path_stem_str(first_spec);
+                let spec_logical = sound_logical_name(first_spec);
+                if let Some(si) = self.sound_tracks.iter().position(|(p, _)| {
+                    let p_stem = path_stem_str(p);
+                    let p_logical = sound_logical_name(p);
+                    p.eq_ignore_ascii_case(first_spec)
+                        || p.to_ascii_lowercase()
+                            .ends_with(&first_spec.to_ascii_lowercase())
+                        || p_logical.eq_ignore_ascii_case(&spec_logical)
+                        || p_stem.eq_ignore_ascii_case(spec_stem)
+                }) {
+                    self.sound_idx = si;
+                    self.sound_stop_selected = false;
+                }
+            } else if self.sound_tracks.is_empty() {
+                self.sound_stop_selected = true;
             }
         }
 
@@ -1761,6 +1838,19 @@ impl DevToolsState {
         self.active_music_path().map(|p| path_stem_str(p).to_string())
     }
 
+    pub fn active_sound_path(&self) -> Option<&str> {
+        if self.sound_stop_selected {
+            return None;
+        }
+        self.sound_tracks
+            .get(self.sound_idx)
+            .map(|(p, _)| p.as_str())
+    }
+
+    pub fn active_sound_name(&self) -> Option<String> {
+        self.active_sound_path().map(sound_logical_name)
+    }
+
     /// 当前「差分」面板是否应展示 CG 差分模式（当舞台当前处于 CG 场景时自动启用）。
     pub fn is_expression_cg_mode(&self) -> bool {
         self.active_stage_cg.is_some()
@@ -1981,6 +2071,10 @@ impl DevToolsState {
             DevTab::Music => Some(StudioEditOp::SwitchMusic {
                 music_name: self.active_music_stem(),
             }),
+            DevTab::Sound => Some(StudioEditOp::SwitchSound {
+                sound_name: self.active_sound_name(),
+                looping: self.sound_looping,
+            }),
             DevTab::Canvas => Some(StudioEditOp::SwitchCanvas {
                 canvas_id: self.selected_canvas_id.clone(),
             }),
@@ -2002,10 +2096,11 @@ impl DevToolsState {
             DevTab::Pose => 2,
             DevTab::Background => 3,
             DevTab::Music => 4,
-            DevTab::Canvas => 5,
-            DevTab::Animation => 6,
-            DevTab::Logs => 7,
-            DevTab::Custom(idx) => 8 + idx,
+            DevTab::Sound => 5,
+            DevTab::Canvas => 6,
+            DevTab::Animation => 7,
+            DevTab::Logs => 8,
+            DevTab::Custom(idx) => 9 + idx,
         }
     }
 }
@@ -2034,6 +2129,33 @@ fn path_stem_str(path: &str) -> &str {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(path)
+}
+
+/// 将音效资产路径提取为 `.sks` `play sound <name>` 逻辑名（保留子目录相对名并去掉音频扩展名）。
+pub fn sound_logical_name(path: &str) -> String {
+    let norm = path.trim().replace('\\', "/");
+    let low = norm.to_ascii_lowercase();
+    let mut start = 0usize;
+    if low.starts_with("assets/") {
+        start += "assets/".len();
+    }
+    let rest_low = &low[start..];
+    for prefix in ["audio/sound/", "audio/sfx/", "sound/", "sfx/"] {
+        if rest_low.starts_with(prefix) {
+            start += prefix.len();
+            break;
+        }
+    }
+    let tail = &norm[start..];
+    let stripped = match tail.rfind('.') {
+        Some(dot) if tail[..dot].rfind('/').map_or(true, |slash| dot > slash) => &tail[..dot],
+        _ => tail,
+    };
+    if stripped.is_empty() {
+        path_stem_str(&norm).to_string()
+    } else {
+        stripped.to_string()
+    }
 }
 
 fn is_pure_narrator(id: &str, display_name: &str, resource_id: &str) -> bool {
@@ -2327,6 +2449,17 @@ pub fn generate_sks_snippet(state: &DevToolsState) -> String {
                 "stop music".into()
             }
         }
+        SnippetKind::Sound => {
+            if let Some(name) = state.active_sound_name() {
+                if state.sound_looping {
+                    format!("play sound {name} loop")
+                } else {
+                    format!("play sound {name}")
+                }
+            } else {
+                "stop sound".into()
+            }
+        }
         SnippetKind::Canvas => match state.selected_canvas_id.as_deref() {
             Some(id) if !id.trim().is_empty() => format!("canvas {id}"),
             _ => "hide canvas".into(),
@@ -2452,6 +2585,17 @@ pub fn generate_rpy_snippet(state: &DevToolsState) -> String {
                 format!("play music \"{path}\" fadein 0.5")
             } else {
                 "stop music fadeout 0.5".into()
+            }
+        }
+        SnippetKind::Sound => {
+            if let Some(path) = state.active_sound_path() {
+                if state.sound_looping {
+                    format!("play sound \"{path}\" loop")
+                } else {
+                    format!("play sound \"{path}\"")
+                }
+            } else {
+                "stop sound".into()
             }
         }
         SnippetKind::Canvas => match state.selected_canvas_id.as_deref() {
@@ -2861,12 +3005,26 @@ pub fn apply_devtools_action(
                     state.push_log(msg.clone());
                     Some(msg)
                 }
+                StudioEditOp::SwitchSound {
+                    sound_name,
+                    looping,
+                } => {
+                    state.sound_preview_original = None;
+                    vm.dev_apply_sound(sound_name.as_deref(), *looping);
+                    let msg = match sound_name {
+                        Some(s) if *looping => format!("应用音效: {s} (循环)"),
+                        Some(s) => format!("应用音效: {s}"),
+                        None => "应用: 停止音效".into(),
+                    };
+                    state.push_log(msg.clone());
+                    Some(msg)
+                }
                 StudioEditOp::SwitchCanvas { canvas_id } => {
                     state.canvas_preview_original = None;
                     vm.dev_preview_canvas(canvas_id.as_deref());
                     let msg = match canvas_id {
-                        Some(id) => format!("应用 Canvas: {id}"),
-                        None => "应用: 隐藏 Canvas".into(),
+                        Some(id) => format!("应用画布: {id}"),
+                        None => "应用: 隐藏画布".into(),
                     };
                     state.push_log(msg.clone());
                     Some(msg)
@@ -2977,14 +3135,37 @@ pub fn apply_devtools_action(
                 None
             }
         }
+        DevToolsAction::PreviewSound { track, looping } => {
+            if state.sound_preview_original.is_none() {
+                state.sound_preview_original = Some(vm.active_looping_sounds().to_vec());
+            }
+            vm.dev_preview_sound(track.as_deref(), *looping);
+            let msg = match track {
+                Some(t) if *looping => format!("试听音效: {} (循环)", path_stem_str(t)),
+                Some(t) => format!("试听音效: {}", path_stem_str(t)),
+                None => "试听: 停止音效".into(),
+            };
+            state.push_log(msg.clone());
+            Some(msg)
+        }
+        DevToolsAction::RestoreSoundPreview => {
+            if let Some(orig) = state.sound_preview_original.take() {
+                vm.dev_restore_sound_preview(&orig);
+                let msg = "已停止音效试听".to_string();
+                state.push_log(msg.clone());
+                Some(msg)
+            } else {
+                None
+            }
+        }
         DevToolsAction::PreviewCanvas(canvas_id) => {
             if state.canvas_preview_original.is_none() {
                 state.canvas_preview_original = Some(vm.active_canvas_id().map(str::to_string));
             }
             vm.dev_preview_canvas(canvas_id.as_deref());
             let msg = match canvas_id {
-                Some(id) => format!("预览 Canvas: {id}"),
-                None => "预览: 隐藏 Canvas".into(),
+                Some(id) => format!("预览画布: {id}"),
+                None => "预览: 隐藏画布".into(),
             };
             state.push_log(msg.clone());
             Some(msg)
@@ -2992,7 +3173,7 @@ pub fn apply_devtools_action(
         DevToolsAction::RestoreCanvasPreview => {
             if let Some(orig) = state.canvas_preview_original.take() {
                 vm.dev_preview_canvas(orig.as_deref());
-                let msg = "已还原原 Canvas".to_string();
+                let msg = "已还原原画布".to_string();
                 state.push_log(msg.clone());
                 Some(msg)
             } else {
@@ -3138,6 +3319,18 @@ pub fn apply_devtools_action(
             state.push_log(msg.clone());
             Some(msg)
         }
+        DevToolsAction::PlaySound { path, looping } => {
+            vm.dev_preview_sound(Some(path.as_str()), *looping);
+            let msg = format!("播放音效: {path}");
+            state.push_log(msg.clone());
+            Some(msg)
+        }
+        DevToolsAction::StopSound => {
+            vm.dev_preview_sound(None, false);
+            let msg = "已停止音效".to_string();
+            state.push_log(msg.clone());
+            Some(msg)
+        }
         DevToolsAction::JumpLabel(label) => {
             if vm.jump_to_label(label) {
                 state.refresh_vars_from_vm(vm);
@@ -3160,6 +3353,7 @@ pub fn apply_devtools_action(
         DevToolsAction::HotReload => match vm.reload_scripts_preserving_position() {
             Ok(rep) => {
                 state.music_preview_original = None;
+                state.sound_preview_original = None;
                 state.canvas_preview_original = None;
                 state.pose_preview_active = false;
                 state.pose_preview_char_tag = None;
@@ -3184,6 +3378,7 @@ pub fn apply_devtools_action(
         },
         DevToolsAction::ReturnToTitle => {
             state.music_preview_original = None;
+            state.sound_preview_original = None;
             state.canvas_preview_original = None;
             state.pose_preview_active = false;
             state.pose_preview_char_tag = None;

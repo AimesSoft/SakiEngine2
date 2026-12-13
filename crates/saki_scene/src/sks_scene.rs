@@ -583,7 +583,7 @@ impl SksAssetIndex {
     /// 列出指定通道已索引的全部音频文件 `(logical_stem, rel_path)`（已去重、按自然序排序）。
     ///
     /// 支持通道：`"music"` / `"bgm"`（收录 `music/`、`bgm/`、`audio/bgm/`、`web_overlay/audio/`）、
-    /// `"sound"` / `"se"` / `"sfx"`（收录 `sound/`、`audio/sound/`）与 `"voice"`（收录 `voice/`、`audio/voice/`）。
+    /// `"sound"` / `"se"` / `"sfx"`（收录 `sound/`、`sfx/`、`audio/sound/`、`audio/sfx/`）与 `"voice"`（收录 `voice/`、`audio/voice/`）。
     pub fn list_audio_files(&self, channel: &str) -> Vec<(String, String)> {
         let cat = normalize_audio_channel(channel);
         let Some(list) = self.by_category.get(cat) else {
@@ -955,7 +955,9 @@ impl SksAssetIndex {
                     Some(("music", s))
                 } else if let Some(s) = stripped
                     .strip_prefix("sound/")
+                    .or_else(|| stripped.strip_prefix("sfx/"))
                     .or_else(|| stripped.strip_prefix("audio/sound/"))
+                    .or_else(|| stripped.strip_prefix("audio/sfx/"))
                 {
                     Some(("sound", s))
                 } else if let Some(s) = stripped
@@ -1573,7 +1575,9 @@ impl SksAssetIndex {
             .or_else(|| stripped_assets.strip_prefix("audio/bgm/"))
             .or_else(|| stripped_assets.strip_prefix("web_overlay/audio/"))
             .or_else(|| stripped_assets.strip_prefix("sound/"))
+            .or_else(|| stripped_assets.strip_prefix("sfx/"))
             .or_else(|| stripped_assets.strip_prefix("audio/sound/"))
+            .or_else(|| stripped_assets.strip_prefix("audio/sfx/"))
             .or_else(|| stripped_assets.strip_prefix("voice/"))
             .or_else(|| stripped_assets.strip_prefix("audio/voice/"))
             .unwrap_or(stripped_assets);
