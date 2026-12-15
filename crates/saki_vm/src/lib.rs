@@ -1594,6 +1594,47 @@ impl GameVm {
                     );
                 }
             }
+            "builtin.ending_credits" => {
+                // 解析 `cgs="shincg3:1|shincg4:1|..."`（兼容 `cg1`..`cg16`），在 [0.145, 0.895) 区间内随进度自动溶解切 CG
+                let mut cg_specs: Vec<String> = self
+                    .ui
+                    .custom
+                    .get("canvas.builtin.ending_credits.cgs")
+                    .map(|raw| {
+                        raw.split('|')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if cg_specs.is_empty() {
+                    for idx in 1..=16 {
+                        if let Some(s) = self
+                            .ui
+                            .custom
+                            .get(&format!("canvas.builtin.ending_credits.cg{idx}"))
+                            .map(|v| v.trim())
+                            .filter(|v| !v.is_empty())
+                        {
+                            cg_specs.push(s.to_string());
+                        }
+                    }
+                }
+                if !cg_specs.is_empty() {
+                    let cg_start = 0.145f32;
+                    let cg_end = 0.895f32;
+                    let span = (cg_end - cg_start).max(0.05);
+                    let step = span / (cg_specs.len() as f32);
+                    for (idx, spec) in cg_specs.iter().enumerate() {
+                        let mark = cg_start + (idx as f32) * step;
+                        if crossed(mark) {
+                            let diss_dur = if idx == 0 { 1.35 } else { 1.2 };
+                            self.apply_ending_credits_cg(spec, diss_dur);
+                        }
+                    }
+                }
+            }
             "builtin.clock_shift" if !self.canvas_sound_paths.is_empty() => {
                 if crossed(0.28) {
                     self.play_canvas_sound("clock_tick", 0.92);
@@ -1639,6 +1680,34 @@ impl GameVm {
             }
             _ => {}
         }
+    }
+
+    /// 通用片尾画布 `builtin.ending_credits` 的非阻塞 CG 切换辅助：
+    /// 解析 `name:expr` / `name pose expr` / `name`，复用原生 `apply_sks_cg` 多层差分合成与平滑 `Dissolve` 过渡。
+    fn apply_ending_credits_cg(&mut self, spec: &str, dissolve_duration: f32) {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let normalized = trimmed.replace(':', " ");
+        let (cg_id, pose, expr) = saki_scene::split_sks_cg_spec(&normalized);
+        if cg_id.is_empty() {
+            return;
+        }
+        let mut ctx = self.eval_ctx();
+        self.scene.apply_sks_cg(
+            cg_id,
+            pose.as_deref(),
+            expr.as_deref(),
+            None,
+            None,
+            None,
+            &self.catalog,
+            &mut ctx,
+        );
+        self.scene.trigger_transition(TransitionKind::Dissolve {
+            duration: dissolve_duration.clamp(0.2, 2.5),
+        });
     }
 
     /// 探测项目主菜单 BGM（优先使用 `ProjectConfig.audio.main_menu_bgm`，否则探测通用 `main_menu.*`）。
@@ -11883,18 +11952,90 @@ impl GameVm {
         out
     }
 
-    fn replay_step_is_master_scene(&self, step: &ReplayStep) -> bool {
+    fn replay_step_matches<F>(&self, step: &ReplayStep, pred: F) -> bool
+    where
+        F: Fn(&Self, &Stmt) -> bool,
+    {
         match step {
             ReplayStep::Op(pc) => matches!(
                 self.ops.get(*pc),
-                Some(FlatOp::Node { stmt, .. }) if is_master_scene_stmt(stmt)
+                Some(FlatOp::Node { stmt, .. }) if pred(self, stmt)
             ),
-            ReplayStep::Inline(stmt) => is_master_scene_stmt(stmt),
+            ReplayStep::Inline(stmt) => pred(self, stmt),
         }
     }
 
-    fn edge_segment_has_master_scene(&self, edge: &LabelIncomingEdge) -> bool {
-        if edge.inline_prefix.iter().any(is_master_scene_stmt) {
+    fn replay_step_is_master_scene(&self, step: &ReplayStep) -> bool {
+        self.replay_step_matches(step, |_, stmt| is_master_scene_stmt(stmt))
+    }
+
+    fn stmt_is_music_state(&self, stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Play { channel, .. } | Stmt::Stop { channel, .. } => {
+                parse_channel(channel) == AudioChannel::Music
+            }
+            Stmt::Dollar {
+                parsed: DollarStmt::Expr(Expr::Call { callee, .. }),
+                ..
+            } => {
+                let name = expr_dotted_name(callee);
+                let (canonical, _) = self.resolve_command_alias(&name);
+                matches!(canonical, "renpy.music.play" | "renpy.music.stop")
+            }
+            _ => false,
+        }
+    }
+
+    fn stmt_is_sound_stop(&self, stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Stop { channel, .. } => parse_channel(channel) == AudioChannel::Sound,
+            Stmt::Dollar {
+                parsed: DollarStmt::Expr(Expr::Call { callee, .. }),
+                ..
+            } => {
+                let name = expr_dotted_name(callee);
+                let (canonical, _) = self.resolve_command_alias(&name);
+                canonical == "renpy.sound.stop"
+            }
+            _ => false,
+        }
+    }
+
+    fn stmt_is_looping_sound_state(&self, stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Play {
+                channel, looping, ..
+            } => parse_channel(channel) == AudioChannel::Sound && looping.unwrap_or(false),
+            Stmt::Stop { channel, .. } => parse_channel(channel) == AudioChannel::Sound,
+            Stmt::Dollar {
+                parsed: DollarStmt::Expr(Expr::Call { callee, kwargs, .. }),
+                ..
+            } => {
+                let name = expr_dotted_name(callee);
+                let (canonical, _) = self.resolve_command_alias(&name);
+                match canonical {
+                    "renpy.sound.stop" => true,
+                    "renpy.sound.play" => {
+                        let mut ctx = self.eval_ctx();
+                        kwargs
+                            .iter()
+                            .find(|(k, _)| k == "loop")
+                            .and_then(|(_, e)| eval_expr(e, &mut ctx).ok())
+                            .map(|v| v.is_truthy())
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn edge_segment_matches<F>(&self, edge: &LabelIncomingEdge, pred: F) -> bool
+    where
+        F: Fn(&Self, &Stmt) -> bool,
+    {
+        if edge.inline_prefix.iter().any(|stmt| pred(self, stmt)) {
             return true;
         }
         self.resolve_replay_path(edge.pred_label_start, edge.pred_end_pc)
@@ -11902,22 +12043,29 @@ impl GameVm {
             .any(|pc| {
                 matches!(
                     self.ops.get(pc),
-                    Some(FlatOp::Node { stmt, .. }) if is_master_scene_stmt(stmt)
+                    Some(FlatOp::Node { stmt, .. }) if pred(self, stmt)
                 )
             })
     }
 
-    /// 沿预计算的跨脚本/跨 `label` 前驱图做广度优先回溯，寻找包含主图层 `scene` 的最短、最高优先级前驱链。
-    /// 返回 `(找到 scene 的前驱链, 若无任何上游 scene 时的首个可达前驱链兜底)`。
-    fn resolve_upstream_chain_for_scene(
+    fn edge_segment_has_master_scene(&self, edge: &LabelIncomingEdge) -> bool {
+        self.edge_segment_matches(edge, |_, stmt| is_master_scene_stmt(stmt))
+    }
+
+    /// 沿预计算的跨脚本/跨 `label` 前驱图做广度优先回溯，寻找满足 `edge_matches` 的最短、最高优先级前驱链。
+    /// 返回 `(命中条件的前驱链, 若无命中时的首个可达前驱链兜底)`。
+    fn resolve_upstream_chain_matching<F>(
         &self,
         target_label_start: usize,
         max_kind_priority: u8,
         max_flow_rank: u8,
-    ) -> (Option<Vec<LabelIncomingEdge>>, Option<Vec<LabelIncomingEdge>>) {
-        const MAX_HOPS: usize = 32;
-        const MAX_EXPANDED: usize = 256;
-
+        max_hops: usize,
+        max_expanded: usize,
+        mut edge_matches: F,
+    ) -> (Option<Vec<LabelIncomingEdge>>, Option<Vec<LabelIncomingEdge>>)
+    where
+        F: FnMut(&Self, &LabelIncomingEdge) -> bool,
+    {
         let mut expanded: HashSet<usize> = HashSet::new();
         expanded.insert(target_label_start);
         let mut queue: VecDeque<(usize, Vec<LabelIncomingEdge>)> = VecDeque::new();
@@ -11942,7 +12090,7 @@ impl GameVm {
                 let mut next_chain = chain.clone();
                 next_chain.push(edge.clone());
 
-                if self.edge_segment_has_master_scene(edge) {
+                if edge_matches(self, edge) {
                     return (Some(next_chain), fallback_chain);
                 }
 
@@ -11950,8 +12098,8 @@ impl GameVm {
                     fallback_chain = Some(next_chain.clone());
                 }
 
-                if next_chain.len() < MAX_HOPS
-                    && expanded.len() < MAX_EXPANDED
+                if next_chain.len() < max_hops
+                    && expanded.len() < max_expanded
                     && expanded.insert(edge.pred_label_start)
                 {
                     queue.push_back((edge.pred_label_start, next_chain));
@@ -11962,13 +12110,289 @@ impl GameVm {
         (None, fallback_chain)
     }
 
+    /// 沿预计算的跨脚本/跨 `label` 前驱图做广度优先回溯，寻找包含主图层 `scene` 的最短、最高优先级前驱链。
+    /// 返回 `(找到 scene 的前驱链, 若无任何上游 scene 时的首个可达前驱链兜底)`。
+    fn resolve_upstream_chain_for_scene(
+        &self,
+        target_label_start: usize,
+        max_kind_priority: u8,
+        max_flow_rank: u8,
+    ) -> (Option<Vec<LabelIncomingEdge>>, Option<Vec<LabelIncomingEdge>>) {
+        self.resolve_upstream_chain_matching(
+            target_label_start,
+            max_kind_priority,
+            max_flow_rank,
+            32,
+            256,
+            Self::edge_segment_has_master_scene,
+        )
+    }
+
+    fn apply_replay_music_stmt(
+        &self,
+        stmt: &Stmt,
+        desired_music: &mut Option<(String, bool)>,
+        desired_queue_music: &mut Option<(String, bool)>,
+    ) {
+        match stmt {
+            Stmt::Play {
+                channel,
+                file,
+                looping,
+                ..
+            } if parse_channel(channel) == AudioChannel::Music => {
+                let mut ctx = self.eval_ctx();
+                if let Ok(Value::Str(raw_spec)) = eval_expr(file, &mut ctx) {
+                    let spec = self.resolve_audio_spec(channel, &raw_spec);
+                    let clean = strip_audio_from_prefix(&spec).to_string();
+                    if !clean.is_empty() {
+                        *desired_music = Some((clean, looping.unwrap_or(true)));
+                        *desired_queue_music = None;
+                    }
+                }
+            }
+            Stmt::Queue {
+                channel,
+                file,
+                looping,
+            } if parse_channel(channel) == AudioChannel::Music => {
+                let mut ctx = self.eval_ctx();
+                if let Ok(Value::Str(raw_spec)) = eval_expr(file, &mut ctx) {
+                    let spec = self.resolve_audio_spec(channel, &raw_spec);
+                    let clean = strip_audio_from_prefix(&spec).to_string();
+                    if !clean.is_empty() {
+                        *desired_queue_music = Some((clean, looping.unwrap_or(true)));
+                    }
+                }
+            }
+            Stmt::Stop { channel, .. } if parse_channel(channel) == AudioChannel::Music => {
+                *desired_music = None;
+                *desired_queue_music = None;
+            }
+            Stmt::Dollar {
+                parsed:
+                    DollarStmt::Expr(Expr::Call {
+                        callee,
+                        args,
+                        kwargs,
+                    }),
+                ..
+            } => {
+                let name = expr_dotted_name(callee);
+                let (canonical, _) = self.resolve_command_alias(&name);
+                match canonical {
+                    "renpy.music.play" => {
+                        let mut ctx = self.eval_ctx();
+                        if let Some(Value::Str(spec)) =
+                            args.first().and_then(|e| eval_expr(e, &mut ctx).ok())
+                        {
+                            let clean = strip_audio_from_prefix(&spec).to_string();
+                            let lp = kwargs
+                                .iter()
+                                .find(|(k, _)| k == "loop")
+                                .and_then(|(_, e)| eval_expr(e, &mut ctx).ok())
+                                .map(|v| v.is_truthy())
+                                .unwrap_or(true);
+                            if !clean.is_empty() {
+                                *desired_music = Some((clean, lp));
+                                *desired_queue_music = None;
+                            }
+                        }
+                    }
+                    "renpy.music.stop" => {
+                        *desired_music = None;
+                        *desired_queue_music = None;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_replay_looping_sound_stmt(
+        &self,
+        stmt: &Stmt,
+        desired_looping_sounds: &mut Vec<String>,
+    ) {
+        match stmt {
+            Stmt::Play {
+                channel,
+                file,
+                looping,
+                ..
+            } if parse_channel(channel) == AudioChannel::Sound && looping.unwrap_or(false) => {
+                let mut ctx = self.eval_ctx();
+                if let Ok(Value::Str(raw_spec)) = eval_expr(file, &mut ctx) {
+                    let spec = self.resolve_audio_spec(channel, &raw_spec);
+                    let clean = strip_audio_from_prefix(&spec).to_string();
+                    if !clean.is_empty() && !desired_looping_sounds.contains(&clean) {
+                        desired_looping_sounds.push(clean);
+                    }
+                }
+            }
+            Stmt::Stop { channel, .. } if parse_channel(channel) == AudioChannel::Sound => {
+                desired_looping_sounds.clear();
+            }
+            Stmt::Dollar {
+                parsed:
+                    DollarStmt::Expr(Expr::Call {
+                        callee,
+                        args,
+                        kwargs,
+                    }),
+                ..
+            } => {
+                let name = expr_dotted_name(callee);
+                let (canonical, _) = self.resolve_command_alias(&name);
+                match canonical {
+                    "renpy.sound.play" => {
+                        let mut ctx = self.eval_ctx();
+                        let lp = kwargs
+                            .iter()
+                            .find(|(k, _)| k == "loop")
+                            .and_then(|(_, e)| eval_expr(e, &mut ctx).ok())
+                            .map(|v| v.is_truthy())
+                            .unwrap_or(false);
+                        if lp {
+                            if let Some(Value::Str(raw_spec)) =
+                                args.first().and_then(|e| eval_expr(e, &mut ctx).ok())
+                            {
+                                let spec = self.resolve_audio_spec("sound", &raw_spec);
+                                let clean = strip_audio_from_prefix(&spec).to_string();
+                                if !clean.is_empty() && !desired_looping_sounds.contains(&clean) {
+                                    desired_looping_sounds.push(clean);
+                                }
+                            }
+                        }
+                    }
+                    "renpy.sound.stop" => {
+                        desired_looping_sounds.clear();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 独立于视觉 `scene` 边界，仅沿显式前向控制流（`jump`/`call`/`menu`/同文件顺延，`kind_priority == 0, flow_rank <= 1`）
+    /// 回溯进入 `from_label_start` 时的初始 BGM 状态（`play music` / `queue music` / `stop music`）。
+    /// 不跨无关文件的字母序顺延（`kind_priority == 1`），也不沿回跳环边（`flow_rank >= 2`）倒灌。
+    fn resolve_upstream_music_state(
+        &self,
+        from_label_start: usize,
+    ) -> (Option<(String, bool)>, Option<(String, bool)>) {
+        if self.label_flow_graph.static_ops_len == 0 {
+            return (None, None);
+        }
+        let (music_chain, _) = self.resolve_upstream_chain_matching(
+            from_label_start,
+            0,
+            1,
+            64,
+            512,
+            |vm, edge| vm.edge_segment_matches(edge, GameVm::stmt_is_music_state),
+        );
+        let Some(chain) = music_chain else {
+            return (None, None);
+        };
+        let mut desired_music: Option<(String, bool)> = None;
+        let mut desired_queue_music: Option<(String, bool)> = None;
+        for edge in chain.iter().rev() {
+            for pc in self.resolve_replay_path(edge.pred_label_start, edge.pred_end_pc) {
+                if let Some(FlatOp::Node { stmt, .. }) = self.ops.get(pc) {
+                    self.apply_replay_music_stmt(
+                        stmt,
+                        &mut desired_music,
+                        &mut desired_queue_music,
+                    );
+                }
+            }
+            for stmt in &edge.inline_prefix {
+                self.apply_replay_music_stmt(stmt, &mut desired_music, &mut desired_queue_music);
+            }
+        }
+        (desired_music, desired_queue_music)
+    }
+
+    /// 独立于视觉 `scene` 边界，沿显式前向控制流（`kind_priority == 0, flow_rank <= 1`）
+    /// 回溯进入 `from_label_start` 时仍在持续播放的循环音效列表。
+    fn resolve_upstream_looping_sounds(&self, from_label_start: usize) -> Vec<String> {
+        if self.label_flow_graph.static_ops_len == 0 {
+            return Vec::new();
+        }
+        let (sound_chain, _) = self.resolve_upstream_chain_matching(
+            from_label_start,
+            0,
+            1,
+            64,
+            512,
+            |vm, edge| vm.edge_segment_matches(edge, GameVm::stmt_is_looping_sound_state),
+        );
+        let Some(chain) = sound_chain else {
+            return Vec::new();
+        };
+        let mut desired_looping_sounds: Vec<String> = Vec::new();
+        for edge in chain.iter().rev() {
+            for pc in self.resolve_replay_path(edge.pred_label_start, edge.pred_end_pc) {
+                if let Some(FlatOp::Node { stmt, .. }) = self.ops.get(pc) {
+                    self.apply_replay_looping_sound_stmt(stmt, &mut desired_looping_sounds);
+                }
+            }
+            for stmt in &edge.inline_prefix {
+                self.apply_replay_looping_sound_stmt(stmt, &mut desired_looping_sounds);
+            }
+        }
+        desired_looping_sounds
+    }
+
+    /// 检查从 `target_pc` 到同 `label` 下一个等待/跳转/分支点之间的直线指令中，
+    /// 是否立即包含显式设置或停止 BGM 的语句（`play music` / `stop music`）。
+    fn has_upcoming_local_music_state(&self, target_pc: usize, label_start: usize) -> bool {
+        let mut pc = target_pc;
+        while pc < self.ops.len() {
+            if pc > label_start && self.label_start_pc_for(pc) != label_start {
+                break;
+            }
+            match self.ops.get(pc) {
+                Some(FlatOp::Node { stmt, .. }) => {
+                    if self.stmt_is_music_state(stmt) {
+                        return true;
+                    }
+                    if matches!(
+                        stmt,
+                        Stmt::Say { .. }
+                            | Stmt::SksSay(_)
+                            | Stmt::Menu { .. }
+                            | Stmt::Jump { .. }
+                            | Stmt::Call { .. }
+                            | Stmt::Return { .. }
+                            | Stmt::Pause { .. }
+                            | Stmt::SksCanvas { .. }
+                            | Stmt::SksAnime { .. }
+                            | Stmt::SksApiCall { .. }
+                    ) {
+                        break;
+                    }
+                }
+                Some(FlatOp::JumpIfFalse { .. }) | Some(FlatOp::JumpUncond { .. }) | None => {
+                    break;
+                }
+            }
+            pc += 1;
+        }
+        false
+    }
+
     /// 构建到达 `target_pc` 之前的完整按时间顺序排列的重放步骤序列：
     /// 若当前 `label` 内在所需锚点之前缺少主图层 `scene`，自动沿跨脚本/跨 `label` 前驱边回溯拼接上游路径。
+    /// 同时返回重放序列起点所属的 `earliest_label_start`，供持续性音频状态继续向前追溯。
     fn resolve_full_replay_path(
         &self,
         target_pc: usize,
         rebuild_rollback_history: bool,
-    ) -> Vec<ReplayStep> {
+    ) -> (Vec<ReplayStep>, usize) {
         let label_start = self.label_start_pc_for(target_pc);
         let local_steps: Vec<ReplayStep> = self
             .resolve_replay_path(label_start, target_pc)
@@ -12052,7 +12476,7 @@ impl GameVm {
             || has_upcoming_local_scene
             || self.label_flow_graph.static_ops_len == 0
         {
-            return local_steps;
+            return (local_steps, label_start);
         }
 
         let (scene_fwd, fallback_fwd) = self.resolve_upstream_chain_for_scene(label_start, 0, 1);
@@ -12074,9 +12498,13 @@ impl GameVm {
         };
 
         let Some(chain) = chosen_chain else {
-            return local_steps;
+            return (local_steps, label_start);
         };
 
+        let earliest_label_start = chain
+            .last()
+            .map(|edge| edge.pred_label_start)
+            .unwrap_or(label_start);
         let mut full_path = Vec::new();
         for edge in chain.iter().rev() {
             for pc in self.resolve_replay_path(edge.pred_label_start, edge.pred_end_pc) {
@@ -12087,7 +12515,7 @@ impl GameVm {
             }
         }
         full_path.extend(local_steps);
-        full_path
+        (full_path, earliest_label_start)
     }
 
     /// 沿当前 `label`（并在缺少前置 `scene` 时自动跨脚本/跨 `label` 回溯上游前驱）完整静默重放剧情状态至 `target_pc` 之前：
@@ -12119,7 +12547,8 @@ impl GameVm {
         self.scene.outfit_panel = None;
         self.scene.cinematic_video = None;
 
-        let path = self.resolve_full_replay_path(target_pc, rebuild_rollback_history);
+        let (path, earliest_label_start) =
+            self.resolve_full_replay_path(target_pc, rebuild_rollback_history);
 
         // 统计路径内最近 16 条 Say/SksSay 在 `path` 中的步骤序号（注意跨脚本时 PC 不单调，必须按步骤序号比较）
         let say_steps: Vec<usize> = path
@@ -12167,9 +12596,29 @@ impl GameVm {
             path.len().saturating_sub(64)
         };
 
-        let mut desired_music: Option<(String, bool)> = None;
-        let mut desired_queue_music: Option<(String, bool)> = None;
-        let mut desired_looping_sounds: Vec<String> = Vec::new();
+        let audio_prefix_limit = rb_first_say_step.min(path.len());
+        let has_music_state_before_anchor = path[..audio_prefix_limit]
+            .iter()
+            .any(|s| self.replay_step_matches(s, GameVm::stmt_is_music_state));
+        let has_sound_stop_before_anchor = path[..audio_prefix_limit]
+            .iter()
+            .any(|s| self.replay_step_matches(s, GameVm::stmt_is_sound_stop));
+        let target_label_start = self.label_start_pc_for(target_pc);
+        let has_upcoming_music_state =
+            self.has_upcoming_local_music_state(target_pc, target_label_start);
+
+        let (mut desired_music, mut desired_queue_music) = if !has_music_state_before_anchor
+            && !(say_steps.is_empty() && has_upcoming_music_state)
+        {
+            self.resolve_upstream_music_state(earliest_label_start)
+        } else {
+            (None, None)
+        };
+        let mut desired_looping_sounds: Vec<String> = if !has_sound_stop_before_anchor {
+            self.resolve_upstream_looping_sounds(earliest_label_start)
+        } else {
+            Vec::new()
+        };
         let mut saw_sound_stop = false;
         let mut rebuilt_rollbacks: Vec<RollbackSnapshot> = Vec::new();
 
@@ -12913,31 +13362,34 @@ impl GameVm {
             self.scene.squint_overlay = None;
         }
 
-        // 平滑同步 BGM：曲目一致时保持连贯播放不重头打断，不一致时平滑切曲
-        if let Some((track, looping)) = desired_music {
-            if self.current_music_spec.as_deref() != Some(track.as_str()) {
-                let _ = self.audio.play_from_store(
-                    self.assets.as_ref(),
-                    AudioChannel::Music,
-                    &track,
-                    looping,
-                    0.25,
-                    0.25,
-                    1.0,
-                );
-                self.current_music_spec = Some(track);
-                if let Some((q_track, q_loop)) = desired_queue_music {
-                    let _ = self.audio.queue_from_store(
+        // 平滑同步 BGM：曲目一致时保持连贯播放不重头打断，不一致时平滑切曲；
+        // 若目标点到下一等待点之间紧接着就有显式 play/stop music，交由随后的 step_until_wait 直接执行。
+        if !has_upcoming_music_state {
+            if let Some((track, looping)) = desired_music {
+                if self.current_music_spec.as_deref() != Some(track.as_str()) {
+                    let _ = self.audio.play_from_store(
                         self.assets.as_ref(),
-                        &q_track,
-                        q_loop,
+                        AudioChannel::Music,
+                        &track,
+                        looping,
+                        0.25,
+                        0.25,
                         1.0,
                     );
+                    self.current_music_spec = Some(track);
+                    if let Some((q_track, q_loop)) = desired_queue_music {
+                        let _ = self.audio.queue_from_store(
+                            self.assets.as_ref(),
+                            &q_track,
+                            q_loop,
+                            1.0,
+                        );
+                    }
                 }
+            } else if clear_if_no_scene && self.current_music_spec.is_some() {
+                self.audio.stop(AudioChannel::Music, 0.25);
+                self.current_music_spec = None;
             }
-        } else if clear_if_no_scene && self.current_music_spec.is_some() {
-            self.audio.stop(AudioChannel::Music, 0.25);
-            self.current_music_spec = None;
         }
         self.sync_looping_sounds(
             desired_looping_sounds,
@@ -21137,5 +21589,344 @@ label start:
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ending_credits_canvas_advances_cgs_and_clears_on_end() {
+        let tmp = std::env::temp_dir().join(format!(
+            "saki_vm_ending_credits_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets_cg = tmp.join("Assets/images/cg");
+        let labels_dir = tmp.join("GameScript/labels");
+        let configs_dir = tmp.join("GameScript/configs");
+        std::fs::create_dir_all(&assets_cg).unwrap();
+        std::fs::create_dir_all(&labels_dir).unwrap();
+        std::fs::create_dir_all(&configs_dir).unwrap();
+        std::fs::write(assets_cg.join("cg_a.webp"), b"RIFF0000WEBP").unwrap();
+        std::fs::write(assets_cg.join("cg_b.webp"), b"RIFF0000WEBP").unwrap();
+        std::fs::write(
+            tmp.join("project.json"),
+            r#"{"name":"EdTest","engine":"saki2","start_label":"start","extra_asset_roots":["Assets"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            labels_dir.join("start.sks"),
+            "label start\napi canvas.play id=builtin.ending_credits duration=10.0 wait=true clear=true title=\"TEST\" cgs=\"cg_a|cg_b\" credits=\"RoleA::Alice|RoleB::Bob\"\n\"after\"\nreturn\n",
+        )
+        .unwrap();
+
+        let mut vm = GameVm::load_project(
+            tmp.clone(),
+            Box::new(LocalSaveStorage::new(tmp.join("saves")).unwrap()),
+        )
+        .expect("load vm");
+        vm.start_new_game();
+        assert!(vm.is_waiting_canvas(), "ending_credits 应阻塞 VM");
+        assert_eq!(vm.active_canvas_id(), Some("builtin.ending_credits"));
+
+        // 推进到标题阶段（1.0s，进度 0.10）：尚未切换到第一张 CG
+        for _ in 0..10 {
+            vm.tick(0.1);
+        }
+        assert!(
+            vm.scene
+                .layers
+                .get("master")
+                .is_none_or(|objs| !objs.iter().any(|o| o.is_cg))
+        );
+
+        // 再推进 1.0s（总计 2.0s，跨过 0.145）：自动切换为第一张 CG cg_a 并附带 Dissolve 转场
+        for _ in 0..10 {
+            vm.tick(0.1);
+        }
+        let has_cg_a = vm
+            .scene
+            .layers
+            .get("master")
+            .is_some_and(|objs| objs.iter().any(|o| o.is_cg && o.tag == "cg_a"));
+        assert!(has_cg_a, "跨过 0.145 后应自动上场第一张 CG cg_a");
+        assert!(
+            vm.scene.active_transition.is_some(),
+            "切换 CG 时应附带平滑 Dissolve 转场"
+        );
+
+        // 再推进 3.5s（总计 5.5s，跨过第二槽位 0.52）：自动切换为 cg_b
+        for _ in 0..35 {
+            vm.tick(0.1);
+        }
+        let has_cg_b = vm
+            .scene
+            .layers
+            .get("master")
+            .is_some_and(|objs| objs.iter().any(|o| o.is_cg && o.tag == "cg_b"));
+        assert!(has_cg_b, "跨过第二槽位后应自动切换为第二张 CG cg_b");
+
+        // 再推进 5.0s（总计 10.5s > 10.0s）：解除阻塞、清理参数并前进到下一句
+        for _ in 0..50 {
+            vm.tick(0.1);
+        }
+        assert!(!vm.is_waiting_canvas(), "播完后应自动解除画布阻塞");
+        assert!(
+            !vm.ui
+                .custom
+                .contains_key("canvas.builtin.ending_credits.cgs"),
+            "结束后应清理自定义画布参数"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn editor_jump_preserves_inherited_bgm_and_looping_sfx_across_scenes_and_multihop_labels() {
+        let mut store = saki_assets::MemoryAssetStore::default();
+        store
+            .insert_bytes(
+                "project.json",
+                br#"{"name":"CrossSceneAudioJumpTest","display_name":"Cross Scene Audio Jump Test","start_label":"ch1","extra_asset_roots":["Assets"]}"#
+                    .to_vec(),
+            )
+            .unwrap();
+        // 最小有效 WAV（避免依赖外部文件）
+        let make_wav = || -> Vec<u8> {
+            let sr = 48_000u32;
+            let frames = 2_400u32;
+            let data_bytes = frames * 2;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sr.to_le_bytes());
+            wav.extend_from_slice(&(sr * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for _ in 0..frames {
+                wav.extend_from_slice(&2000i16.to_le_bytes());
+            }
+            wav
+        };
+        store
+            .insert_bytes("Assets/music/theme_a.wav", make_wav())
+            .unwrap();
+        store
+            .insert_bytes("Assets/music/theme_retry.wav", make_wav())
+            .unwrap();
+        store
+            .insert_bytes("Assets/sound/rain.wav", make_wav())
+            .unwrap();
+
+        // ch1: 播放 theme_a 与循环雨声，显式跳转到 ch2 / ch_mid / ch_stop
+        store
+            .insert_bytes(
+                "GameScript/labels/01_ch1.sks",
+                b"label ch1\nscene #112233\nplay music theme_a\nplay sound rain loop\n\"ch1 intro\"\njump ch2 if route_b false\njump ch_mid if route_c true\njump ch_stop\n"
+                    .to_vec(),
+            )
+            .unwrap();
+
+        // ch2: 复现 cp2_018 临界点——前 9 句无 scene，第 10 句前切 scene，随后 15 句后跨过 16 句回滚窗口锚点
+        let mut ch2 = String::from("label ch2\n");
+        for i in 1..=9 {
+            ch2.push_str(&format!("\"before scene line {i}\"\n"));
+        }
+        ch2.push_str("scene #445566\n");
+        for i in 10..=26 {
+            ch2.push_str(&format!("\"after scene line {i}\"\n"));
+        }
+        ch2.push_str("stop music\n");
+        ch2.push_str("\"after stop music\"\n");
+        ch2.push_str("jump ch2_retry if retry_flag true\n");
+        ch2.push_str("return\n");
+        store
+            .insert_bytes("GameScript/labels/02_ch2.sks", ch2.into_bytes())
+            .unwrap();
+
+        // ch2_retry: 回跳环边（flow_rank = 2），播放不同曲目并回跳 ch2，绝不应污染 ch2 的主线 BGM
+        store
+            .insert_bytes(
+                "GameScript/labels/03_retry.sks",
+                b"label ch2_retry\nscene #990000\nplay music theme_retry\n\"retry\"\njump ch2\n"
+                    .to_vec(),
+            )
+            .unwrap();
+
+        // ch_mid -> ch_leaf: 跨多跳纯切场 label（中间仅有 scene，无 play music）
+        store
+            .insert_bytes(
+                "GameScript/labels/04_mid.sks",
+                b"label ch_mid\nscene #223344\n\"mid scene only\"\njump ch_leaf\n".to_vec(),
+            )
+            .unwrap();
+        store
+            .insert_bytes(
+                "GameScript/labels/05_leaf.sks",
+                b"label ch_leaf\nscene #556677\n\"leaf scene only\"\nreturn\n".to_vec(),
+            )
+            .unwrap();
+
+        // ch_stop -> ch_after_stop: 上游显式 stop music 后再跳转，不应越过 stop music 复活 ch1 的 theme_a
+        store
+            .insert_bytes(
+                "GameScript/labels/06_stop.sks",
+                b"label ch_stop\nstop music\nstop sound\nscene #111111\n\"stopped\"\njump ch_after_stop\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        store
+            .insert_bytes(
+                "GameScript/labels/07_after_stop.sks",
+                b"label ch_after_stop\nscene #222222\n\"still silent\"\nreturn\n".to_vec(),
+            )
+            .unwrap();
+
+        let mut vm = GameVm::load_from_store(
+            Arc::new(store),
+            Box::new(saki_assets::MemorySaveStorage::default()),
+            AudioEngine::new_software(48_000),
+        )
+        .expect("load cross-scene audio jump test project");
+
+        // 1. 跳到 ch2 第 24 句（行号：1 label + 9 say + 1 scene + 15 say = 26）与第 25 句（行号 27，跨过 16 句回滚窗口）
+        assert!(vm.jump_to_file_line("GameScript/labels/02_ch2.sks", 26));
+        assert!(vm.ui.dialogue.full_text.contains("after scene line 24"));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.ends_with("theme_a.wav")),
+            "第 24 句应继承 theme_a，实际: {:?}",
+            vm.current_music_spec()
+        );
+        assert!(
+            vm.active_looping_sounds()
+                .iter()
+                .any(|s| s.ends_with("rain.wav")),
+            "第 24 句应继承循环雨声"
+        );
+
+        // 2. 紧接着点击第 25 句（行号 27）与第 26 句（行号 28）：BGM 与循环音效必须保持不断，且不被回跳环边 theme_retry 覆盖
+        assert!(vm.jump_to_file_line("GameScript/labels/02_ch2.sks", 27));
+        assert!(vm.ui.dialogue.full_text.contains("after scene line 25"));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.ends_with("theme_a.wav")),
+            "跨过局部 scene 的 16 句锚点后（第 25 句）绝不应停掉继承自上游的 BGM，实际: {:?}",
+            vm.current_music_spec()
+        );
+        assert!(
+            vm.active_looping_sounds()
+                .iter()
+                .any(|s| s.ends_with("rain.wav")),
+            "跨过局部 scene 锚点后也应保留显式前驱继承的循环音效"
+        );
+
+        assert!(vm.jump_to_file_line("GameScript/labels/02_ch2.sks", 28));
+        assert!(vm.ui.dialogue.full_text.contains("after scene line 26"));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.ends_with("theme_a.wav"))
+        );
+
+        // 3. 跳到 stop music 之后的第 27 句（行号 30）：音乐停止；执行 Rollback 回退到第 26 句：应恢复 theme_a
+        assert!(vm.jump_to_file_line("GameScript/labels/02_ch2.sks", 30));
+        assert!(vm.ui.dialogue.full_text.contains("after stop music"));
+        assert_eq!(vm.current_music_spec(), None, "stop music 之后应静音");
+        vm.dispatch(UiCommand::Rollback, None);
+        assert!(vm.ui.dialogue.full_text.contains("after scene line 26"));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.ends_with("theme_a.wav")),
+            "回滚到 stop music 之前应通过快照恢复继承的 theme_a，实际: {:?}",
+            vm.current_music_spec()
+        );
+
+        // 4. 跨多跳纯切场 label（ch1 -> ch_mid -> ch_leaf）：jump_to_file_line 与 jump_to_label 均应继承 theme_a
+        assert!(vm.jump_to_file_line("GameScript/labels/05_leaf.sks", 3));
+        assert!(vm.ui.dialogue.full_text.contains("leaf scene only"));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.ends_with("theme_a.wav")),
+            "多跳纯 scene 中间段不应截断上游 BGM，实际: {:?}",
+            vm.current_music_spec()
+        );
+        assert!(vm.jump_to_label("ch_leaf"));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.ends_with("theme_a.wav")),
+            "jump_to_label 到多跳纯 scene 目标也应继承上游 BGM"
+        );
+
+        // 5. 上游已显式 stop music / stop sound：跳到后续 label 必须保持静音，不得越过 stop 复活更早曲目
+        assert!(vm.jump_to_file_line("GameScript/labels/07_after_stop.sks", 3));
+        assert!(vm.ui.dialogue.full_text.contains("still silent"));
+        assert_eq!(
+            vm.current_music_spec(),
+            None,
+            "上游已 stop music 时不应越过它复活更早的 theme_a"
+        );
+        assert!(
+            vm.active_looping_sounds().is_empty(),
+            "上游已 stop sound 时不应复活更早的循环雨声"
+        );
+    }
+
+    #[test]
+    fn soranouta_cp2_018_editor_jump_keeps_sukuu_bgm_across_line_172_to_174_and_after() {
+        let proj = std::path::Path::new("/Library/Afolder/RustProject/Games/SoraNoUta");
+        if !proj.join("GameScript/labels/cp2_018.sks").is_file() {
+            return;
+        }
+        let saves = std::env::temp_dir().join(format!(
+            "saki_vm_soranouta_bgm_jump_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&saves);
+        let mut vm = GameVm::load_project(
+            proj.to_path_buf(),
+            Box::new(LocalSaveStorage::new(saves.clone()).unwrap()),
+        )
+        .expect("load SoraNoUta project");
+
+        assert!(vm.jump_to_file_line("GameScript/labels/cp2_018.sks", 172));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("sukuu")),
+            "cp2_018.sks:172 应播放 sukuu，实际: {:?}",
+            vm.current_music_spec()
+        );
+
+        assert!(vm.jump_to_file_line("GameScript/labels/cp2_018.sks", 174));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("sukuu")),
+            "cp2_018.sks:174 切换后必须继续播放 sukuu，实际: {:?}",
+            vm.current_music_spec()
+        );
+
+        assert!(vm.jump_to_file_line("GameScript/labels/cp2_018.sks", 180));
+        assert!(
+            vm.current_music_spec()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("sukuu")),
+            "cp2_018.sks:180 后续片段必须继续播放 sukuu，实际: {:?}",
+            vm.current_music_spec()
+        );
+
+        // 跳到 stop music（第 330 行）之后的对白应停止音乐，回滚后恢复 sukuu
+        assert!(vm.jump_to_file_line("GameScript/labels/cp2_018.sks", 333));
+        assert_eq!(
+            vm.current_music_spec(),
+            None,
+            "cp2_018.sks:330 stop music 之后应静音"
+        );
+
+        let _ = std::fs::remove_dir_all(&saves);
     }
 }
