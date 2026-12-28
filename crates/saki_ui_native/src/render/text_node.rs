@@ -162,7 +162,10 @@ impl NativeUiRuntime {
 
         // 动态/静态文本绘制（<img> 不把 item.thumb 路径当文本画出来）
         let is_tw_preview_bind = node.binding.bind.as_deref() == Some("custom.typewriter_preview");
-        let is_dialogue_text_bind = node.binding.bind.as_deref() == Some("dialogue.text");
+        let is_dialogue_text_bind = matches!(
+            node.binding.bind.as_deref(),
+            Some("dialogue.text" | "dialogue.rich_text")
+        );
         if is_tw_preview_bind {
             self.tw_preview_active = true;
         }
@@ -303,7 +306,22 @@ impl NativeUiRuntime {
         let inner_h = (rect[3] - scaled_padding[0] - scaled_padding[2]).max(0.0);
         let is_rev_text = has_any_class(node, &["rev-text", "hist-text"]);
         let is_rev_head_part = has_any_class(node, &["rev-idx", "rev-speaker"]);
-        let vcenter = if is_tw_preview_bind || is_rev_text {
+        let is_multiline_text_slot = is_tw_preview_bind
+            || is_rev_text
+            || is_dialogue_text_bind
+            || args.eff_widget_str == Some("typewriter");
+        // 兼容历史 v1/v2 未重烘清单：旧烘焙器曾对“定宽、未定高、可换行、单行占位文本”的动态段落
+        // 误标 `v_center = true`，运行时据此误判为单行缩字并禁用自动换行。
+        let is_legacy_wrappable_block_bind = self.manifest.version < 3
+            && node.binding.bind.is_some()
+            && node.tag != "button"
+            && !args.is_dynamic_speaker_badge
+            && ctx.pill_width_override.is_none()
+            && node.style.width_fixed
+            && !node.style.height_fixed
+            && !node.style.no_wrap
+            && !node.style.text_ellipsis;
+        let vcenter = if is_multiline_text_slot || is_legacy_wrappable_block_bind {
             false
         } else if self.manifest.baked_with_chrome {
             args.is_dynamic_speaker_badge || node.style.v_center
@@ -312,19 +330,20 @@ impl NativeUiRuntime {
                 || node.style.v_center
                 || (args.eff_widget_str != Some("typewriter")
                     && inner_h <= eff_line_h * 1.6
-                    && matches!(
-                        node.tag.as_str(),
-                        "button"
-                            | "span"
-                            | "a"
-                            | "h1"
-                            | "h2"
-                            | "h3"
-                            | "label"
-                            | "strong"
-                            | "small"
-                            | "output"
-                    )
+                    && (node.tag == "button"
+                        || (!node.style.width_fixed
+                            && matches!(
+                                node.tag.as_str(),
+                                "span"
+                                    | "a"
+                                    | "h1"
+                                    | "h2"
+                                    | "h3"
+                                    | "label"
+                                    | "strong"
+                                    | "small"
+                                    | "output"
+                            )))
                     && node.children.is_empty())
         };
         let mut text_pad = if args.is_dynamic_speaker_badge {
@@ -350,7 +369,7 @@ impl NativeUiRuntime {
         } else {
             node.style.text_align.as_str()
         };
-        let no_wrap = if is_tw_preview_bind || is_rev_text {
+        let no_wrap = if is_multiline_text_slot {
             false
         } else if is_rev_head_part {
             true

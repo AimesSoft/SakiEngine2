@@ -16,9 +16,10 @@ pub const SAKI_UI_IR_MAGIC: &[u8; 8] = b"SAKIUI01";
 /// 当前 UI 清单 IR 的元数据版本：
 /// - `1`: 初始 `SAKIUI01`（不含 bits 46..=52 排版元数据）
 /// - `2`: 包含 bits 46..=52（`text_ellipsis`、`width_auto`、`width_fixed`、`height_fixed`、`out_of_flow`、`right_anchored`、`center_anchored`）
+/// - `3`: 修正未定高可换行块级文本与对白/打字机节点的 `v_center` 烘焙语义，避免单行占位文本误判为禁换行缩字
 /// 每次向 `UiManifest` / `NodeVisualStyle` 新增影响排版或渲染的烘焙元数据时，必须递增该常量，
 /// 使所有增量烘焙入口自动重烘旧项目。
-pub const UI_MANIFEST_CURRENT_VERSION: u32 = 2;
+pub const UI_MANIFEST_CURRENT_VERSION: u32 = 3;
 
 const MAX_UNCOMPRESSED_LEN: usize = 64 * 1024 * 1024;
 const MAX_NODE_DEPTH: usize = 256;

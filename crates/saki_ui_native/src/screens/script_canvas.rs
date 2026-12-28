@@ -1,4 +1,4 @@
-use saki_renderer::UiDrawCommand;
+use saki_renderer::{TextureKey, UiDrawCommand};
 use saki_vm::UiState;
 
 use crate::NativeUiRuntime;
@@ -2843,14 +2843,16 @@ impl NativeUiRuntime {
         }
     }
 
-    /// `builtin.ending_credits` 通用电影级片尾报幕独占画布演出：
-    /// - 阶段 1 `[0.00, 0.145]`：全屏深炭暗幕，渐进浮现眉标、游戏主标题、水平发丝线与副标题；
-    /// - 阶段 2 `[0.145, 0.895]`：平滑过渡为「左侧暗幕分幕报幕 + 右侧渐变羽化透出高清 CG」，
-    ///   文字永不糊脸；每组制作人员与后台 CG 切换同步淡入微浮、驻留与淡出；
-    /// - 阶段 3 `[0.895, 1.00]`：右侧暗幕优雅合拢回全屏深黑，居中浮现收尾铭文并随曲终淡出。
-    /// - 支持参数：`tone`（`normal` / `bad` / `true`）、`eyebrow`、`title`、`subtitle`、
-    ///   `credits`（`角色::姓名|角色2::姓名2`，多行姓名可用 `;` 分隔；兼容 `credit1`..`credit16`）、
-    ///   `music_label`、`outro`、`outro_sub`、`font`、`mono_font`（均支持 `.zhs`/`.zhc`/`.en`/`.jp`/`.ko` 覆盖）。
+    /// `builtin.ending_credits` 通用剧场级片尾滚幕独占画布演出（极简零装饰线）：
+    /// - 阶段 1 `[0.000, 0.145]`：纯黑 `#000000` 幕布，直接绘制真实游戏标题图片（支持多语言切换与 GPU 精确 `invert(1)` 反白），
+    ///   缓入停留后柔和淡出，绝不额外叠加装饰线、眉标或冗余小字；
+    /// - 阶段 2 `[0.140, 0.925]`：底层舞台按配乐均分溶解轮换暗调低饱和 CG，叠中心 `0.42` → 边缘 `0.72` 径向暗角，
+    ///   中央双栏（左列右对齐职位/角色 `17px`，右列左对齐姓名 `24px`，中缝 `44px` 零分割线）自下而上匀速缓慢滚动；
+    /// - 阶段 3 `[0.925, 1.000]`：暗幕合拢至纯黑，若配置了 `outro` 则居中静默淡入淡出，否则纯黑留白直至曲终。
+    /// - 支持参数：`title_image`（支持 `.zhs`/`.zhc`/`.en`/`.jp`/`.ko`）、`title_invert`（默认 `true`）、
+    ///   `title_w`/`title_h`/`title_y`/`title_opacity`、`title`（仅无图兜底）、`font`、
+    ///   `credits`（`|` 分隔；`角色::姓名`、`;` 换行、`---` 呼吸留白、`section::分组名`；兼容 `credit1`..`credit16`）、
+    ///   `outro`（可选，默认空）、`cg_brightness`（默认 `0.36`）、`cg_saturation`（默认 `0.72`）。
     fn render_ending_credits_canvas(
         &mut self,
         cv: &saki_vm::ScriptCanvasView,
@@ -2872,23 +2874,46 @@ impl NativeUiRuntime {
             }
             lookup_canvas_param(state, &cv.id, key, fallback).to_string()
         };
-
-        let tone_str = lookup_canvas_param(state, &cv.id, "tone", "normal").to_ascii_lowercase();
-        let accent_rgb: [f32; 3] = match tone_str.as_str() {
-            "bad" | "crimson" => [206.0 / 255.0, 96.0 / 255.0, 94.0 / 255.0],
-            "true" | "warm" | "gold" => [228.0 / 255.0, 212.0 / 255.0, 174.0 / 255.0],
-            _ => [186.0 / 255.0, 198.0 / 255.0, 214.0 / 255.0],
+        let lookup_f32 = |key: &str, default: f32, min_v: f32, max_v: f32| -> f32 {
+            lookup_canvas_param(state, &cv.id, key, "")
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(min_v, max_v))
+                .unwrap_or(default)
         };
-        let bg_rgb: [f32; 3] = [10.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0];
-        let title_rgb: [f32; 3] = [238.0 / 255.0, 235.0 / 255.0, 228.0 / 255.0];
-        let sub_rgb: [f32; 3] = [182.0 / 255.0, 187.0 / 255.0, 196.0 / 255.0];
 
-        let eyebrow = lookup_localized("eyebrow", "");
-        let title = lookup_localized("title", "");
-        let subtitle = lookup_localized("subtitle", "");
-        let music_label = lookup_localized("music_label", "");
+        let title_image_raw = lookup_localized("title_image", "");
+        let title_image_key = {
+            let trimmed = title_image_raw.trim().replace('\\', "/");
+            let stripped = trimmed
+                .strip_prefix("/assets/")
+                .or_else(|| trimmed.strip_prefix("assets/"))
+                .or_else(|| trimmed.strip_prefix("/Assets/"))
+                .or_else(|| trimmed.strip_prefix("Assets/"))
+                .unwrap_or(&trimmed)
+                .trim_start_matches("./")
+                .trim_start_matches('/');
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(TextureKey::asset(stripped))
+            }
+        };
+        let title_invert = !matches!(
+            lookup_canvas_param(state, &cv.id, "title_invert", "true")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "false" | "0" | "no" | "off"
+        );
+        let title_w = lookup_f32("title_w", 500.0, 80.0, 1200.0);
+        let title_h = lookup_f32("title_h", 250.0, 40.0, 680.0);
+        let title_y = lookup_f32("title_y", 150.0, 0.0, 560.0);
+        let title_opacity = lookup_f32("title_opacity", 0.92, 0.05, 1.0);
+        let fallback_title = lookup_localized("title", "");
         let outro = lookup_localized("outro", "");
-        let outro_sub = lookup_localized("outro_sub", "");
 
         let font_family = lookup_canvas_param(
             state,
@@ -2901,469 +2926,176 @@ impl NativeUiRuntime {
                 .unwrap_or(""),
         )
         .to_string();
-        let mono_font = lookup_canvas_param(
-            state,
-            &cv.id,
-            "mono_font",
-            "IBM Plex Mono, SF Mono, Menlo, JetBrains Mono, Consolas, Sarasa UI SC, PingFang SC, Microsoft YaHei",
-        )
-        .to_string();
 
-        // 解析制作人员名单：`角色::姓名|角色2::姓名2`（兼容 `credit1`..`credit16`）
-        let raw_credits = lookup_localized("credits", "");
-        let mut entries: Vec<(String, String)> = raw_credits
-            .split('|')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|entry| {
-                if let Some((role, name)) = entry.split_once("::") {
-                    (
-                        role.trim().to_string(),
-                        name.trim().replace(';', "\n"),
-                    )
-                } else {
-                    (String::new(), entry.replace(';', "\n"))
-                }
-            })
-            .collect();
-        if entries.is_empty() {
-            for idx in 1..=16 {
-                let item = lookup_localized(&format!("credit{idx}"), "");
-                if !item.is_empty() {
-                    if let Some((role, name)) = item.split_once("::") {
-                        entries.push((role.trim().to_string(), name.trim().replace(';', "\n")));
-                    } else {
-                        entries.push((String::new(), item.replace(';', "\n")));
+        let style_mode = lookup_canvas_param(state, &cv.id, "style", "").to_ascii_lowercase();
+
+        // 检测是否启用动画 ED 切画模式（style=cuts 或配置了 cut1..cut16）
+        #[derive(Clone, Copy)]
+        enum ScatterKind {
+            Head,
+            Role,
+            Name,
+        }
+        struct ScatterItem {
+            kind: ScatterKind,
+            x: f32,
+            y: f32,
+            base_gap: f32,
+            text: String,
+        }
+        let mut cuts_data: Vec<Vec<ScatterItem>> = Vec::new();
+        let mut max_cut_idx = 0usize;
+        for idx in 1..=16 {
+            let loc_key = format!("canvas.{}.cut{idx}.{lang}", cv.id);
+            let base_key = format!("canvas.{}.cut{idx}", cv.id);
+            if (!lang.is_empty() && state.custom.contains_key(&loc_key))
+                || state.custom.contains_key(&base_key)
+            {
+                max_cut_idx = idx;
+            }
+        }
+        let use_cuts_mode = style_mode == "cuts" || max_cut_idx > 0;
+        if use_cuts_mode {
+            let cg_count = lookup_canvas_param(state, &cv.id, "cgs", "")
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .count();
+            let total_cuts = max_cut_idx.max(cg_count);
+            for idx in 1..=total_cuts {
+                let raw = lookup_localized(&format!("cut{idx}"), "");
+                let trimmed = raw.trim();
+                let mut items = Vec::new();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("blank") {
+                    for part in trimmed.split('|') {
+                        let p_str = part.trim();
+                        if p_str.is_empty() {
+                            continue;
+                        }
+                        if let Some((meta, text)) = p_str.split_once("::") {
+                            let text_str = text.trim();
+                            if text_str.is_empty() {
+                                continue;
+                            }
+                            let (kind_str, coords_str) = meta
+                                .trim()
+                                .split_once('@')
+                                .unwrap_or((meta.trim(), "180,220"));
+                            let kind = match kind_str.trim().to_ascii_lowercase().as_str() {
+                                "head" | "section" => ScatterKind::Head,
+                                "name" | "cv" => ScatterKind::Name,
+                                _ => ScatterKind::Role,
+                            };
+                            let default_gap = match kind {
+                                ScatterKind::Head => 0.40,
+                                ScatterKind::Role => 0.30,
+                                ScatterKind::Name => 0.30,
+                            };
+                            let nums: Vec<f32> = coords_str
+                                .split(',')
+                                .filter_map(|n| n.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite())
+                                .collect();
+                            let x = nums.first().copied().unwrap_or(180.0);
+                            let y = nums.get(1).copied().unwrap_or(220.0);
+                            let base_gap = nums
+                                .get(2)
+                                .copied()
+                                .map(|g| g.clamp(0.0, 1.2))
+                                .unwrap_or(default_gap);
+                            items.push(ScatterItem {
+                                kind,
+                                x,
+                                y,
+                                base_gap,
+                                text: text_str.to_string(),
+                            });
+                        }
                     }
                 }
+                cuts_data.push(items);
             }
         }
 
         let w = 1280.0f32;
         let h = 720.0f32;
-        let [fx, fy, fw, fh] = full_rect;
         let p = cv.progress.clamp(0.0, 1.0);
 
-        // 舞台 CG 透出度：阶段 1 与阶段 3 为 0（全屏黑幕），阶段 2 为 1（左暗幕 + 右羽化透出 CG）
-        let open_t = smooth_step(0.132, 0.172, p);
-        let close_t = smooth_step(0.880, 0.916, p);
-        let stage_reveal = (open_t * (1.0 - close_t)).clamp(0.0, 1.0);
+        if use_cuts_mode {
+            // =========================================================================
+            // 动画 ED 切画式 M3（错落铅字 · 逐字明灭）
+            //   - Phase 1 [0.000, 0.135]：纯黑屏居中偏上官方标题图渐进报幕
+            //   - Phase 2 [0.135, 0.960]：随 CG 切画同步更新本幕错落文字（宽字距收拢 + 乱序单字明灭 + 高斯聚焦）
+            //   - Phase 3 [0.960, 1.000]：纯黑静默落幕
+            // =========================================================================
+            let cuts_start = 0.135f32;
+            let cuts_end = 0.960f32;
 
-        // =========================================================================
-        // 0. 底层暗幕与羽化过渡（左侧不透暗幕 + 物理像素零重叠余弦羽化 + 右侧通透 CG）
-        // =========================================================================
-        let solid_right_x = 344.0f32;
-        let feather_end_x = 596.0f32;
-        let full_right_x = fx + fw;
+            // 底层遮罩精确复现 M3 CSS：
+            //   .vignette: radial-gradient(ellipse at center, rgba(0,0,0,0.20) 0%, rgba(0,0,0,0.68) 100%)
+            //   中心 0.20 + Vignette 0.60 => 边缘 1 - 0.80 * 0.40 = 0.68
+            let open_t = smooth_step(cuts_start, cuts_start + 0.025, p);
+            let close_t = smooth_step(cuts_end - 0.025, cuts_end + 0.025, p);
+            let stage_reveal = (open_t * (1.0 - close_t)).clamp(0.0, 1.0);
 
-        if stage_reveal <= 0.004 {
-            // 纯黑深炭满屏暗幕
-            push_quad(cmds, full_rect, [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0]);
-        } else {
-            let sx = pixel_scale[0].max(1.0);
-            let x_start_px = (solid_right_x * sx).round() as i32;
-            let x_end_px = (feather_end_x * sx).round() as i32;
-            let solid_aligned_x = (x_start_px as f32) / sx;
-            let feather_aligned_x = (x_end_px as f32) / sx;
-
-            // 左侧主暗幕（从扩展左边界 fx 精确贴合到 solid_aligned_x，保证文字极度清晰）
-            let left_alpha = 1.0 - stage_reveal * 0.06; // 0.94 稳固不透感
-            let left_w = (solid_aligned_x - fx).max(0.0);
-            push_quad(
-                cmds,
-                [fx, fy, left_w, fh],
-                [bg_rgb[0], bg_rgb[1], bg_rgb[2], left_alpha],
-            );
-
-            // 中间羽化渐变带：按物理整数像素严格相邻切分（零重叠、零缝隙、彻底消除竖线）
-            let total_px = (x_end_px - x_start_px).max(1);
-            let steps = (total_px as usize).min(128).max(1);
-            let right_floor_alpha = (1.0 - stage_reveal).clamp(0.0, 1.0);
-            for i in 0..steps {
-                let px0 = x_start_px + (total_px * (i as i32)) / (steps as i32);
-                let px1 = x_start_px + (total_px * ((i + 1) as i32)) / (steps as i32);
-                if px1 <= px0 {
-                    continue;
-                }
-                let bx0 = (px0 as f32) / sx;
-                let bx1 = (px1 as f32) / sx;
-                let u = ((px0 + px1) as f32 * 0.5 - x_start_px as f32) / (total_px as f32);
-                let cos_fade = 0.5 * (1.0 + (std::f32::consts::PI * u.clamp(0.0, 1.0)).cos());
-                let a = right_floor_alpha + (left_alpha - right_floor_alpha) * cos_fade;
-                push_quad(
-                    cmds,
-                    [bx0, fy, bx1 - bx0, fh],
-                    [bg_rgb[0], bg_rgb[1], bg_rgb[2], a],
-                );
-            }
-
-            // 右侧主画面区：过渡期微暗遮罩，完全展开后 alpha=0 彻底通透
-            if right_floor_alpha > 0.003 {
-                let rem_w = (full_right_x - feather_aligned_x).max(0.0);
-                push_quad(
-                    cmds,
-                    [feather_aligned_x, fy, rem_w, fh],
-                    [bg_rgb[0], bg_rgb[1], bg_rgb[2], right_floor_alpha],
-                );
-            }
-
-            // 上下原生 GPU 柔和电影暗角渐变（零阶梯横线，极克制不压死 CG）
-            let vig_h = 46.0f32;
-            let vig_a = 0.34 * stage_reveal;
-            cmds.push(UiDrawCommand::VerticalGradient {
-                rect: [fx, fy, fw, vig_h],
-                top_color: [0.0, 0.0, 0.0, vig_a],
-                bottom_color: [0.0, 0.0, 0.0, 0.0],
-            });
-            cmds.push(UiDrawCommand::VerticalGradient {
-                rect: [fx, fy + fh - vig_h, fw, vig_h],
-                top_color: [0.0, 0.0, 0.0, 0.0],
-                bottom_color: [0.0, 0.0, 0.0, vig_a],
-            });
-        }
-
-        // 暗幕上的极细暗纸微纤维与漂浮光尘（仅落在暗幕区域，保持与 magnetic_end 同源审美）
-        let fiber_max_x = if stage_reveal <= 0.004 {
-            full_right_x
-        } else {
-            solid_right_x + 48.0
-        };
-        let mut rng = DeterministicRng::new(0x510C_E365);
-        for _ in 0..38 {
-            let rx = fx + rng.next_f32() * (fiber_max_x - fx).max(1.0);
-            let ry = fy + rng.next_f32() * fh;
-            let rlen = 16.0 + rng.next_f32() * 48.0;
-            let alpha = (0.018 + rng.next_f32() * 0.025) * (1.0 - smooth_step(0.96, 1.0, p));
-            push_quad(
-                cmds,
-                [rx, ry, 1.0, rlen],
-                [accent_rgb[0], accent_rgb[1], accent_rgb[2], alpha],
-            );
-        }
-        for i in 0..22 {
-            let seed_x = rng.next_f32();
-            let seed_y = rng.next_f32();
-            let speed = 8.0 + rng.next_f32() * 14.0;
-            let size = 1.4 + rng.next_f32() * 1.8;
-            let dx = fx + seed_x * (fiber_max_x - fx).max(1.0)
-                + (cv.elapsed * 0.45 + i as f32).sin() * 6.0;
-            let dy = fy + ((seed_y * fh - cv.elapsed * speed).rem_euclid(fh));
-            let twinkle = 0.5 + 0.5 * (cv.elapsed * 1.3 + i as f32 * 1.7).sin();
-            let da = (0.04 + 0.11 * twinkle) * (1.0 - smooth_step(0.95, 1.0, p));
-            push_quad(
-                cmds,
-                [dx, dy, size, size],
-                [accent_rgb[0], accent_rgb[1], accent_rgb[2], da],
-            );
-        }
-
-        // =========================================================================
-        // PHASE 1: [0.00, 0.145] — 纯黑屏渐进报幕游戏标题
-        // =========================================================================
-        let p1_out = 1.0 - smooth_step(0.112, 0.145, p);
-        if p1_out > 0.004 {
-            // 1a. 顶部小眉标
-            let eb_in = smooth_step(0.014, 0.048, p);
-            let eb_op = eb_in * p1_out * 0.72;
-            if !eyebrow.is_empty() && eb_op > 0.004 {
-                let dy = (1.0 - eb_in) * 6.0;
-                let glyphs = self.text.layout_text(
-                    &eyebrow,
-                    [w * 0.12, h * 0.5 - 110.0 + dy, w * 0.76, 28.0],
-                    [0.0; 4],
-                    &mono_font,
-                    13.0,
-                    500,
-                    20.0,
-                    3.2,
-                    "center",
-                    [accent_rgb[0], accent_rgb[1], accent_rgb[2], eb_op],
-                    None,
-                    None,
-                    false,
-                    false,
-                    pixel_scale,
-                );
-                if !glyphs.is_empty() {
-                    cmds.push(UiDrawCommand::GlyphRun { glyphs });
+            // 切画瞬间极克制单拍暗闪呼吸（不刺眼）
+            let mut cut_dip = 0.0f32;
+            if !cuts_data.is_empty() && p >= cuts_start && p < cuts_end {
+                let n = cuts_data.len();
+                let step = (cuts_end - cuts_start) / (n as f32);
+                let rel = ((p - cuts_start) / step).clamp(0.0, n as f32 - 0.0001);
+                let local_t = (rel - rel.floor()).clamp(0.0, 1.0);
+                if local_t < 0.018 {
+                    cut_dip = (1.0 - local_t / 0.018) * 0.22;
+                } else if local_t > 0.985 {
+                    cut_dip = ((local_t - 0.985) / 0.015) * 0.22;
                 }
             }
 
-            // 1b. 居中游戏大标题
-            let t_in = ease_out_quint(smooth_step(0.032, 0.088, p));
-            let t_op = t_in * p1_out * 0.96;
-            if !title.is_empty() && t_op > 0.004 {
-                let fs = 54.0f32;
-                let lh = fs * 1.25;
-                let dy = (1.0 - t_in) * 12.0;
-                let y = h * 0.5 - lh * 0.85 + dy;
-                let glyphs = self.text.layout_text(
-                    &title,
-                    [w * 0.08, y, w * 0.84, lh + 18.0],
-                    [0.0; 4],
-                    &font_family,
-                    fs,
-                    500,
-                    lh,
-                    fs * 0.24,
-                    "center",
-                    [title_rgb[0], title_rgb[1], title_rgb[2], t_op],
-                    Some([0.0, 0.0, 0.0, 0.55 * t_op]),
-                    None,
-                    false,
-                    false,
-                    pixel_scale,
-                );
-                if !glyphs.is_empty() {
-                    cmds.push(UiDrawCommand::GlyphRun { glyphs });
-                }
+            let center_black = (1.0 - (1.0 - 0.20) * stage_reveal + cut_dip * stage_reveal).clamp(0.0, 1.0);
+            push_quad(cmds, full_rect, [0.0, 0.0, 0.0, center_black]);
+            if stage_reveal > 0.004 {
+                cmds.push(UiDrawCommand::Vignette {
+                    rect: full_rect,
+                    color: [0.0, 0.0, 0.0, 0.60 * stage_reveal],
+                });
             }
 
-            // 1c. 中央发丝分割线（从中心向两侧展开）
-            let line_t = ease_out_expo(smooth_step(0.044, 0.095, p));
-            let line_op = line_t * p1_out * 0.42;
-            if line_op > 0.004 {
-                let lw = 280.0 * line_t;
-                push_quad(
-                    cmds,
-                    [(w - lw) * 0.5, h * 0.5 + 16.0, lw, 1.0],
-                    [accent_rgb[0], accent_rgb[1], accent_rgb[2], line_op],
-                );
-            }
-
-            // 1d. 副标题 / 英文名
-            let s_in = smooth_step(0.056, 0.096, p);
-            let s_op = s_in * p1_out * 0.78;
-            if !subtitle.is_empty() && s_op > 0.004 {
-                let dy = (1.0 - s_in) * 8.0;
-                let glyphs = self.text.layout_text(
-                    &subtitle,
-                    [w * 0.14, h * 0.5 + 34.0 + dy, w * 0.72, 34.0],
-                    [0.0; 4],
-                    &mono_font,
-                    16.0,
-                    400,
-                    24.0,
-                    5.0,
-                    "center",
-                    [sub_rgb[0], sub_rgb[1], sub_rgb[2], s_op],
-                    None,
-                    None,
-                    false,
-                    false,
-                    pixel_scale,
-                );
-                if !glyphs.is_empty() {
-                    cmds.push(UiDrawCommand::GlyphRun { glyphs });
-                }
-            }
-        }
-
-        // =========================================================================
-        // PHASE 2: [0.145, 0.895] — 左侧暗幕分幕报幕 + 音轨微标与纤细进度条
-        // =========================================================================
-        if stage_reveal > 0.004 {
-            // 左侧贯穿竖向极细发丝标尺线
-            push_quad(
-                cmds,
-                [40.0, 68.0, 1.0, h - 136.0],
-                [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.20 * stage_reveal],
-            );
-
-            // 左上角常驻缩微游戏名眉标
-            let header_label = if !title.is_empty() && !subtitle.is_empty() {
-                format!("{title}   /   {subtitle}")
-            } else if !title.is_empty() {
-                title.clone()
-            } else {
-                eyebrow.clone()
-            };
-            if !header_label.is_empty() {
-                let glyphs = self.text.layout_text(
-                    &header_label,
-                    [58.0, 66.0, 280.0, 26.0],
-                    [0.0; 4],
-                    &font_family,
-                    12.5,
-                    400,
-                    18.0,
-                    2.2,
-                    "left",
-                    [sub_rgb[0], sub_rgb[1], sub_rgb[2], 0.46 * stage_reveal],
-                    None,
-                    None,
-                    false,
-                    false,
-                    pixel_scale,
-                );
-                if !glyphs.is_empty() {
-                    cmds.push(UiDrawCommand::GlyphRun { glyphs });
-                }
-            }
-
-            // 制作人员分幕渐进展示（与后台 CG 切换节拍严格 1:1 对齐：[0.145, 0.895]）
-            let cred_start = 0.145f32;
-            let cred_end = 0.895f32;
-            if !entries.is_empty() && p >= cred_start && p <= cred_end {
-                let total = entries.len();
-                let span = (cred_end - cred_start).max(0.05);
-                let slot = span / (total as f32);
-                let rel = ((p - cred_start) / slot).clamp(0.0, total as f32 - 0.0001);
-                let idx = (rel.floor() as usize).min(total - 1);
-                let local_t = (rel - idx as f32).clamp(0.0, 1.0);
-
-                let fade_in = ease_out_quint(smooth_step(0.02, 0.20, local_t));
-                let fade_out = 1.0 - smooth_step(0.80, 0.97, local_t);
-                let entry_op = (fade_in * fade_out * stage_reveal).clamp(0.0, 1.0);
-
-                if entry_op > 0.004 {
-                    let (role, name) = &entries[idx];
-                    // 轻微电影上浮入场 + 缓慢微漂
-                    let dy = (1.0 - fade_in) * 14.0 - local_t * 5.0;
-                    let base_x = 58.0f32;
-                    let col_w = 278.0f32;
-                    let center_y = h * 0.46 + dy;
-
-                    // 序号标尺（如 01 / 07）
-                    let index_text = format!("{:02}  /  {:02}", idx + 1, total);
-                    let idx_glyphs = self.text.layout_text(
-                        &index_text,
-                        [base_x, center_y - 74.0, col_w, 22.0],
-                        [0.0; 4],
-                        &mono_font,
-                        12.0,
-                        500,
-                        18.0,
-                        2.0,
-                        "left",
-                        [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.58 * entry_op],
-                        None,
-                        None,
-                        false,
-                        false,
-                        pixel_scale,
-                    );
-                    if !idx_glyphs.is_empty() {
-                        cmds.push(UiDrawCommand::GlyphRun { glyphs: idx_glyphs });
+            // Phase 1: 纯黑标题图渐进报幕
+            let p1_in = smooth_step(0.012, 0.052, p);
+            let p1_out = 1.0 - smooth_step(0.105, cuts_start, p);
+            let title_alpha = title_opacity * p1_in * p1_out;
+            if title_alpha > 0.003 {
+                let dy = (1.0 - p1_in) * 6.0;
+                if let Some(tex_key) = title_image_key {
+                    let rect = [(w - title_w) * 0.5, title_y + dy, title_w, title_h];
+                    if title_invert {
+                        cmds.push(UiDrawCommand::FilteredQuad {
+                            rect,
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0, 1.0, 1.0, title_alpha],
+                            brightness: 0.0,
+                            contrast: -1.0,
+                            saturation: 1.0,
+                            texture: Some(tex_key),
+                        });
+                    } else {
+                        cmds.push(UiDrawCommand::Quad {
+                            rect,
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0, 1.0, 1.0, title_alpha],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            radius: 0.0,
+                            texture: Some(tex_key),
+                        });
                     }
-
-                    // 职位标签
-                    if !role.is_empty() {
-                        let role_glyphs = self.text.layout_text(
-                            role,
-                            [base_x, center_y - 44.0, col_w, 30.0],
-                            [0.0; 4],
-                            &font_family,
-                            15.5,
-                            400,
-                            24.0,
-                            2.4,
-                            "left",
-                            [sub_rgb[0], sub_rgb[1], sub_rgb[2], 0.82 * entry_op],
-                            None,
-                            None,
-                            false,
-                            false,
-                            pixel_scale,
-                        );
-                        if !role_glyphs.is_empty() {
-                            cmds.push(UiDrawCommand::GlyphRun {
-                                glyphs: role_glyphs,
-                            });
-                        }
-                    }
-
-                    // 展开式极细短横线
-                    let bar_w = 56.0 * fade_in;
-                    push_quad(
-                        cmds,
-                        [base_x, center_y - 8.0, bar_w, 1.5],
-                        [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.62 * entry_op],
-                    );
-
-                    // 制作人员姓名主字
-                    if !name.is_empty() {
-                        let name_fs = if name.chars().count() > 14 { 24.0 } else { 30.0 };
-                        let name_lh = name_fs * 1.42;
-                        let name_glyphs = self.text.layout_text(
-                            name,
-                            [base_x, center_y + 12.0, col_w, name_lh * 3.0],
-                            [0.0; 4],
-                            &font_family,
-                            name_fs,
-                            500,
-                            name_lh,
-                            2.2,
-                            "left",
-                            [title_rgb[0], title_rgb[1], title_rgb[2], 0.96 * entry_op],
-                            Some([0.0, 0.0, 0.0, 0.55 * entry_op]),
-                            None,
-                            false,
-                            false,
-                            pixel_scale,
-                        );
-                        if !name_glyphs.is_empty() {
-                            cmds.push(UiDrawCommand::GlyphRun {
-                                glyphs: name_glyphs,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // 左下角音轨微标 + 极细播放进度发丝线
-            let foot_y = h - 88.0;
-            if !music_label.is_empty() {
-                let m_glyphs = self.text.layout_text(
-                    &music_label,
-                    [58.0, foot_y - 24.0, 260.0, 22.0],
-                    [0.0; 4],
-                    &mono_font,
-                    12.0,
-                    400,
-                    18.0,
-                    1.6,
-                    "left",
-                    [sub_rgb[0], sub_rgb[1], sub_rgb[2], 0.52 * stage_reveal],
-                    None,
-                    None,
-                    false,
-                    false,
-                    pixel_scale,
-                );
-                if !m_glyphs.is_empty() {
-                    cmds.push(UiDrawCommand::GlyphRun { glyphs: m_glyphs });
-                }
-            }
-            let track_w = 236.0f32;
-            let track_p = ((p - 0.145) / (0.895 - 0.145)).clamp(0.0, 1.0);
-            push_quad(
-                cmds,
-                [58.0, foot_y + 4.0, track_w, 1.5],
-                [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.18 * stage_reveal],
-            );
-            push_quad(
-                cmds,
-                [58.0, foot_y + 4.0, track_w * track_p, 1.5],
-                [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.72 * stage_reveal],
-            );
-        }
-
-        // =========================================================================
-        // PHASE 3: [0.895, 1.00] — 暗幕合拢 + 居中收束铭文 + 纯黑渐隐
-        // =========================================================================
-        if p >= 0.895 {
-            let o_in = ease_out_quint(smooth_step(0.908, 0.946, p));
-            let o_out = 1.0 - smooth_step(0.972, 0.996, p);
-            let o_op = o_in * o_out;
-            if o_op > 0.004 {
-                if !outro.is_empty() {
-                    let dy = (1.0 - o_in) * 8.0;
-                    let fs = 26.0f32;
-                    let lh = fs * 1.4;
+                } else if !fallback_title.is_empty() {
+                    let fs = 48.0f32;
+                    let lh = fs * 1.3;
                     let glyphs = self.text.layout_text(
-                        &outro,
-                        [w * 0.10, h * 0.5 - lh - 6.0 + dy, w * 0.80, lh + 14.0],
+                        &fallback_title,
+                        [w * 0.10, title_y + 72.0 + dy, w * 0.80, lh + 12.0],
                         [0.0; 4],
                         &font_family,
                         fs,
@@ -3371,39 +3103,11 @@ impl NativeUiRuntime {
                         lh,
                         fs * 0.18,
                         "center",
-                        [title_rgb[0], title_rgb[1], title_rgb[2], 0.92 * o_op],
-                        Some([0.0, 0.0, 0.0, 0.5 * o_op]),
-                        None,
-                        false,
-                        false,
-                        pixel_scale,
-                    );
-                    if !glyphs.is_empty() {
-                        cmds.push(UiDrawCommand::GlyphRun { glyphs });
-                    }
-                }
-                let lw = 160.0 * o_in;
-                push_quad(
-                    cmds,
-                    [(w - lw) * 0.5, h * 0.5 + 8.0, lw, 1.0],
-                    [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.36 * o_op],
-                );
-                if !outro_sub.is_empty() {
-                    let glyphs = self.text.layout_text(
-                        &outro_sub,
-                        [w * 0.15, h * 0.5 + 24.0, w * 0.70, 26.0],
-                        [0.0; 4],
-                        &mono_font,
-                        13.0,
-                        500,
-                        20.0,
-                        3.0,
-                        "center",
-                        [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.68 * o_op],
+                        [1.0, 1.0, 1.0, title_alpha],
                         None,
                         None,
                         false,
-                        false,
+                        true,
                         pixel_scale,
                     );
                     if !glyphs.is_empty() {
@@ -3411,10 +3115,485 @@ impl NativeUiRuntime {
                     }
                 }
             }
-            // 终段纯黑渐隐，确保 100% 干净落幕
-            if p >= 0.975 {
-                let end_black = smooth_step(0.975, 0.998, p);
-                push_quad(cmds, full_rect, [0.0, 0.0, 0.0, end_black]);
+
+            // Phase 2: 当前切幕的错落铅字 + 宽字距收拢 + 乱序逐字阶梯明灭 + 高斯聚焦
+            if !cuts_data.is_empty() && p >= cuts_start && p < cuts_end {
+                let n = cuts_data.len();
+                let step = (cuts_end - cuts_start) / (n as f32);
+                let rel = ((p - cuts_start) / step).clamp(0.0, n as f32 - 0.0001);
+                let cut_idx = (rel.floor() as usize).min(n - 1);
+                let local_t = (rel - cut_idx as f32).clamp(0.0, 1.0);
+
+                // 生成双射不相邻乱序表（偶位旋转 + 奇位，确保每次错拍点亮灵动且确定）
+                let build_rank_order = |len: usize, seed: usize| -> Vec<usize> {
+                    if len <= 1 {
+                        return vec![0; len];
+                    }
+                    if len == 2 {
+                        return if seed % 2 == 0 { vec![0, 1] } else { vec![1, 0] };
+                    }
+                    let mut evens: Vec<usize> = (0..len).step_by(2).collect();
+                    let odds: Vec<usize> = (1..len).step_by(2).collect();
+                    if !evens.is_empty() {
+                        let rot = (seed + 1) % evens.len();
+                        evens.rotate_left(rot);
+                    }
+                    let mut seq = Vec::with_capacity(len);
+                    seq.extend(evens);
+                    seq.extend(odds);
+                    let mut ranks = vec![0usize; len];
+                    for (rank, &char_idx) in seq.iter().enumerate() {
+                        ranks[char_idx] = rank;
+                    }
+                    ranks
+                };
+
+                for (item_idx, item) in cuts_data[cut_idx].iter().enumerate() {
+                    let (fs, rgb, base_alpha) = match item.kind {
+                        ScatterKind::Head => (15.0f32, [1.0, 1.0, 1.0], 0.42f32),
+                        ScatterKind::Role => (16.0f32, [1.0, 1.0, 1.0], 0.56f32),
+                        ScatterKind::Name => (
+                            38.0f32,
+                            [250.0 / 255.0, 248.0 / 255.0, 242.0 / 255.0],
+                            0.96f32,
+                        ),
+                    };
+
+                    let item_delay = 0.04 + (item_idx as f32) * 0.05;
+                    let track_in = ((local_t - item_delay) / 0.18).clamp(0.0, 1.0);
+                    let e_track = 1.0 - (1.0 - track_in).powi(3);
+                    let track_out = ((local_t - 0.80) / 0.16).clamp(0.0, 1.0);
+                    let ls_px = fs * (item.base_gap + (1.0 - e_track) * 0.26 + track_out * 0.22);
+
+                    let chars: Vec<char> = item.text.chars().collect();
+                    let char_count = chars.len();
+                    if char_count == 0 {
+                        continue;
+                    }
+                    let ranks = build_rank_order(char_count, cut_idx * 7 + item_idx * 3 + 1);
+                    let mut cursor_x = item.x;
+                    let mut item_glyphs = Vec::new();
+
+                    for (ci, &ch) in chars.iter().enumerate() {
+                        let ch_str = ch.to_string();
+                        let measured_w = if ch == ' ' {
+                            fs * 0.34
+                        } else if ch == '\u{3000}' {
+                            fs
+                        } else {
+                            let mw = self.text.measure_styled_text_width(
+                                &ch_str,
+                                &font_family,
+                                fs,
+                                400,
+                                0.0,
+                                pixel_scale,
+                                crate::text::TextRenderOptions::default(),
+                            );
+                            if mw > 0.5 { mw } else { fs * 0.85 }
+                        };
+
+                        if ch != ' ' && ch != '\u{3000}' {
+                            let rank = ranks[ci];
+                            let span_slots = char_count.saturating_sub(1).max(1) as f32;
+                            let in_step = 0.028f32.min(0.28 / span_slots);
+                            let out_step = 0.025f32.min(0.13 / span_slots);
+                            let delay_in = item_delay + (rank as f32) * in_step;
+                            let delay_out = 0.78 + ((char_count - 1 - rank) as f32) * out_step;
+                            let p_in = ((local_t - delay_in) / 0.08).clamp(0.0, 1.0);
+                            let p_out = ((local_t - delay_out) / 0.08).clamp(0.0, 1.0);
+
+                            // 物语式干脆阶梯明灭（单拍点亮、逆序熄灭，不软绵）
+                            let op_in = if p_in < 0.25 {
+                                0.0
+                            } else if p_in < 0.55 {
+                                0.45
+                            } else {
+                                1.0
+                            };
+                            let op_out = if p_out > 0.75 {
+                                0.0
+                            } else if p_out > 0.40 {
+                                0.35
+                            } else {
+                                1.0
+                            };
+                            let op = op_in * op_out * base_alpha * stage_reveal;
+
+                            if op > 0.004 {
+                                let blur = if p_in < 0.60 {
+                                    (1.0 - p_in) * 3.8
+                                } else if p_out > 0.30 {
+                                    p_out * 4.2
+                                } else {
+                                    0.0
+                                };
+                                let mut ch_glyphs = self.text.layout_text(
+                                    &ch_str,
+                                    [cursor_x, item.y, measured_w.max(fs) + 16.0, fs * 1.45],
+                                    [0.0; 4],
+                                    &font_family,
+                                    fs,
+                                    400,
+                                    fs * 1.35,
+                                    0.0,
+                                    "left",
+                                    [rgb[0], rgb[1], rgb[2], op],
+                                    None,
+                                    None,
+                                    false,
+                                    true,
+                                    pixel_scale,
+                                );
+                                if blur > 0.05 {
+                                    for g in &mut ch_glyphs {
+                                        g.blur = blur;
+                                    }
+                                }
+                                item_glyphs.extend(ch_glyphs);
+                            }
+                        }
+
+                        cursor_x += measured_w + ls_px;
+                    }
+
+                    if !item_glyphs.is_empty() {
+                        cmds.push(UiDrawCommand::GlyphRun {
+                            glyphs: item_glyphs,
+                        });
+                    }
+                }
+            }
+
+            // Phase 3: 可选静默收尾铭文（默认空则纯黑静默落幕）
+            if p >= cuts_end && !outro.is_empty() {
+                let o_in = smooth_step(cuts_end, cuts_end + 0.018, p);
+                let o_out = 1.0 - smooth_step(0.985, 0.998, p);
+                let o_op = o_in * o_out * 0.88;
+                if o_op > 0.004 {
+                    let fs = 22.0f32;
+                    let lh = fs * 1.4;
+                    let glyphs = self.text.layout_text(
+                        &outro,
+                        [w * 0.10, (h - lh) * 0.5, w * 0.80, lh + 10.0],
+                        [0.0; 4],
+                        &font_family,
+                        fs,
+                        400,
+                        lh,
+                        fs * 0.14,
+                        "center",
+                        [1.0, 1.0, 1.0, o_op],
+                        None,
+                        None,
+                        false,
+                        true,
+                        pixel_scale,
+                    );
+                    if !glyphs.is_empty() {
+                        cmds.push(UiDrawCommand::GlyphRun { glyphs });
+                    }
+                }
+            }
+            return;
+        }
+
+        enum CreditRow {
+            Pair { role: String, names: Vec<String> },
+            Section(String),
+            Spacer,
+        }
+
+        let parse_credit_item = |raw: &str| -> Option<CreditRow> {
+            let s = raw.trim();
+            if s.is_empty() || s == "---" || s == "-" {
+                return Some(CreditRow::Spacer);
+            }
+            if let Some((lhs, rhs)) = s.split_once("::") {
+                let lhs_t = lhs.trim();
+                let rhs_t = rhs.trim();
+                if lhs_t.eq_ignore_ascii_case("section") {
+                    if rhs_t.is_empty() {
+                        return Some(CreditRow::Spacer);
+                    }
+                    return Some(CreditRow::Section(rhs_t.to_string()));
+                }
+                let names: Vec<String> = rhs_t
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                return Some(CreditRow::Pair {
+                    role: lhs_t.to_string(),
+                    names,
+                });
+            }
+            Some(CreditRow::Section(s.to_string()))
+        };
+
+        let raw_credits = lookup_localized("credits", "");
+        let mut rows: Vec<CreditRow> = raw_credits
+            .split('|')
+            .filter_map(parse_credit_item)
+            .collect();
+        if rows.is_empty() {
+            for idx in 1..=16 {
+                let item = lookup_localized(&format!("credit{idx}"), "");
+                if !item.is_empty() {
+                    if let Some(r) = parse_credit_item(&item) {
+                        rows.push(r);
+                    }
+                }
+            }
+        }
+
+        // =========================================================================
+        // 0. 底层幕布与径向暗角（滚幕模式 roll）
+        //    Phase 1 & Phase 3：纯黑 #000000；
+        //    Phase 2：全屏暗幕 0.42 + Vignette 0.517（等效中心 0.42 → 四角 0.72），精确匹配方案 C。
+        // =========================================================================
+        let open_t = smooth_step(0.140, 0.180, p);
+        let close_t = smooth_step(0.875, 0.925, p);
+        let stage_reveal = (open_t * (1.0 - close_t)).clamp(0.0, 1.0);
+
+        let center_black = 1.0 - (1.0 - 0.42) * stage_reveal;
+        push_quad(cmds, full_rect, [0.0, 0.0, 0.0, center_black]);
+        if stage_reveal > 0.004 {
+            cmds.push(UiDrawCommand::Vignette {
+                rect: full_rect,
+                color: [0.0, 0.0, 0.0, 0.517 * stage_reveal],
+            });
+        }
+
+        // =========================================================================
+        // PHASE 1: [0.000, 0.145] — 纯黑屏居中偏上标题图渐进报幕
+        // =========================================================================
+        let p1_in = smooth_step(0.012, 0.055, p);
+        let p1_out = 1.0 - smooth_step(0.112, 0.145, p);
+        let title_alpha = title_opacity * p1_in * p1_out;
+        if title_alpha > 0.003 {
+            let dy = (1.0 - p1_in) * 6.0;
+            if let Some(tex_key) = title_image_key {
+                let rect = [(w - title_w) * 0.5, title_y + dy, title_w, title_h];
+                if title_invert {
+                    cmds.push(UiDrawCommand::FilteredQuad {
+                        rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, title_alpha],
+                        brightness: 0.0,
+                        contrast: -1.0,
+                        saturation: 1.0,
+                        texture: Some(tex_key),
+                    });
+                } else {
+                    cmds.push(UiDrawCommand::Quad {
+                        rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, title_alpha],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        texture: Some(tex_key),
+                    });
+                }
+            } else if !fallback_title.is_empty() {
+                let fs = 48.0f32;
+                let lh = fs * 1.3;
+                let glyphs = self.text.layout_text(
+                    &fallback_title,
+                    [w * 0.10, title_y + 72.0 + dy, w * 0.80, lh + 12.0],
+                    [0.0; 4],
+                    &font_family,
+                    fs,
+                    400,
+                    lh,
+                    fs * 0.18,
+                    "center",
+                    [1.0, 1.0, 1.0, title_alpha],
+                    None,
+                    None,
+                    false,
+                    true,
+                    pixel_scale,
+                );
+                if !glyphs.is_empty() {
+                    cmds.push(UiDrawCommand::GlyphRun { glyphs });
+                }
+            }
+        }
+
+        // =========================================================================
+        // PHASE 2: [0.155, 0.900] — 剧场中轴双栏连续缓慢向上滚动字幕（零装饰线）
+        //   网格精确对应方案 C：左列 240px（右对齐 17px，0.12em，alpha 0.58），
+        //   中缝 44px，右列起始 x=642（左对齐 24px，0.10em，alpha 0.94），行距步进 66px。
+        // =========================================================================
+        let roll_start = 0.155f32;
+        let roll_end = 0.900f32;
+        if !rows.is_empty() && p >= roll_start && p <= roll_end {
+            let role_x = 358.0f32;
+            let role_w = 240.0f32;
+            let col_gap = 44.0f32;
+            let name_x = role_x + role_w + col_gap; // 642.0
+            let name_w = 460.0f32;
+            let axis_x = role_x + role_w + col_gap * 0.5; // 620.0（中缝视觉中心）
+
+            let role_fs = 17.0f32;
+            let name_fs = 24.0f32;
+            let name_sub_step = 36.0f32;
+            let row_gap = 34.0f32;
+            let pair_base_h = 32.0f32; // 24px 单行视觉高，+ 34px row_gap = 66px
+            let spacer_h = 44.0f32;
+            let section_h = 52.0f32;
+
+            // 预计算每行相对偏移与总内容高度
+            let mut offsets: Vec<f32> = Vec::with_capacity(rows.len());
+            let mut cursor_y = 0.0f32;
+            for row in &rows {
+                offsets.push(cursor_y);
+                match row {
+                    CreditRow::Spacer => cursor_y += spacer_h,
+                    CreditRow::Section(_) => cursor_y += section_h,
+                    CreditRow::Pair { names, .. } => {
+                        let extra_lines = names.len().saturating_sub(1) as f32;
+                        cursor_y += pair_base_h + extra_lines * name_sub_step + row_gap;
+                    }
+                }
+            }
+            let content_h = (cursor_y - row_gap).max(0.0);
+
+            let scroll_t = ((p - roll_start) / (roll_end - roll_start)).clamp(0.0, 1.0);
+            let start_y = h + 20.0; // 740.0，平滑从底边升入
+            let end_y = -content_h - 40.0;
+            let base_y = start_y + (end_y - start_y) * scroll_t;
+
+            let roll_fade = smooth_step(roll_start, roll_start + 0.025, p)
+                * (1.0 - smooth_step(roll_end - 0.025, roll_end, p));
+
+            for (row, &rel_y) in rows.iter().zip(offsets.iter()) {
+                let y = base_y + rel_y;
+                if y > h + 60.0 || y < -140.0 {
+                    continue;
+                }
+                let row_cy = y + 16.0;
+                let top_fade = smooth_step(36.0, 148.0, row_cy);
+                let bot_fade = 1.0 - smooth_step(h - 148.0, h - 36.0, row_cy);
+                let row_alpha = (top_fade * bot_fade * roll_fade).clamp(0.0, 1.0);
+                if row_alpha <= 0.004 {
+                    continue;
+                }
+
+                match row {
+                    CreditRow::Spacer => {}
+                    CreditRow::Section(label) => {
+                        let sec_w = 320.0f32;
+                        let glyphs = self.text.layout_text(
+                            label,
+                            [axis_x - sec_w * 0.5, y + 6.0, sec_w, 28.0],
+                            [0.0; 4],
+                            &font_family,
+                            16.0,
+                            400,
+                            24.0,
+                            4.0,
+                            "center",
+                            [1.0, 1.0, 1.0, 0.48 * row_alpha],
+                            None,
+                            None,
+                            false,
+                            true,
+                            pixel_scale,
+                        );
+                        if !glyphs.is_empty() {
+                            cmds.push(UiDrawCommand::GlyphRun { glyphs });
+                        }
+                    }
+                    CreditRow::Pair { role, names } => {
+                        if !role.is_empty() {
+                            // 基线对齐：17px 相对 24px 下移 5px 与右侧汉字底线齐平
+                            let role_glyphs = self.text.layout_text(
+                                role,
+                                [role_x, y + 5.0, role_w, 28.0],
+                                [0.0; 4],
+                                &font_family,
+                                role_fs,
+                                400,
+                                24.0,
+                                role_fs * 0.12,
+                                "right",
+                                [1.0, 1.0, 1.0, 0.58 * row_alpha],
+                                None,
+                                None,
+                                false,
+                                true,
+                                pixel_scale,
+                            );
+                            if !role_glyphs.is_empty() {
+                                cmds.push(UiDrawCommand::GlyphRun {
+                                    glyphs: role_glyphs,
+                                });
+                            }
+                        }
+                        for (line_idx, name) in names.iter().enumerate() {
+                            let ny = y + (line_idx as f32) * name_sub_step;
+                            let name_glyphs = self.text.layout_text(
+                                name,
+                                [name_x, ny, name_w, 34.0],
+                                [0.0; 4],
+                                &font_family,
+                                name_fs,
+                                400,
+                                32.0,
+                                name_fs * 0.10,
+                                "left",
+                                [1.0, 1.0, 1.0, 0.94 * row_alpha],
+                                None,
+                                None,
+                                false,
+                                true,
+                                pixel_scale,
+                            );
+                            if !name_glyphs.is_empty() {
+                                cmds.push(UiDrawCommand::GlyphRun {
+                                    glyphs: name_glyphs,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // =========================================================================
+        // PHASE 3: [0.925, 1.000] — 纯黑收尾（可选静默铭文，无任何装饰线/副标）
+        // =========================================================================
+        if p >= 0.920 && !outro.is_empty() {
+            let o_in = smooth_step(0.925, 0.955, p);
+            let o_out = 1.0 - smooth_step(0.975, 0.996, p);
+            let o_op = o_in * o_out * 0.88;
+            if o_op > 0.004 {
+                let fs = 22.0f32;
+                let lh = fs * 1.4;
+                let glyphs = self.text.layout_text(
+                    &outro,
+                    [w * 0.10, (h - lh) * 0.5, w * 0.80, lh + 10.0],
+                    [0.0; 4],
+                    &font_family,
+                    fs,
+                    400,
+                    lh,
+                    fs * 0.14,
+                    "center",
+                    [1.0, 1.0, 1.0, o_op],
+                    None,
+                    None,
+                    false,
+                    true,
+                    pixel_scale,
+                );
+                if !glyphs.is_empty() {
+                    cmds.push(UiDrawCommand::GlyphRun { glyphs });
+                }
             }
         }
     }

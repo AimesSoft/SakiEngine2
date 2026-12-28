@@ -126,6 +126,10 @@ fn emit_leaving_tab_commands(
                 color[3] *= alpha_mul;
                 border_color[3] *= alpha_mul;
             }
+            UiDrawCommand::FilteredQuad { rect, color, .. } => {
+                rect[0] += dx;
+                color[3] *= alpha_mul;
+            }
             UiDrawCommand::PushClip(r) => {
                 r[0] += dx;
             }

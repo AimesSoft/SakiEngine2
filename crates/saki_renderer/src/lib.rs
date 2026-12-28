@@ -414,6 +414,17 @@ pub enum UiDrawCommand {
         /// 绕矩形中心顺时针旋转角（弧度），`0.0` 表示不旋转。
         rotation_rad: f32,
     },
+    /// 支持色彩矩阵（`brightness` / `contrast` / `saturation`）的纹理/矩形绘制原语；
+    /// 当 `brightness = 0.0, contrast = -1.0, saturation = 1.0` 时，数学上精确等价于 CSS `filter: invert(1)` 并保留原始 Alpha。
+    FilteredQuad {
+        rect: [f32; 4],
+        uv: [f32; 4],
+        color: [f32; 4],
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        texture: Option<TextureKey>,
+    },
     /// 在指定矩形内绘制背景视频槽（`bg_video`，用于主菜单动态背景；`cover = true` 时按 top-left cover 裁切）。
     BgVideo {
         rect: [f32; 4],
@@ -6569,6 +6580,9 @@ impl SakiRenderer {
                 | UiDrawCommand::StyledQuad {
                     texture: Some(k), ..
                 }
+                | UiDrawCommand::FilteredQuad {
+                    texture: Some(k), ..
+                }
                 | UiDrawCommand::Slice9 { texture: k, .. }
                 | UiDrawCommand::IconGlow { texture: k, .. }
                 | UiDrawCommand::BlurredTexture { texture: k, .. }
@@ -6612,6 +6626,9 @@ impl SakiRenderer {
                         texture: Some(k), ..
                     }
                     | UiDrawCommand::StyledQuad {
+                        texture: Some(k), ..
+                    }
+                    | UiDrawCommand::FilteredQuad {
                         texture: Some(k), ..
                     }
                     | UiDrawCommand::Slice9 { texture: k, .. }
@@ -6663,6 +6680,9 @@ impl SakiRenderer {
                         texture: Some(k), ..
                     }
                     | UiDrawCommand::StyledQuad {
+                        texture: Some(k), ..
+                    }
+                    | UiDrawCommand::FilteredQuad {
                         texture: Some(k), ..
                     }
                     | UiDrawCommand::Slice9 { texture: k, .. }
@@ -8268,8 +8288,19 @@ impl SakiRenderer {
                 }
                 UiDrawCommand::Quad { .. }
                 | UiDrawCommand::RotatedQuad { .. }
-                | UiDrawCommand::StyledQuad { .. } => {
-                    let (rect, uv, color, border_color, params, aux, texture, use_nearest) =
+                | UiDrawCommand::StyledQuad { .. }
+                | UiDrawCommand::FilteredQuad { .. } => {
+                    let (
+                        rect,
+                        uv,
+                        color,
+                        border_color,
+                        params,
+                        aux,
+                        texture,
+                        use_nearest,
+                        color_adj_rgb,
+                    ) =
                         match cmd {
                             UiDrawCommand::Quad {
                                 rect,
@@ -8288,6 +8319,7 @@ impl SakiRenderer {
                                 [0.0; 4],
                                 texture.as_ref(),
                                 default_nearest,
+                                [0.0, 1.0, 1.0],
                             ),
                             UiDrawCommand::RotatedQuad {
                                 rect,
@@ -8304,6 +8336,7 @@ impl SakiRenderer {
                                 [0.0; 4],
                                 texture.as_ref(),
                                 default_nearest,
+                                [0.0, 1.0, 1.0],
                             ),
                             UiDrawCommand::StyledQuad {
                                 rect,
@@ -8333,6 +8366,26 @@ impl SakiRenderer {
                                     Some(false) => true,
                                     None => default_nearest,
                                 },
+                                [0.0, 1.0, 1.0],
+                            ),
+                            UiDrawCommand::FilteredQuad {
+                                rect,
+                                uv,
+                                color,
+                                brightness,
+                                contrast,
+                                saturation,
+                                texture,
+                            } => (
+                                *rect,
+                                *uv,
+                                *color,
+                                [0.0; 4],
+                                [0.0; 4],
+                                [0.0; 4],
+                                texture.as_ref(),
+                                false,
+                                [*brightness, *contrast, *saturation],
                             ),
                             _ => unreachable!(),
                         };
@@ -8367,7 +8420,12 @@ impl SakiRenderer {
                             color,
                             border_color,
                             params,
-                            color_adj: [0.0, 1.0, 1.0, tex_mode],
+                            color_adj: [
+                                color_adj_rgb[0],
+                                color_adj_rgb[1],
+                                color_adj_rgb[2],
+                                tex_mode,
+                            ],
                             aux,
                         },
                     );
@@ -10841,7 +10899,8 @@ impl SakiRenderer {
                 }
                 UiDrawCommand::Quad { .. }
                 | UiDrawCommand::RotatedQuad { .. }
-                | UiDrawCommand::StyledQuad { .. } => {
+                | UiDrawCommand::StyledQuad { .. }
+                | UiDrawCommand::FilteredQuad { .. } => {
                     let (
                         rect,
                         uv,
@@ -10852,6 +10911,7 @@ impl SakiRenderer {
                         texture,
                         use_nearest,
                         anim_elapsed_secs,
+                        color_adj_rgb,
                     ) = match cmd {
                         UiDrawCommand::Quad {
                             rect,
@@ -10871,6 +10931,7 @@ impl SakiRenderer {
                             texture.as_ref(),
                             default_nearest,
                             None,
+                            [0.0, 1.0, 1.0],
                         ),
                         UiDrawCommand::RotatedQuad {
                             rect,
@@ -10888,6 +10949,7 @@ impl SakiRenderer {
                             texture.as_ref(),
                             default_nearest,
                             None,
+                            [0.0, 1.0, 1.0],
                         ),
                         UiDrawCommand::StyledQuad {
                             rect,
@@ -10921,8 +10983,29 @@ impl SakiRenderer {
                                 texture.as_ref(),
                                 use_nearest,
                                 *anim_elapsed_secs,
+                                [0.0, 1.0, 1.0],
                             )
                         }
+                        UiDrawCommand::FilteredQuad {
+                            rect,
+                            uv,
+                            color,
+                            brightness,
+                            contrast,
+                            saturation,
+                            texture,
+                        } => (
+                            *rect,
+                            *uv,
+                            *color,
+                            [0.0; 4],
+                            [0.0; 4],
+                            [0.0; 4],
+                            texture.as_ref(),
+                            false,
+                            None,
+                            [*brightness, *contrast, *saturation],
+                        ),
                         _ => unreachable!(),
                     };
                     sync_scissor(&clip_stack, &mut emitted_scissor, &mut ops);
@@ -10963,7 +11046,12 @@ impl SakiRenderer {
                             color,
                             border_color,
                             params,
-                            color_adj: [0.0, 1.0, 1.0, tex_mode],
+                            color_adj: [
+                                color_adj_rgb[0],
+                                color_adj_rgb[1],
+                                color_adj_rgb[2],
+                                tex_mode,
+                            ],
                             aux,
                         },
                     );
@@ -12372,7 +12460,8 @@ impl SakiRenderer {
                 }
                 UiDrawCommand::Quad { .. }
                 | UiDrawCommand::RotatedQuad { .. }
-                | UiDrawCommand::StyledQuad { .. } => {
+                | UiDrawCommand::StyledQuad { .. }
+                | UiDrawCommand::FilteredQuad { .. } => {
                     let (
                         rect,
                         uv,
@@ -12383,6 +12472,7 @@ impl SakiRenderer {
                         texture,
                         use_nearest,
                         anim_elapsed_secs,
+                        color_adj_rgb,
                     ) = match cmd {
                         UiDrawCommand::Quad {
                             rect,
@@ -12402,6 +12492,7 @@ impl SakiRenderer {
                             texture.as_ref(),
                             default_nearest,
                             None,
+                            [0.0, 1.0, 1.0],
                         ),
                         UiDrawCommand::RotatedQuad {
                             rect,
@@ -12419,6 +12510,7 @@ impl SakiRenderer {
                             texture.as_ref(),
                             default_nearest,
                             None,
+                            [0.0, 1.0, 1.0],
                         ),
                         UiDrawCommand::StyledQuad {
                             rect,
@@ -12449,6 +12541,27 @@ impl SakiRenderer {
                                 None => default_nearest,
                             },
                             *anim_elapsed_secs,
+                            [0.0, 1.0, 1.0],
+                        ),
+                        UiDrawCommand::FilteredQuad {
+                            rect,
+                            uv,
+                            color,
+                            brightness,
+                            contrast,
+                            saturation,
+                            texture,
+                        } => (
+                            *rect,
+                            *uv,
+                            *color,
+                            [0.0; 4],
+                            [0.0; 4],
+                            [0.0; 4],
+                            texture.as_ref(),
+                            false,
+                            None,
+                            [*brightness, *contrast, *saturation],
                         ),
                         _ => unreachable!(),
                     };
@@ -12488,7 +12601,12 @@ impl SakiRenderer {
                             color,
                             border_color,
                             params,
-                            color_adj: [0.0, 1.0, 1.0, tex_mode],
+                            color_adj: [
+                                color_adj_rgb[0],
+                                color_adj_rgb[1],
+                                color_adj_rgb[2],
+                                tex_mode,
+                            ],
                             aux,
                         },
                     );

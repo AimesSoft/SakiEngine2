@@ -8605,3 +8605,420 @@ fn legacy_speaker_badge_in_tight_wrapper_expands_without_ellipsis() {
         fixed_quad[2]
     );
 }
+
+#[test]
+fn ending_credits_cuts_mode_renders_inverted_title_and_flicker_blur_sequence() {
+    let manifest = UiManifest {
+        version: saki_ui_compiler::UI_MANIFEST_CURRENT_VERSION,
+        canvas: [1280, 720],
+        source_hash: "ending_credits_cuts_test".into(),
+        baked_with_chrome: true,
+        fonts: Vec::new(),
+        screens: Vec::new(),
+    };
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .unwrap();
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = false;
+    state.settings.script_language = "zhs".into();
+    state.custom.insert(
+        "canvas.builtin.ending_credits.style".into(),
+        "cuts".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.ending_credits.title_image".into(),
+        "gui/title_chs.png".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.ending_credits.title_invert".into(),
+        "true".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.ending_credits.cgs".into(),
+        "cg1|cg2|cg3".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.ending_credits.cut1".into(),
+        "role@186,232,0.34::美术|name@560,404,0.28::测试人员".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.ending_credits.cut2".into(),
+        "head@120,120,0.40::配音|role@120,220,0.30::夏悠|name@224,204,0.32::软糖".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.ending_credits.cut3".into(),
+        "blank".into(),
+    );
+    let custom = CustomUiData::default();
+
+    let run_at = |ui: &mut NativeUiRuntime,
+                  state: &mut UiState,
+                  renderer: &mut SakiRenderer,
+                  p: f32| {
+        state.script_canvas = Some(saki_vm::ScriptCanvasView {
+            id: "builtin.ending_credits".into(),
+            elapsed: p * 94.0,
+            duration: 94.0,
+            progress: p,
+        });
+        ui.build_frame(0.016, (1280, 720), state, &custom, renderer)
+    };
+
+    // 1. Phase 1 稳态：发射精确反色 FilteredQuad (contrast == -1.0) + 真实标题图，无多余文字
+    let f_title = run_at(&mut ui, &mut state, &mut renderer, 0.08);
+    let has_inv_title = f_title.draw_commands.iter().any(|c| {
+        matches!(
+            c,
+            UiDrawCommand::FilteredQuad {
+                contrast,
+                texture: Some(TextureKey::Asset(p)),
+                color,
+                ..
+            } if (*contrast + 1.0).abs() < 1e-3 && p == "gui/title_chs.png" && color[3] > 0.8
+        )
+    });
+    assert!(has_inv_title, "Phase 1 必须通过 FilteredQuad 反色绘制标题图");
+    let title_glyphs = f_title
+        .draw_commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCommand::GlyphRun { .. }))
+        .count();
+    assert_eq!(title_glyphs, 0, "有标题图时 Phase 1 不得绘制多余装饰文字");
+
+    // 2. Cut 1 入场中段（step = 0.825 / 3 = 0.275，local_t = 0.14 => p = 0.135 + 0.275 * 0.14）
+    let p_enter = 0.135 + 0.275 * 0.14;
+    let f_enter = run_at(&mut ui, &mut state, &mut renderer, p_enter);
+    assert!(
+        f_enter
+            .draw_commands
+            .iter()
+            .any(|c| matches!(c, UiDrawCommand::Vignette { .. })),
+        "Phase 2 必须绘制 M3 径向暗角 Vignette"
+    );
+    let enter_blurred = f_enter.draw_commands.iter().any(|c| {
+        if let UiDrawCommand::GlyphRun { glyphs } = c {
+            glyphs.iter().any(|g| g.blur > 0.2)
+        } else {
+            false
+        }
+    });
+    assert!(enter_blurred, "Cut 1 入场中段应出现原生高斯模糊聚焦字形");
+
+    // 3. Cut 1 稳态（local_t = 0.50）：全部字符清晰无模糊
+    let p_hold = 0.135 + 0.275 * 0.50;
+    let f_hold = run_at(&mut ui, &mut state, &mut renderer, p_hold);
+    let hold_glyph_cnt: usize = f_hold
+        .draw_commands
+        .iter()
+        .map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => glyphs.len(),
+            _ => 0,
+        })
+        .sum();
+    let hold_blurred = f_hold.draw_commands.iter().any(|c| {
+        if let UiDrawCommand::GlyphRun { glyphs } = c {
+            glyphs.iter().any(|g| g.blur > 0.05)
+        } else {
+            false
+        }
+    });
+    assert!(hold_glyph_cnt >= 6, "Cut 1 稳态应完整点亮全部字符");
+    assert!(!hold_blurred, "Cut 1 稳态字符应完全聚焦清晰（blur=0）");
+
+    // 4. Cut 1 离场末段（local_t = 0.97）：全部字符已熄灭清零
+    let p_out = 0.135 + 0.275 * 0.97;
+    let f_out = run_at(&mut ui, &mut state, &mut renderer, p_out);
+    let out_glyph_cnt: usize = f_out
+        .draw_commands
+        .iter()
+        .map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => glyphs.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(out_glyph_cnt, 0, "Cut 1 离场末段全部字符应已熄灭");
+
+    // 5. Cut 3 (blank)：纯净留白，零文字
+    let p_blank = 0.135 + 0.275 * 2.5;
+    let f_blank = run_at(&mut ui, &mut state, &mut renderer, p_blank);
+    let blank_glyph_cnt: usize = f_blank
+        .draw_commands
+        .iter()
+        .map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => glyphs.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(blank_glyph_cnt, 0, "blank 留白幕不得输出任何文字");
+
+    // 6. 切换英文 (en)：验证 title_image.en + 长英文串 cut1.en 的稳态完整聚焦与离场彻底熄灭
+    state.settings.script_language = "en".into();
+    state.custom.insert(
+        "canvas.builtin.ending_credits.title_image.en".into(),
+        "gui/title_en.png".into(),
+    );
+    state.custom.insert(
+        "canvas.builtin.ending_credits.cut1.en".into(),
+        "role@740,158,0.06::Script / Program / Direction|name@740,212,0.22::irigaS".into(),
+    );
+    let f_en_title = run_at(&mut ui, &mut state, &mut renderer, 0.08);
+    assert!(
+        f_en_title.draw_commands.iter().any(|c| matches!(
+            c,
+            UiDrawCommand::FilteredQuad {
+                texture: Some(TextureKey::Asset(p)),
+                ..
+            } if p == "gui/title_en.png"
+        )),
+        "英文环境下 Phase 1 应切换至 title_image.en"
+    );
+    let f_en_hold = run_at(&mut ui, &mut state, &mut renderer, p_hold);
+    let en_hold_glyphs: usize = f_en_hold
+        .draw_commands
+        .iter()
+        .map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => glyphs.len(),
+            _ => 0,
+        })
+        .sum();
+    let en_hold_blurred = f_en_hold.draw_commands.iter().any(|c| {
+        if let UiDrawCommand::GlyphRun { glyphs } = c {
+            glyphs.iter().any(|g| g.blur > 0.05)
+        } else {
+            false
+        }
+    });
+    assert!(
+        en_hold_glyphs >= 28,
+        "英文长串 Cut 1 稳态应完整点亮全部非空字符，实得 {en_hold_glyphs}"
+    );
+    assert!(!en_hold_blurred, "英文长串 Cut 1 稳态字符应已完全聚焦清晰");
+    let p_en_out = 0.135 + 0.275 * 0.99;
+    let f_en_out = run_at(&mut ui, &mut state, &mut renderer, p_en_out);
+    let en_out_glyphs: usize = f_en_out
+        .draw_commands
+        .iter()
+        .map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => glyphs.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(en_out_glyphs, 0, "英文长串 Cut 1 离场末段应已彻底熄灭");
+}
+
+#[test]
+fn long_dialogue_wraps_into_multiple_lines_without_shrinking_even_on_legacy_v2_manifest() {
+    let mut renderer = SakiRenderer::new(
+        GraphicsBackendChoice::Auto,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("init wgpu renderer");
+
+    // 复现历史 v2 烘焙清单：.dlg-text 占位仅 1 行（rect.h == line_height == 38），
+    // 被旧烘焙器误标 v_center = true，且 height_fixed = false、width_fixed = true、no_wrap = false。
+    let mut dlg_style = NodeVisualStyle::default();
+    dlg_style.color = [0.95, 0.95, 0.95, 1.0];
+    dlg_style.font_family = "PingFang SC".into();
+    dlg_style.font_size = 22.0;
+    dlg_style.line_height = 38.0;
+    dlg_style.letter_spacing = 0.6;
+    dlg_style.v_center = true;
+    dlg_style.width_fixed = true;
+    dlg_style.height_fixed = false;
+    dlg_style.no_wrap = false;
+
+    let mut msg_style = NodeVisualStyle::default();
+    msg_style.color = [1.0, 1.0, 1.0, 1.0];
+    msg_style.font_family = "PingFang SC".into();
+    msg_style.font_size = 16.0;
+    msg_style.line_height = 26.0;
+    msg_style.v_center = true;
+    msg_style.width_fixed = true;
+    msg_style.height_fixed = false;
+    msg_style.no_wrap = false;
+
+    let mut manifest = make_manifest(vec![
+        CompiledScreen {
+            id: "dialogue".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "dlg_text".into(),
+                tag: "span".into(),
+                classes: vec!["dlg-text".into(), "inline-block-cursor".into()],
+                rect: [156.0, 546.0, 796.0, 38.0],
+                style: dlg_style,
+                static_text: Some("晚风冰凉地打在身上......".into()),
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    bind: Some("dialogue.text".into()),
+                    widget: Some("typewriter".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            }],
+        },
+        CompiledScreen {
+            id: "confirm".into(),
+            source_file: "screens.saki.html".into(),
+            nodes: vec![CompiledNode {
+                id: "modal_msg".into(),
+                tag: "p".into(),
+                classes: vec!["modal-message".into()],
+                rect: [420.0, 300.0, 320.0, 26.0],
+                style: msg_style,
+                static_text: Some("确定要执行此操作吗？".into()),
+                image_src: None,
+                baked_skin: None,
+                binding: NodeBinding {
+                    bind: Some("confirm.message".into()),
+                    ..Default::default()
+                },
+                children: vec![],
+            }],
+        },
+    ]);
+    // 明确模拟旧版 v2 + Chrome 烘焙清单
+    manifest.version = 2;
+    manifest.baked_with_chrome = true;
+
+    let mut ui = NativeUiRuntime::from_parts(
+        manifest,
+        PathBuf::new(),
+        vec![],
+        TextEngine::new(),
+        None,
+        HashSet::new(),
+        None,
+    );
+    let custom = CustomUiData::default();
+
+    // 1. 先测短对话（1 行）的典型字形高度作基准
+    let mut state = UiState::default();
+    state.screen = ActiveScreen::Dialogue;
+    state.in_game = true;
+    state.dialogue.visible = true;
+    state.dialogue.typewriter_done = true;
+    state.dialogue.text = "晚风冰凉地打在身上。".into();
+    state.dialogue.visible_chars = state.dialogue.text.chars().count();
+    let short_frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let short_glyphs: Vec<&saki_renderer::GlyphQuad> = short_frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let short_max_h = short_glyphs
+        .iter()
+        .map(|g| g.rect[3])
+        .fold(0.0f32, f32::max);
+    assert!(short_max_h > 10.0, "基准短对话应产出可见字形");
+
+    // 2. 长对话（远超 796px 宽度，约 75 个汉字，应当自然折成 3 行，且字号不变小、无单行裁剪）
+    state.dialogue.text = "如果世界本身是一段被引入的模块，那么站在深夜的月亮底下、听着远处街道风声与旧电脑硬盘嗡鸣声的我们，究竟是谁写下的初始值，又会在什么时候被系统重新加载呢？".into();
+    state.dialogue.visible_chars = state.dialogue.text.chars().count();
+    let long_frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let has_clip = long_frame
+        .draw_commands
+        .iter()
+        .any(|c| matches!(c, UiDrawCommand::PushClip(_)));
+    assert!(!has_clip, "自然折行的长对话不得触发单行溢出 PushClip 裁剪");
+
+    let long_glyphs: Vec<&saki_renderer::GlyphQuad> = long_frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        long_glyphs.len() >= 60,
+        "长对话不应被省略号截断，实得字形数={}",
+        long_glyphs.len()
+    );
+    let min_y = long_glyphs
+        .iter()
+        .map(|g| g.rect[1])
+        .fold(f32::INFINITY, f32::min);
+    let max_y = long_glyphs
+        .iter()
+        .map(|g| g.rect[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_x = long_glyphs
+        .iter()
+        .map(|g| g.rect[0] + g.rect[2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let long_max_h = long_glyphs
+        .iter()
+        .map(|g| g.rect[3])
+        .fold(0.0f32, f32::max);
+
+    assert!(
+        max_y - min_y >= 55.0,
+        "长对话应自动折成至少 3 行（行高 38px），实际 Y 跨度={:.1} (min_y={min_y:.1}, max_y={max_y:.1})",
+        max_y - min_y
+    );
+    assert!(
+        min_y >= 542.0,
+        "长对话顶行不得因 v_center 上飘出对话框顶部，实际 min_y={min_y:.1}"
+    );
+    assert!(
+        max_x <= 156.0 + 796.0 + 4.0,
+        "长对话折行后右缘不得超出文本框宽度，实际 max_x={max_x:.1}"
+    );
+    assert!(
+        (long_max_h - short_max_h).abs() <= 1.5,
+        "长对话不得缩小字号：short_max_h={short_max_h:.1}, long_max_h={long_max_h:.1}"
+    );
+
+    // 3. 验证历史 v2 清单里未定高、定宽、可换行的普通动态段落（如 confirm.message）同样自动折行不缩字
+    state.dialogue.visible = false;
+    state.confirm = Some(saki_vm::ConfirmModal {
+        title: "确认".into(),
+        message: "确定要覆盖当前存档槽位吗？该操作将永久替换此槽位中原本保存的章节进度与截图记录。".into(),
+        detail: String::new(),
+        confirm_action: "confirm_ok".into(),
+    });
+    let confirm_frame = ui.build_frame(0.016, (1280, 720), &state, &custom, &mut renderer);
+    let msg_glyphs: Vec<&saki_renderer::GlyphQuad> = confirm_frame
+        .draw_commands
+        .iter()
+        .filter_map(|c| match c {
+            UiDrawCommand::GlyphRun { glyphs } => Some(glyphs.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let msg_min_y = msg_glyphs
+        .iter()
+        .map(|g| g.rect[1])
+        .fold(f32::INFINITY, f32::min);
+    let msg_max_y = msg_glyphs
+        .iter()
+        .map(|g| g.rect[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        msg_max_y - msg_min_y >= 20.0,
+        "confirm.message 超宽时应自动折成多行，实际 Y 跨度={:.1}",
+        msg_max_y - msg_min_y
+    );
+}

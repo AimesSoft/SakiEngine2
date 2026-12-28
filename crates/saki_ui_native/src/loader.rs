@@ -764,12 +764,14 @@ impl NativeUiRuntime {
             return;
         };
         let baked_with_chrome = manifest.baked_with_chrome;
+        let manifest_version = manifest.version;
         fn walk_nodes(
             text: &mut TextEngine,
             nodes: &[CompiledNode],
             vis_state: Option<&UiState>,
             pixel_scale: [f32; 2],
             baked_with_chrome: bool,
+            manifest_version: u32,
         ) {
             for node in nodes {
                 if let (Some(st), Some(vis_expr)) = (vis_state, &node.binding.visible) {
@@ -790,25 +792,40 @@ impl NativeUiRuntime {
                     };
                     let inner_h =
                         (node.rect[3] - node.style.padding[0] - node.style.padding[2]).max(0.0);
-                    let vcenter = if baked_with_chrome {
+                    let is_multiline_text_slot = matches!(
+                        node.binding.bind.as_deref(),
+                        Some("dialogue.text" | "dialogue.rich_text" | "custom.typewriter_preview")
+                    ) || node.binding.widget.as_deref() == Some("typewriter")
+                        || node.classes.iter().any(|c| c == "rev-text" || c == "hist-text");
+                    let is_legacy_wrappable_block_bind = manifest_version < 3
+                        && node.binding.bind.is_some()
+                        && node.tag != "button"
+                        && node.style.width_fixed
+                        && !node.style.height_fixed
+                        && !node.style.no_wrap
+                        && !node.style.text_ellipsis;
+                    let vcenter = if is_multiline_text_slot || is_legacy_wrappable_block_bind {
+                        false
+                    } else if baked_with_chrome {
                         node.style.v_center
                     } else {
                         node.style.v_center
                             || (node.binding.widget.as_deref() != Some("typewriter")
                                 && inner_h <= eff_line_h * 1.6
-                                && matches!(
-                                    node.tag.as_str(),
-                                    "button"
-                                        | "span"
-                                        | "a"
-                                        | "h1"
-                                        | "h2"
-                                        | "h3"
-                                        | "label"
-                                        | "strong"
-                                        | "small"
-                                        | "output"
-                                )
+                                && (node.tag == "button"
+                                    || (!node.style.width_fixed
+                                        && matches!(
+                                            node.tag.as_str(),
+                                            "span"
+                                                | "a"
+                                                | "h1"
+                                                | "h2"
+                                                | "h3"
+                                                | "label"
+                                                | "strong"
+                                                | "small"
+                                                | "output"
+                                        )))
                                 && node.children.is_empty())
                     };
                     let mut samples: Vec<&str> = Vec::new();
@@ -894,6 +911,7 @@ impl NativeUiRuntime {
                             vis_state,
                             pixel_scale,
                             baked_with_chrome,
+                            manifest_version,
                         );
                     }
                 } else {
@@ -903,6 +921,7 @@ impl NativeUiRuntime {
                         vis_state,
                         pixel_scale,
                         baked_with_chrome,
+                        manifest_version,
                     );
                 }
             }
@@ -913,6 +932,7 @@ impl NativeUiRuntime {
             vis_state,
             pixel_scale,
             baked_with_chrome,
+            manifest_version,
         );
         self.warmed_glyph_screens
             .insert(screen_tab_cache_key(screen_id, vis_state));

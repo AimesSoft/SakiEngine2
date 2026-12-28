@@ -1413,12 +1413,6 @@ fn run_cdp_bake_session(
                     const bl = parseFloat(cs.borderLeftWidth) || 0;
                     const uniformBorder = bt > 0 && br > 0 && bb > 0 && bl > 0;
                     const tagLow = el.tagName.toLowerCase();
-                    const vCenter = tagLow === 'button'
-                        || cs.alignItems === 'center'
-                        || cs.alignContent === 'center'
-                        || (cs.display.includes('grid') && cs.placeItems.includes('center'))
-                        || (innerH > 0 && Math.abs(lh - innerH) <= 3.0)
-                        || (el.children.length === 0 && ['span', 'a', 'label', 'strong', 'small'].includes(tagLow) && innerH <= lh * 1.6);
                     // 7 项通用防溢出排版元数据提取
                     const ap = getAuthoredProps(el);
                     const outOfFlow = cs.position === 'absolute' || cs.position === 'fixed';
@@ -1476,6 +1470,23 @@ fn run_cdp_bake_session(
                         || (outOfFlow && hasAuthT && hasAuthB)
                         || (authMaxH !== '' && authMaxH !== 'none')
                         || lineClamp > 0;
+                    const noWrap = cs.whiteSpace === 'nowrap' || cs.whiteSpace === 'pre';
+                    const bindAttr = el.getAttribute('data-saki-bind') || '';
+                    const widgetAttr = el.getAttribute('data-saki-widget') || '';
+                    const isMultilineDynamicBind = widgetAttr === 'typewriter'
+                        || bindAttr === 'dialogue.text'
+                        || bindAttr === 'dialogue.rich_text'
+                        || bindAttr === 'custom.typewriter_preview';
+                    // 仅对显式垂直居中容器、定高/禁换行单行盒或非定宽行内标签启用 vCenter；
+                    // 未定高且允许换行的块级段落（含对白/打字机正文）不得因单行占位高度误判为单行居中禁换行。
+                    const vCenter = !isMultilineDynamicBind && (
+                        tagLow === 'button'
+                        || cs.alignItems === 'center'
+                        || cs.alignContent === 'center'
+                        || (cs.display.includes('grid') && cs.placeItems.includes('center'))
+                        || ((heightFixed || noWrap) && innerH > 0 && Math.abs(lh - innerH) <= 3.0)
+                        || (!widthFixed && el.children.length === 0 && ['span', 'a', 'label', 'strong', 'small'].includes(tagLow) && innerH <= lh * 1.6)
+                    );
                     let siblingFlowCount = 0;
                     let isLastFlowChild = false;
                     if (parentEl && !outOfFlow) {{
@@ -1580,7 +1591,7 @@ fn run_cdp_bake_session(
                             pointer_events_none: cs.pointerEvents === 'none',
                             text_shadow: cs.textShadow,
                             background_image: bgImg,
-                            no_wrap: cs.whiteSpace === 'nowrap' || cs.whiteSpace === 'pre',
+                            no_wrap: noWrap,
                             v_center: vCenter,
                             text_ellipsis: textEllipsis,
                             width_auto: widthAuto,
@@ -3038,6 +3049,97 @@ mod tests {
             &make_manifest(Some("skins/btn_hover.png")),
             &root
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chrome_bake_does_not_mark_wrappable_dialogue_or_auto_height_blocks_as_v_center() {
+        if find_chrome_binary().is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "saki_baker_vcenter_wrap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ui_src = root.join("ui_src");
+        let ui_baked = root.join("ui_baked");
+        fs::create_dir_all(&ui_src).unwrap();
+        fs::write(
+            ui_src.join("style.css"),
+            r#"
+.dlg-body { position: absolute; left: 24px; top: 40px; width: 796px; height: 112px; }
+.dlg-text { display: block; width: 796px; font-size: 22px; line-height: 38px; }
+.modal-msg { width: 420px; font-size: 16px; line-height: 26px; }
+.fixed-single { width: 140px; height: 36px; line-height: 36px; font-size: 15px; }
+.action-btn { width: 120px; height: 36px; font-size: 15px; }
+.inline-tag { font-size: 14px; line-height: 20px; }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ui_src.join("screens.saki.html"),
+            r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><link rel="stylesheet" href="style.css"></head>
+<body>
+  <section data-saki-screen="dialogue">
+    <div class="dlg-body">
+      <span id="dlg_text" class="dlg-text" data-saki-bind="dialogue.text" data-saki-widget="typewriter">晚风冰凉地打在身上......</span>
+    </div>
+    <p id="modal_msg" class="modal-msg" data-saki-bind="confirm.message">确定要执行此操作吗？</p>
+    <div id="fixed_single" class="fixed-single">居中单行</div>
+    <button id="action_btn" class="action-btn" data-saki-action="advance">继续</button>
+    <span id="inline_tag" class="inline-tag">TAG</span>
+  </section>
+</body>
+</html>
+"#,
+        )
+        .unwrap();
+
+        let manifest = bake_ui(&BakeOptions {
+            ui_src_dir: ui_src,
+            out_baked_dir: ui_baked,
+            out_rs_path: None,
+            extra_asset_roots: Vec::new(),
+            use_chrome: true,
+        })
+        .expect("chrome bake");
+
+        fn find_node<'a>(nodes: &'a [CompiledNode], id: &str) -> Option<&'a CompiledNode> {
+            for n in nodes {
+                if n.id == id {
+                    return Some(n);
+                }
+                if let Some(found) = find_node(&n.children, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        let scr = &manifest.screens[0];
+        let dlg = find_node(&scr.nodes, "dlg_text").expect("dlg_text");
+        assert!(
+            !dlg.style.v_center,
+            "单行占位的 dialogue.text 不得误标 v_center=true"
+        );
+        let msg = find_node(&scr.nodes, "modal_msg").expect("modal_msg");
+        assert!(
+            !msg.style.v_center,
+            "未定高且允许换行的块级段落不得误标 v_center=true"
+        );
+        let fixed = find_node(&scr.nodes, "fixed_single").expect("fixed_single");
+        assert!(
+            fixed.style.v_center,
+            "显式定高且 line-height==height 的单行容器应保持 v_center=true"
+        );
+        let btn = find_node(&scr.nodes, "action_btn").expect("action_btn");
+        assert!(btn.style.v_center, "button 应保持 v_center=true");
+        let tag = find_node(&scr.nodes, "inline_tag").expect("inline_tag");
+        assert!(tag.style.v_center, "非定宽行内 span 标签应保持 v_center=true");
 
         let _ = fs::remove_dir_all(&root);
     }

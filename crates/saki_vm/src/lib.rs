@@ -1622,14 +1622,26 @@ impl GameVm {
                     }
                 }
                 if !cg_specs.is_empty() {
-                    let cg_start = 0.145f32;
-                    let cg_end = 0.895f32;
+                    let is_cuts_mode = self
+                        .ui
+                        .custom
+                        .get("canvas.builtin.ending_credits.style")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cuts"))
+                        || self
+                            .ui
+                            .custom
+                            .contains_key("canvas.builtin.ending_credits.cut1");
+                    let (cg_start, cg_end, first_diss, next_diss) = if is_cuts_mode {
+                        (0.135f32, 0.960f32, 1.2f32, 0.85f32)
+                    } else {
+                        (0.145f32, 0.905f32, 1.6f32, 1.4f32)
+                    };
                     let span = (cg_end - cg_start).max(0.05);
                     let step = span / (cg_specs.len() as f32);
                     for (idx, spec) in cg_specs.iter().enumerate() {
                         let mark = cg_start + (idx as f32) * step;
                         if crossed(mark) {
-                            let diss_dur = if idx == 0 { 1.35 } else { 1.2 };
+                            let diss_dur = if idx == 0 { first_diss } else { next_diss };
                             self.apply_ending_credits_cg(spec, diss_dur);
                         }
                     }
@@ -1683,7 +1695,8 @@ impl GameVm {
     }
 
     /// 通用片尾画布 `builtin.ending_credits` 的非阻塞 CG 切换辅助：
-    /// 解析 `name:expr` / `name pose expr` / `name`，复用原生 `apply_sks_cg` 多层差分合成与平滑 `Dissolve` 过渡。
+    /// 解析 `name:expr` / `name pose expr` / `name`，复用原生 `apply_sks_cg` 多层差分合成与平滑 `Dissolve` 过渡，
+    /// 并可选应用片尾暗调低饱和色彩矩阵（默认 `cg_brightness = 0.36`, `cg_saturation = 0.72`）。
     fn apply_ending_credits_cg(&mut self, spec: &str, dissolve_duration: f32) {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -1694,6 +1707,22 @@ impl GameVm {
         if cg_id.is_empty() {
             return;
         }
+        let cg_brightness = self
+            .ui
+            .custom
+            .get("canvas.builtin.ending_credits.cg_brightness")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.05, 1.5))
+            .unwrap_or(0.36);
+        let cg_saturation = self
+            .ui
+            .custom
+            .get("canvas.builtin.ending_credits.cg_saturation")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.5))
+            .unwrap_or(0.72);
         let mut ctx = self.eval_ctx();
         self.scene.apply_sks_cg(
             cg_id,
@@ -1705,6 +1734,12 @@ impl GameVm {
             &self.catalog,
             &mut ctx,
         );
+        if let Some(objs) = self.scene.layers.get_mut("master") {
+            for obj in objs.iter_mut().filter(|o| o.is_cg) {
+                obj.transform.matrixcolor.tint = [cg_brightness, cg_brightness, cg_brightness, 1.0];
+                obj.transform.matrixcolor.saturation = cg_saturation;
+            }
+        }
         self.scene.trigger_transition(TransitionKind::Dissolve {
             duration: dissolve_duration.clamp(0.2, 2.5),
         });
